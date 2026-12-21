@@ -33,9 +33,14 @@ geometría y el dibujo; el PPM se escribe fuera.
 
 ## Notas
 
-- **Funciones tipo 4**: zpdf las compila a un núcleo vectorial (8 carriles en doble precisión).
-  Además tiene un JIT a código máquina, pero solo para x86-64 con AVX en Windows; en macOS ARM
-  usa el núcleo sin JIT (mismo resultado bit a bit, más lento en el oráculo).
+- **Funciones tipo 4**: zpdf las compila a un núcleo vectorial (8 carriles en doble precisión) y,
+  encima, a código máquina con un JIT propio: AArch64 con NEON (macOS ARM, activado por defecto) y
+  x86-64 con AVX2. El JIT da el mismo resultado bit a bit que el núcleo sin JIT (`ZPDF_NOJIT=1`).
+- **Cadenas modulares**: si una función tipo 4, una vez aplanadas sus sumas, restas y negaciones,
+  es una cadena de 64 o más pasos `(x, y) -> (y, (x + y² + k) mod d)` con `d` entero constante, se
+  evalúa con aritmética entera (i16 vectorial, o i32 exacto para `d < 2^24`). Se reconoce por su
+  forma algebraica, no por bytes ni por la semilla, y cada núcleo se certifica exacto al compilar
+  frente al intérprete general; si no cuadra, se usa el núcleo general.
 - **Fuentes sin incrustar** (los rótulos de Helvetica del abismo): usa las del sistema (Arial,
   Times New Roman y Courier New de `/System/Library/Fonts/Supplemental` en macOS; en Linux, las de
   `msttcorefonts` o Liberation).
