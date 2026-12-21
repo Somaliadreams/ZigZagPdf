@@ -657,6 +657,8 @@ inline fn opKey(kw: []const u8) u32 {
 }
 
 const GroupKey = struct { num: u32, q: i32 };
+/// Formulario y recursos con los que se ejecuta (sin los suyos usa los de quien lo llama).
+const BackdropKey = struct { num: u32, res: usize };
 /// Textura de un grupo con su pirámide de reducciones 2x2 (la media se conserva).
 const Texture = struct {
     pix: Pixmap,
@@ -1309,6 +1311,10 @@ pub const Renderer = struct {
     groups: std.AutoHashMapUnmanaged(GroupKey, GroupEntry) = .empty,
     /// formularios cuyo dibujo no depende de la caché de grupos (ver countFree)
     count_free: std.AutoHashMapUnmanaged(u32, bool) = .empty,
+    /// formularios cuyo contenido se funde con lo que hay debajo (ver needsBackdrop)
+    backdrop_dep: std.AutoHashMapUnmanaged(BackdropKey, bool) = .empty,
+    /// dibujando un grupo solo por su alfa: los no aislados no necesitan el fondo
+    alpha_only: bool = false,
     patterns: std.AutoHashMapUnmanaged(u32, ?*pattern.Tiling) = .empty,
     /// color medio (premultiplicado) de la celda de cada patrón de mosaico
     tile_avg: std.AutoHashMapUnmanaged(u32, [4]f32) = .empty,
@@ -1408,6 +1414,7 @@ pub const Renderer = struct {
         }
         r.groups.deinit(r.gpa);
         r.count_free.deinit(r.gpa);
+        r.backdrop_dep.deinit(r.gpa);
         var fit = r.fonts.valueIterator();
         while (fit.next()) |f| if (f.*) |ff| ff.deinit();
         for (r.fonts_direct.items) |f| f.deinit();
@@ -6792,6 +6799,11 @@ pub const Ctx = struct {
         const grp = r.doc.getDictKey(d, "Group").getDict();
         if (grp) |g| {
             if (r.doc.getDictKey(g, "S").isName("Transparency")) {
+                // no aislado y con mezclas dentro: hace falta el fondo (y no vale la caché)
+                if (!isolatedGroup(r.doc, g) and needsBackdrop(r, s, res, 0)) {
+                    try c.drawGroupBackdrop(m, bbox, res, content);
+                    return;
+                }
                 try c.drawGroup(s, m, bbox, res, content);
                 return;
             }
@@ -7024,6 +7036,192 @@ pub const Ctx = struct {
         c.compositeTexture(&pix, Matrix{}, dev, c.gs.ca);
     }
 
+    // ------------------------------------------------------------ grupos no aislados
+
+    fn isolatedGroup(doc: *Doc, g: Dict) bool {
+        return doc.getDictKey(g, "I").getBool() orelse false;
+    }
+
+    /// ¿El estado gráfico `gd` pone un modo de mezcla distinto de Normal?
+    fn setsBlend(doc: *Doc, gd: Dict) bool {
+        switch (doc.getDictKey(gd, "BM")) {
+            .name => |nm| return Blend.fromName(nm) != .normal,
+            .array => |a| for (a) |x| {
+                if (doc.resolve(x).getName()) |nm| return Blend.fromName(nm) != .normal;
+            },
+            else => {},
+        }
+        return false;
+    }
+
+    fn anyBlend(doc: *Doc, res: Dict) bool {
+        const egs = doc.getDictKey(res, "ExtGState").getDict() orelse return false;
+        for (egs.entries) |e| {
+            const gd = doc.resolve(e.val).getDict() orelse continue;
+            if (setsBlend(doc, gd)) return true;
+        }
+        return false;
+    }
+
+    /// ¿El resultado de `s` (ejecutado con `res`) depende de lo que haya debajo? Solo si pinta
+    /// con un modo distinto de Normal, él o los formularios que llama, sin contar lo que quede
+    /// dentro de grupos aislados. Con todo en Normal, un grupo no aislado da lo mismo que uno
+    /// aislado (ISO 32000-1, 11.4.8).
+    fn needsBackdrop(r: *Renderer, s: *const Stream, res: Dict, depth: u32) bool {
+        if (depth > 48) return false;
+        const key = BackdropKey{ .num = s.ref.num, .res = @intFromPtr(res.entries.ptr) };
+        if (key.num != 0) {
+            if (r.backdrop_dep.get(key)) |v| return v;
+            // (falso mientras se calcula: corta ciclos)
+            r.backdrop_dep.put(r.gpa, key, false) catch return false;
+        }
+        const v = needsBackdropCalc(r, s, res, depth);
+        if (key.num != 0) r.backdrop_dep.put(r.gpa, key, v) catch {};
+        return v;
+    }
+
+    fn needsBackdropCalc(r: *Renderer, s: *const Stream, res: Dict, depth: u32) bool {
+        const doc = r.doc;
+        const egs = if (anyBlend(doc, res)) doc.getDictKey(res, "ExtGState").getDict() else null;
+        const xo = doc.getDictKey(res, "XObject").getDict();
+        // fuentes Type3 con mezclas en sus recursos (sin mirar qué glifos las usan)
+        if (doc.getDictKey(res, "Font").getDict()) |fd| for (fd.entries) |e| {
+            const f = doc.resolve(e.val).getDict() orelse continue;
+            if (!doc.getDictKey(f, "Subtype").isName("Type3")) continue;
+            const fr = doc.getDictKey(f, "Resources").getDict() orelse continue;
+            if (anyBlend(doc, fr)) return true;
+        };
+        if (egs == null and xo == null) return false;
+        // solo cuenta lo que el contenido usa: los recursos suelen ser compartidos
+        const content = r.getContent(s);
+        if (egs == null and !hasDo(content)) return false;
+        var lx = syn.Lexer.init(content);
+        var last: ?[]const u8 = null;
+        var nbuf: [128]u8 = undefined;
+        while (true) {
+            switch (lx.next()) {
+                .eof => return false,
+                .name => |nm| last = nm,
+                .keyword => |kw| {
+                    defer last = null;
+                    if (std.mem.eql(u8, kw, "ID")) {
+                        // datos de una imagen en línea: hasta su EI
+                        var i = lx.pos;
+                        lx.pos = while (std.mem.indexOfPos(u8, content, i, "EI")) |k| : (i = k + 1) {
+                            if (k > 0 and syn.isWs(content[k - 1]) and (k + 2 >= content.len or syn.isWs(content[k + 2]))) break k + 2;
+                        } else content.len;
+                        continue;
+                    }
+                    const is_gs = std.mem.eql(u8, kw, "gs");
+                    if (!is_gs and !std.mem.eql(u8, kw, "Do")) continue;
+                    const raw = last orelse continue;
+                    var fba = std.heap.FixedBufferAllocator.init(&nbuf);
+                    const nm = if (std.mem.indexOfScalar(u8, raw, '#') == null) raw else syn.decodeName(fba.allocator(), raw) catch raw;
+                    if (is_gs) {
+                        const gd = doc.resolve((egs orelse continue).get(nm) orelse continue).getDict() orelse continue;
+                        if (setsBlend(doc, gd)) return true;
+                        continue;
+                    }
+                    const fs = switch (doc.resolve((xo orelse continue).get(nm) orelse continue)) {
+                        .stream => |x| x,
+                        else => continue,
+                    };
+                    if (!doc.getDictKey(fs.dict, "Subtype").isName("Form")) continue;
+                    if (doc.getDictKey(fs.dict, "Group").getDict()) |g| {
+                        if (doc.getDictKey(g, "S").isName("Transparency") and isolatedGroup(doc, g)) continue;
+                    }
+                    const fres = if (fs.dict.get("Resources")) |ro| (doc.resolve(ro).getDict() orelse res) else res;
+                    if (needsBackdrop(r, fs, fres, depth + 1)) return true;
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Dibuja el contenido de un grupo en `pix` (transparente, o con el fondo ya puesto).
+    fn groupInto(c: *Ctx, pix: *Pixmap, m: Matrix, bbox: Rect, res: Dict, content: []const u8) !void {
+        var sub = Ctx.init(c.r, pix, res, m);
+        defer sub.finish();
+        sub.gs = c.childState();
+        c.resetGroupState(&sub);
+        sub.gs.ctm = m;
+        sub.gs.clip_box = pix.r;
+        sub.t3_depth = c.t3_depth;
+        try sub.clipRect(bbox);
+        try sub.runCached(content);
+        try sub.onionEnd();
+    }
+
+    /// Grupo no aislado cuyo contenido se funde con lo de debajo: se dibuja sobre una copia del
+    /// fondo. Si el grupo se compone en modo Normal con peso k (ca, recorte y máscara), quitar
+    /// la contribución del fondo (11.4.8) y componer se reduce, en premultiplicado, a
+    ///     k·Pn + (1−k)·P0
+    /// con P0 el fondo y Pn el lienzo del grupo; en los demás modos hacen falta el color sin
+    /// fondo y el alfa propio del grupo, que se saca dibujándolo otra vez aislado (el alfa no
+    /// depende de los modos de mezcla).
+    fn drawGroupBackdrop(c: *Ctx, m: Matrix, bbox: Rect, res: Dict, content: []const u8) !void {
+        const r = c.r;
+        const dev = IRect.fromRect(m.transformRect(bbox)).intersect(c.gs.clip_box).intersect(c.dst.r);
+        if (dev.isEmpty()) return;
+        if (r.alpha_only) {
+            var pix = try Pixmap.init(r.gpa, dev);
+            defer pix.deinit(r.gpa);
+            try c.groupInto(&pix, m, bbox, res, content);
+            c.compositeTexture(&pix, Matrix{}, dev, c.gs.ca);
+            return;
+        }
+        // se lee el lienzo: nada puede quedar aplazado
+        try c.preDirect();
+        c.recBad();
+        c.dst.fbad = true;
+        const x0: usize = @intCast((dev.x0 - c.dst.r.x0) * 4);
+        const wb = dev.w() * 4;
+        var pix = try Pixmap.initUndef(r.gpa, dev);
+        defer pix.deinit(r.gpa);
+        var y = dev.y0;
+        while (y < dev.y1) : (y += 1) @memcpy(pix.row(y), c.dst.row(y)[x0..][0..wb]);
+        try c.groupInto(&pix, m, bbox, res, content);
+        if (c.gs.blend == .normal) {
+            const Job = struct {
+                c: *Ctx,
+                pix: *const Pixmap,
+                smask: ?*const canvas.Mask,
+                x0: usize,
+                fn run(j: *const @This(), yi: usize) void {
+                    const yy = j.pix.r.y0 + @as(i32, @intCast(yi));
+                    const src = j.pix.row(yy);
+                    const dst = j.c.dst.row(yy)[j.x0..][0..src.len];
+                    const n = src.len / 4;
+                    var cov: [256]f32 = undefined;
+                    var i: usize = 0;
+                    while (i < n) : (i += 256) {
+                        const k = @min(256, n - i);
+                        const x = j.pix.r.x0 + @as(i32, @intCast(i));
+                        @memset(cov[0..k], @floatCast(j.c.gs.ca));
+                        if (j.c.gs.clip) |cl| cl.mask.apply(yy, x, cov[0..k]);
+                        if (j.smask) |sm| sm.apply(yy, x, cov[0..k]);
+                        canvas.lerpPremul(dst[i * 4 ..][0 .. k * 4], src[i * 4 ..][0 .. k * 4], cov[0..k]);
+                    }
+                }
+            };
+            const job = Job{ .c = c, .pix = &pix, .smask = c.smaskFor(dev), .x0 = x0 };
+            if (dev.area() > 8192 and parallel.threadCount() > 1) {
+                parallel.forEach(dev.h(), &job, Job.run);
+            } else for (0..dev.h()) |yi| Job.run(&job, yi);
+            return;
+        }
+        var own = try Pixmap.init(r.gpa, dev);
+        defer own.deinit(r.gpa);
+        {
+            r.alpha_only = true;
+            defer r.alpha_only = false;
+            try c.groupInto(&own, m, bbox, res, content);
+        }
+        y = dev.y0;
+        while (y < dev.y1) : (y += 1) canvas.removeBackdrop(own.row(y), pix.row(y), c.dst.row(y)[x0..][0..wb]);
+        c.compositeTexture(&own, Matrix{}, dev, c.gs.ca);
+    }
+
     fn resetGroupState(c: *Ctx, sub: *Ctx) void {
         c.releaseClip(sub.gs.clip);
         c.releaseClip(sub.gs.smask);
@@ -7054,6 +7252,9 @@ pub const Ctx = struct {
         errdefer t.pix.deinit(r.gpa);
         // sobremuestreo de la textura: lo que excede la escala de dispositivo del cubo de la
         // clave (las compartidas de tamaño mínimo valen para cualquier escala menor: el nominal)
+        const old_ao = r.alpha_only;
+        r.alpha_only = false; // (la textura se guarda: con sus colores)
+        defer r.alpha_only = old_ao;
         const old_os = r.os;
         r.os = if (q == TEX_MIN_Q) TEX_OS else @max(1, sq / std.math.pow(f64, 2, @as(f64, @floatFromInt(q - up)) / 4));
         defer r.os = old_os;

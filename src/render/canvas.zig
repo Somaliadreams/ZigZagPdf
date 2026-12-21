@@ -337,6 +337,42 @@ pub fn compositePremul(dst: []u8, sr: []const f32, sg: []const f32, sb: []const 
     }
 }
 
+/// dst = k·src + (1−k)·dst, en premultiplicado, con un peso `k` por píxel.
+pub fn lerpPremul(dst: []u8, src: []const u8, k: []const f32) void {
+    for (k, 0..) |a, i| {
+        if (!(a > 0)) continue;
+        const d = dst[i * 4 ..][0..4];
+        const s = src[i * 4 ..][0..4];
+        if (a >= 1) {
+            d.* = s.*;
+            continue;
+        }
+        const dv: V4 = @floatFromInt(@as(@Vector(4, u8), d.*));
+        const sv: V4 = @floatFromInt(@as(@Vector(4, u8), s.*));
+        d.* = @as(@Vector(4, u8), @intFromFloat(dv + (sv - dv) * @as(V4, @splat(a)) + @as(V4, @splat(0.5))));
+    }
+}
+
+/// Color de un grupo no aislado sin la contribución de su fondo (ISO 32000-1, 11.4.8):
+/// C = Cn + (Cn − C0)·(α0/αg − α0). `own` trae el alfa propio del grupo (αg) y se lleva el color
+/// premultiplicado por él; `acc` es lo acumulado sobre el fondo (Cn, αn) y `back` el fondo (C0, α0).
+pub fn removeBackdrop(own: []u8, acc: []const u8, back: []const u8) void {
+    var i: usize = 0;
+    while (i < own.len) : (i += 4) {
+        const ag: f32 = @as(f32, @floatFromInt(own[i + 3])) * (1.0 / 255.0);
+        if (!(ag > 0)) continue;
+        const an: f32 = @floatFromInt(acc[i + 3]);
+        const b0: f32 = @floatFromInt(back[i + 3]);
+        const w = b0 * (1.0 / 255.0) * (1 / ag - 1);
+        for (0..3) |q| {
+            const cn = if (an > 0) @as(f32, @floatFromInt(acc[i + q])) / an else 0;
+            const c0 = if (b0 > 0) @as(f32, @floatFromInt(back[i + q])) / b0 else 0;
+            const v = std.math.clamp(cn + (cn - c0) * w, 0, 1);
+            own[i + q] = @intFromFloat(v * ag * 255 + 0.5);
+        }
+    }
+}
+
 const V8 = @Vector(8, f32);
 const B8 = @Vector(8, bool);
 
