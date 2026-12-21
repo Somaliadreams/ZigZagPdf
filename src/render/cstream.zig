@@ -47,6 +47,8 @@ const Block = struct {
     res: interp.LexRes = undefined,
     /// tokens desde `cut` hasta el último operador
     body: std.ArrayList(interp.Tok) = .empty,
+    /// rachas de trazado de `body`
+    runs: interp.PathRuns = .{},
 };
 
 /// Bloques en vuelo: el productor, los lectores y el intérprete trabajan sobre bloques distintos.
@@ -267,14 +269,22 @@ fn lexer(sh: *Shared, gpa: Allocator) void {
         b.cut = null;
         b.err = false;
         b.body.clearRetainingCapacity();
+        b.runs.reset();
         const data = b.mem[PREFIX..][0..b.len];
         if (findCut(data)) |q| {
             _ = arena.reset(.retain_capacity);
             b.cut = PREFIX + q;
-            b.res = interp.lexFrom(gpa, b.mem[0 .. PREFIX + b.len], PREFIX + q, null, false, &b.body, arena.allocator()) catch blk: {
+            b.res = interp.lexFrom(gpa, b.mem[0 .. PREFIX + b.len], PREFIX + q, null, false, &b.body, arena.allocator(), &b.runs) catch blk: {
                 b.err = true;
                 break :blk undefined;
             };
+        }
+        // un bloque guarda o tokens o rachas de trazado, no la memoria de las dos cosas: la
+        // de lo que no toca se suelta al cambiar el contenido de unos a otras
+        if (b.runs.used == 0) {
+            b.runs.trim(gpa);
+        } else if (b.body.capacity > 8 * @max(b.body.items.len, 1024)) {
+            b.body.shrinkAndFree(gpa, b.body.items.len);
         }
         sh.markLexed(bi);
     }
@@ -327,6 +337,7 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
     defer for (sh.blocks[0..nalloc]) |*b| {
         gpa.free(b.mem);
         b.body.deinit(hgpa);
+        b.runs.deinit(hgpa);
     };
     for (&sh.blocks) |*b| {
         b.* = .{ .mem = try gpa.alloc(u8, PREFIX + BLOCK + 1) };
@@ -360,6 +371,8 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
     defer carry.deinit(hgpa);
     var head: std.ArrayList(interp.Tok) = .empty;
     defer head.deinit(hgpa);
+    var head_runs: interp.PathRuns = .{};
+    defer head_runs.deinit(hgpa);
     var arena = std.heap.ArenaAllocator.init(hgpa);
     defer arena.deinit();
     var t_wait: i128 = 0;
@@ -390,9 +403,10 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
         const win = b.mem[0 .. PREFIX + b.len];
         // el resto anterior y el principio del bloque, hasta donde empezó el lector
         head.clearRetainingCapacity();
+        head_runs.reset();
         _ = arena.reset(.retain_capacity);
         const soft: ?usize = if (b.cut != null and !b.err) b.cut else null;
-        const h = try interp.lexFrom(hgpa, win, start, soft, false, &head, arena.allocator());
+        const h = try interp.lexFrom(hgpa, win, start, soft, false, &head, arena.allocator(), &head_runs);
         var body: []const interp.Tok = &.{};
         // tras ejecutar: posición desde la que sigue (bruto si `to_raw`) o resto
         var safe: usize = start;
@@ -420,7 +434,7 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
         } else if (h.next) |q| {
             // desincronizado (o sin lectura): el resto del bloque, aquí
             n_resync += 1;
-            const r2 = try interp.lexFrom(hgpa, win, q, null, false, &head, arena.allocator());
+            const r2 = try interp.lexFrom(hgpa, win, q, null, false, &head, arena.allocator(), &head_runs);
             if (r2.has_op or r2.stop) {
                 safe = r2.safe;
                 to_raw = r2.stop;

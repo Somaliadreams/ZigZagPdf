@@ -11,7 +11,10 @@
 //!  - almacén, en otro caso: los bloques se guardan tal cual y al pintar se rehace el path (lo
 //!    mismo que sin esto, menos la holgura del crecimiento). Si es una nube de agujas, su tinta
 //!    se acumula a la vez y su relleno no necesita rehacerlo.
-//! Los bloques se procesan en un hilo propio mientras el intérprete sigue leyendo.
+//! Los bloques se procesan en un hilo propio mientras el intérprete sigue leyendo, por rondas de
+//! varios bloques: mientras las bandas suman los de una ronda (cada banda, los suyos en orden),
+//! se preparan los de la siguiente. Un bloque suele ocupar una franja estrecha de la página, así
+//! que con varios a la vez trabajan más bandas.
 const std = @import("std");
 const geom = @import("geom.zig");
 const raster = @import("raster.zig");
@@ -59,13 +62,19 @@ pub var prof_bands: i128 = 0;
 /// Filas por banda del trazo fino: su suma por píxel no depende de la banda, y las de 8 filas
 /// reparten mejor un bloque (que suele ocupar una franja estrecha de la página).
 const TBH: usize = 8;
-/// Aristas del relleno que se juntan (de varios bloques) antes de sumarlas por bandas de BH
-/// filas: un solo bloque daría trabajo a muy pocas bandas.
-const AREA_BATCH: usize = 1 << 15;
+/// Bloques en cola como mucho: los que suman sus bandas, los que se preparan y los que esperan.
+const QCAP: usize = 16;
+/// Bloques por ronda como mucho.
+const KMAX: usize = 8;
+/// Bloques sin preparar que el hilo espera a tener antes de empezar una ronda (salvo con la
+/// cola llena o al acabar el path): una ronda de un solo bloque da trabajo a muy pocas bandas.
+const KMIN: usize = 4;
 
 const Thin = struct {
     acc: []f32,
     rows: []u8,
+    /// por banda de TBH filas: le toca algo en la ronda
+    mark: []u8,
     base: raster.ThinAcc,
     /// estado al final del último bloque preparado (punto actual e inicio del subtrayecto)
     st: raster.ThinChunk = .{},
@@ -79,14 +88,9 @@ const Area = struct {
     /// contadores (caja, subtrayectos, área, perímetro) de todo el path; sus aristas son las del
     /// bloque que se prepara
     edges: raster.Edges = .{},
+    /// estado del constructor al final del último bloque preparado
     eb: raster.EdgeBuilder = undefined,
     nlines: usize = 0,
-    /// aristas pendientes de sumar (en orden) y los índices por banda de cada bloque juntado:
-    /// los de la banda i del bloque k son bidx[boff[k·(nb+1) + i] .. boff[k·(nb+1) + i + 1]]
-    /// (una sola lista: con una por banda, cada una se quedaría con su máximo)
-    batch: std.ArrayList(raster.Line) = .empty,
-    bidx: std.ArrayList(u32) = .empty,
-    boff: std.ArrayList(u32) = .empty,
 };
 
 /// celdas de descarte al final del búfer de cada banda de agujas (una por carril y suma)
@@ -119,6 +123,10 @@ const Ndl = struct {
 
 /// Partes (cortadas en un moveto) en que se construyen a la vez las aristas de un bloque.
 const AREA_PARTS = 4;
+/// Bandas como mucho que puede tocar una parte para no repartir sus aristas por bandas: cada
+/// banda las recorre todas (descarta las que no la tocan con la misma prueba de siempre) y se
+/// ahorra hacer los índices, que cuesta más que ese recorrido si la parte ocupa pocas filas.
+const DIRECT_BANDS: usize = 3;
 
 /// Aristas de una parte de un bloque: sus contadores, y para cada banda los índices (en orden)
 /// de las que pueden tocarla.
@@ -132,6 +140,10 @@ const AreaPart = struct {
     p0: usize = 0,
     /// estado del constructor al final (la última parte sigue en el bloque siguiente)
     end: raster.EdgeBuilder = undefined,
+    /// sin índices por banda: cada banda de [b0, b1] recorre todas las aristas (ver DIRECT_BANDS)
+    direct: bool = false,
+    b0: usize = 0,
+    b1: usize = 0,
 
     fn deinit(ap: *AreaPart, gpa: Allocator) void {
         ap.edges.deinit(gpa);
@@ -182,20 +194,26 @@ pub const Big = struct {
     /// bloques guardados (modo almacén)
     store: std.ArrayList(Path) = .empty,
     nverbs: usize = 0,
-    // cola de dos bloques para el hilo: el que suma sus bandas y el siguiente, que se prepara a
-    // la vez (como tareas del mismo reparto)
+    // cola de bloques para el hilo: los primeros `nprep`, ya preparados, suman sus bandas en la
+    // ronda siguiente; a la vez (como tareas del mismo reparto) se preparan los que les siguen
     mu: std.Thread.Mutex = .{},
     cv: std.Thread.Condition = .{},
-    slots: [2]Prep = .{ .{}, .{} },
-    ready: [2]bool = .{ false, false },
+    slots: [QCAP]Prep = [_]Prep{.{}} ** QCAP,
     head: usize = 0,
     n: usize = 0,
+    /// (solo lo toca quien procesa la cola)
+    nprep: usize = 0,
+    /// el path está completo: no hay que esperar a juntar más bloques
+    finishing: bool = false,
     quit: bool = false,
     failed: bool = false,
     thread: ?std.Thread = null,
     spares: std.ArrayList(Path) = .empty,
     /// tareas de agujas de la ronda: banda y filas
     ntasks: std.ArrayList(NTask) = .empty,
+    /// bandas con algo que sumar en la ronda: las del trazo fino y las del relleno
+    tbands: std.ArrayList(u32) = .empty,
+    abands: std.ArrayList(u32) = .empty,
 
     pub fn create(gpa: Allocator, p: Params) !*Big {
         const b = try gpa.create(Big);
@@ -211,14 +229,12 @@ pub const Big = struct {
         if (b.thin) |*t| {
             gpa.free(t.acc);
             gpa.free(t.rows);
+            gpa.free(t.mark);
         }
         if (b.area) |*a| {
             gpa.free(a.acc);
             gpa.free(a.rmin);
             a.edges.deinit(gpa);
-            a.batch.deinit(gpa);
-            a.bidx.deinit(gpa);
-            a.boff.deinit(gpa);
         }
         b.dropNeedles();
         b.ndl_stk.deinit(gpa);
@@ -231,11 +247,13 @@ pub const Big = struct {
         for (b.spares.items) |*q| q.deinit(gpa);
         b.spares.deinit(gpa);
         b.ntasks.deinit(gpa);
+        b.tbands.deinit(gpa);
+        b.abands.deinit(gpa);
         gpa.destroy(b);
     }
 
     fn slotFull(b: *const Big, i: usize) bool {
-        return (i + 2 - b.head) % 2 < b.n;
+        return (i + QCAP - b.head) % QCAP < b.n;
     }
 
     fn stopThread(b: *Big) void {
@@ -286,7 +304,7 @@ pub const Big = struct {
         const tw = std.time.nanoTimestamp();
         b.mu.lock();
         // sin hilo, la cola está vacía (la procesa este mismo hilo, abajo)
-        while (b.n == 2 and b.thread != null and !b.failed) b.cv.wait(&b.mu);
+        while (b.n == QCAP and b.thread != null and !b.failed) b.cv.wait(&b.mu);
         const failed = b.failed;
         var nxt = b.spares.pop() orelse Path{};
         b.mu.unlock();
@@ -310,38 +328,50 @@ pub const Big = struct {
         path.pts = nxt.pts;
         b.nverbs += sv;
         b.mu.lock();
-        const s = (b.head + b.n) % 2;
+        const s = (b.head + b.n) % QCAP;
         b.slots[s].blk = blk;
-        b.ready[s] = false;
         b.n += 1;
         b.cv.broadcast();
         b.mu.unlock();
         if (b.thread == null) {
             // sin hilo: aquí mismo
-            b.step() catch {
+            b.drain() catch {
                 b.failed = true;
                 return error.OutOfMemory;
             };
         }
     }
 
+    /// Sin hilo: procesa toda la cola (una ronda prepara y la siguiente suma).
+    fn drain(b: *Big) !void {
+        while (b.n > 0) try b.round(b.nprep, @min(b.n - b.nprep, KMAX));
+    }
+
+    /// ¿Hay ronda que hacer? (con el cerrojo)
+    fn canRound(b: *const Big) bool {
+        return b.n - b.nprep >= KMIN or b.n == QCAP or (b.finishing and b.n > 0);
+    }
+
     fn workerMain(b: *Big) void {
         while (true) {
             b.mu.lock();
-            while (b.n == 0 and !b.quit) b.cv.wait(&b.mu);
-            const stop = b.n == 0;
+            while (!b.quit and !b.canRound()) b.cv.wait(&b.mu);
+            const stop = b.quit;
+            const na = b.nprep;
+            const nk = @min(b.n - na, KMAX);
             b.mu.unlock();
             if (stop) break;
-            b.step() catch {
+            b.round(na, nk) catch {
                 b.mu.lock();
                 b.failed = true;
                 // la cola se vacía (sin procesar): nadie espera en vano
                 for (0..b.n) |k| {
-                    const s = (b.head + k) % 2;
+                    const s = (b.head + k) % QCAP;
                     b.slots[s].blk.deinit(b.gpa);
                     b.slots[s].blk = .{};
                 }
                 b.n = 0;
+                b.nprep = 0;
                 b.cv.broadcast();
                 b.mu.unlock();
                 break;
@@ -349,44 +379,25 @@ pub const Big = struct {
         }
     }
 
-    /// Procesa el primer bloque de la cola (preparando a la vez el siguiente, si ya está).
-    fn step(b: *Big) !void {
-        const s = b.head;
-        const q = &b.slots[s];
-        if (!b.ready[s]) {
-            try b.prepare(q);
-            b.ready[s] = true;
-        }
-        try b.roundFor(q, true);
+    /// Una ronda sobre la cola: suma los `na` primeros bloques (ya preparados), que salen de
+    /// ella, y prepara los `nk` siguientes.
+    fn round(b: *Big, na: usize, nk: usize) !void {
+        var sum: [KMAX]*Prep = undefined;
+        var prep: [KMAX]*Prep = undefined;
+        for (0..na) |i| sum[i] = &b.slots[(b.head + i) % QCAP];
+        for (0..nk) |i| prep[i] = &b.slots[(b.head + na + i) % QCAP];
+        try b.runRound(sum[0..na], prep[0..nk]);
         b.mu.lock();
         defer b.mu.unlock();
-        const blk = q.blk;
-        q.blk = .{};
-        b.head = (b.head + 1) % 2;
-        b.n -= 1;
-        b.recycle(blk);
-        b.cv.broadcast();
-    }
-
-    /// Suma un bloque preparado: su trazo fino y agujas y, cuando hay bastantes, las aristas
-    /// juntadas hasta él.
-    fn roundFor(b: *Big, q: *const Prep, ahead: bool) !void {
-        if (b.ndl_broken) b.dropNeedles();
-        var flush = false;
-        if (b.area != null) {
-            for (q.ap[0..q.nparts]) |*ap| try b.batchPart(ap);
-            if (q.nparts > 0) {
-                b.area.?.eb = q.ap[q.nparts - 1].end;
-                b.area.?.eb.e = &b.area.?.edges;
-            }
-            flush = b.area.?.batch.items.len >= AREA_BATCH;
+        for (sum[0..na]) |q| {
+            const blk = q.blk;
+            q.blk = .{};
+            b.recycle(blk);
         }
-        const tb = std.time.nanoTimestamp();
-        const ok = b.runBands(q, flush, ahead);
-        prof_bands += std.time.nanoTimestamp() - tb;
-        if (b.ndl_broken) b.dropNeedles();
-        if (!ok) return error.OutOfMemory;
-        if (flush) b.clearBatch();
+        b.head = (b.head + na) % QCAP;
+        b.n -= na;
+        b.nprep = nk;
+        b.cv.broadcast();
     }
 
     /// Bloque ya procesado: al almacén o de vuelta como búfer libre.
@@ -408,6 +419,8 @@ pub const Big = struct {
     /// último subtrayecto del relleno.
     pub fn finishBuild(b: *Big, path: *const Path) !void {
         b.mu.lock();
+        b.finishing = true;
+        b.cv.broadcast();
         while (b.n > 0 and !b.failed) b.cv.wait(&b.mu);
         const failed = b.failed;
         b.mu.unlock();
@@ -415,42 +428,44 @@ pub const Big = struct {
         if (failed) return error.OutOfMemory;
         var last = Prep{};
         defer last.deinitData(b.gpa);
+        const one = [1]*Prep{&last};
         if (path.verbs.items.len > 0) {
             last.blk = path.*;
-            try b.prepare(&last);
-            try b.roundFor(&last, false);
-            last.blk = .{};
+            defer last.blk = .{};
+            try b.runRound(&.{}, &one);
+            try b.runRound(&one, &.{});
             b.nverbs += path.verbs.items.len;
         }
+        last.do_thin = false;
+        last.do_ndl = false;
+        last.nparts = 0;
         if (b.area) |*a| {
-            // cierre del último subtrayecto y lo que quede por sumar
+            // cierre del último subtrayecto
             const cp = &last.ap[0];
             cp.edges.reset();
             a.eb.e = &cp.edges;
             const r = a.eb.finish();
             a.eb.e = &a.edges;
             try r;
+            cp.direct = false;
             try b.bucketPart(cp);
-            try b.batchPart(cp);
-            if (a.batch.items.len > 0) {
-                last.do_thin = false;
-                last.do_ndl = false;
-                if (!b.runBands(&last, true, false)) return error.OutOfMemory;
-                b.clearBatch();
+            b.addStats(cp);
+            if (cp.edges.lines.items.len > 0) {
+                last.nparts = 1;
+                try b.runRound(&one, &.{});
+                last.nparts = 0;
             }
         }
         if (b.ndl != null and !b.ndl_broken) {
             if (b.ndl_stk.items.len == 3) {
                 last.needles.clearRetainingCapacity();
-                last.do_thin = false;
-                last.do_ndl = false;
                 const stk = b.ndl_stk.items;
                 if (emitNeedleTri(b, stk[0], stk[1], stk[2], &last.needles) catch false) {
                     b.ndl_stk.items.len = 1;
                     if (last.needles.items.len > 0) {
                         last.do_ndl = true;
                         try b.bucketNeedles(&last);
-                        if (!b.runBands(&last, false, false)) return error.OutOfMemory;
+                        try b.runRound(&one, &.{});
                     }
                 } else {
                     b.ndl_broken = true;
@@ -482,6 +497,8 @@ pub const Big = struct {
             const aacc = try gpa.alloc(f32, (b.w + 2) * b.h);
             errdefer gpa.free(aacc);
             const rmm = try gpa.alloc(u32, 2 * b.h);
+            errdefer gpa.free(rmm);
+            const mark = try gpa.alloc(u8, (b.h + TBH - 1) / TBH);
             @memset(acc, 0);
             @memset(rows, 0);
             @memset(aacc, 0);
@@ -489,7 +506,7 @@ pub const Big = struct {
             @memset(rmm[b.h..], 0);
             const r = p.region;
             b.mode = .eager;
-            b.thin = .{ .acc = acc, .rows = rows, .base = .{ .acc = acc, .rows = rows, .w = b.w, .h = b.h, .x0 = @floatFromInt(r.x0), .y0 = @floatFromInt(r.y0), .wd = p.wdev, .cap = p.cap, .band_lo = 0, .band_hi = @floatFromInt(b.h) } };
+            b.thin = .{ .acc = acc, .rows = rows, .mark = mark, .base = .{ .acc = acc, .rows = rows, .w = b.w, .h = b.h, .x0 = @floatFromInt(r.x0), .y0 = @floatFromInt(r.y0), .wd = p.wdev, .cap = p.cap, .band_lo = 0, .band_hi = @floatFromInt(b.h) } };
             b.area = .{ .acc = aacc, .rmin = rmm[0..b.h], .rmax = rmm[b.h..] };
             b.area.?.eb = .{ .e = &b.area.?.edges, .gpa = gpa };
         } else {
@@ -500,17 +517,6 @@ pub const Big = struct {
             @memset(buf, 0);
             b.ndl = .{ .buf = buf };
         }
-    }
-
-    /// Lo secuencial de un bloque (en orden de bloques), todo aquí mismo.
-    fn prepare(b: *Big, q: *Prep) !void {
-        if (b.mode == .undecided) try b.decide(&q.blk);
-        const tp = std.time.nanoTimestamp();
-        defer _ = prof_prep.fetchAdd(@intCast(std.time.nanoTimestamp() - tp), .monotonic);
-        b.prepReset(q);
-        try b.prepThinChunks(q);
-        for (0..q.nparts) |k| try b.prepAreaPart(q, k);
-        try b.prepNdl(q);
     }
 
     /// Nada que sumar hasta que lo diga cada parte.
@@ -556,18 +562,37 @@ pub const Big = struct {
     }
 
     /// Aristas de una parte del bloque y su reparto por bandas. La primera sigue el subtrayecto
-    /// abierto del bloque anterior; las demás empiezan en un moveto, así que cerrar al final de
-    /// la anterior es lo mismo que haría ese moveto (mismas aristas y en el mismo orden; los
-    /// contadores se suman por partes).
-    fn prepAreaPart(b: *Big, q: *Prep, k: usize) !void {
-        const a = &b.area.?;
+    /// abierto del bloque anterior (`from`: el estado del constructor al acabar su última
+    /// parte); las demás empiezan en un moveto, así que cerrar al final de la anterior es lo
+    /// mismo que haría ese moveto (mismas aristas y en el mismo orden; los contadores se suman
+    /// por partes).
+    fn prepAreaPart(b: *Big, q: *Prep, k: usize, from: raster.EdgeBuilder) !void {
         const ap = &q.ap[k];
         ap.edges.reset();
-        var eb: raster.EdgeBuilder = if (k == 0) a.eb else .{ .e = undefined, .gpa = b.gpa };
+        var eb: raster.EdgeBuilder = if (k == 0) from else .{ .e = undefined, .gpa = b.gpa };
         eb.e = &ap.edges;
         try flattenRange(&eb, &q.blk, ap.v0, ap.v1, ap.p0, b.p.m);
         if (k + 1 < q.nparts) try eb.closeSub();
         ap.end = eb;
+        ap.direct = false;
+        if (ap.edges.lines.items.len > 0) {
+            // las bandas de la parte entera: las de una arista que fuera de su fila más alta a
+            // la más baja (las de cada arista suya quedan dentro)
+            if (lineBands(.{ .x0 = 0, .y0 = ap.edges.miny, .x1 = 0, .y1 = ap.edges.maxy }, @floatFromInt(b.p.region.y0), b.nb)) |r| {
+                if (r[1] - r[0] < DIRECT_BANDS) {
+                    ap.direct = true;
+                    ap.b0 = r[0];
+                    ap.b1 = r[1];
+                    return;
+                }
+            } else {
+                // ninguna banda
+                ap.direct = true;
+                ap.b0 = 1;
+                ap.b1 = 0;
+                return;
+            }
+        }
         try b.bucketPart(ap);
     }
 
@@ -580,9 +605,8 @@ pub const Big = struct {
         } else b.ndl_broken = true;
     }
 
-    /// Junta las aristas de una parte con las pendientes (también los índices por banda) y suma
-    /// sus contadores a los del path.
-    fn batchPart(b: *Big, ap: *const AreaPart) !void {
+    /// Suma los contadores de una parte a los del path (en orden de partes).
+    fn addStats(b: *Big, ap: *const AreaPart) void {
         const a = &b.area.?;
         const e = &ap.edges;
         a.edges.minx = @min(a.edges.minx, e.minx);
@@ -592,23 +616,7 @@ pub const Big = struct {
         a.edges.subpaths += e.subpaths;
         a.edges.abs_area += e.abs_area;
         a.edges.perim += e.perim;
-        const L = e.lines.items;
-        a.nlines += L.len;
-        if (L.len == 0) return;
-        const base: u32 = @intCast(a.batch.items.len);
-        const pos: u32 = @intCast(a.bidx.items.len);
-        try a.batch.appendSlice(b.gpa, L);
-        try a.bidx.ensureUnusedCapacity(b.gpa, ap.lidx.items.len);
-        try a.boff.ensureUnusedCapacity(b.gpa, b.nb + 1);
-        for (ap.lidx.items) |i| a.bidx.appendAssumeCapacity(base + i);
-        for (ap.loff.items) |o| a.boff.appendAssumeCapacity(pos + o);
-    }
-
-    fn clearBatch(b: *Big) void {
-        const a = &b.area.?;
-        a.batch.clearRetainingCapacity();
-        a.bidx.clearRetainingCapacity();
-        a.boff.clearRetainingCapacity();
+        a.nlines += e.lines.items.len;
     }
 
     /// Índices de las aristas que pueden tocar cada banda (un superconjunto, en orden: cada
@@ -674,15 +682,21 @@ pub const Big = struct {
         }
     }
 
-    /// Una ronda en paralelo: las bandas del trazo fino y de las agujas del bloque, las de las
-    /// aristas juntadas (con `flush`) y, con `ahead`, la preparación del siguiente bloque de la
-    /// cola en tareas independientes. Cada banda recorre en orden
-    /// lo que le toca y solo escribe en sus filas. false: sin memoria.
-    fn runBands(b: *Big, prep: *const Prep, flush: bool, ahead: bool) bool {
+    /// Una ronda en paralelo: las bandas del trazo fino, del relleno y de las agujas de los
+    /// bloques de `sum` (ya preparados) y, en tareas independientes, la preparación de los de
+    /// `prep` (los que les siguen en el path). Cada banda recorre en orden lo que le toca de cada
+    /// bloque y solo escribe en sus filas.
+    fn runRound(b: *Big, sum: []const *Prep, prep: []const *Prep) !void {
+        const Item = struct { q: *Prep, k: usize };
         const Job = struct {
             b: *Big,
-            q: *const Prep,
-            next: ?*Prep,
+            sum: []const *Prep,
+            prep: []const *Prep,
+            items: []const Item,
+            /// tandas de partes que se preparan una tras otra: items[runs[i]..runs[i + 1]]
+            runs: []const u32,
+            thin_prep: usize,
+            ndl_prep: usize,
             n_prep: usize,
             n_thin: usize,
             n_area: usize,
@@ -690,14 +704,13 @@ pub const Big = struct {
             fn run(j: *@This(), idx: usize) void {
                 const bb = j.b;
                 var i = idx;
-                if (i < j.n_prep) return j.prepPart(i);
+                if (i < j.n_prep) return j.prepTask(i);
                 i -= j.n_prep;
-                if (i < j.n_thin) return j.thinBand(i);
+                if (i < j.n_thin) return j.thinBand(bb.tbands.items[i]);
                 i -= j.n_thin;
-                if (i < j.n_area) return j.areaBand(i);
+                if (i < j.n_area) return j.areaBand(bb.abands.items[i]);
                 i -= j.n_area;
                 // agujas: una banda entera o unas filas suyas
-                const q = j.q;
                 const nd = bb.ndl orelse return;
                 const t = bb.ntasks.items[i];
                 const bi: usize = t.band;
@@ -709,20 +722,27 @@ pub const Big = struct {
                 const fy1: f32 = @floatFromInt(y1);
                 const sy0: f32 = @floatFromInt(y0 + t.r0);
                 const sy1: f32 = @floatFromInt(y0 + t.r1);
-                const N = q.needles.items;
-                for (q.nidx.items[q.noff.items[bi]..q.noff.items[bi + 1]]) |ni| needleRows(bb.w, buf, dbase, N[ni], fy0, fy1, sy0, sy1);
+                for (j.sum) |q| {
+                    if (!q.do_ndl) continue;
+                    const N = q.needles.items;
+                    for (q.nidx.items[q.noff.items[bi]..q.noff.items[bi + 1]]) |ni| needleRows(bb.w, buf, dbase, N[ni], fy0, fy1, sy0, sy1);
+                }
             }
             fn thinBand(j: *@This(), i: usize) void {
                 const bb = j.b;
-                const q = j.q;
                 var ta = bb.thin.?.base;
                 ta.band_lo = @floatFromInt(i * TBH);
                 ta.band_hi = @floatFromInt(@min(bb.h, i * TBH + TBH));
-                const path = &q.blk;
-                const nv = path.verbs.items.len;
-                for (q.chunks.items) |ch| {
-                    if (ch.yhi - ta.y0 < ta.band_lo - 1 or ch.ylo - ta.y0 >= ta.band_hi + 1) continue;
-                    _ = raster.thinWalk(&ta, path, bb.p.m, ch, @min(nv, ch.v0 + raster.THIN_CHUNK), null);
+                for (j.sum) |q| {
+                    if (!q.do_thin) continue;
+                    const path = &q.blk;
+                    const nv = path.verbs.items.len;
+                    for (q.chunks.items) |ch| {
+                        const mg = chunkMargin(&ta, ch);
+                        if (ch.yhi - ta.y0 < ta.band_lo - mg or ch.ylo - ta.y0 >= ta.band_hi + mg) continue;
+                        ta.seg_mg = @min(mg, 1);
+                        _ = raster.thinWalk(&ta, path, bb.p.m, ch, @min(nv, ch.v0 + raster.THIN_CHUNK), null);
+                    }
                 }
             }
             fn areaBand(j: *@This(), i: usize) void {
@@ -737,78 +757,190 @@ pub const Big = struct {
                 const ox: f32 = @floatFromInt(bb.p.region.x0);
                 const oy: f32 = @floatFromInt(bb.p.region.y0 + @as(i32, @intCast(y0)));
                 const hf: f32 = @floatFromInt(h);
-                const L = a.batch.items;
-                const nbk = bb.nb + 1;
-                var k: usize = 0;
-                while (k + nbk <= a.boff.items.len) : (k += nbk) {
-                    for (a.bidx.items[a.boff.items[k + i]..a.boff.items[k + i + 1]]) |li| {
-                        const l = L[li];
-                        const ly0 = l.y0 - oy;
-                        const ly1 = l.y1 - oy;
-                        if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
-                        raster.accLine(acc, stride, w, h, a.rmin[y0..y1], a.rmax[y0..y1], l.x0 - ox, ly0, l.x1 - ox, ly1);
+                for (j.sum) |q| {
+                    for (q.ap[0..q.nparts]) |*ap| {
+                        const L = ap.edges.lines.items;
+                        if (ap.direct) {
+                            if (i < ap.b0 or i > ap.b1) continue;
+                            for (L) |l| {
+                                const ly0 = l.y0 - oy;
+                                const ly1 = l.y1 - oy;
+                                if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
+                                raster.accLine(acc, stride, w, h, a.rmin[y0..y1], a.rmax[y0..y1], l.x0 - ox, ly0, l.x1 - ox, ly1);
+                            }
+                        } else for (ap.lidx.items[ap.loff.items[i]..ap.loff.items[i + 1]]) |li| {
+                            const l = L[li];
+                            const ly0 = l.y0 - oy;
+                            const ly1 = l.y1 - oy;
+                            if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
+                            raster.accLine(acc, stride, w, h, a.rmin[y0..y1], a.rmax[y0..y1], l.x0 - ox, ly0, l.x1 - ox, ly1);
+                        }
                     }
                 }
             }
-            /// Preparación del siguiente bloque (trazo fino, agujas, partes de las aristas): cada
-            /// tarea toca solo su estado.
-            fn prepPart(j: *@This(), part: usize) void {
+            /// Preparación de los bloques siguientes: el trazo fino y las agujas, cada uno en
+            /// su tarea (bloque a bloque: cada bloque sigue el estado del anterior), y las
+            /// tandas de partes de las aristas. Cada tarea toca solo su estado.
+            fn prepTask(j: *@This(), idx: usize) void {
                 const bb = j.b;
-                const nq = j.next.?;
                 const tp = std.time.nanoTimestamp();
                 defer _ = prof_prep.fetchAdd(@intCast(std.time.nanoTimestamp() - tp), .monotonic);
-                const r = switch (part) {
-                    0 => bb.prepThinChunks(nq),
-                    1 => bb.prepNdl(nq),
-                    else => bb.prepAreaPart(nq, part - 2),
-                };
-                r catch j.failed.store(true, .monotonic);
+                if (idx == j.thin_prep) {
+                    for (j.prep) |q| bb.prepThinChunks(q) catch return j.failed.store(true, .monotonic);
+                    return;
+                }
+                if (idx == j.ndl_prep) {
+                    for (j.prep) |q| bb.prepNdl(q) catch return j.failed.store(true, .monotonic);
+                    return;
+                }
+                const r = idx - (j.n_prep - (j.runs.len - 1));
+                var from = bb.area.?.eb;
+                for (j.items[j.runs[r]..j.runs[r + 1]]) |it| {
+                    bb.prepAreaPart(it.q, it.k, from) catch return j.failed.store(true, .monotonic);
+                    from = it.q.ap[it.k].end;
+                }
             }
         };
-        // siguiente bloque: si ya está en la cola y sin preparar (el modo ya está decidido)
-        var next: ?*Prep = null;
-        if (ahead) {
-            b.mu.lock();
-            const s = (b.head + 1) % 2;
-            if (b.n == 2 and !b.ready[s]) next = &b.slots[s];
-            b.mu.unlock();
+        if (b.ndl_broken) b.dropNeedles();
+        if (prep.len > 0 and b.mode == .undecided) try b.decide(&prep[0].blk);
+        // lo que se prepara: las partes de las aristas, por tandas. Solo la primera parte de
+        // cada bloque depende de lo anterior (de la última parte del bloque anterior): va en la
+        // misma tanda, detrás de ella.
+        var items: [KMAX * AREA_PARTS]Item = undefined;
+        var runs: [KMAX * AREA_PARTS + 1]u32 = undefined;
+        var nitems: usize = 0;
+        var nruns: usize = 0;
+        for (prep) |q| {
+            b.prepReset(q);
+            for (0..q.nparts) |k| {
+                if (k > 0 or nitems == 0) {
+                    runs[nruns] = @intCast(nitems);
+                    nruns += 1;
+                }
+                items[nitems] = .{ .q = q, .k = k };
+                nitems += 1;
+            }
         }
-        if (next) |nq| b.prepReset(nq);
-        const n_prep: usize = if (next) |nq| 2 + nq.nparts else 0;
-        const n_thin: usize = if (prep.do_thin) (b.h + TBH - 1) / TBH else 0;
-        const n_area: usize = if (flush and b.area != null and b.area.?.batch.items.len > 0) b.nb else 0;
-        const n_ndl: usize = if (prep.do_ndl and b.ndl != null) (b.needleTasks(prep) catch return false) else 0;
+        runs[nruns] = @intCast(nitems);
+        var n_prep: usize = 0;
+        var thin_prep: usize = std.math.maxInt(usize);
+        var ndl_prep: usize = std.math.maxInt(usize);
+        if (prep.len > 0 and b.thin != null) {
+            thin_prep = n_prep;
+            n_prep += 1;
+        }
+        if (prep.len > 0 and b.ndl != null and !b.ndl_broken) {
+            ndl_prep = n_prep;
+            n_prep += 1;
+        }
+        n_prep += nruns;
+        // lo que se suma: solo las bandas a las que les toca algo
+        b.tbands.clearRetainingCapacity();
+        b.abands.clearRetainingCapacity();
+        if (b.thin) |*t| {
+            const ntb = (b.h + TBH - 1) / TBH;
+            const mark = t.mark;
+            @memset(mark, 0);
+            for (sum) |q| {
+                if (!q.do_thin) continue;
+                for (q.chunks.items) |ch| {
+                    // bandas candidatas (de sobra) y, en ellas, la misma prueba que hace la banda
+                    var ia: usize = 0;
+                    var ib: usize = ntb;
+                    const ya = ch.ylo - t.base.y0;
+                    const yb = ch.yhi - t.base.y0;
+                    if (std.math.isFinite(ya) and std.math.isFinite(yb)) {
+                        const fa = @floor((ya - 1) / TBH) - 1;
+                        const fb = @floor((yb + 1) / TBH) + 2;
+                        const fn_: f64 = @floatFromInt(ntb);
+                        if (fb <= 0 or fa >= fn_) continue;
+                        if (fa > 0) ia = @intFromFloat(fa);
+                        if (fb < fn_) ib = @intFromFloat(fb);
+                    }
+                    const mg = chunkMargin(&t.base, ch);
+                    for (ia..ib) |i| {
+                        const lo: f64 = @floatFromInt(i * TBH);
+                        const hi: f64 = @floatFromInt(@min(b.h, i * TBH + TBH));
+                        if (!(yb < lo - mg or ya >= hi + mg)) mark[i] = 1;
+                    }
+                }
+            }
+            for (mark, 0..) |mk, i| {
+                if (mk != 0) try b.tbands.append(b.gpa, @intCast(i));
+            }
+        }
+        if (b.area != null) {
+            for (0..b.nb) |i| {
+                const any = blk: {
+                    for (sum) |q| {
+                        for (q.ap[0..q.nparts]) |*ap| {
+                            if (ap.direct) {
+                                if (i >= ap.b0 and i <= ap.b1) break :blk true;
+                            } else if (ap.loff.items[i + 1] != ap.loff.items[i]) break :blk true;
+                        }
+                    }
+                    break :blk false;
+                };
+                if (any) try b.abands.append(b.gpa, @intCast(i));
+            }
+        }
+        const n_thin = b.tbands.items.len;
+        const n_area = b.abands.items.len;
+        const n_ndl: usize = if (b.ndl != null) try b.needleTasks(sum) else 0;
         const total = n_prep + n_thin + n_area + n_ndl;
-        if (total == 0) return true;
-        var job = Job{ .b = b, .q = prep, .next = next, .n_prep = n_prep, .n_thin = n_thin, .n_area = n_area };
-        parallel.forEach(total, &job, Job.run);
-        if (job.failed.load(.monotonic)) return false;
-        if (next != null) b.ready[(b.head + 1) % 2] = true;
-        return true;
+        if (total > 0) {
+            var job = Job{ .b = b, .sum = sum, .prep = prep, .items = items[0..nitems], .runs = runs[0 .. nruns + 1], .thin_prep = thin_prep, .ndl_prep = ndl_prep, .n_prep = n_prep, .n_thin = n_thin, .n_area = n_area };
+            const tb = std.time.nanoTimestamp();
+            parallel.forEach(total, &job, Job.run);
+            prof_bands += std.time.nanoTimestamp() - tb;
+            if (job.failed.load(.monotonic)) return error.OutOfMemory;
+        }
+        // lo preparado: sus contadores (en orden) y el estado con el que sigue el siguiente
+        if (b.area) |*a| {
+            for (items[0..nitems]) |it| b.addStats(&it.q.ap[it.k]);
+            if (nitems > 0) {
+                const it = items[nitems - 1];
+                a.eb = it.q.ap[it.k].end;
+                a.eb.e = &a.edges;
+            }
+        }
+        if (b.ndl_broken) b.dropNeedles();
     }
 
-    /// Tareas de agujas de un bloque en b.ntasks (las más largas primero). Una banda con mucho
-    /// más trabajo que la media se reparte por filas: en un bloque las agujas suelen ir casi
-    /// paralelas y caer en pocas bandas, y la ronda esperaría a la más cargada.
-    fn needleTasks(b: *Big, q: *const Prep) !usize {
+    /// Tareas de agujas de los bloques de una ronda en b.ntasks (las más largas primero). Una
+    /// banda con mucho más trabajo que la media se reparte por filas: en un bloque las agujas
+    /// suelen ir casi paralelas y caer en pocas bandas, y la ronda esperaría a la más cargada.
+    fn needleTasks(b: *Big, sum: []const *Prep) !usize {
         b.ntasks.clearRetainingCapacity();
-        const load = q.nload.items;
         var total: f32 = 0;
-        for (load) |l| total += l;
+        var any = false;
+        for (sum) |q| {
+            if (!q.do_ndl) continue;
+            any = true;
+            for (q.nload.items) |l| total += l;
+        }
+        if (!any) return 0;
         const nthr = parallel.threadCount();
         // trozo objetivo: lo que le tocaría a cada hilo (solo se reparten las bandas que, solas,
         // tardarían más que eso: repartir cuesta, cada trozo recorre las agujas de la banda)
         const chunk = if (nthr > 1) total / @as(f32, @floatFromInt(nthr)) else std.math.inf(f32);
         for (0..b.nb) |bi| {
-            if (q.noff.items[bi + 1] == q.noff.items[bi]) continue;
+            var load: f32 = 0;
+            var some = false;
+            for (sum) |q| {
+                if (!q.do_ndl) continue;
+                if (q.noff.items[bi + 1] != q.noff.items[bi]) some = true;
+                load += q.nload.items[bi];
+            }
+            if (!some) continue;
             const h = @min(b.h, bi * BH + BH) - bi * BH;
             var ns: usize = 1;
-            if (load[bi] > chunk) {
-                const want: usize = @intFromFloat(@min(@ceil(load[bi] / chunk), 64));
+            if (load > chunk) {
+                const want: usize = @intFromFloat(@min(@ceil(load / chunk), 64));
                 ns = @min(want, h / MIN_ROWS, MAX_SPLIT);
                 ns = @max(ns, 1);
             }
-            const per = load[bi] / @as(f32, @floatFromInt(ns));
+            const per = load / @as(f32, @floatFromInt(ns));
             for (0..ns) |k| try b.ntasks.append(b.gpa, .{ .band = @intCast(bi), .part = @intCast(k), .r0 = @intCast(h * k / ns), .r1 = @intCast(h * (k + 1) / ns), .load = per });
         }
         std.mem.sort(NTask, b.ntasks.items, {}, NTask.heavier);
@@ -963,6 +1095,19 @@ pub const Big = struct {
         path.pts = pts;
     }
 };
+
+/// Margen (px) con el que un trozo del trazo fino se da por fuera de unas filas. Sus muestras
+/// caen entre sus puntos (la extensión del trozo los incluye todos, también el punto actual y
+/// el inicio del subtrayecto con los que empieza), salvo el redondeo de las cuentas, que con
+/// coordenadas de hasta 1e9 px no llega a una millonésima de píxel: basta 1/64. Los puntos de
+/// longitud cero con terminación redonda ocupan además medio ancho de trazo alrededor del suyo.
+/// Con coordenadas mayores (o no finitas), un píxel entero, como raster.thinStroke.
+inline fn chunkMargin(t: *const raster.ThinAcc, ch: raster.ThinChunk) f64 {
+    const lim: f64 = 1e9;
+    if (!(ch.ylo > -lim and ch.yhi < lim)) return 1;
+    const rad: f64 = if (t.cap == .round and t.wd > 0) t.wd * 0.5 else 0;
+    return @min(rad + 1.0 / 64.0, 1);
+}
 
 /// Bandas [b0, b1] en las que una arista puede sumar (las filas que cruza dentro de la región).
 inline fn lineBands(l: raster.Line, ry0: f64, nb: usize) ?[2]usize {

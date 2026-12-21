@@ -179,7 +179,103 @@ pub const Tok = extern struct {
     kind: Kind,
     len: u32,
     val: u64,
-    pub const Kind = enum(u8) { num, name, lit, hex, true_, false_, null_, complex, op };
+    /// `path`: una racha de operadores de trazado ya construida (`val`: su *PathRun)
+    pub const Kind = enum(u8) { num, name, lit, hex, true_, false_, null_, complex, op, path };
+};
+
+/// Racha larga de operadores de trazado (m l c v y h re, cada uno con sus operandos numéricos
+/// justos) que empieza en un m o un re: el lector deja construido su path, que no depende de lo
+/// anterior (un m o un re fijan el punto actual y el inicio del subtrayecto), y el intérprete
+/// lo añade al suyo de una vez (Ctx.appendRun) en lugar de ejecutar operador a operador.
+pub const PathRun = struct {
+    path: Path = .{},
+    /// primer verbo de cada rectángulo: sus cinco verbos son de un solo operador
+    rects: std.ArrayList(u32) = .empty,
+    /// bytes de la ventana que ocupa (del final del operador anterior al del último suyo)
+    src0: usize = 0,
+    src1: usize = 0,
+
+    /// Un operador de la racha (ya comprobado: isPathOp).
+    inline fn apply(run: *PathRun, gpa: Allocator, k: u32, v: *const [6]f64) !void {
+        const p = &run.path;
+        switch (k) {
+            Ctx.K("l") => try p.lineTo(gpa, v[0], v[1]),
+            Ctx.K("m") => try p.moveTo(gpa, v[0], v[1]),
+            Ctx.K("h") => try p.close(gpa),
+            Ctx.K("re") => {
+                const nv = p.verbs.items.len;
+                try run.rects.append(gpa, @intCast(if (nv > 0 and p.verbs.items[nv - 1] == .move) nv - 1 else nv));
+                try p.rect(gpa, v[0], v[1], v[2], v[3]);
+            },
+            Ctx.K("c") => try p.cubicOrLine(gpa, v[0], v[1], v[2], v[3], v[4], v[5]),
+            Ctx.K("v") => {
+                const p0 = p.cur;
+                try p.cubicOrLine(gpa, p0[0], p0[1], v[0], v[1], v[2], v[3]);
+            },
+            Ctx.K("y") => try p.cubicOrLine(gpa, v[0], v[1], v[2], v[3], v[2], v[3]),
+            else => unreachable,
+        }
+    }
+};
+
+/// Operador de trazado con `n` operandos numéricos, los suyos justos.
+inline fn isPathOp(k: u32, n: usize) bool {
+    return switch (k) {
+        Ctx.K("l"), Ctx.K("m") => n == 2,
+        Ctx.K("h") => n == 0,
+        Ctx.K("re"), Ctx.K("v"), Ctx.K("y") => n == 4,
+        Ctx.K("c") => n == 6,
+        else => false,
+    };
+}
+
+/// Operadores de trazado seguidos a partir de los que el lector construye la racha.
+const RUN_MIN: u32 = 32;
+
+/// Rachas de trazado de una lista de tokens (se reutilizan de una lista a la siguiente).
+pub const PathRuns = struct {
+    runs: std.ArrayList(*PathRun) = .empty,
+    used: usize = 0,
+    /// alguna racha guarda memoria
+    has_mem: bool = false,
+
+    pub fn reset(ps: *PathRuns) void {
+        ps.used = 0;
+    }
+    /// Suelta la memoria de las rachas (cuando la lista en curso no tiene ninguna).
+    pub fn trim(ps: *PathRuns, gpa: Allocator) void {
+        if (!ps.has_mem) return;
+        for (ps.runs.items) |r| {
+            r.path.verbs.clearAndFree(gpa);
+            r.path.pts.clearAndFree(gpa);
+            r.rects.clearAndFree(gpa);
+        }
+        ps.has_mem = false;
+    }
+    pub fn deinit(ps: *PathRuns, gpa: Allocator) void {
+        for (ps.runs.items) |r| {
+            r.path.deinit(gpa);
+            r.rects.deinit(gpa);
+            gpa.destroy(r);
+        }
+        ps.runs.deinit(gpa);
+    }
+    fn take(ps: *PathRuns, gpa: Allocator) !*PathRun {
+        if (ps.used == ps.runs.items.len) {
+            const r = try gpa.create(PathRun);
+            r.* = .{};
+            ps.runs.append(gpa, r) catch |e| {
+                gpa.destroy(r);
+                return e;
+            };
+        }
+        const r = ps.runs.items[ps.used];
+        ps.used += 1;
+        ps.has_mem = true;
+        r.path.reset();
+        r.rects.clearRetainingCapacity();
+        return r;
+    }
 };
 
 /// Lee `data` y deja los tokens en `out`, hasta el último operador entero (si no es el final).
@@ -189,7 +285,7 @@ pub const LexOut = struct { safe: usize, stop: bool };
 
 pub fn lexWindow(gpa: Allocator, data: []const u8, final: bool, out: *std.ArrayList(Tok), scratch: Allocator) !LexOut {
     out.clearRetainingCapacity();
-    const r = try lexRange(gpa, data, 0, null, final, out, scratch);
+    const r = try lexRange(gpa, data, 0, null, final, out, scratch, null);
     return .{ .safe = r.safe, .stop = r.stop };
 }
 
@@ -202,9 +298,34 @@ pub const LexRes = struct {
     next: ?usize, // con soft_end: inicio del primer token >= soft_end (null: llegó al final)
 };
 
+/// Empieza una racha de trazado: los tokens desde `tok0` (operadores de trazado con sus números,
+/// leídos desde `src0`) pasan a un path, que sigue leyendo directamente desde `pos`. Deja en
+/// `out` un token `.path` en su lugar y devuelve hasta dónde llegó la racha.
+noinline fn startPathRun(gpa: Allocator, ps: *PathRuns, data: []const u8, out: *std.ArrayList(Tok), tok0: usize, src0: usize, pos: usize, soft_end: ?usize, final: bool, lim: usize) !usize {
+    const run = try ps.take(gpa);
+    run.src0 = src0;
+    var v: [6]f64 = undefined;
+    var nv: usize = 0;
+    for (out.items[tok0..]) |t| {
+        if (t.kind == .num) {
+            v[nv] = @bitCast(t.val);
+            nv += 1;
+        } else {
+            try run.apply(gpa, t.len, &v);
+            nv = 0;
+        }
+    }
+    out.items.len = tok0;
+    const end = try lexPathRun(gpa, data, pos, soft_end, final, lim, run);
+    run.src1 = end;
+    try addTok(out, gpa, .{ .kind = .path, .len = 0, .val = @intFromPtr(run) });
+    return end;
+}
+
 /// Lee desde `begin`. Con `soft_end`, se para ante el primer token que empiece en soft_end o
 /// después (sin recortar los operandos pendientes); si no, como lexWindow. Añade a `out`.
-fn lexRange(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, final: bool, out: *std.ArrayList(Tok), scratch: Allocator) !LexRes {
+/// Con `paths`, las rachas largas de operadores de trazado salen como un solo token (PathRun).
+fn lexRange(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, final: bool, out: *std.ArrayList(Tok), scratch: Allocator, paths: ?*PathRuns) !LexRes {
     var lex = syn.Lexer.init(data);
     lex.pos = begin;
     var safe: usize = begin;
@@ -212,6 +333,14 @@ fn lexRange(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, fi
     var has_op = false;
     var first: usize = std.math.maxInt(usize);
     const lim = if (data.len > 0) data.len - 1 else 0;
+    // rachas de trazado: operadores de trazado seguidos desde un m o un re (`streak`) y dónde
+    // empieza la racha (token y byte). Con `dirty`, desde el último operador hay algo más que
+    // números (o no se sabe qué quedó pendiente antes de esta lectura); sin él, los tokens
+    // posteriores a `safe_n` son los números del operador en curso
+    var dirty = true;
+    var streak: u32 = 0;
+    var streak_tok: usize = 0;
+    var streak_src: usize = 0;
     while (true) {
         lex.skipWs();
         const start = lex.pos;
@@ -238,27 +367,54 @@ fn lexRange(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, fi
                 if (kw.len > 3) {
                     if (std.mem.eql(u8, kw, "true")) {
                         try addTok(out, gpa, .{ .kind = .true_, .len = 0, .val = 0 });
+                        dirty = true;
                         continue;
                     }
                     if (std.mem.eql(u8, kw, "false")) {
                         try addTok(out, gpa, .{ .kind = .false_, .len = 0, .val = 0 });
+                        dirty = true;
                         continue;
                     }
                     if (std.mem.eql(u8, kw, "null")) {
                         try addTok(out, gpa, .{ .kind = .null_, .len = 0, .val = 0 });
+                        dirty = true;
                         continue;
                     }
                 } else if (kw.len == 2 and kw[0] == 'B' and kw[1] == 'I') {
                     out.items.len = safe_n;
                     return .{ .safe = safe, .safe_n = safe_n, .has_op = has_op, .stop = true, .first = first, .next = null };
                 }
-                try addTok(out, gpa, .{ .kind = .op, .len = opKey(kw), .val = start });
+                const key = opKey(kw);
+                const prev_safe = safe;
+                const prev_n = safe_n;
+                try addTok(out, gpa, .{ .kind = .op, .len = key, .val = start });
                 safe = lex.pos;
                 safe_n = out.items.len;
                 has_op = true;
+                if (paths) |ps| {
+                    if (isPathOp(key, safe_n - 1 - prev_n) and !dirty and (streak > 0 or key == Ctx.K("m") or key == Ctx.K("re"))) {
+                        if (streak == 0) {
+                            streak_tok = prev_n;
+                            streak_src = prev_safe;
+                        }
+                        streak += 1;
+                        if (streak == RUN_MIN) {
+                            @branchHint(.unlikely);
+                            // racha larga: sus tokens pasan a un path y el resto se lee directo
+                            lex.pos = try startPathRun(gpa, ps, data, out, streak_tok, streak_src, lex.pos, soft_end, final, lim);
+                            safe = lex.pos;
+                            safe_n = out.items.len;
+                            streak = 0;
+                        }
+                    } else streak = 0;
+                    dirty = false;
+                }
                 continue;
             }
         }
+        // (por el camino general: sin rachas hasta el próximo operador)
+        dirty = true;
+        streak = 0;
         const t = lex.next();
         if (!final and (t == .eof or lex.pos >= lim)) break;
         switch (t) {
@@ -309,6 +465,7 @@ fn lexRange(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, fi
                 safe = lex.pos;
                 safe_n = out.items.len;
                 has_op = true;
+                dirty = false;
             },
         }
     }
@@ -316,10 +473,77 @@ fn lexRange(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, fi
     return .{ .safe = safe, .safe_n = safe_n, .has_op = has_op, .stop = false, .first = first, .next = null };
 }
 
+/// Sigue una racha de trazado desde `pos` (justo tras un operador suyo): lee operadores de
+/// trazado con sus operandos justos mientras los haya, los mismos tokens que leería lexRange
+/// (números cortos y operadores, separados por blancos), y los aplica a `run`. Devuelve la
+/// posición tras el último operador aplicado: lo que sigue (otra cosa, un token que puede estar
+/// cortado o que empieza en `soft_end` o después) lo lee lexRange desde ahí.
+fn lexPathRun(gpa: Allocator, data: []const u8, pos: usize, soft_end: ?usize, final: bool, lim: usize, run: *PathRun) !usize {
+    const stop = if (soft_end) |se| @min(se, data.len) else data.len;
+    const path = &run.path;
+    var good = pos;
+    var v: [6]f64 = undefined;
+    while (true) {
+        // sitio para lo que añade un operador (cinco verbos y cuatro puntos como mucho)
+        if (path.verbs.capacity - path.verbs.items.len < 8) try path.verbs.ensureUnusedCapacity(gpa, 4096);
+        if (path.pts.capacity - path.pts.items.len < 8) try path.pts.ensureUnusedCapacity(gpa, 4096);
+        var p = good;
+        var n: usize = 0;
+        const key: u32 = while (true) {
+            while (p < stop and syn.isWs(data[p])) p += 1;
+            if (p >= stop) return good;
+            const ch = data[p];
+            if ((ch >= '0' and ch <= '9') or ch == '-' or ch == '.' or ch == '+') {
+                if (n == 6) return good;
+                const fnum = fastNum(data, p) orelse return good;
+                if (!final and fnum.end >= lim) return good;
+                v[n] = fnum.v;
+                n += 1;
+                p = fnum.end;
+            } else if (ch >= 'a' and ch <= 'z') {
+                var q = p + 1;
+                while (q < data.len and syn.isRegular(data[q])) q += 1;
+                if (!final and q >= lim) return good;
+                if (q - p > 2) return good;
+                const k = opKey(data[p..q]);
+                p = q;
+                break k;
+            } else return good;
+        };
+        // (la racha ya tiene punto actual: empezó con un m o un re)
+        const nv = path.verbs.items.len;
+        if (key == Ctx.K("l") and n == 2) {
+            // como Path.lineTo
+            path.verbs.appendAssumeCapacity(.line);
+            path.pts.appendAssumeCapacity(.{ v[0], v[1] });
+            path.cur = .{ v[0], v[1] };
+        } else if (key == Ctx.K("m") and n == 2) {
+            // como Path.moveTo
+            if (path.verbs.items[nv - 1] == .move) {
+                path.pts.items[path.pts.items.len - 1] = .{ v[0], v[1] };
+            } else {
+                path.verbs.appendAssumeCapacity(.move);
+                path.pts.appendAssumeCapacity(.{ v[0], v[1] });
+            }
+            path.cur = .{ v[0], v[1] };
+            path.start = path.cur;
+        } else if (key == Ctx.K("h") and n == 0) {
+            // como Path.close
+            if (path.verbs.items[nv - 1] != .close) {
+                path.verbs.appendAssumeCapacity(.close);
+                path.cur = path.start;
+            }
+        } else if (isPathOp(key, n)) {
+            try run.apply(gpa, key, &v);
+        } else return good;
+        good = p;
+    }
+}
+
 /// lexRange para otros módulos (cstream): lee desde `begin` y, con `soft_end`, se para ante el
 /// primer token que empiece ahí o después (sin recortar los operandos pendientes).
-pub fn lexFrom(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, final: bool, out: *std.ArrayList(Tok), scratch: Allocator) !LexRes {
-    return lexRange(gpa, data, begin, soft_end, final, out, scratch);
+pub fn lexFrom(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, final: bool, out: *std.ArrayList(Tok), scratch: Allocator, paths: ?*PathRuns) !LexRes {
+    return lexRange(gpa, data, begin, soft_end, final, out, scratch, paths);
 }
 
 /// Añade un token: el caso con sitio, en línea (ArrayList.append no se expande y es una
@@ -3719,7 +3943,14 @@ pub const Ctx = struct {
         var i: usize = 0;
         while (i < toks.len) : (i += 1) {
             const t = toks[i];
-            if (t.kind != .op) continue;
+            // (operandos: todo lo que va antes de `.op` en Tok.Kind)
+            if (@intFromEnum(t.kind) < @intFromEnum(Tok.Kind.op)) continue;
+            if (t.kind == .path) {
+                @branchHint(.unlikely);
+                if (!lex_only) try c.execRun(data, toks[a0..i], t);
+                a0 = i + 1;
+                continue;
+            }
             const ops = toks[a0..i];
             a0 = i + 1;
             if (lex_only) {
@@ -3793,8 +4024,95 @@ pub const Ctx = struct {
                 };
                 c.push(.{ .obj = o });
             },
-            .op => {},
+            .op, .path => {},
         }
+    }
+
+    /// Token de una racha de trazado ya construida, con los operandos pendientes ante él.
+    noinline fn execRun(c: *Ctx, data: []const u8, pending: []const Tok, t: Tok) anyerror!void {
+        const prun: *const PathRun = @ptrFromInt(@as(usize, @intCast(t.val)));
+        if (pending.len == 0 and c.nargs == 0) return c.appendRun(prun);
+        // con operandos pendientes (no debería pasar: la racha empieza justo tras un operador):
+        // sus operadores, uno a uno
+        for (pending) |o| c.pushTok(data, o);
+        try c.execRunSlow(data, prun);
+    }
+
+    /// Añade al path una racha ya construida por el lector, como si se ejecutaran sus
+    /// operadores uno a uno: un move final del path lo sustituye el primero de la racha (que
+    /// empieza con un m o un re) y el path sale por bloques en los mismos puntos, tras el
+    /// primer operador que lo deja con bigpath.SPILL_PTS puntos o más (h no lo mira).
+    fn appendRun(c: *Ctx, prun: *const PathRun) !void {
+        const r = c.r;
+        const gpa = r.gpa;
+        const p = &r.path;
+        const V = prun.path.verbs.items;
+        const P = prun.path.pts.items;
+        if (V.len == 0) return;
+        if (c.r.cancel) |cf| {
+            c.r.ops_count +%= @truncate(V.len);
+            if (cf.load(.monotonic)) return error.Cancelled;
+        }
+        if (p.verbs.items.len > 0 and p.verbs.items[p.verbs.items.len - 1] == .move) {
+            _ = p.verbs.pop();
+            _ = p.pts.pop();
+        }
+        const rects = prun.rects.items;
+        var ri: usize = 0;
+        var vi: usize = 0;
+        var pi: usize = 0;
+        while (vi < V.len) {
+            const base = p.pts.items.len;
+            if (base + (P.len - pi) < bigpath.SPILL_PTS) {
+                // lo que queda no llega al corte
+                try p.verbs.appendSlice(gpa, V[vi..]);
+                try p.pts.appendSlice(gpa, P[pi..]);
+                break;
+            }
+            // hasta el primer operador que llega al corte (ese incluido)
+            var cnt = base;
+            var e = vi;
+            var ep = pi;
+            var cut = false;
+            while (e < V.len) {
+                while (ri < rects.len and rects[ri] < e) ri += 1;
+                if (ri < rects.len and rects[ri] == e) {
+                    e += 5;
+                    ep += 4;
+                    cnt += 4;
+                } else {
+                    const v = V[e];
+                    e += 1;
+                    if (v == .close) continue;
+                    const np: usize = if (v == .curve) 3 else 1;
+                    ep += np;
+                    cnt += np;
+                }
+                if (cnt >= bigpath.SPILL_PTS) {
+                    cut = true;
+                    break;
+                }
+            }
+            try p.verbs.appendSlice(gpa, V[vi..e]);
+            try p.pts.appendSlice(gpa, P[pi..ep]);
+            vi = e;
+            pi = ep;
+            if (cut) try c.spillPath();
+        }
+        p.cur = prun.path.cur;
+        p.start = prun.path.start;
+        p.has_cur = true;
+    }
+
+    /// Los operadores de una racha, leídos otra vez y ejecutados uno a uno.
+    fn execRunSlow(c: *Ctx, data: []const u8, prun: *const PathRun) anyerror!void {
+        const gpa = c.r.gpa;
+        var list: std.ArrayList(Tok) = .empty;
+        defer list.deinit(gpa);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        _ = try lexRange(gpa, data[0..prun.src1], prun.src0, null, true, &list, arena.allocator(), null);
+        try c.execTokens(data, list.items);
     }
 
     /// Operadores frecuentes con exactamente sus operandos numéricos (o ninguno), sin copiarlos a

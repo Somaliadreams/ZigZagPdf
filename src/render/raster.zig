@@ -1459,6 +1459,10 @@ pub const ThinAcc = struct {
     /// filas (locales) que suma este recorrido: [band_lo, band_hi)
     band_lo: f64,
     band_hi: f64,
+    /// margen (px) con el que un segmento se da por fuera de esas filas sin mirar sus muestras:
+    /// de sobra para el redondeo de las cuentas (quien sabe que las coordenadas son moderadas
+    /// puede bajarlo; cada muestra se comprueba luego con su fila exacta)
+    seg_mg: f64 = 1,
     /// Punto de longitud cero con terminación redonda (ISO 32000-1 §8.4.3.3).
     pub fn dot(t: *ThinAcc, cx: f64, cy: f64) void {
         if (t.cap != .round or !(t.wd > 0) or !std.math.isFinite(cx) or !std.math.isFinite(cy)) return;
@@ -1495,19 +1499,20 @@ pub const ThinAcc = struct {
         }
     }
     fn seg(t: *ThinAcc, ax: f64, ay: f64, bx: f64, by: f64) void {
+        // fuera de las filas de este recorrido (con margen): nada
+        const ly = @min(ay, by) - t.y0;
+        const hy = @max(ay, by) - t.y0;
+        if (hy < t.band_lo - t.seg_mg or ly >= t.band_hi + t.seg_mg) return;
         const dx = bx - ax;
         const dy = by - ay;
         const len = @sqrt(dx * dx + dy * dy);
         if (!(len > 0) or !std.math.isFinite(len)) return;
-        // fuera de la zona (con margen): nada
+        // fuera de la zona: nada
         const wf: f64 = @floatFromInt(t.w);
         const hf: f64 = @floatFromInt(t.h);
         const lx = @min(ax, bx) - t.x0;
         const hx = @max(ax, bx) - t.x0;
-        const ly = @min(ay, by) - t.y0;
-        const hy = @max(ay, by) - t.y0;
         if (hx < 0 or hy < 0 or lx >= wf or ly >= hf) return;
-        if (hy < t.band_lo - 1 or ly >= t.band_hi + 1) return;
         const n: usize = @intFromFloat(@min(@ceil(len * 2), 1e6));
         const nn = @max(n, 1);
         const ink: f32 = @floatCast(t.wd * len / @as(f64, @floatFromInt(nn)));

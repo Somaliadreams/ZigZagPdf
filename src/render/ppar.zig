@@ -51,6 +51,9 @@ fn K(comptime s: []const u8) u32 {
     return k;
 }
 
+/// Clave (que no es de ningún operador) de una racha de trazado del lector.
+const K_RUN: u32 = 0xFFFF_FFFF;
+
 /// Posición en la secuencia de listas: lista y token.
 const Pos = struct { l: u32, i: u32 };
 
@@ -485,6 +488,16 @@ fn walk(env: *const Env, r: Range, f: anytype) !bool {
         var i = ia;
         while (i < ib) : (i += 1) {
             const t = list[i];
+            if (t.kind == .path) {
+                @branchHint(.unlikely);
+                // racha de trazado del lector: como un operador que aquí no se sabe hacer
+                const here = Pos{ .l = l, .i = @intCast(i) };
+                const at = if (nb == 0 and !over) here else a0;
+                if (!try f.op(K_RUN, if (over) null else buf[0..nb], here, at)) return false;
+                nb = 0;
+                over = false;
+                continue;
+            }
             if (t.kind != .op) {
                 if (nb == 0 and !over) a0 = .{ .l = l, .i = @intCast(i) };
                 if (nb < buf.len) {
@@ -591,7 +604,11 @@ fn summarize(env: *const Env, r: Range) Sum {
         var i = ia;
         while (i < ib) : (i += 1) {
             const t = list[i];
-            if (t.kind != .op) continue;
+            if (t.kind != .op) {
+                // (una racha de trazado no toca el estado gráfico)
+                if (t.kind == .path) from = .{ .l = l, .i = @intCast(i + 1) };
+                continue;
+            }
             const k = t.len;
             if (!noState(k)) {
                 // operandos: de `from` hasta aquí
