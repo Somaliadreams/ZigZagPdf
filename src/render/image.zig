@@ -69,7 +69,8 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     if (!is_mask) {
         if (d.get("SMask")) |so| {
             const sm = doc.resolve(so);
-            if (sm == .stream) {
+            // (dibujando solo la forma, la opacidad de la imagen no cuenta)
+            if (sm == .stream and (!r.shape_only or c.gs.ais)) {
                 var ai = readInfo(c, sm.stream.dict, sm.stream, .alpha) catch null;
                 if (ai) |*aii| alpha = decodeReduced(c, sm.stream.dict, sm.stream, aii, factor(aii.w, lx), factor(aii.h, ly)) catch null;
             }

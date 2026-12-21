@@ -11,6 +11,7 @@ const parallel = @import("../parallel.zig");
 const geom = @import("geom.zig");
 const raster = @import("raster.zig");
 const bigpath = @import("bigpath.zig");
+const knockout = @import("knockout.zig");
 const canvas = @import("canvas.zig");
 const color = @import("color.zig");
 const function = @import("function.zig");
@@ -132,6 +133,8 @@ pub const GState = struct {
     dash_phase: f64 = 0,
     ca: f64 = 1,
     CA: f64 = 1,
+    /// /AIS: ca y la máscara suave son forma, no opacidad (solo importa en grupos de knockout)
+    ais: bool = false,
     blend: Blend = .normal,
     smask: ?*Clip = null,
     /// máscara suave aún sin dibujar: se dibuja solo donde se pinta (véase Ctx.smaskFor)
@@ -1343,6 +1346,8 @@ pub const Renderer = struct {
     os: f64 = 1,
     no_defer: bool = false,
     group_cache: bool = true,
+    /// dibujando solo la forma de un elemento (knockout.zig): se ignoran ca, CA y las máscaras
+    shape_only: bool = false,
     /// Cola de tinta (glifos y polígonos diminutos, color liso, sin recorte ni máscara) sobre
     /// el lienzo de la página: se compone luego por bandas de filas en paralelo, cada banda en
     /// el orden de llegada (el resultado es el mismo). Cualquier otra escritura en ese lienzo
@@ -1425,16 +1430,20 @@ pub const Renderer = struct {
         r.contents.deinit(r.gpa);
         r.patterns.deinit(r.gpa);
         r.tile_avg.deinit(r.gpa);
+        r.freeTileTex();
+        r.path.deinit(r.gpa);
+        if (r.big) |b| b.destroy();
+        r.edges.deinit(r.gpa);
+        r.arena_state.deinit();
+    }
+
+    pub fn freeTileTex(r: *Renderer) void {
         var tit = r.tile_tex.valueIterator();
         while (tit.next()) |p| {
             p.*.deinit(r.gpa);
             r.gpa.destroy(p.*);
         }
         r.tile_tex.deinit(r.gpa);
-        r.path.deinit(r.gpa);
-        if (r.big) |b| b.destroy();
-        r.edges.deinit(r.gpa);
-        r.arena_state.deinit();
     }
 
     pub fn arena(r: *Renderer) Allocator {
@@ -3606,6 +3615,8 @@ pub const Ctx = struct {
     tf_font: ?*text.Font = null,
     mc_depth: u32 = 0,
     oc_hide_at: u32 = 0,
+    /// el contenido es de un grupo de transparencia con /K true (knockout.zig)
+    ko: ?*knockout.Ko = null,
 
     pub inline fn ocHidden(c: *const Ctx) bool {
         return c.oc_hide_at != 0;
@@ -3785,7 +3796,7 @@ pub const Ctx = struct {
         return c.num(c.nargs - of + k);
     }
 
-    fn lastName(c: *Ctx) ?[]const u8 {
+    pub fn lastName(c: *Ctx) ?[]const u8 {
         var i = c.nargs;
         while (i > 0) {
             i -= 1;
@@ -3823,7 +3834,7 @@ pub const Ctx = struct {
         return .{ .found = true, .font = c.r.getFont(fo) };
     }
 
-    fn resource(c: *Ctx, cat: []const u8, name: []const u8) ?Obj {
+    pub fn resource(c: *Ctx, cat: []const u8, name: []const u8) ?Obj {
         const d = c.r.doc.resolve(c.res.get(cat) orelse return null).getDict() orelse return null;
         return d.get(name);
     }
@@ -3856,7 +3867,8 @@ pub const Ctx = struct {
     /// sus tokens ya leídos.
     pub fn runCached(c: *Ctx, data: []const u8) anyerror!void {
         const r = c.r;
-        if (data.len < 16 or data.len > (16 << 20)) return c.run(data);
+        // (en un grupo de knockout todos los operadores pasan por opK)
+        if (data.len < 16 or data.len > (16 << 20) or c.ko != null) return c.run(data);
         const gop = r.tok_cache.getOrPut(r.gpa, @intFromPtr(data.ptr)) catch return c.run(data);
         if (!gop.found_existing or gop.value_ptr.len != data.len) gop.value_ptr.* = .{ .len = data.len };
         const e = gop.value_ptr;
@@ -3957,7 +3969,7 @@ pub const Ctx = struct {
                             c.nargs = 0;
                             return safe;
                         }
-                        c.inlineImage(data, &lex) catch {};
+                        (if (c.ko != null) knockout.inlineImage(c, data, &lex) else c.inlineImage(data, &lex)) catch {};
                     } else {
                         c.op(kw) catch |e| switch (e) {
                             error.OutOfMemory => return e,
@@ -4365,7 +4377,7 @@ pub const Ctx = struct {
         return false;
     }
 
-    fn K(comptime s: []const u8) u32 {
+    pub fn K(comptime s: []const u8) u32 {
         var k: u32 = s.len;
         for (s, 0..) |ch, i| k |= @as(u32, ch) << @intCast(8 * (i + 1));
         return k;
@@ -4393,7 +4405,12 @@ pub const Ctx = struct {
         return c.opK(opKey(kw));
     }
 
-    fn opK(c: *Ctx, k: u32) !void {
+    fn opK(c: *Ctx, k: u32) anyerror!void {
+        if (c.ko != null) return knockout.op(c, k);
+        return c.opPlain(k);
+    }
+
+    pub fn opPlain(c: *Ctx, k: u32) !void {
         if (k == 0xFF) return;
         const r = c.r;
         const gpa = r.gpa;
@@ -4605,9 +4622,12 @@ pub const Ctx = struct {
 
     fn applyExtGState(c: *Ctx, d: Dict) !void {
         const doc = c.r.doc;
+        if (doc.getDictKey(d, "AIS").getBool()) |b| c.gs.ais = b;
+        const no_opacity = c.r.shape_only and !c.gs.ais;
         for (d.entries) |e| {
             const v = doc.resolve(e.val);
             const key = e.key;
+            if (no_opacity and (std.mem.eql(u8, key, "CA") or std.mem.eql(u8, key, "ca") or std.mem.eql(u8, key, "SMask"))) continue;
             if (std.mem.eql(u8, key, "LW")) {
                 c.gs.lw = v.asNum() orelse c.gs.lw;
             } else if (std.mem.eql(u8, key, "LC")) {
@@ -4901,7 +4921,7 @@ pub const Ctx = struct {
     const MIN_STROKE_DEV = 0.04;
 
     /// Grosor efectivo del trazo (la anchura 0 sigue siendo la línea más fina posible).
-    fn strokeWidth(c: *const Ctx) f64 {
+    pub fn strokeWidth(c: *const Ctx) f64 {
         return strokeWidthRaw(c.gs.lw, c.gs.ctm, c.r.os);
     }
 
@@ -4917,6 +4937,7 @@ pub const Ctx = struct {
     /// (que no cambia hasta el operador de pintado) decide a dónde van.
     fn spillPath(c: *Ctx) !void {
         const r = c.r;
+        if (c.ko != null) return; // (se puede pintar varias veces: hace falta entero)
         if (r.big == null) {
             const region = c.gs.clip_box.intersect(c.dst.r);
             const lw = c.strokeWidth();
@@ -6801,7 +6822,7 @@ pub const Ctx = struct {
             if (r.doc.getDictKey(g, "S").isName("Transparency")) {
                 // no aislado y con mezclas dentro: hace falta el fondo (y no vale la caché)
                 if (!isolatedGroup(r.doc, g) and needsBackdrop(r, s, res, 0)) {
-                    try c.drawGroupBackdrop(m, bbox, res, content);
+                    try c.drawGroupBackdrop(m, bbox, res, content, knockout.isKnockout(r.doc, d));
                     return;
                 }
                 try c.drawGroup(s, m, bbox, res, content);
@@ -6813,6 +6834,7 @@ pub const Ctx = struct {
         sub.gs = c.childState();
         sub.gs.ctm = m;
         sub.t3_depth = c.t3_depth;
+        sub.ko = c.ko;
         try sub.clipRect(bbox);
         try sub.runCached(content);
         try sub.onionEnd();
@@ -6958,7 +6980,7 @@ pub const Ctx = struct {
                         defer prof_ns[10] += tnow() - tbt;
                         // la construcción dibuja grupos anidados que insertan en `r.groups`:
                         // `e` puede quedar invalidado, hay que volver a buscar la entrada
-                        const built = c.buildTexture(tkey.q, up, bbox, res, content) catch null;
+                        const built = c.buildTexture(tkey.q, up, bbox, res, content, knockout.isKnockout(r.doc, s.dict)) catch null;
                         if (r.groups.getPtr(tkey)) |e3| {
                             if (e3.tex) |old| {
                                 // (no debería pasar: un grupo no se contiene a sí mismo)
@@ -7021,8 +7043,11 @@ pub const Ctx = struct {
         prof_ns[8] += tnow() - tpi;
         defer pix.deinit(r.gpa);
         {
+            var ko = knockout.Ko{};
+            defer ko.deinit(r.gpa);
             var sub = Ctx.init(r, &pix, res, m);
             defer sub.finish();
+            if (knockout.isKnockout(r.doc, s.dict)) sub.ko = &ko;
             sub.gs = c.childState();
             c.resetGroupState(&sub);
             sub.gs.ctm = m;
@@ -7139,10 +7164,11 @@ pub const Ctx = struct {
     }
 
     /// Dibuja el contenido de un grupo en `pix` (transparente, o con el fondo ya puesto).
-    fn groupInto(c: *Ctx, pix: *Pixmap, m: Matrix, bbox: Rect, res: Dict, content: []const u8) !void {
+    fn groupInto(c: *Ctx, pix: *Pixmap, m: Matrix, bbox: Rect, res: Dict, content: []const u8, ko: ?*knockout.Ko) !void {
         var sub = Ctx.init(c.r, pix, res, m);
         defer sub.finish();
         sub.gs = c.childState();
+        sub.ko = ko;
         c.resetGroupState(&sub);
         sub.gs.ctm = m;
         sub.gs.clip_box = pix.r;
@@ -7159,14 +7185,18 @@ pub const Ctx = struct {
     /// con P0 el fondo y Pn el lienzo del grupo; en los demás modos hacen falta el color sin
     /// fondo y el alfa propio del grupo, que se saca dibujándolo otra vez aislado (el alfa no
     /// depende de los modos de mezcla).
-    fn drawGroupBackdrop(c: *Ctx, m: Matrix, bbox: Rect, res: Dict, content: []const u8) !void {
+    fn drawGroupBackdrop(c: *Ctx, m: Matrix, bbox: Rect, res: Dict, content: []const u8, is_ko: bool) !void {
         const r = c.r;
+        // (solo alfa: sin fondo, que no cambia el alfa propio del grupo)
+        var ko = knockout.Ko{};
+        defer ko.deinit(r.gpa);
+        const pko: ?*knockout.Ko = if (is_ko) &ko else null;
         const dev = IRect.fromRect(m.transformRect(bbox)).intersect(c.gs.clip_box).intersect(c.dst.r);
         if (dev.isEmpty()) return;
         if (r.alpha_only) {
             var pix = try Pixmap.init(r.gpa, dev);
             defer pix.deinit(r.gpa);
-            try c.groupInto(&pix, m, bbox, res, content);
+            try c.groupInto(&pix, m, bbox, res, content, pko);
             c.compositeTexture(&pix, Matrix{}, dev, c.gs.ca);
             return;
         }
@@ -7180,7 +7210,12 @@ pub const Ctx = struct {
         defer pix.deinit(r.gpa);
         var y = dev.y0;
         while (y < dev.y1) : (y += 1) @memcpy(pix.row(y), c.dst.row(y)[x0..][0..wb]);
-        try c.groupInto(&pix, m, bbox, res, content);
+        {
+            // el lienzo de debajo no cambia hasta componer el grupo: es el fondo inicial
+            ko.back = c.dst;
+            defer ko.back = null;
+            try c.groupInto(&pix, m, bbox, res, content, pko);
+        }
         if (c.gs.blend == .normal) {
             const Job = struct {
                 c: *Ctx,
@@ -7215,7 +7250,7 @@ pub const Ctx = struct {
         {
             r.alpha_only = true;
             defer r.alpha_only = false;
-            try c.groupInto(&own, m, bbox, res, content);
+            try c.groupInto(&own, m, bbox, res, content, pko);
         }
         y = dev.y0;
         while (y < dev.y1) : (y += 1) canvas.removeBackdrop(own.row(y), pix.row(y), c.dst.row(y)[x0..][0..wb]);
@@ -7233,7 +7268,7 @@ pub const Ctx = struct {
         sub.gs.blend = .normal;
     }
 
-    fn buildTexture(c: *Ctx, q: i32, up: i32, bbox: Rect, res: Dict, content: []const u8) !*Texture {
+    fn buildTexture(c: *Ctx, q: i32, up: i32, bbox: Rect, res: Dict, content: []const u8, is_ko: bool) !*Texture {
         const r = c.r;
         var sq = std.math.pow(f64, 2, @as(f64, @floatFromInt(q)) / 4);
         // resolución mínima: el contenido diminuto se dibuja con detalle y luego se reduce
@@ -7258,8 +7293,11 @@ pub const Ctx = struct {
         const old_os = r.os;
         r.os = if (q == TEX_MIN_Q) TEX_OS else @max(1, sq / std.math.pow(f64, 2, @as(f64, @floatFromInt(q - up)) / 4));
         defer r.os = old_os;
+        var ko = knockout.Ko{};
+        defer ko.deinit(r.gpa);
         var sub = Ctx.init(r, &t.pix, res, to_tex);
         defer sub.finish();
+        if (is_ko) sub.ko = &ko;
         sub.gs = c.childState();
         c.resetGroupState(&sub);
         sub.gs.ctm = to_tex;
@@ -7516,6 +7554,14 @@ pub const Ctx = struct {
                 // de ese relleno siguen en `r` y no pueden mezclarse con los de la máscara.
                 const own_path = r.path;
                 const own_edges = r.edges;
+                // (y la máscara va siempre con sus colores y opacidades)
+                const old_only = .{ r.alpha_only, r.shape_only };
+                r.alpha_only = false;
+                r.shape_only = false;
+                defer {
+                    r.alpha_only = old_only[0];
+                    r.shape_only = old_only[1];
+                }
                 r.path = .{};
                 r.edges = .{};
                 defer {
@@ -7524,8 +7570,12 @@ pub const Ctx = struct {
                     r.path = own_path;
                     r.edges = own_edges;
                 }
+                var ko = knockout.Ko{};
+                defer ko.deinit(r.gpa);
+                if (lum) ko.bg = .{ @floatFromInt(to8(bc[0])), @floatFromInt(to8(bc[1])), @floatFromInt(to8(bc[2])), 255 };
                 var sub = Ctx.init(r, &pix, res, m);
                 defer sub.finish();
+                if (knockout.isKnockout(doc, gs_.dict)) sub.ko = &ko;
                 sub.gs.ctm = m;
                 sub.gs.clip_box = region;
                 r.depth += 1;
@@ -7727,7 +7777,7 @@ pub const Ctx = struct {
 
     // ------------------------------------------------------------ imágenes en línea
 
-    fn inlineImage(c: *Ctx, data: []const u8, lex: *syn.Lexer) !void {
+    pub fn inlineImage(c: *Ctx, data: []const u8, lex: *syn.Lexer) !void {
         const alloc = c.scratch.allocator();
         var entries: std.ArrayList(syn.Entry) = .empty;
         var p = syn.Parser.init(data, alloc);

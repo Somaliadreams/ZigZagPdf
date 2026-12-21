@@ -199,6 +199,18 @@ fn nonSep(m: Blend, cb: [3]f32, cs: [3]f32) [3]f32 {
     };
 }
 
+/// B(cb, cs) de la norma (11.3.5), con colores sin premultiplicar.
+pub fn blendColor(mode: Blend, cb: [3]f32, cs: [3]f32) [3]f32 {
+    switch (mode) {
+        .hue, .saturation, .color, .luminosity => return nonSep(mode, cb, cs),
+        inline else => |m| {
+            var o: [3]f32 = undefined;
+            for (0..3) |i| o[i] = sepBlend(m, cb[i], cs[i]);
+            return o;
+        },
+    }
+}
+
 /// Compone una fila: `src[i]` = color sin premultiplicar (r,g,b) y alfa efectivo en [3].
 pub fn compositeRow(dst: []u8, src: []const [4]f32, mode: Blend) void {
     switch (mode) {
