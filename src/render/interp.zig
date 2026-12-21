@@ -4074,27 +4074,44 @@ pub const Ctx = struct {
             var e = vi;
             var ep = pi;
             var cut = false;
-            while (e < V.len) {
-                while (ri < rects.len and rects[ri] < e) ri += 1;
-                if (ri < rects.len and rects[ri] == e) {
-                    e += 5;
-                    ep += 4;
-                    cnt += 4;
-                } else {
+            if (rects.len == 0) {
+                while (e < V.len) {
                     const v = V[e];
                     e += 1;
                     if (v == .close) continue;
                     const np: usize = if (v == .curve) 3 else 1;
                     ep += np;
                     cnt += np;
+                    if (cnt >= bigpath.SPILL_PTS) {
+                        cut = true;
+                        break;
+                    }
                 }
-                if (cnt >= bigpath.SPILL_PTS) {
-                    cut = true;
-                    break;
+            } else {
+                while (e < V.len) {
+                    while (ri < rects.len and rects[ri] < e) ri += 1;
+                    if (ri < rects.len and rects[ri] == e) {
+                        e += 5;
+                        ep += 4;
+                        cnt += 4;
+                    } else {
+                        const v = V[e];
+                        e += 1;
+                        if (v == .close) continue;
+                        const np: usize = if (v == .curve) 3 else 1;
+                        ep += np;
+                        cnt += np;
+                    }
+                    if (cnt >= bigpath.SPILL_PTS) {
+                        cut = true;
+                        break;
+                    }
                 }
             }
-            try p.verbs.appendSlice(gpa, V[vi..e]);
-            try p.pts.appendSlice(gpa, P[pi..ep]);
+            try p.verbs.ensureUnusedCapacity(gpa, e - vi);
+            try p.pts.ensureUnusedCapacity(gpa, ep - pi);
+            p.verbs.appendSliceAssumeCapacity(V[vi..e]);
+            p.pts.appendSliceAssumeCapacity(P[pi..ep]);
             vi = e;
             pi = ep;
             if (cut) try c.spillPath();

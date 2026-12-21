@@ -63,7 +63,7 @@ pub var prof_bands: i128 = 0;
 /// reparten mejor un bloque (que suele ocupar una franja estrecha de la página).
 const TBH: usize = 8;
 /// Bloques en cola como mucho: los que suman sus bandas, los que se preparan y los que esperan.
-const QCAP: usize = 16;
+const QCAP: usize = 24;
 /// Bloques por ronda como mucho.
 const KMAX: usize = 8;
 /// Bloques sin preparar que el hilo espera a tener antes de empezar una ronda (salvo con la
@@ -144,6 +144,8 @@ const AreaPart = struct {
     direct: bool = false,
     b0: usize = 0,
     b1: usize = 0,
+    /// cerrar el último subtrayecto al acabar (la siguiente parte o el bloque siguiente empieza en .move)
+    close_end: bool = false,
 
     fn deinit(ap: *AreaPart, gpa: Allocator) void {
         ap.edges.deinit(gpa);
@@ -166,6 +168,9 @@ const Prep = struct {
     nload: std.ArrayList(f32) = .empty,
     do_thin: bool = false,
     do_ndl: bool = false,
+    /// estado final del trazo fino de este bloque (y si empezó independiente por empezar en .move)
+    thin_end: raster.ThinChunk = .{},
+    thin_indep: bool = false,
 
     fn deinitData(q: *Prep, gpa: Allocator) void {
         q.chunks.deinit(gpa);
@@ -349,7 +354,7 @@ pub const Big = struct {
 
     /// ¿Hay ronda que hacer? (con el cerrojo)
     fn canRound(b: *const Big) bool {
-        return b.n - b.nprep >= KMIN or b.n == QCAP or (b.finishing and b.n > 0);
+        return b.n - b.nprep >= KMIN or (b.nprep >= KMIN and b.n > b.nprep) or b.n == QCAP or (b.finishing and b.n > 0);
     }
 
     fn workerMain(b: *Big) void {
@@ -541,13 +546,13 @@ pub const Big = struct {
     }
 
     /// Trozos del bloque con su estado inicial y extensión vertical (como thinStroke).
-    fn prepThinChunks(b: *Big, q: *Prep) !void {
+    fn prepThinChunks(b: *Big, q: *Prep, init_st: raster.ThinChunk) !void {
         const t = if (b.thin) |*t| t else return;
         const blk = &q.blk;
         const nv = blk.verbs.items.len;
         const nch = (nv + raster.THIN_CHUNK - 1) / raster.THIN_CHUNK;
         try q.chunks.resize(b.gpa, nch);
-        var st = raster.ThinChunk{ .cur = t.st.cur, .start = t.st.start, .has_seg = t.st.has_seg, .saw_zero = t.st.saw_zero };
+        var st = raster.ThinChunk{ .cur = init_st.cur, .start = init_st.start, .has_seg = init_st.has_seg, .saw_zero = init_st.saw_zero };
         for (0..nch) |k| {
             st.v0 = k * raster.THIN_CHUNK;
             st.ylo = std.math.inf(f64);
@@ -557,22 +562,22 @@ pub const Big = struct {
             const end = @min(nv, st.v0 + raster.THIN_CHUNK);
             st = raster.thinWalk(&tt, blk, b.p.m, st, end, &q.chunks.items[k]);
         }
-        t.st = .{ .cur = st.cur, .start = st.start, .has_seg = st.has_seg, .saw_zero = st.saw_zero };
+        q.thin_end = .{ .cur = st.cur, .start = st.start, .has_seg = st.has_seg, .saw_zero = st.saw_zero };
         q.do_thin = nch > 0;
     }
 
     /// Aristas de una parte del bloque y su reparto por bandas. La primera sigue el subtrayecto
-    /// abierto del bloque anterior (`from`: el estado del constructor al acabar su última
-    /// parte); las demás empiezan en un moveto, así que cerrar al final de la anterior es lo
+    /// abierto del bloque anterior (`from`, salvo si empieza en .move y el bloque anterior ya cerró
+    /// el suyo); las demás empiezan en un moveto, así que cerrar al final de la anterior es lo
     /// mismo que haría ese moveto (mismas aristas y en el mismo orden; los contadores se suman
     /// por partes).
-    fn prepAreaPart(b: *Big, q: *Prep, k: usize, from: raster.EdgeBuilder) !void {
+    fn prepAreaPart(b: *Big, q: *Prep, k: usize, from: raster.EdgeBuilder, fresh: bool) !void {
         const ap = &q.ap[k];
         ap.edges.reset();
-        var eb: raster.EdgeBuilder = if (k == 0) from else .{ .e = undefined, .gpa = b.gpa };
+        var eb: raster.EdgeBuilder = if (k == 0 and !fresh) from else .{ .e = undefined, .gpa = b.gpa };
         eb.e = &ap.edges;
         try flattenRange(&eb, &q.blk, ap.v0, ap.v1, ap.p0, b.p.m);
-        if (k + 1 < q.nparts) try eb.closeSub();
+        if (ap.close_end) try eb.closeSub();
         ap.end = eb;
         ap.direct = false;
         if (ap.edges.lines.items.len > 0) {
@@ -687,7 +692,7 @@ pub const Big = struct {
     /// `prep` (los que les siguen en el path). Cada banda recorre en orden lo que le toca de cada
     /// bloque y solo escribe en sus filas.
     fn runRound(b: *Big, sum: []const *Prep, prep: []const *Prep) !void {
-        const Item = struct { q: *Prep, k: usize };
+        const Item = struct { q: *Prep, k: usize, fresh: bool };
         const Job = struct {
             b: *Big,
             sum: []const *Prep,
@@ -695,7 +700,9 @@ pub const Big = struct {
             items: []const Item,
             /// tandas de partes que se preparan una tras otra: items[runs[i]..runs[i + 1]]
             runs: []const u32,
-            thin_prep: usize,
+            /// tandas de bloques del trazo fino: prep[truns[i]..truns[i + 1]]
+            truns: []const u32,
+            n_truns: usize,
             ndl_prep: usize,
             n_prep: usize,
             n_thin: usize,
@@ -785,8 +792,18 @@ pub const Big = struct {
                 const bb = j.b;
                 const tp = std.time.nanoTimestamp();
                 defer _ = prof_prep.fetchAdd(@intCast(std.time.nanoTimestamp() - tp), .monotonic);
-                if (idx == j.thin_prep) {
-                    for (j.prep) |q| bb.prepThinChunks(q) catch return j.failed.store(true, .monotonic);
+                if (idx < j.n_truns) {
+                    const a = j.truns[idx];
+                    const e = j.truns[idx + 1];
+                    const q0 = j.prep[a];
+                    var st: raster.ThinChunk = if (q0.thin_indep) blk: {
+                        const p0 = bb.p.m.apply(q0.blk.pts.items[0][0], q0.blk.pts.items[0][1]);
+                        break :blk .{ .cur = p0, .start = p0, .has_seg = false, .saw_zero = false };
+                    } else bb.thin.?.st;
+                    for (j.prep[a..e]) |q| {
+                        bb.prepThinChunks(q, st) catch return j.failed.store(true, .monotonic);
+                        st = q.thin_end;
+                    }
                     return;
                 }
                 if (idx == j.ndl_prep) {
@@ -796,39 +813,53 @@ pub const Big = struct {
                 const r = idx - (j.n_prep - (j.runs.len - 1));
                 var from = bb.area.?.eb;
                 for (j.items[j.runs[r]..j.runs[r + 1]]) |it| {
-                    bb.prepAreaPart(it.q, it.k, from) catch return j.failed.store(true, .monotonic);
+                    bb.prepAreaPart(it.q, it.k, from, it.fresh) catch return j.failed.store(true, .monotonic);
                     from = it.q.ap[it.k].end;
                 }
             }
         };
         if (b.ndl_broken) b.dropNeedles();
         if (prep.len > 0 and b.mode == .undecided) try b.decide(&prep[0].blk);
-        // lo que se prepara: las partes de las aristas, por tandas. Solo la primera parte de
-        // cada bloque depende de lo anterior (de la última parte del bloque anterior): va en la
-        // misma tanda, detrás de ella.
+        // lo que se prepara: las partes de las aristas, por tandas. Si un bloque (salvo el
+        // primero) empieza en .move y el anterior tiene partes, el anterior cierra su último
+        // subtrayecto y el siguiente arranca una tanda independiente en paralelo.
         var items: [KMAX * AREA_PARTS]Item = undefined;
         var runs: [KMAX * AREA_PARTS + 1]u32 = undefined;
         var nitems: usize = 0;
         var nruns: usize = 0;
-        for (prep) |q| {
+        for (prep, 0..) |q, pi| {
             b.prepReset(q);
+            const cur_move = pi > 0 and prep[pi - 1].nparts > 0 and q.blk.verbs.items.len > 0 and q.blk.verbs.items[0] == .move;
+            const next_move = pi + 1 < prep.len and prep[pi + 1].blk.verbs.items.len > 0 and prep[pi + 1].blk.verbs.items[0] == .move;
             for (0..q.nparts) |k| {
-                if (k > 0 or nitems == 0) {
+                q.ap[k].close_end = (k + 1 < q.nparts) or (k + 1 == q.nparts and next_move);
+                const fresh = k > 0 or cur_move;
+                if (fresh or nitems == 0) {
                     runs[nruns] = @intCast(nitems);
                     nruns += 1;
                 }
-                items[nitems] = .{ .q = q, .k = k };
+                items[nitems] = .{ .q = q, .k = k, .fresh = fresh };
                 nitems += 1;
             }
         }
         runs[nruns] = @intCast(nitems);
-        var n_prep: usize = 0;
-        var thin_prep: usize = std.math.maxInt(usize);
-        var ndl_prep: usize = std.math.maxInt(usize);
+        // tandas del trazo fino: cada bloque que empieza en .move (salvo el primero) prepara sus
+        // trozos en paralelo y al acabar la ronda se enlaza el estado inicial de su trozo 0.
+        var truns: [KMAX + 1]u32 = undefined;
+        var n_truns: usize = 0;
         if (prep.len > 0 and b.thin != null) {
-            thin_prep = n_prep;
-            n_prep += 1;
+            for (prep, 0..) |q, pi| {
+                const indep = pi > 0 and q.blk.verbs.items.len > 0 and q.blk.verbs.items[0] == .move;
+                q.thin_indep = indep;
+                if (pi == 0 or indep) {
+                    truns[n_truns] = @intCast(pi);
+                    n_truns += 1;
+                }
+            }
+            truns[n_truns] = @intCast(prep.len);
         }
+        var n_prep: usize = n_truns;
+        var ndl_prep: usize = std.math.maxInt(usize);
         if (prep.len > 0 and b.ndl != null and !b.ndl_broken) {
             ndl_prep = n_prep;
             n_prep += 1;
@@ -889,13 +920,30 @@ pub const Big = struct {
         const n_ndl: usize = if (b.ndl != null) try b.needleTasks(sum) else 0;
         const total = n_prep + n_thin + n_area + n_ndl;
         if (total > 0) {
-            var job = Job{ .b = b, .sum = sum, .prep = prep, .items = items[0..nitems], .runs = runs[0 .. nruns + 1], .thin_prep = thin_prep, .ndl_prep = ndl_prep, .n_prep = n_prep, .n_thin = n_thin, .n_area = n_area };
+            var job = Job{ .b = b, .sum = sum, .prep = prep, .items = items[0..nitems], .runs = runs[0 .. nruns + 1], .truns = truns[0 .. n_truns + 1], .n_truns = n_truns, .ndl_prep = ndl_prep, .n_prep = n_prep, .n_thin = n_thin, .n_area = n_area };
             const tb = std.time.nanoTimestamp();
             parallel.forEach(total, &job, Job.run);
             prof_bands += std.time.nanoTimestamp() - tb;
             if (job.failed.load(.monotonic)) return error.OutOfMemory;
         }
-        // lo preparado: sus contadores (en orden) y el estado con el que sigue el siguiente
+        // lo preparado: trazo fino (enlazado del estado inicial de los bloques independientes) y
+        // contadores del área (en orden)
+        if (b.thin) |*t| if (prep.len > 0) {
+            var prev = t.st;
+            for (prep) |q| {
+                if (q.thin_indep and q.chunks.items.len > 0) {
+                    const ch0 = &q.chunks.items[0];
+                    ch0.cur = prev.cur;
+                    ch0.start = prev.start;
+                    ch0.has_seg = prev.has_seg;
+                    ch0.saw_zero = prev.saw_zero;
+                    ch0.ylo = @min(ch0.ylo, @min(prev.cur[1], prev.start[1]));
+                    ch0.yhi = @max(ch0.yhi, @max(prev.cur[1], prev.start[1]));
+                }
+                prev = q.thin_end;
+            }
+            t.st = .{ .cur = prev.cur, .start = prev.start, .has_seg = prev.has_seg, .saw_zero = prev.saw_zero };
+        };
         if (b.area) |*a| {
             for (items[0..nitems]) |it| b.addStats(&it.q.ap[it.k]);
             if (nitems > 0) {

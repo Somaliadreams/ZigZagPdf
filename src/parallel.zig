@@ -162,6 +162,30 @@ pub const Async = struct {
         push(&a.task);
     }
 
+    pub fn startBatch(batch: []*Async) void {
+        if (batch.len == 0) return;
+        init_once.call();
+        for (batch) |a| {
+            a.started = true;
+            a.done.store(0, .monotonic);
+        }
+        if (!pool_ok) {
+            for (batch) |a| runTask(&a.task);
+            return;
+        }
+        for (0..batch.len - 1) |i| batch[i].task.next = &batch[i + 1].task;
+        pushChain(&batch[0].task, &batch[batch.len - 1].task, @intCast(batch.len));
+    }
+
+    pub fn tryRun(a: *Async) bool {
+        if (!a.started or a.done.load(.acquire) != 0) return false;
+        if (pop(.{ @intFromPtr(&a.task), @intFromPtr(&a.task) + 1 })) |t| {
+            t.run(t);
+            return true;
+        }
+        return false;
+    }
+
     pub fn wait(a: *Async) void {
         if (!a.started) return;
         a.started = false;

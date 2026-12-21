@@ -33,7 +33,7 @@ const WIN = 32768;
 /// Inflate paralelo (pinflate, por trozos y en orden) solo para flujos Flate muy grandes.
 const PAR_MIN: usize = 16 << 20;
 const PAR_CHUNK: usize = 256 << 10; // comprimido por tarea
-const PAR_INFLIGHT: usize = 24 << 20; // salida lista sin consumir
+const PAR_INFLIGHT: usize = 28 << 20; // salida lista sin consumir
 
 const Block = struct {
     mem: []u8, // PREFIX + BLOCK + 1
@@ -67,7 +67,7 @@ const Shared = struct {
     order: [NBUF]u8 = undefined,
     order_head: usize = 0,
     order_n: usize = 0,
-    free_mask: u16 = (1 << NBUF) - 1,
+    free_mask: u32 = (@as(u32, 1) << NBUF) - 1,
     done: bool = false,
     stop: bool = false,
     pieces: []const Piece,
@@ -78,7 +78,7 @@ const Shared = struct {
         while (sh.free_mask == 0 and !sh.stop) sh.cond.wait(&sh.mutex);
         if (sh.stop) return null;
         const i: usize = @ctz(sh.free_mask);
-        sh.free_mask &= ~(@as(u16, 1) << @intCast(i));
+        sh.free_mask &= ~(@as(u32, 1) << @intCast(i));
         sh.blocks[i].len = 0;
         sh.blocks[i].lexed = false;
         return i;
@@ -124,7 +124,7 @@ const Shared = struct {
     fn release(sh: *Shared, i: usize) void {
         sh.mutex.lock();
         defer sh.mutex.unlock();
-        sh.free_mask |= @as(u16, 1) << @intCast(i);
+        sh.free_mask |= @as(u32, 1) << @intCast(i);
         sh.cond.broadcast();
     }
     fn finish(sh: *Shared) void {
@@ -173,8 +173,8 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                 };
                 var sink = Sink{ .sh = sh, .cur = &cur, .target = &target, .z_len = z.len };
                 const nt_par = @import("../parallel.zig").threadCount();
-                const par_workers = @min(4, @max(2, nt_par / 2));
-                const par_slots = par_workers + 2;
+                const par_workers: usize = @min(@as(usize, 6), @max(@as(usize, 4), nt_par / 2));
+                const par_slots: usize = par_workers + 3;
                 _ = pinflate.runOpts(gpa, z, &sink, .{ .chunk = PAR_CHUNK, .inflight_max = PAR_INFLIGHT, .release_input = true, .slots = par_slots, .workers = par_workers, .prefetch = false }) catch |e| {
                     if (e == error.Stopped) return;
                     // sin memoria: lo que haya salido se queda (como un flujo dañado)

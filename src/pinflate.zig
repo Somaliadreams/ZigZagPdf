@@ -509,6 +509,8 @@ const S_DECODING: u8 = 1;
 const S_DECODED: u8 = 2;
 const S_READY: u8 = 3;
 const S_CONSUMING: u8 = 4;
+const S_TRANSLATING: u8 = 5;
+const S_TRANSLATED: u8 = 6;
 
 const StartInfo = struct {
     state: std.atomic.Value(u8) = .init(0), // 0 sin pedir, 1 buscando, 2 hecho
@@ -525,6 +527,8 @@ const Slot = struct {
     offset: usize = 0, // posición de su salida en el flujo (la fija la cadena)
     seq: usize = 0, // orden de entrega (modo ordenado)
     lut: [256 + WIN]u8 = undefined, // valor u16 -> byte: identidad y luego la ventana anterior
+    /// bloques b16 ya traducidos a bytes en paralelo (modo ordenado)
+    t8: std.ArrayList(*Block) = .empty,
 };
 
 /// Bytes de salida traducidos por llamada al consumidor (antes de redondear a `unit`).
@@ -548,7 +552,10 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
     defer pools.deinit();
     const slots = try gpa.alloc(Slot, nslots);
     defer {
-        for (slots) |*sl| sl.piece.deinit(gpa);
+        for (slots) |*sl| {
+            sl.piece.deinit(gpa);
+            sl.t8.deinit(gpa);
+        }
         gpa.free(slots);
     }
     for (slots) |*sl| sl.* = .{};
@@ -816,7 +823,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                 if (p.finished) u.limit.store(pos + 1, .release);
                 _ = u.pending.fetchAdd(1, .acq_rel);
                 _ = u.backlog.fetchAdd(sl.bytes, .acq_rel);
-                sl.state.store(S_READY, .release);
+                sl.state.store(if (ordered and p.b16.items.len == 0) S_TRANSLATED else S_READY, .release);
                 u.wake();
             }
         }
@@ -826,13 +833,74 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
             _ = u.inflight.fetchSub(sl.bytes, .acq_rel);
             sl.bytes = 0;
             sl.piece.drop(u.pools);
+            for (sl.t8.items) |b| u.pools.b8.put(b);
+            sl.t8.clearRetainingCapacity();
+        }
+
+        /// En modo ordenado, traduce b16 -> t8 en paralelo antes de la entrega en orden.
+        fn tryTranslate(u: *Self) bool {
+            var best: ?*Slot = null;
+            for (u.slots) |*sl| {
+                if (sl.state.load(.acquire) != S_READY) continue;
+                if (best == null or sl.seq < best.?.seq) best = sl;
+            }
+            const sl = best orelse return false;
+            if (sl.state.cmpxchgStrong(S_READY, S_TRANSLATING, .acq_rel, .acquire) != null) return true;
+            const PAYLOAD = 256 << 10;
+            var cur: ?*Block = null;
+            for (sl.piece.b16.items) |b16| {
+                if (!u.oom.load(.acquire)) {
+                    const src = b16.payload();
+                    var a: usize = 0;
+                    while (a < src.len) {
+                        if (cur == null) {
+                            cur = u.pools.b8.get() orelse {
+                                u.oom.store(true, .release);
+                                break;
+                            };
+                            sl.t8.append(u.gpa, cur.?) catch {
+                                u.pools.b8.put(cur.?);
+                                cur = null;
+                                u.oom.store(true, .release);
+                                break;
+                            };
+                        }
+                        const dst_b = cur.?;
+                        const take = @min(PAYLOAD - dst_b.len, src.len - a);
+                        translateLut(src[a .. a + take], dst_b.buf[WIN + dst_b.len ..][0..take], &sl.lut);
+                        dst_b.len += take;
+                        a += take;
+                        if (dst_b.len == PAYLOAD) cur = null;
+                    }
+                }
+                u.pools.b16.put(b16);
+            }
+            sl.piece.b16.clearRetainingCapacity();
+            // b16 se ha devuelto y sustituido por t8 (mitad de memoria): actualizar contadores
+            const new_bytes = sl.piece.bytes() + sl.t8.items.len * @sizeOf(Block);
+            const old_bytes = sl.bytes;
+            if (new_bytes < old_bytes) {
+                const diff = old_bytes - new_bytes;
+                _ = u.inflight.fetchSub(diff, .acq_rel);
+                _ = u.backlog.fetchSub(diff, .acq_rel);
+                sl.bytes = new_bytes;
+            } else if (new_bytes > old_bytes) {
+                const diff = new_bytes - old_bytes;
+                u.addInflight(diff);
+                _ = u.backlog.fetchAdd(diff, .acq_rel);
+                sl.bytes = new_bytes;
+            }
+            sl.state.store(S_TRANSLATED, .release);
+            u.wake();
+            return true;
         }
 
         fn tryConsume(u: *Self, w: usize) bool {
+            const want_state: u8 = if (ordered) S_TRANSLATED else S_READY;
             for (u.slots) |*sl| {
-                if (sl.state.load(.acquire) != S_READY) continue;
+                if (sl.state.load(.acquire) != want_state) continue;
                 if (ordered and sl.seq != u.consume_seq.load(.acquire)) continue;
-                if (sl.state.cmpxchgStrong(S_READY, S_CONSUMING, .acq_rel, .acquire) != null) continue;
+                if (sl.state.cmpxchgStrong(want_state, S_CONSUMING, .acq_rel, .acquire) != null) continue;
                 const t0 = std.time.nanoTimestamp();
                 u.consume(sl, w);
                 _ = u.t_cons.fetchAdd(@intCast(std.time.nanoTimestamp() - t0), .monotonic);
@@ -861,6 +929,11 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
             const p = &sl.piece;
             var off = sl.offset;
             const un = @max(1, u.unit);
+            for (sl.t8.items) |b| {
+                if (b.len == 0) continue;
+                u.deliver(w, off, b.payload());
+                off += b.len;
+            }
             for (p.b16.items) |b16| {
                 const src = b16.payload();
                 if (src.len == 0) continue;
@@ -895,6 +968,9 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                 const ep = parallel.signal();
                 if (u.tryChain()) continue;
                 if (u.tryConsume(w)) continue;
+                if (ordered and u.tryTranslate()) continue;
+                // si ya hay trozos listos esperando al consumidor, ayudar antes al pool (ppar/bigpath)
+                if (ordered and u.pending.load(.acquire) >= 3 and parallel.helpOne()) continue;
                 if (u.tryDecode()) continue;
                 // cadena terminada y todo entregado: lo que aún se descomprima sobra
                 if (u.chain_done.load(.acquire) and u.pending.load(.acquire) == 0) break;

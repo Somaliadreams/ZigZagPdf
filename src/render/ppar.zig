@@ -857,7 +857,11 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
         }
     };
     const sj = SumJob{ .p = p, .env = &env, .cuts = &cuts };
-    parallel.forEach(nc - 1, &sj, SumJob.run);
+    if (total >= 8192) {
+        parallel.forEach(nc - 1, &sj, SumJob.run);
+    } else {
+        for (0..nc - 1) |i| sj.run(i);
+    }
     // 2. fuentes de los Tf y estado previsto de cada trozo
     p.memo.clearRetainingCapacity();
     for (p.slots[0 .. nc - 1]) |*sl| {
@@ -881,6 +885,8 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
     c.r.canvasReady(c.dst);
     var pw = W{ .gs = c.gs, .gpa = p.gpa, .env = &env2 };
     for (&p.slots) |*sl| sl.pred = false;
+    var batch: [MAXC]*parallel.Async = undefined;
+    var nbatch: usize = 0;
     for (1..nc) |i| {
         const sl = &p.slots[i];
         sl.pred = false;
@@ -894,8 +900,10 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
         sl.path.reset();
         sl.w = .{ .gs = pw.gs, .gpa = p.gpa, .env = &env2, .out = sl.out, .cols = sl.cols, .path = sl.path };
         sl.task = .{ .func = runSlot };
-        sl.task.start();
+        batch[nbatch] = &sl.task;
+        nbatch += 1;
     }
+    if (nbatch > 0) parallel.Async.startBatch(batch[0..nbatch]);
     // 3. el primero, aquí y en serie
     var err: ?anyerror = null;
     execSerial(c, &env2, cuts[0], cuts[1]) catch |e| {
@@ -910,6 +918,16 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
                 err = e;
             };
             continue;
+        }
+        // Mientras el trozo i sigue en otro hilo, ayudar con trozos posteriores sin empezar
+        if (sl.task.done.load(.acquire) == 0) {
+            if (!sl.task.tryRun()) {
+                var j: usize = nc;
+                while (j > i + 1 and sl.task.done.load(.acquire) == 0) {
+                    j -= 1;
+                    if (p.slots[j].pred) _ = p.slots[j].task.tryRun();
+                }
+            }
         }
         sl.task.wait();
         // la memoria de las listas vuelve al trozo (la del intérprete reducido creció)
