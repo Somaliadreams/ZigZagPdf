@@ -5936,25 +5936,41 @@ pub const Ctx = struct {
             .blend = c.gs.blend,
         };
         const t0 = tnow();
-        if (region.area() >= (1 << 17) and edges.lines.items.len <= 256 and !c.r.no_defer and bigArea(edges, region)) {
-            // relleno grande y sencillo (composición de grupos, sombreados, fondos): por bandas
+        // zona que de verdad toca el relleno (las bandas fuera de ella no pintan nada)
+        const ereg = region.intersect(IRect.fromRect(.{ .x0 = edges.minx, .y0 = edges.miny, .x1 = edges.maxx, .y1 = edges.maxy }).outset(1));
+        const par_big = region.area() >= (1 << 17) and edges.lines.items.len <= 256 and bigArea(edges, region);
+        // relleno de muchas aristas sobre una zona grande (las rosetas de una página a 4000 px):
+        // también por bandas; cada banda recorre todas las aristas, así que solo si la zona
+        // compensa ese recorrido repetido
+        const par_many = mode != .center and edges.lines.items.len > 256 and ereg.area() >= (1 << 16) and
+            ereg.area() >= edges.lines.items.len * 64 and parallel.threadCount() > 1;
+        if (!c.r.no_defer and !ereg.isEmpty() and (par_big or par_many)) {
+            // relleno grande (composición de grupos, sombreados, fondos, paths densos): por bandas
             // de filas en paralelo (cada fila se calcula sola; los sombreadores son puros)
-            const BH = 32;
-            const nb: usize = @intCast(@divTrunc(region.h() + BH - 1, BH));
+            const region_p = if (par_big) region else ereg;
+            const BH: i32 = if (par_big) 32 else 16;
+            const nb: usize = @intCast(@divTrunc(@as(i32, @intCast(region_p.h())) + BH - 1, BH));
             const Job = struct {
                 edges: *const raster.Edges,
                 rule: raster.FillRule,
                 mode: raster.CovMode,
                 region: IRect,
+                bh: i32,
+                exact: bool,
                 sink: *const canvas.FillSink,
                 failed: std.atomic.Value(bool) = .init(false),
                 fn run(j: *@This(), bi: usize) void {
-                    const y0 = j.region.y0 + @as(i32, @intCast(bi * BH));
-                    const band = IRect{ .x0 = j.region.x0, .y0 = y0, .x1 = j.region.x1, .y1 = @min(j.region.y1, y0 + BH) };
-                    raster.fill(@import("../heap.zig").gpa, j.edges, j.rule, j.mode, band, j.sink) catch j.failed.store(true, .monotonic);
+                    const y0 = j.region.y0 + @as(i32, @intCast(bi)) * j.bh;
+                    const band = IRect{ .x0 = j.region.x0, .y0 = y0, .x1 = j.region.x1, .y1 = @min(j.region.y1, y0 + j.bh) };
+                    // (las bandas de un relleno de muchas aristas, con las cuentas del relleno
+                    // entero: los mismos píxeles que en un solo hilo)
+                    const hg = @import("../heap.zig").gpa;
+                    if (j.exact) {
+                        raster.fillRows(hg, j.edges, j.rule, j.mode, j.region, band.y0, band.y1, j.sink) catch j.failed.store(true, .monotonic);
+                    } else raster.fill(hg, j.edges, j.rule, j.mode, band, j.sink) catch j.failed.store(true, .monotonic);
                 }
             };
-            var job = Job{ .edges = edges, .rule = rule, .mode = mode, .region = region, .sink = &sink };
+            var job = Job{ .edges = edges, .rule = rule, .mode = mode, .region = region_p, .bh = BH, .exact = !par_big and mode != .center, .sink = &sink };
             parallel.forEach(nb, &job, Job.run);
             if (job.failed.load(.monotonic)) return error.OutOfMemory;
         } else {

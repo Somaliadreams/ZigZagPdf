@@ -587,15 +587,113 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
     if (ctx.failed.load(.monotonic)) return error.OutOfMemory;
 }
 
+/// Como fill, pero solo las filas [by0, by1) del relleno: cada arista se recorre entera con las
+/// mismas cuentas y en el mismo orden que en fill (accLineT con las filas de la banda), así que
+/// varias llamadas que se repartan las filas dejan exactamente los mismos píxeles que una sola.
+pub fn fillRows(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: CovMode, clip: IRect, by0_in: i32, by1_in: i32, sink: anytype) !void {
+    std.debug.assert(mode != .center);
+    const region = edges.bbox().intersect(clip);
+    if (region.isEmpty() or edges.lines.items.len == 0) return;
+    const by0 = @max(by0_in, region.y0);
+    const by1 = @min(by1_in, region.y1);
+    if (by1 <= by0) return;
+    const w = region.w();
+    const hfull = region.h();
+    const h: usize = @intCast(by1 - by0);
+    const stride = w + 2;
+    const need = stride * h + h * 2 + w + 1;
+    var owned: []f32 = &.{};
+    defer if (owned.len > 0) gpa.free(owned);
+    const scratch: []f32 = blk: {
+        if (need <= TL_MAX) {
+            if (tl_scratch.len < need) {
+                const hg = @import("../heap.zig").gpa;
+                if (tl_scratch.len > 0) hg.free(tl_scratch);
+                tl_scratch = &.{};
+                tl_scratch = try hg.alloc(f32, @max(need, 1 << 16));
+            }
+            break :blk tl_scratch[0..need];
+        }
+        owned = try gpa.alloc(f32, need);
+        break :blk owned;
+    };
+    const acc = scratch[0 .. stride * h];
+    @memset(acc, 0);
+    const rmin: []u32 = @as([*]u32, @ptrCast(scratch[stride * h ..].ptr))[0 .. h * 2];
+    const rmax = rmin[h..];
+    @memset(rmin[0..h], std.math.maxInt(u32));
+    @memset(rmax, 0);
+    const ox: f32 = @floatFromInt(region.x0);
+    const oy: f32 = @floatFromInt(region.y0);
+    const hf: f32 = @floatFromInt(hfull);
+    const ra: f32 = @floatFromInt(by0 - region.y0);
+    const rb: f32 = @floatFromInt(by1 - region.y0);
+    const Tr = struct {
+        start: usize,
+        end: usize,
+        inline fn skip(_: @This(), _: usize, _: usize) bool {
+            return false;
+        }
+        inline fn touch(_: @This(), _: usize, _: usize, _: usize) void {}
+    };
+    const tr = Tr{ .start = @intCast(by0 - region.y0), .end = @intCast(by1 - region.y0) };
+    for (edges.lines.items) |l| {
+        const ly0 = l.y0 - oy;
+        const ly1 = l.y1 - oy;
+        if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
+        // (las que no tocan las filas de la banda no dejan nada en ella)
+        if ((ly0 <= ra and ly1 <= ra) or (ly0 >= rb and ly1 >= rb)) continue;
+        accLineT(Tr, tr, acc, stride, w, hfull, rmin[0..h], rmax, l.x0 - ox, ly0, l.x1 - ox, ly1);
+    }
+    const cov = scratch[stride * h + h * 2 ..][0 .. w + 1];
+    var y: usize = 0;
+    while (y < h) : (y += 1) {
+        const mn = rmin[y];
+        if (mn == std.math.maxInt(u32)) continue;
+        const mx = @min(rmax[y], @as(u32, @intCast(w)));
+        const row = acc[y * stride .. (y + 1) * stride];
+        var sum: f32 = 0;
+        var x: usize = mn;
+        var any = false;
+        while (x < mx) : (x += 1) {
+            sum += row[x];
+            const c = applyRule(sum, rule, mode);
+            cov[x - mn] = c;
+            if (c > 0) any = true;
+        }
+        if (any) emitRow(sink, @as(i32, @intCast(y)) + by0, region.x0 + @as(i32, @intCast(mn)), cov[0 .. mx - mn]);
+    }
+}
+
+/// Memoria de trabajo de fillBand por hilo (hasta TL_MAX valores; más grande, se pide aparte).
+threadlocal var tl_scratch: []f32 = &.{};
+const TL_MAX = 4 << 20;
+
 fn fillBand(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: CovMode, region: IRect, by0: i32, by1: i32, sink: anytype) !void {
     const w = region.w();
     const h: usize = @intCast(by1 - by0);
     const stride = w + 2;
-    const acc = try gpa.alloc(f32, stride * h);
-    defer gpa.free(acc);
+    // memoria de trabajo del hilo, reutilizada entre bandas y rellenos: pedir cada vez un búfer
+    // nuevo costaba sus fallos de página (un fondo de página a 4000 px: ~45 MB en 125 bandas)
+    const need = stride * h + h * 2 + w + 1;
+    var owned: []f32 = &.{};
+    defer if (owned.len > 0) gpa.free(owned);
+    const scratch: []f32 = blk: {
+        if (need <= TL_MAX) {
+            if (tl_scratch.len < need) {
+                const hg = @import("../heap.zig").gpa;
+                if (tl_scratch.len > 0) hg.free(tl_scratch);
+                tl_scratch = &.{};
+                tl_scratch = try hg.alloc(f32, @max(need, 1 << 16));
+            }
+            break :blk tl_scratch[0..need];
+        }
+        owned = try gpa.alloc(f32, need);
+        break :blk owned;
+    };
+    const acc = scratch[0 .. stride * h];
     @memset(acc, 0);
-    const rmin = try gpa.alloc(u32, h * 2);
-    defer gpa.free(rmin);
+    const rmin: []u32 = @as([*]u32, @ptrCast(scratch[stride * h ..].ptr))[0 .. h * 2];
     const rmax = rmin[h..];
     @memset(rmin[0..h], std.math.maxInt(u32));
     @memset(rmax, 0);
@@ -608,8 +706,7 @@ fn fillBand(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
         if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
         accLine(acc, stride, w, h, rmin[0..h], rmax, l.x0 - ox, ly0, l.x1 - ox, ly1);
     }
-    const cov = try gpa.alloc(f32, w + 1);
-    defer gpa.free(cov);
+    const cov = scratch[stride * h + h * 2 ..][0 .. w + 1];
     var y: usize = 0;
     while (y < h) : (y += 1) {
         const mn = rmin[y];
@@ -627,8 +724,37 @@ fn fillBand(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
             if (c > 0) any = true;
         }
         // tramo final: la suma acumulada puede seguir siendo distinta de 0 por redondeo
-        if (any) sink.span(@as(i32, @intCast(y)) + by0, region.x0 + @as(i32, @intCast(mn)), cov[0 .. mx - mn]);
+        if (any) emitRow(sink, @as(i32, @intCast(y)) + by0, region.x0 + @as(i32, @intCast(mn)), cov[0 .. mx - mn]);
     }
+}
+
+/// sink.span de una fila de coberturas, pero los tramos largos de cobertura total, con spanFull
+/// (si el sumidero lo admite): un relleno opaco liso con cobertura 1 deja exactamente el color
+/// (lo mismo que compositeSolid con alfa >= 1), sin componer píxel a píxel.
+inline fn emitRow(sink: anytype, y: i32, x0: i32, cov: []const f32) void {
+    const S = @TypeOf(sink.*);
+    if (comptime @hasDecl(S, "spanFull") and @hasDecl(S, "canFull") and @hasField(S, "dst")) {
+        if (cov.len >= 32 and sink.canFull() and !sink.dst.dither) {
+            const MINRUN = 16;
+            var i: usize = 0;
+            var start: usize = 0; // inicio del tramo parcial pendiente
+            while (i < cov.len) {
+                if (cov[i] >= 1) {
+                    var j = i + 1;
+                    while (j < cov.len and cov[j] >= 1) : (j += 1) {}
+                    if (j - i >= MINRUN) {
+                        if (i > start) sink.span(y, x0 + @as(i32, @intCast(start)), cov[start..i]);
+                        _ = sink.spanFull(y, x0 + @as(i32, @intCast(i)), j - i);
+                        start = j;
+                    }
+                    i = j;
+                } else i += 1;
+            }
+            if (cov.len > start) sink.span(y, x0 + @as(i32, @intCast(start)), cov[start..]);
+            return;
+        }
+    }
+    sink.span(y, x0, cov);
 }
 
 pub var stat_on = false;
