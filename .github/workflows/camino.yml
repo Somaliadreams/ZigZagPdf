@@ -1,0 +1,24 @@
+name: Camino real de pdf-arena
+on:
+  workflow_dispatch:
+    inputs:
+      semilla:
+        description: Semilla de generar.py
+        default: '836952754'
+jobs:
+  camino:
+    runs-on: macos-15  # Apple Silicon (arm64)
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy pillow
+      - name: Compilar como arena.py compilar y medir todo
+        run: sh ci/camino.sh "${{ inputs.semilla }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: camino
+          path: salida/
