@@ -2,7 +2,7 @@
 # Prueba del camino real de pdf-arena: compila el adaptador como lo haría `arena.py compilar` en una
 # máquina limpia (CMake descarga el motor de GitHub en la etiqueta fijada y Zig 0.15.2 de ziglang.org,
 # sin copia local ni Zig en el PATH) y pasa velocidad, estabilidad, conformidad e interactividad.
-# Uso: ci/camino.sh [SEMILLA] [sin-velocidad]
+# Uso: ci/camino.sh [SEMILLA] [sin-velocidad] [REF del motor; vacío: la etiqueta fijada en el adaptador]
 set -eu
 SEMILLA=${1:-836952754}
 echo "semilla: $SEMILLA"
@@ -19,7 +19,7 @@ cp "$ZZ"/adaptador/zigzagpdf/* medir/adaptadores/zigzagpdf/
 python3 "$ZZ/ci/registrar.py" . zigzagpdf
 # la misma receta que las de kret-pdf-engine y BoquitaPDF en compilar()
 cmake -S medir/adaptadores/zigzagpdf -B lectores/zigzagpdf -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$B"
+  ${3:+-DZPDF_REF=$3} -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$B"
 cmake --build lectores/zigzagpdf --parallel
 git -C lectores/zigzagpdf/_deps/zpdf-src log -1 --format='motor descargado: %h %d %s' || true
 ls -la "$B"

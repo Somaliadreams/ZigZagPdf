@@ -9,6 +9,9 @@ on:
         description: Saltar las 16 pruebas de velocidad
         type: boolean
         default: false
+      ref:
+        description: Commit del motor (vacío = la etiqueta del adaptador)
+        default: ''
 jobs:
   camino:
     runs-on: macos-15  # Apple Silicon (arm64)
@@ -20,7 +23,7 @@ jobs:
           python-version: '3.12'
       - run: pip install numpy pillow
       - name: Compilar como arena.py compilar y medir todo
-        run: sh ci/camino.sh "${{ inputs.semilla }}" "${{ inputs.sin_velocidad && 'sin-velocidad' || '' }}"
+        run: sh ci/camino.sh "${{ inputs.semilla }}" "${{ inputs.sin_velocidad && 'sin-velocidad' || '' }}" "${{ inputs.ref }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
