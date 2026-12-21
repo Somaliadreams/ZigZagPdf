@@ -23,30 +23,25 @@ pub const enabled = is_x86 or a64.exec_ok;
 pub const Fn = *const fn (regs: [*]align(64) u8, k: [*]const f64) callconv(.c) void;
 
 /// Tabla de constantes (cada entrada ×4 para cargas de 256 bits):
-/// 0: 1.0 (+0), 1: -0.0 (+32), 2: 0.5 (+64), 3: INV90 (+96), 4: 90.0 (+128), 5: DEG (+160),
-/// 6: 0.25 (+192), 7: 4.0 (+224), 8: 2.0 (+256), 9..14: S1..S6 (+288..448), 15..20: C1..C6 (+480..640).
-pub const KTAB = [21 * 4]f64{
-    1,       1,       1,       1,
-    -0.0,    -0.0,    -0.0,    -0.0,
-    0.5,     0.5,     0.5,     0.5,
-    trig.INV90, trig.INV90, trig.INV90, trig.INV90,
-    90.0,    90.0,    90.0,    90.0,
-    trig.DEG, trig.DEG, trig.DEG, trig.DEG,
-    0.25,    0.25,    0.25,    0.25,
-    4.0,     4.0,     4.0,     4.0,
-    2.0,     2.0,     2.0,     2.0,
-    trig.S1, trig.S1, trig.S1, trig.S1,
-    trig.S2, trig.S2, trig.S2, trig.S2,
-    trig.S3, trig.S3, trig.S3, trig.S3,
-    trig.S4, trig.S4, trig.S4, trig.S4,
-    trig.S5, trig.S5, trig.S5, trig.S5,
-    trig.S6, trig.S6, trig.S6, trig.S6,
-    trig.C1, trig.C1, trig.C1, trig.C1,
-    trig.C2, trig.C2, trig.C2, trig.C2,
-    trig.C3, trig.C3, trig.C3, trig.C3,
-    trig.C4, trig.C4, trig.C4, trig.C4,
-    trig.C5, trig.C5, trig.C5, trig.C5,
-    trig.C6, trig.C6, trig.C6, trig.C6,
+/// 0: 1.0 (+0), 1: -0.0 (+32), 2: 0.5 (+64), 3: INV180 (+96), 4: 180.0 (+128), 5: INV90 (+160),
+/// 6: 90.0 (+192), 7: 2.0 (+224), 8..15: S0..S7 (+256..480).
+pub const KTAB = [16 * 4]f64{
+    1,           1,           1,           1,
+    -0.0,        -0.0,        -0.0,        -0.0,
+    0.5,         0.5,         0.5,         0.5,
+    trig.INV180, trig.INV180, trig.INV180, trig.INV180,
+    180.0,       180.0,       180.0,       180.0,
+    trig.INV90,  trig.INV90,  trig.INV90,  trig.INV90,
+    90.0,        90.0,        90.0,        90.0,
+    2.0,         2.0,         2.0,         2.0,
+    trig.S0,     trig.S0,     trig.S0,     trig.S0,
+    trig.S1,     trig.S1,     trig.S1,     trig.S1,
+    trig.S2,     trig.S2,     trig.S2,     trig.S2,
+    trig.S3,     trig.S3,     trig.S3,     trig.S3,
+    trig.S4,     trig.S4,     trig.S4,     trig.S4,
+    trig.S5,     trig.S5,     trig.S5,     trig.S5,
+    trig.S6,     trig.S6,     trig.S6,     trig.S6,
+    trig.S7,     trig.S7,     trig.S7,     trig.S7,
 };
 
 pub const Ins = struct { kind: enum { copy, un, bin, sel }, op: ps.Op, d: u32, a: u32, b: u32, c: u32 };
@@ -180,45 +175,30 @@ fn hasTrig(code: []const Ins) bool {
 /// sin/cos en grados (bit a bit igual que trig.vtrig para |a| < 2^45). d, t0, t1, t2 distintos
 /// (ra puede ser igual a d).
 fn emitTrig(a: *Asm, d: u4, ra: u4, is_cos: bool, t0: u4, t1: u4, t2: u4) !void {
-    try a.vex(1, MULPD, t0, ra, K.at(3 * 32), null); // a * INV90
+    const src: u4 = if (is_cos) blk: {
+        try a.vex(1, ADDPD, d, ra, K.at(6 * 32), null); // ae = a + 90.0
+        break :blk d;
+    } else ra;
+    try a.vex(1, MULPD, t0, src, K.at(3 * 32), null); // ae * INV180
     try a.vex(1, ADDPD, t0, t0, K.at(2 * 32), null); // + 0.5
-    try a.vex(3, ROUNDPD, t0, 0, .{ .reg = t0 }, 0x09); // qf = floor(...)
-    try a.vex(1, MULPD, t1, t0, K.at(4 * 32), null); // qf * 90.0
-    try a.vex(1, SUBPD, d, ra, .{ .reg = t1 }, null); // a - qf * 90.0
-    try a.vex(1, MULPD, d, d, K.at(5 * 32), null); // r = ... * DEG
-    if (is_cos) try a.vex(1, ADDPD, t0, t0, .{ .reg = YONE }, null); // qf_eff
-    try a.vex(1, MULPD, t1, t0, K.at(6 * 32), null); // * 0.25
+    try a.vex(3, ROUNDPD, t0, 0, .{ .reg = t0 }, 0x09); // q = floor(...)
+    try a.vex(1, MULPD, t1, t0, K.at(4 * 32), null); // q * 180.0
+    try a.vex(1, SUBPD, d, src, .{ .reg = t1 }, null); // ae - q * 180.0
+    try a.vex(1, MULPD, d, d, K.at(5 * 32), null); // u = ... * INV90
+    try a.vex(1, MULPD, t1, d, .{ .reg = d }, null); // z = u * u
+    try a.vex(1, MOVUPD_LOAD, t2, 0, K.at(15 * 32), null); // S7
+    inline for (0..7) |k| {
+        try a.vex(1, MULPD, t2, t2, .{ .reg = t1 }, null);
+        try a.vex(1, ADDPD, t2, t2, K.at(@intCast((14 - k) * 32)), null);
+    }
+    try a.vex(1, MULPD, d, d, .{ .reg = t2 }, null); // val = u * p
+    try a.vex(1, MULPD, t1, t0, K.at(2 * 32), null); // q * 0.5
     try a.vex(3, ROUNDPD, t1, 0, .{ .reg = t1 }, 0x09); // floor
-    try a.vex(1, MULPD, t1, t1, K.at(7 * 32), null); // * 4.0
-    try a.vex(1, SUBPD, t0, t0, .{ .reg = t1 }, null); // q4
-    try a.vex(1, MULPD, t1, d, .{ .reg = d }, null); // z = r * r
-    try a.vex(1, MOVUPD_LOAD, t2, 0, K.at(14 * 32), null);
-    inline for (0..5) |k| {
-        try a.vex(1, MULPD, t2, t2, .{ .reg = t1 }, null);
-        try a.vex(1, ADDPD, t2, t2, K.at(@intCast((13 - k) * 32)), null);
-    }
-    try a.vex(1, MULPD, t2, t2, .{ .reg = t1 }, null);
-    try a.vex(1, MULPD, t2, t2, .{ .reg = d }, null);
-    try a.vex(1, ADDPD, d, d, .{ .reg = t2 }, null); // ks
-    try a.vex(1, MOVUPD_LOAD, t2, 0, K.at(20 * 32), null);
-    inline for (0..5) |k| {
-        try a.vex(1, MULPD, t2, t2, .{ .reg = t1 }, null);
-        try a.vex(1, ADDPD, t2, t2, K.at(@intCast((19 - k) * 32)), null);
-    }
-    try a.vex(1, MULPD, t2, t2, .{ .reg = t1 }, null);
-    try a.vex(1, MULPD, t2, t2, .{ .reg = t1 }, null);
-    try a.vex(1, MULPD, t1, t1, K.at(2 * 32), null);
-    try a.vex(1, SUBPD, t1, YONE, .{ .reg = t1 }, null);
-    try a.vex(1, ADDPD, t2, t1, .{ .reg = t2 }, null); // kc
-    try a.vex(1, MULPD, t1, t0, K.at(2 * 32), null);
-    try a.vex(3, ROUNDPD, t1, 0, .{ .reg = t1 }, 0x09);
-    try a.vex(1, MULPD, t1, t1, K.at(8 * 32), null);
-    try a.vex(1, SUBPD, t1, t0, .{ .reg = t1 }, null);
-    try a.vex(1, CMPPD, t1, t1, .{ .reg = YZERO }, 4); // NEQ_UQ: odd {1, 3}
-    try a.vex(3, BLENDVPD, d, d, .{ .reg = t2 }, @as(u8, t1) << 4); // odd ? kc : ks
-    try a.vex(1, CMPPD, t1, t0, K.at(8 * 32), 1); // LT_OS: q4 < 2.0
-    try a.vex(1, ANDNPD, t1, t1, .{ .reg = YSIGN }, null); // ~lt2 & -0.0
-    try a.vex(1, XORPD, d, d, .{ .reg = t1 }, null);
+    try a.vex(1, MULPD, t1, t1, K.at(7 * 32), null); // * 2.0
+    try a.vex(1, SUBPD, t0, t0, .{ .reg = t1 }, null); // qm
+    try a.vex(1, CMPPD, t0, t0, .{ .reg = YZERO }, 0); // EQ_OQ: all-1s iff qm == 0
+    try a.vex(1, XORPD, t2, d, .{ .reg = YSIGN }, null); // -val
+    try a.vex(3, BLENDVPD, d, t2, .{ .reg = d }, @as(u8, t0) << 4); // qm == 0 ? val : -val
 }
 
 pub fn compile(gpa: std.mem.Allocator, code: []const Ins) ?Code {
@@ -267,8 +247,21 @@ pub fn compileRegLoop(gpa: std.mem.Allocator, code: []const Ins, outs: []const u
 pub const has_avx2 = is_x86 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
 
 /// Recurrencia modular (x, y) -> (y, (x + y^2 + k_i) mod d) en i16 centrado:
-/// 64 píxeles/llamada en x86-64 AVX2 (4×16 carriles) y 48 en AArch64 NEON (6×8 carriles).
-pub const mod_qr_pix: usize = if (a64.exec_ok) 48 else if (has_avx2) 64 else 0;
+/// 64 píxeles/llamada en x86-64 AVX2 (4×16 carriles) y AArch64 NEON (8×8 carriles).
+pub const mod_qr_pix: usize = if (a64.exec_ok or has_avx2) 64 else 0;
+
+/// Paso del motor por lotes con registros asignados (LoopFn: regs=R, k=KTAB, n=nch).
+/// `ins[k]` son los registros de entrada; solo se escriben las salidas que cambian (a `outs[k]`),
+/// sin pisar las entradas.
+pub fn compileBatchStep(gpa: std.mem.Allocator, code: []const Ins, ins: []const u32, outs: []const u32, is_const: []const bool, stride: u32) ?Code {
+    if (!enabled) return null;
+    if (a64.exec_ok) return a64Code(gpa, a64.genBatchStep(gpa, code, ins, outs, is_const, stride));
+    for (code) |i| if (!supported(i)) return null;
+    var a = Asm{ .gpa = gpa };
+    defer a.buf.deinit(gpa);
+    emitBatchStep(&a, code, ins, outs, is_const, stride) catch return null;
+    return finish(&a);
+}
 
 pub fn compileModQR(gpa: std.mem.Allocator, pow2: bool, shift_s: u5, shift_r: u5) ?ModCode {
     if (!enabled) return null;
@@ -576,7 +569,6 @@ fn analyzeLoop(gpa: std.mem.Allocator, code: []const Ins, outs: []const u32, mem
                 .sin, .cos => {
                     info.fixed.sign = true;
                     info.fixed.zero = true;
-                    info.fixed.one = true;
                 },
                 else => {},
             },
@@ -767,6 +759,363 @@ fn emitRegLoopN(a: *Asm, code: []const Ins, outs: []const u32, mem: []const bool
     try a.d32(SAVE); // add rsp, SAVE
     try a.bytes(&.{ 0xC5, 0xF8, 0x77 }); // vzeroupper
     try a.byte(0xC3); // ret
+}
+
+fn emitBatchStep(a: *Asm, code: []const Ins, ins: []const u32, outs: []const u32, is_const: []const bool, stride: u32) !void {
+    const nk = is_const.len;
+    if (nk > 256 or ins.len != outs.len or ins.len == 0 or ins.len > 64) return error.Unsupported;
+    const D = ins.len;
+    var mem_buf: [256]bool = undefined;
+    const mem = mem_buf[0..nk];
+    @memcpy(mem, is_const);
+    var store_r: [64]u32 = undefined;
+    const NOSLOT: u32 = std.math.maxInt(u32);
+    for (0..D) |k| {
+        const ir = ins[k];
+        if (ir >= nk or outs[k] >= nk) return error.Unsupported;
+        var written = false;
+        for (code) |ci| {
+            if (ci.d == ir) written = true;
+        }
+        const inv = outs[k] == ir and !written;
+        if (inv) mem[ir] = true;
+        store_r[k] = if (inv) NOSLOT else outs[k];
+    }
+    // Check if stride * nk would overflow u32 disp
+    if (@as(u64, nk) * @as(u64, stride) + 64 > std.math.maxInt(i32)) return error.Unsupported;
+
+    // Liveness slot allocation (virtual registers -> physical YMM slots)
+    const NV = nk + code.len;
+    var fb: [16 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fb);
+    const al = fba.allocator();
+    const cur = try al.alloc(u32, nk);
+    @memset(cur, NOSLOT);
+    const v_kind = try al.alloc(enum(u8) { input, mem, temp }, NV);
+    const v_reg = try al.alloc(u32, NV); // original reg index for input/mem
+    const v_last = try al.alloc(u32, NV);
+    const v_uses = try al.alloc(u32, NV);
+    const v_slot = try al.alloc(u32, NV);
+    const v_fused = try al.alloc(bool, NV);
+    @memset(v_last, 0);
+    @memset(v_uses, 0);
+    @memset(v_slot, NOSLOT);
+    @memset(v_fused, false);
+
+    var nv: u32 = 0;
+    for (0..D) |k| {
+        const ir = ins[k];
+        v_kind[nv] = if (mem[ir]) .mem else .input;
+        v_reg[nv] = ir;
+        cur[ir] = nv;
+        nv += 1;
+    }
+    for (0..nk) |r| {
+        if (!is_const[r]) continue;
+        v_kind[nv] = .mem;
+        v_reg[nv] = @intCast(r);
+        cur[r] = nv;
+        nv += 1;
+    }
+    const VOp = struct { kind: @FieldType(Ins, "kind"), op: ps.Op, d: u32, a: u32, b: u32, c: u32 };
+    const ops = try al.alloc(VOp, code.len);
+    var no: usize = 0;
+    for (code) |ci| {
+        if (ci.d >= nk or ci.a >= nk or cur[ci.a] == NOSLOT) return error.Unsupported;
+        const va = cur[ci.a];
+        if (ci.kind == .copy) {
+            cur[ci.d] = va;
+            continue;
+        }
+        var vb: u32 = 0;
+        var vc: u32 = 0;
+        if (ci.kind == .bin or ci.kind == .sel) {
+            if (ci.b >= nk or cur[ci.b] == NOSLOT) return error.Unsupported;
+            vb = cur[ci.b];
+        }
+        if (ci.kind == .sel) {
+            if (ci.c >= nk or cur[ci.c] == NOSLOT) return error.Unsupported;
+            vc = cur[ci.c];
+        }
+        v_kind[nv] = .temp;
+        v_reg[nv] = ci.d;
+        ops[no] = .{ .kind = ci.kind, .op = ci.op, .d = nv, .a = va, .b = vb, .c = vc };
+        cur[ci.d] = nv;
+        nv += 1;
+        no += 1;
+    }
+    var out_v: [64]u32 = undefined;
+    for (0..D) |k| {
+        if (cur[outs[k]] == NOSLOT) return error.Unsupported;
+        out_v[k] = cur[outs[k]];
+    }
+    const END: u32 = @intCast(no);
+    for (ops[0..no], 0..) |op, idx| {
+        const n: usize = switch (op.kind) {
+            .un => 1,
+            .bin => 2,
+            else => 3,
+        };
+        const srcs = [3]u32{ op.a, op.b, op.c };
+        for (srcs[0..n]) |s| {
+            v_last[s] = @intCast(idx);
+            v_uses[s] += 1;
+        }
+    }
+    for (0..D) |k| {
+        if (store_r[k] != NOSLOT) {
+            v_last[out_v[k]] = END;
+            v_uses[out_v[k]] += 1;
+        }
+    }
+    // Fixed registers & fused cmp+sel
+    var fixed = Fixed{};
+    var need_t: usize = 0;
+    for (ops[0..no]) |op| {
+        if (op.kind != .bin) continue;
+        switch (op.op) {
+            .lt, .le, .eq, .ne => {},
+            else => continue,
+        }
+        const v = op.d;
+        var ok = v_last[v] != END and v_uses[v] > 0;
+        for (ops[0..no]) |j| {
+            const n: usize = switch (j.kind) {
+                .un => 1,
+                .bin => 2,
+                else => 3,
+            };
+            const srcs = [3]u32{ j.a, j.b, j.c };
+            for (srcs[0..n], 0..) |s, si| {
+                if (s == v and !(j.kind == .sel and si == 0)) ok = false;
+            }
+        }
+        v_fused[v] = ok;
+    }
+    for (ops[0..no]) |op| {
+        switch (op.kind) {
+            .sel => if (!v_fused[op.a]) {
+                fixed.zero = true;
+                need_t = @max(need_t, 2);
+            } else {
+                need_t = @max(need_t, 1);
+            },
+            .un => switch (op.op) {
+                .abs, .neg => fixed.sign = true,
+                .sqrt => {
+                    fixed.zero = true;
+                    need_t = @max(need_t, 1);
+                },
+                .sin, .cos => {
+                    fixed.sign = true;
+                    fixed.zero = true;
+                    need_t = @max(need_t, 3);
+                },
+                else => {},
+            },
+            .bin => switch (op.op) {
+                .div => {
+                    fixed.zero = true;
+                    need_t = @max(need_t, 3);
+                },
+                .lt, .le, .eq, .ne => if (!v_fused[op.d]) {
+                    fixed.one = true;
+                    need_t = @max(need_t, 1);
+                } else {
+                    need_t = @max(need_t, 1);
+                },
+                else => need_t = @max(need_t, 1),
+            },
+            .copy => {},
+        }
+    }
+    var pool_buf: [16]u4 = undefined;
+    var np: usize = 0;
+    for (0..16) |x| {
+        const r: u4 = @intCast(x);
+        if ((r == YSIGN and fixed.sign) or (r == YZERO and fixed.zero) or (r == YONE and fixed.one)) continue;
+        pool_buf[np] = r;
+        np += 1;
+    }
+    if (np <= need_t) return error.Unsupported;
+    const avail = np - need_t;
+    const pool = pool_buf[0..avail];
+    var tmps = [3]u4{ 0, 0, 0 };
+    for (0..need_t) |ti| tmps[ti] = pool_buf[avail + ti];
+
+    // Assign slots with last-use freeing
+    var busy = [_]bool{false} ** 16;
+    for (0..nv) |v| {
+        if (v_kind[v] != .input) continue;
+        var found: ?usize = null;
+        for (0..avail) |s| {
+            if (!busy[s]) {
+                found = s;
+                break;
+            }
+        }
+        const s = found orelse return error.Unsupported;
+        v_slot[v] = @intCast(s);
+        busy[s] = true;
+    }
+    for (ops[0..no], 0..) |op, idx| {
+        const n: usize = switch (op.kind) {
+            .un => 1,
+            .bin => 2,
+            else => 3,
+        };
+        const srcs = [3]u32{ op.a, op.b, op.c };
+        for (srcs[0..n]) |s| {
+            if (v_kind[s] == .mem or v_last[s] != idx) continue;
+            if (v_slot[s] != NOSLOT) busy[v_slot[s]] = false;
+        }
+        var found: ?usize = null;
+        for (0..avail) |s| {
+            if (!busy[s]) {
+                found = s;
+                break;
+            }
+        }
+        const s = found orelse return error.Unsupported;
+        v_slot[op.d] = @intCast(s);
+        if (v_uses[op.d] > 0) busy[s] = true;
+    }
+
+    const Rs = struct {
+        fn at(reg: u32, h: u32, st: u32) Asm.Rm {
+            return .{ .mem = .{ .base = 1, .disp = reg * st + h * 32 } };
+        }
+    }.at;
+    const opndOf = struct {
+        fn f(kind: @TypeOf(v_kind), reg: []const u32, slot: []const u32, pl: []const u4, v: u32, h: u32, st: u32) Asm.Rm {
+            return if (kind[v] == .mem) Rs(reg[v], h, st) else .{ .reg = pl[slot[v]] };
+        }
+    }.f;
+    const loadTo = struct {
+        fn f(aa: *Asm, kind: @TypeOf(v_kind), reg: []const u32, slot: []const u32, pl: []const u4, v: u32, h: u32, st: u32, tmp: u4) !u4 {
+            if (kind[v] != .mem) return pl[slot[v]];
+            try aa.vex(1, MOVUPD_LOAD, tmp, 0, Rs(reg[v], h, st), null);
+            return tmp;
+        }
+    }.f;
+
+    // Prologue
+    const SAVE: u32 = 10 * 16 + 8;
+    try a.bytes(&.{ 0x48, 0x81, 0xEC });
+    try a.d32(SAVE);
+    for (6..16) |x| try a.xmmStack(true, @intCast(x), @intCast((x - 6) * 16));
+    try a.bytes(&.{ 0x4D, 0x85, 0xC0 }); // test r8, r8
+    try a.bytes(&.{ 0x0F, 0x84 }); // jz done
+    const jz_done = a.buf.items.len;
+    try a.d32(0);
+    try emitFixed(a, fixed);
+
+    const top = a.buf.items.len;
+    for (0..2) |hh| {
+        const h: u32 = @intCast(hh);
+        for (0..nv) |v| {
+            if (v_kind[v] == .input) {
+                try a.vex(1, MOVUPD_LOAD, pool[v_slot[v]], 0, Rs(v_reg[v], h, stride), null);
+            }
+        }
+        for (ops[0..no]) |op| {
+            const d = pool[v_slot[op.d]];
+            switch (op.kind) {
+                .copy => unreachable,
+                .sel => {
+                    const rc = try loadTo(a, v_kind, v_reg, v_slot, pool, op.c, h, stride, tmps[0]);
+                    if (v_fused[op.a]) {
+                        try a.vex(3, BLENDVPD, d, rc, opndOf(v_kind, v_reg, v_slot, pool, op.b, h, stride), @as(u8, pool[v_slot[op.a]]) << 4);
+                    } else {
+                        const ra = try loadTo(a, v_kind, v_reg, v_slot, pool, op.a, h, stride, tmps[1]);
+                        try a.vex(1, CMPPD, tmps[1], ra, .{ .reg = YZERO }, 4);
+                        try a.vex(3, BLENDVPD, d, rc, opndOf(v_kind, v_reg, v_slot, pool, op.b, h, stride), @as(u8, tmps[1]) << 4);
+                    }
+                },
+                .un => switch (op.op) {
+                    .abs => try a.vex(1, ANDNPD, d, YSIGN, opndOf(v_kind, v_reg, v_slot, pool, op.a, h, stride), null),
+                    .neg => try a.vex(1, XORPD, d, YSIGN, opndOf(v_kind, v_reg, v_slot, pool, op.a, h, stride), null),
+                    .floor => try a.vex(3, ROUNDPD, d, 0, opndOf(v_kind, v_reg, v_slot, pool, op.a, h, stride), 0x09),
+                    .ceiling => try a.vex(3, ROUNDPD, d, 0, opndOf(v_kind, v_reg, v_slot, pool, op.a, h, stride), 0x0A),
+                    .cvi, .truncate => try a.vex(3, ROUNDPD, d, 0, opndOf(v_kind, v_reg, v_slot, pool, op.a, h, stride), 0x0B),
+                    .round => {
+                        const ra = try loadTo(a, v_kind, v_reg, v_slot, pool, op.a, h, stride, tmps[0]);
+                        try a.vex(1, ADDPD, d, ra, K.at(64), null);
+                        try a.vex(3, ROUNDPD, d, 0, .{ .reg = d }, 0x09);
+                    },
+                    .sqrt => {
+                        const ra = try loadTo(a, v_kind, v_reg, v_slot, pool, op.a, h, stride, tmps[0]);
+                        try a.vex(1, MAXPD, d, ra, .{ .reg = YZERO }, null);
+                        try a.vex(1, SQRTPD, d, 0, .{ .reg = d }, null);
+                    },
+                    .sin, .cos => {
+                        const ra = if (v_kind[op.a] == .mem) blk: {
+                            try a.vex(1, MOVUPD_LOAD, d, 0, Rs(v_reg[op.a], h, stride), null);
+                            break :blk d;
+                        } else pool[v_slot[op.a]];
+                        try emitTrig(a, d, ra, op.op == .cos, tmps[0], tmps[1], tmps[2]);
+                    },
+                    else => return error.Unsupported,
+                },
+                .bin => switch (op.op) {
+                    .add, .sub, .mul => {
+                        var va = op.a;
+                        var vb = op.b;
+                        if (op.op != .sub and v_kind[va] == .mem and v_kind[vb] != .mem) std.mem.swap(u32, &va, &vb);
+                        const ra = try loadTo(a, v_kind, v_reg, v_slot, pool, va, h, stride, tmps[0]);
+                        const opc: u8 = switch (op.op) {
+                            .add => ADDPD,
+                            .sub => SUBPD,
+                            else => MULPD,
+                        };
+                        try a.vex(1, opc, d, ra, opndOf(v_kind, v_reg, v_slot, pool, vb, h, stride), null);
+                    },
+                    .div => {
+                        const rb = try loadTo(a, v_kind, v_reg, v_slot, pool, op.b, h, stride, tmps[0]);
+                        try a.vex(1, CMPPD, tmps[1], rb, .{ .reg = YZERO }, 4);
+                        const ra = try loadTo(a, v_kind, v_reg, v_slot, pool, op.a, h, stride, tmps[2]);
+                        try a.vex(1, DIVPD, d, ra, .{ .reg = rb }, null);
+                        try a.vex(1, ANDPD, d, d, .{ .reg = tmps[1] }, null);
+                    },
+                    .lt, .le, .eq, .ne => {
+                        const pred: u8 = switch (op.op) {
+                            .lt => 1,
+                            .le => 2,
+                            .eq => 0,
+                            else => 4,
+                        };
+                        const ra = try loadTo(a, v_kind, v_reg, v_slot, pool, op.a, h, stride, tmps[0]);
+                        try a.vex(1, CMPPD, d, ra, opndOf(v_kind, v_reg, v_slot, pool, op.b, h, stride), pred);
+                        if (!v_fused[op.d]) try a.vex(1, ANDPD, d, d, .{ .reg = YONE }, null);
+                    },
+                    else => return error.Unsupported,
+                },
+            }
+        }
+        for (0..D) |k| {
+            if (store_r[k] == NOSLOT) continue;
+            const ov = out_v[k];
+            if (v_kind[ov] == .mem) {
+                try a.vex(1, MOVUPD_LOAD, tmps[0], 0, Rs(v_reg[ov], h, stride), null);
+                try a.vex(1, MOVUPD_STORE, tmps[0], 0, Rs(store_r[k], h, stride), null);
+            } else {
+                try a.vex(1, MOVUPD_STORE, pool[v_slot[ov]], 0, Rs(store_r[k], h, stride), null);
+            }
+        }
+    }
+    try a.bytes(&.{ 0x48, 0x83, 0xC1, 0x40 }); // add rcx, 64
+    try a.bytes(&.{ 0x49, 0xFF, 0xC8 }); // dec r8
+    try a.bytes(&.{ 0x0F, 0x85 }); // jnz top
+    const after: i64 = @intCast(a.buf.items.len + 4);
+    try a.d32(@bitCast(@as(i32, @intCast(@as(i64, @intCast(top)) - after))));
+
+    const done_at = a.buf.items.len;
+    std.mem.writeInt(u32, a.buf.items[jz_done..][0..4], @intCast(done_at - (jz_done + 4)), .little);
+    for (6..16) |x| try a.xmmStack(false, @intCast(x), @intCast((x - 6) * 16));
+    try a.bytes(&.{ 0x48, 0x81, 0xC4 });
+    try a.d32(SAVE);
+    try a.bytes(&.{ 0xC5, 0xF8, 0x77 }); // vzeroupper
+    try a.byte(0xC3);
 }
 
 fn emitRegIns(a: *Asm, m: *const RegMap, i: Ins, fused: bool, masked: bool) !void {

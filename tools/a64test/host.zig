@@ -270,14 +270,14 @@ pub fn main() !void {
                 consts[8 + l] = tc.k;
             }
             for ([_]u64{ 0, 1, 2, 7, 8, 9, 15, 16, 17, 25 }) |nr| {
-                var xy: [96]i16 align(16) = undefined;
-                var rx: [48]i64 = undefined;
-                var ry: [48]i64 = undefined;
-                for (0..48) |p| {
+                var xy: [128]i16 align(16) = undefined;
+                var rx: [64]i64 = undefined;
+                var ry: [64]i64 = undefined;
+                for (0..64) |p| {
                     const x0: i32 = @intCast((p * 97 + 13) % @as(usize, @intCast(tc.d)));
                     const y0: i32 = @intCast((p * 193 + 7) % @as(usize, @intCast(tc.d)));
                     xy[p] = @intCast(if (x0 > @divFloor(tc.d, 2)) x0 - tc.d else x0);
-                    xy[48 + p] = @intCast(if (y0 > @divFloor(tc.d, 2)) y0 - tc.d else y0);
+                    xy[64 + p] = @intCast(if (y0 > @divFloor(tc.d, 2)) y0 - tc.d else y0);
                     rx[p] = x0;
                     ry[p] = y0;
                 }
@@ -289,16 +289,16 @@ pub fn main() !void {
                 cpu.x[31] = @intFromPtr(&stack) + stack.len * 8;
                 try emu.run(&cpu, g.words, 1 << 24);
                 for (0..nr) |rd| {
-                    for (0..48) |p| {
+                    for (0..64) |p| {
                         const kv = @mod(@as(i64, keys[rd]), tc.d);
                         const ny = @mod(rx[p] + ry[p] * ry[p] + kv, tc.d);
                         rx[p] = ry[p];
                         ry[p] = ny;
                     }
                 }
-                for (0..48) |p| {
+                for (0..64) |p| {
                     const gx = @mod(@as(i64, xy[p]), tc.d);
-                    const gy = @mod(@as(i64, xy[48 + p]), tc.d);
+                    const gy = @mod(@as(i64, xy[64 + p]), tc.d);
                     checked += 2;
                     if (gx != rx[p] or gy != ry[p]) {
                         fails += 1;
@@ -383,6 +383,150 @@ pub fn main() !void {
         }
         report("sin/cos bucle", cst);
         total.add(cst);
+    }
+    // Prueba de genBatchStep (estrategia de lotes con paso entre registros y sin pisar entradas)
+    {
+        const bcode = [_]Ins{
+            .{ .kind = .bin, .op = .mul, .d = 10, .a = 2, .b = 2, .c = 0 },
+            .{ .kind = .bin, .op = .mul, .d = 11, .a = 3, .b = 3, .c = 0 },
+            .{ .kind = .bin, .op = .add, .d = 12, .a = 10, .b = 11, .c = 0 },
+            .{ .kind = .bin, .op = .lt, .d = 12, .a = 12, .b = 5, .c = 0 },
+            .{ .kind = .bin, .op = .mul, .d = 13, .a = 2, .b = 6, .c = 0 },
+            .{ .kind = .un, .op = .sin, .d = 13, .a = 13, .b = 0, .c = 0 },
+            .{ .kind = .un, .op = .cos, .d = 14, .a = 13, .b = 0, .c = 0 },
+            .{ .kind = .bin, .op = .add, .d = 13, .a = 13, .b = 14, .c = 0 },
+            .{ .kind = .bin, .op = .add, .d = 10, .a = 10, .b = 0, .c = 0 },
+            .{ .kind = .bin, .op = .add, .d = 11, .a = 11, .b = 1, .c = 0 },
+            .{ .kind = .sel, .op = .push, .d = 7, .a = 12, .b = 10, .c = 2 },
+            .{ .kind = .sel, .op = .push, .d = 8, .a = 12, .b = 11, .c = 3 },
+            .{ .kind = .bin, .op = .add, .d = 9, .a = 4, .b = 13, .c = 0 },
+        };
+        const bins = [_]u32{ 0, 1, 2, 3, 4 };
+        const bouts = [_]u32{ 0, 1, 7, 8, 9 };
+        var bisc = [_]bool{false} ** 15;
+        bisc[5] = true;
+        bisc[6] = true;
+        const NCS: usize = 33;
+        var g = try a64.genBatchStep(gpa, &bcode, &bins, &bouts, &bisc, NCS * 64);
+        defer g.deinit(gpa);
+        record(g);
+        const R = try gpa.alignedAlloc(common.V, .@"64", 15 * NCS);
+        defer gpa.free(R);
+        const ref = try gpa.alignedAlloc(common.V, .@"64", 15);
+        defer gpa.free(ref);
+        const edges = [_]f64{ 0, -0.0, 1, -1, 45.0, -45.0, 90.0, -90.0, 135.25, 180.0, -270.0, 360.0, 16000.37, std.math.nan(f64) };
+        var bst = common.Stats{};
+        for ([_]u64{ 0, 1, 2, 5 }) |nch| {
+            @memset(R, @splat(0));
+            for (0..NCS) |q| {
+                R[5 * NCS + q] = @splat(4.0);
+                R[6 * NCS + q] = @splat(16000.0);
+            }
+            for (0..nch) |q| {
+                for (bins) |ir| {
+                    for (0..8) |l| R[ir * NCS + q][l] = if (r.boolean()) edges[r.uintLessThan(usize, edges.len)] else (r.float(f64) - 0.5) * 4000.0;
+                }
+            }
+            const saved = try gpa.dupe(common.V, R);
+            defer gpa.free(saved);
+            var cpu = emu.Cpu{};
+            cpu.x[0] = @intFromPtr(R.ptr);
+            cpu.x[1] = @intFromPtr(&zpdf.jit.KTAB);
+            cpu.x[2] = nch;
+            cpu.x[31] = @intFromPtr(&stack) + stack.len * 8;
+            try emu.run(&cpu, g.words, 1 << 24);
+            bst.cases += 1;
+            for (0..nch) |q| {
+                for (0..15) |ri| ref[ri] = saved[ri * NCS + q];
+                common.refRun(&bcode, ref);
+                for (bouts) |oreg| for (0..8) |l| {
+                    _ = common.same(&bst, .nan_any, R[oreg * NCS + q][l], ref[oreg][l], "batch out", oreg * 8 + l);
+                };
+                for (bins) |ireg| for (0..8) |l| {
+                    _ = common.same(&bst, .nan_any, R[ireg * NCS + q][l], saved[ireg * NCS + q][l], "batch in", ireg * 8 + l);
+                };
+            }
+        }
+        report("batchStep lotes", bst);
+        total.add(bst);
+    }
+    // Prueba exacta del paso bucle 1 de firmamento (20 ops, 2x sin, 5 vars, alterno)
+    {
+        // vars: 0=cx, 1=cy, 2=n, 3=zx, 4=zy
+        // consts: 5=4.0, 6=2.0, 7=1.0, 8=16000.0, 9=0.85, 10=100.0
+        // outs: 0, 1, 11(nn2), 12(fzx), 13(nzy)
+        const fcode = [_]Ins{
+            .{ .kind = .bin, .op = .mul, .d = 14, .a = 3, .b = 3, .c = 0 }, // zx2
+            .{ .kind = .bin, .op = .mul, .d = 15, .a = 4, .b = 4, .c = 0 }, // zy2
+            .{ .kind = .bin, .op = .add, .d = 16, .a = 14, .b = 15, .c = 0 }, // mag
+            .{ .kind = .bin, .op = .lt, .d = 16, .a = 16, .b = 5, .c = 0 }, // c1
+            .{ .kind = .bin, .op = .mul, .d = 17, .a = 3, .b = 4, .c = 0 }, // zx*zy
+            .{ .kind = .bin, .op = .mul, .d = 17, .a = 6, .b = 17, .c = 0 }, // 2*zx*zy
+            .{ .kind = .bin, .op = .sub, .d = 14, .a = 14, .b = 15, .c = 0 }, // zx2-zy2
+            .{ .kind = .bin, .op = .add, .d = 14, .a = 14, .b = 0, .c = 0 }, // nx
+            .{ .kind = .bin, .op = .add, .d = 17, .a = 17, .b = 1, .c = 0 }, // ny
+            .{ .kind = .bin, .op = .add, .d = 15, .a = 2, .b = 7, .c = 0 }, // nn
+            .{ .kind = .sel, .op = .push, .d = 12, .a = 16, .b = 14, .c = 3 }, // nzx
+            .{ .kind = .sel, .op = .push, .d = 13, .a = 16, .b = 17, .c = 4 }, // nzy
+            .{ .kind = .sel, .op = .push, .d = 11, .a = 16, .b = 15, .c = 2 }, // nn2
+            .{ .kind = .bin, .op = .mul, .d = 14, .a = 12, .b = 8, .c = 0 }, // nzx*16000
+            .{ .kind = .un, .op = .sin, .d = 14, .a = 14, .b = 0, .c = 0 }, // sin(nzx*16000)
+            .{ .kind = .bin, .op = .mul, .d = 15, .a = 13, .b = 8, .c = 0 }, // nzy*16000
+            .{ .kind = .un, .op = .sin, .d = 15, .a = 15, .b = 0, .c = 0 }, // sin(nzy*16000)
+            .{ .kind = .bin, .op = .mul, .d = 14, .a = 14, .b = 15, .c = 0 }, // sx*sy
+            .{ .kind = .bin, .op = .lt, .d = 14, .a = 9, .b = 14, .c = 0 }, // 0.85 < sx*sy
+            .{ .kind = .sel, .op = .push, .d = 12, .a = 14, .b = 10, .c = 12 }, // fzx
+        };
+        const fins = [_]u32{ 0, 1, 2, 3, 4 };
+        const fouts = [_]u32{ 0, 1, 11, 12, 13 };
+        var fisc = [_]bool{false} ** 18;
+        for (5..11) |k| fisc[k] = true;
+        const NCS: usize = 33;
+        var g = try a64.genBatchStep(gpa, &fcode, &fins, &fouts, &fisc, NCS * 64);
+        defer g.deinit(gpa);
+        record(g);
+        std.debug.print("firmamento batchStep: {d} instrucciones, passes={d}, quads={d}\n", .{ g.words.len, g.passes, g.quads });
+        const R = try gpa.alignedAlloc(common.V, .@"64", 18 * NCS);
+        defer gpa.free(R);
+        const ref = try gpa.alignedAlloc(common.V, .@"64", 18);
+        defer gpa.free(ref);
+        var fst = common.Stats{};
+        const nch: u64 = 8;
+        @memset(R, @splat(0));
+        const consts = [_]f64{ 4.0, 2.0, 1.0, 16000.0, 0.85, 100.0 };
+        for (0..NCS) |q| {
+            for (consts, 0..) |cv, k| R[(5 + k) * NCS + q] = @splat(cv);
+        }
+        for (0..nch) |q| {
+            for (0..8) |l| {
+                R[0 * NCS + q][l] = -0.8 + 1.2 * r.float(f64);
+                R[1 * NCS + q][l] = -0.6 + 1.2 * r.float(f64);
+                R[2 * NCS + q][l] = @floatFromInt(r.uintLessThan(u32, 400));
+                R[3 * NCS + q][l] = (r.float(f64) - 0.5) * 4.2;
+                R[4 * NCS + q][l] = (r.float(f64) - 0.5) * 4.2;
+            }
+        }
+        const saved = try gpa.dupe(common.V, R);
+        defer gpa.free(saved);
+        var cpu = emu.Cpu{};
+        cpu.x[0] = @intFromPtr(R.ptr);
+        cpu.x[1] = @intFromPtr(&zpdf.jit.KTAB);
+        cpu.x[2] = nch;
+        cpu.x[31] = @intFromPtr(&stack) + stack.len * 8;
+        try emu.run(&cpu, g.words, 1 << 24);
+        fst.cases += 1;
+        for (0..nch) |q| {
+            for (0..18) |ri| ref[ri] = saved[ri * NCS + q];
+            common.refRun(&fcode, ref);
+            for (fouts) |oreg| for (0..8) |l| {
+                _ = common.same(&fst, .nan_any, R[oreg * NCS + q][l], ref[oreg][l], "firm out", q * 100 + oreg * 8 + l);
+            };
+            for (fins) |ireg| for (0..8) |l| {
+                _ = common.same(&fst, .nan_any, R[ireg * NCS + q][l], saved[ireg * NCS + q][l], "firm in", q * 100 + ireg * 8 + l);
+            };
+        }
+        report("firmamento batchStep", fst);
+        total.add(fst);
     }
     try common.kernelTests(Emu, gpa, r, .nan_any, n_cases, &st);
     report("núcleos aleatorios", st);

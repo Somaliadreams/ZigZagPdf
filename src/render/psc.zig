@@ -469,6 +469,88 @@ fn hasTrig(code: []const KIns) bool {
 }
 
 /// Traduce el paso a un bucle nativo (registros temporales tras los del núcleo).
+fn selfCheckBatch(gpa: std.mem.Allocator, k: *const Kernel, prog: []const PIns, ins: []const u32, nat: jit.Code) bool {
+    const nch: usize = 5;
+    const ra = gpa.alignedAlloc(V, .@"64", k.nregs * NCS) catch return false;
+    defer gpa.free(ra);
+    const rb = gpa.alignedAlloc(V, .@"64", k.nregs * NCS) catch return false;
+    defer gpa.free(rb);
+    for (ra) |*v| v.* = @splat(0);
+    for (rb) |*v| v.* = @splat(0);
+    for (k.consts) |kc| {
+        for (0..NC) |q| {
+            ra[kc.reg * NCS + q] = @splat(kc.v);
+            rb[kc.reg * NCS + q] = @splat(kc.v);
+        }
+    }
+    const xs = [8]f64{ -1.7, -0.5, 0.0, 0.3, 1.2, 45.0, -135.25, 16000.37 };
+    for (ins, 0..) |ir, di| {
+        for (0..nch) |q| {
+            var v: V = undefined;
+            for (0..W) |l| v[l] = xs[(l + di + q) % 8] * (if (di % 2 == 0) @as(f64, 1.0) else 0.25);
+            ra[ir * NCS + q] = v;
+            rb[ir * NCS + q] = v;
+        }
+    }
+    const bf: jit.LoopFn = @ptrCast(nat.f);
+    bf(@ptrCast(@alignCast(ra.ptr)), &jit.KTAB, 0);
+    bf(@ptrCast(@alignCast(ra.ptr)), &jit.KTAB, nch);
+    runPairs(prog, rb.ptr, nch);
+    for (0..k.outs.len) |j| {
+        const or_ = k.outs[j];
+        for (0..nch) |q| {
+            for (0..W) |l| {
+                const a = ra[or_ * NCS + q][l];
+                const b = rb[or_ * NCS + q][l];
+                if (std.math.isNan(a) and std.math.isNan(b)) continue;
+                if (@as(u64, @bitCast(a)) != @as(u64, @bitCast(b))) return false;
+            }
+        }
+    }
+    for (ins) |ir| {
+        for (0..nch) |q| {
+            for (0..W) |l| {
+                const a = ra[ir * NCS + q][l];
+                const b = rb[ir * NCS + q][l];
+                if (std.math.isNan(a) and std.math.isNan(b)) continue;
+                if (@as(u64, @bitCast(a)) != @as(u64, @bitCast(b))) return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn compileBatchOne(gpa: std.mem.Allocator, k: *const Kernel, prog: []const PIns, ins: []const u32) ?jit.Code {
+    if (k.code.len == 0 or prog.len == 0) return null;
+    const ji = jitIns(gpa, k.code) catch return null;
+    defer gpa.free(ji);
+    const isc = gpa.alloc(bool, k.nregs) catch return null;
+    defer gpa.free(isc);
+    @memset(isc, false);
+    for (k.consts) |kc| isc[kc.reg] = true;
+    var nat = jit.compileBatchStep(gpa, ji, ins, k.outs, isc, NCS * 64) orelse return null;
+    if (selfCheckBatch(gpa, k, prog, ins, nat)) return nat;
+    nat.deinit();
+    return null;
+}
+
+fn compilePhaseBatch(gpa: std.mem.Allocator, ph: *Phase) void {
+    if (!jit.enabled or W != 8 or std.process.hasEnvVarConstant("ZPDF_NOJIT")) return;
+    if (ph.depth > 64) return;
+    var ins1: [64]u32 = undefined;
+    for (0..ph.depth) |k| ins1[k] = @intCast(k);
+    ph.batch_nat = compileBatchOne(gpa, &ph.step, ph.prog, ins1[0..ph.depth]);
+    if (ph.step2) |*sk| {
+        if (ph.batch_nat != null) {
+            ph.batch_nat2 = compileBatchOne(gpa, sk, ph.prog2, ph.step.outs[0..ph.depth]);
+            if (ph.batch_nat2 == null) {
+                ph.batch_nat.?.deinit();
+                ph.batch_nat = null;
+            }
+        }
+    }
+}
+
 fn addLoop(gpa: std.mem.Allocator, k: *Kernel, core: ?[]const bool) Err!void {
     if (!jit.enabled or W != 8 or k.code.len == 0 or k.native == null or std.process.hasEnvVarConstant("ZPDF_NOJIT")) return;
     if (k.outs.len != k.nin or hasTrig(k.code)) return;
@@ -1194,10 +1276,15 @@ pub const Phase = struct {
     /// step y step2 para el motor por lotes (buildPairs)
     prog: []PIns = &.{},
     prog2: []PIns = &.{},
+    /// step y step2 compilados a código nativo para el motor por lotes
+    batch_nat: ?jit.Code = null,
+    batch_nat2: ?jit.Code = null,
 
     fn deinit(ph: *Phase, gpa: std.mem.Allocator) void {
         ph.step.deinit(gpa);
         if (ph.step2) |*k2| k2.deinit(gpa);
+        if (ph.batch_nat) |*n| n.deinit();
+        if (ph.batch_nat2) |*n| n.deinit();
         gpa.free(ph.prog);
         gpa.free(ph.prog2);
 
@@ -1402,7 +1489,8 @@ pub const Compiled = struct {
         const nf = G * c.m + G * SD + (OB + NB) * (SD + c.n);
         const ni = G + OB + NB;
         // con pasos previos: otro juego de registros (detrás de todo) y G marcas
-        const use_pre = ph.count > PRE;
+        const pre_steps: u64 = if (hasHeavyOp(&ph.step)) 2 else PRE;
+        const use_pre = ph.count > pre_steps;
         const base = eb + xb + nf * @sizeOf(f64) + ni * @sizeOf(u32);
         const pre_at = std.mem.alignForward(usize, base, 128);
         const mem = getStreamMem(if (use_pre) pre_at + eb + G else base) orelse return;
@@ -1427,7 +1515,7 @@ pub const Compiled = struct {
         if (use_pre) {
             pb.init(c, ph, mem.ptr + pre_at);
             fin = @as([*]bool, @ptrCast(mem.ptr + pre_at + eb))[0..G];
-            b.pre = PRE;
+            b.pre = pre_steps;
         }
         var done = false;
         while (true) {
@@ -1441,7 +1529,7 @@ pub const Compiled = struct {
                     var nq = n;
                     if (use_pre) {
                         // los que ya acabaron, directos a la salida; los demás, juntos a la cola
-                        pb.prerun(qst, n, PRE, fin);
+                        pb.prerun(qst, n, pre_steps, fin);
                         nq = 0;
                         for (0..n) |p| {
                             const sv = qst[p * SD ..][0..ph.depth];
@@ -2614,6 +2702,17 @@ fn runPairs(pc: []const PIns, R: [*]V, nch: usize) void {
     }
 }
 
+/// Paso con operaciones caras (sin/cos/sqrt/div): comprobar ciclos en cada paso y con ventana
+/// más corta para no gastar pasos de más en órbitas ya convergidas.
+fn hasHeavyOp(s: *const Kernel) bool {
+    for (s.code) |ci| {
+        if ((ci.kind == .un and (ci.op == .sin or ci.op == .cos or ci.op == .sqrt)) or
+            (ci.kind == .bin and ci.op == .div))
+            return true;
+    }
+    return false;
+}
+
 const Batch = struct {
     c: *const Compiled,
     ph: *const Phase,
@@ -2657,6 +2756,8 @@ const Batch = struct {
     outr: [64]u32 = undefined,
     alt: bool = false, // alterna step y step2
     odd: bool = false, // el próximo paso es step2
+    chk_step: u64 = CHK,
+    winb: u64 = WINB,
 
     const NONE: u64 = std.math.maxInt(u64);
     /// Valor imposible para una tortuga recién puesta (un NaN señalizador: ninguna operación
@@ -2718,6 +2819,10 @@ const Batch = struct {
             }
         }
         b.nchk = @min(b.nchk2, 1);
+        if (hasHeavyOp(s)) {
+            b.chk_step = 1;
+            b.winb = 32;
+        }
     }
 
     /// valor de la variable k tras el paso (en handle) y de antes del paso
@@ -2742,9 +2847,9 @@ const Batch = struct {
         for (b.chk[0..b.nchk]) |k| b.T[k * NB + l] = SENT;
         b.meta[l].start = b.g;
         b.meta[l].tstart = b.g;
-        b.meta[l].pow = WINB;
+        b.meta[l].pow = b.winb;
         // la tortuga se pone siempre en pasos múltiplos de BRK (ver BRK)
-        b.meta[l].tdue = (b.g + WINB + BRK - 1) / BRK * BRK;
+        b.meta[l].tdue = (b.g + b.winb + BRK - 1) / BRK * BRK;
         b.meta[l].tend = b.g + b.ph.count - b.pre;
         b.mtend = @min(b.mtend, b.meta[l].tend);
         b.nxt[l] = @min(b.meta[l].tdue, b.meta[l].tend);
@@ -2781,19 +2886,53 @@ const Batch = struct {
             }
             var s: u64 = 0;
             while (true) {
-                runPairs(if (b.odd) b.ph.prog2 else b.ph.prog, b.R, nch);
+                if (if (b.odd) b.ph.batch_nat2 else b.ph.batch_nat) |nat| {
+                    const bf: jit.LoopFn = @ptrCast(nat.f);
+                    bf(@ptrCast(@alignCast(b.R)), &jit.KTAB, nch);
+                } else {
+                    runPairs(if (b.odd) b.ph.prog2 else b.ph.prog, b.R, nch);
+                }
                 s += 1;
                 if (s == k) break;
                 b.advance(nch);
             }
             for (0..nl) |l| {
-                var same = true;
-                for (0..D) |v| {
-                    const nv = b.new(v, l);
-                    if (@as(u64, @bitCast(nv)) != @as(u64, @bitCast(b.old(v, l)))) same = false;
-                    st[(g0 + l) * sd + v] = nv;
+                var core_same = true;
+                for (b.ph.core) |v| {
+                    if (@as(u64, @bitCast(b.new(v, l))) != @as(u64, @bitCast(b.old(v, l)))) core_same = false;
                 }
-                fin[g0 + l] = same;
+                for (0..D) |v| {
+                    st[(g0 + l) * sd + v] = b.new(v, l);
+                }
+                var done = false;
+                if (core_same) {
+                    var all_same = true;
+                    for (b.ph.counters) |v| {
+                        if (@as(u64, @bitCast(b.new(v, l))) != @as(u64, @bitCast(b.old(v, l)))) all_same = false;
+                    }
+                    if (all_same) {
+                        done = true;
+                    } else if (b.ph.detect) {
+                        const rem: f64 = @floatFromInt(b.ph.count - k);
+                        var ok = true;
+                        for (b.ph.counters) |v| {
+                            const cur = b.new(v, l);
+                            const pv = b.old(v, l);
+                            const inc = rem * (cur - pv);
+                            const fv = cur + inc;
+                            if (@trunc(cur) != cur or @trunc(pv) != pv or @abs(cur) >= LIM or @abs(pv) >= LIM or @abs(inc) >= LIM or @abs(fv) >= LIM) ok = false;
+                        }
+                        if (ok) {
+                            for (b.ph.counters) |v| {
+                                const cur = b.new(v, l);
+                                const pv = b.old(v, l);
+                                st[(g0 + l) * sd + v] = cur + rem * (cur - pv);
+                            }
+                            done = true;
+                        }
+                    }
+                }
+                fin[g0 + l] = done;
             }
         }
     }
@@ -3041,10 +3180,15 @@ const Batch = struct {
         // siguen viendo después: un punto fijo no cambia y un ciclo vuelve a coincidir; los pasos
         // de Brent y de ventana son múltiplos de CHK), sin pasar nunca el primer fin de un carril
         // (ese paso sí es exacto).
-        var ns: u64 = CHK - b.g % CHK;
+        var ns: u64 = b.chk_step - b.g % b.chk_step;
         if (b.mtend - b.g < ns) ns = b.mtend - b.g;
         while (true) {
-            runPairs(if (b.odd) b.ph.prog2 else b.ph.prog, b.R, nch);
+            if (if (b.odd) b.ph.batch_nat2 else b.ph.batch_nat) |nat| {
+                const bf: jit.LoopFn = @ptrCast(nat.f);
+                bf(@ptrCast(@alignCast(b.R)), &jit.KTAB, nch);
+            } else {
+                runPairs(if (b.odd) b.ph.prog2 else b.ph.prog, b.R, nch);
+            }
             b.g += 1;
             b.steps += nch;
             ns -= 1;
@@ -3056,7 +3200,7 @@ const Batch = struct {
         var evm: [NC]u8 = undefined;
         const nevq = if (b.g % BRK == 0)
             b.scan(true, true, nch, &evq, &evm)
-        else if (b.g % CHK == 0)
+        else if (b.g % b.chk_step == 0)
             b.scan(false, true, nch, &evq, &evm)
         else
             b.scan(false, false, nch, &evq, &evm);
@@ -3080,7 +3224,7 @@ const Batch = struct {
         }
         if (b.nholes > 0) b.refill();
         // tortuga de ventana: en todos los carriles a la vez
-        if (b.g % WINB == 0) {
+        if (b.g % b.winb == 0) {
             const nch2 = (b.nact + W - 1) / W;
             for (0..D) |k| {
                 const r = b.inr[k] * NCS;
@@ -3447,10 +3591,11 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
                 ph.step2 = try swapKernel(gpa, &ph.step, depth);
                 ph.prog = try buildPairs(gpa, &ph.step);
                 if (ph.step2) |*sk| ph.prog2 = try buildPairs(gpa, sk);
+                compilePhaseBatch(gpa, ph);
             }
         }
         if (std.process.hasEnvVarConstant("ZPDF_DEBUG")) {
-            std.debug.print("psc: bucle {d}: {d} x {d} tramos, paso de {d} instrucciones, {d} registros, prof {d}, núcleo {d}, nativo {}, lotes {}, alterno {}\n", .{ j, sp.r, sp.p, ph.step.code.len, ph.step.nregs, depth, ph.core.len, ph.step.native_loop != null, ph.batch, ph.step2 != null });
+            std.debug.print("psc: bucle {d}: {d} x {d} tramos, paso de {d} instrucciones, {d} registros, prof {d}, núcleo {d}, nativo {}, lotes {}, alterno {}, lotes_jit {}\n", .{ j, sp.r, sp.p, ph.step.code.len, ph.step.nregs, depth, ph.core.len, ph.step.native_loop != null, ph.batch, ph.step2 != null, ph.batch_nat != null });
         }
         // código intermedio hasta el siguiente bucle
         if (j + 1 < spans.items.len) {
@@ -3563,6 +3708,8 @@ const ModTier = enum { i16_qr, i16_mont, i32_barrett };
 const QRCert = struct { k: i16, s: u5, r: u5, pow2: bool, bound: i32 };
 const MontCert = struct { qinv: i16, r_mont: i32, qr: QRCert };
 
+threadlocal var tl_mod_xy: [64][128]i16 align(32) = undefined;
+
 const ModChain = struct {
     d: i32,
     rounds: usize,
@@ -3607,6 +3754,92 @@ const ModChain = struct {
         mc.prefix.loadConsts(W, pregs[0..mc.prefix.nregs]);
         mc.suffix.loadConsts(W, xregs[0..mc.suffix.nregs]);
         const step = if (mc.native != null) mc.vec_pix else CH;
+        if (mc.native != null and step <= 64 and count > step and mc.rounds > 4096) {
+            const nat = mc.native.?;
+            const BLK_PIX = (tl_mod_xy.len * step);
+            const RBLK: usize = 4096;
+            var base: usize = 0;
+            while (base < count) : (base += BLK_PIX) {
+                const b_cnt = @min(BLK_PIX, count - base);
+                const nblocks = (b_cnt + step - 1) / step;
+                // 1. Prefijo -> bloques xy centrados en L1D
+                var g_idx: usize = 0;
+                while (g_idx < nblocks) : (g_idx += 1) {
+                    const p0_off = base + g_idx * step;
+                    const cnt = @min(step, count - p0_off);
+                    var g: usize = 0;
+                    while (g < cnt) : (g += W) {
+                        for (0..m) |k| {
+                            var v: V = @splat(0);
+                            for (0..W) |l| {
+                                if (g + l < cnt) v[l] = in[(p0_off + g + l) * m + k];
+                            }
+                            if (eff_dom) |dm| {
+                                v = @max(@as(V, @splat(dm[2 * k])), @min(v, @as(V, @splat(dm[2 * k + 1]))));
+                                v = @select(f64, v != v, @as(V, @splat(dm[2 * k])), v);
+                            }
+                            pregs[k] = v;
+                        }
+                        mc.prefix.run(W, pregs[0..mc.prefix.nregs]);
+                        for (0..W) |l| {
+                            if (g + l >= cnt) break;
+                            const fx = pregs[mc.prefix.outs[0]][l];
+                            const fy = pregs[mc.prefix.outs[1]][l];
+                            var x: i32 = @intCast(@mod(@as(i64, @intFromFloat(@trunc(fx))), d));
+                            var y: i32 = @intCast(@mod(@as(i64, @intFromFloat(@trunc(fy))), d));
+                            if (x > khalf) x -= d;
+                            if (y > khalf) y -= d;
+                            tl_mod_xy[g_idx][g + l] = @intCast(x);
+                            tl_mod_xy[g_idx][step + g + l] = @intCast(y);
+                        }
+                    }
+                    for (cnt..step) |l| {
+                        tl_mod_xy[g_idx][l] = 0;
+                        tl_mod_xy[g_idx][step + l] = 0;
+                    }
+                }
+                // 2. Rondas bloqueadas en L1D (RBLK par -> vx/vy no cambian de paridad)
+                var r0: usize = 0;
+                while (r0 < mc.rounds) : (r0 += RBLK) {
+                    const rn = @min(RBLK, mc.rounds - r0);
+                    for (0..nblocks) |bi| {
+                        nat.f(@ptrCast(&tl_mod_xy[bi]), mc.keys_i16.ptr + r0, rn, &mc.consts_16);
+                    }
+                }
+                // 3. Sufijo -> salidas
+                g_idx = 0;
+                while (g_idx < nblocks) : (g_idx += 1) {
+                    const p0_off = base + g_idx * step;
+                    const cnt = @min(step, count - p0_off);
+                    var g: usize = 0;
+                    while (g < cnt) : (g += W) {
+                        var vx: V = @splat(0);
+                        var vy: V = @splat(0);
+                        for (0..W) |l| {
+                            if (g + l < cnt) {
+                                var x: i32 = tl_mod_xy[g_idx][g + l];
+                                var y: i32 = tl_mod_xy[g_idx][step + g + l];
+                                while (x < 0) x += d;
+                                while (x >= d) x -= d;
+                                while (y < 0) y += d;
+                                while (y >= d) y -= d;
+                                vx[l] = @floatFromInt(x);
+                                vy[l] = @floatFromInt(y);
+                            }
+                        }
+                        xregs[0] = vx;
+                        xregs[1] = vy;
+                        mc.suffix.run(W, xregs[0..mc.suffix.nregs]);
+                        for (0..W) |l| {
+                            if (g + l >= cnt) break;
+                            const o = out[(p0_off + g + l) * n ..][0..n];
+                            for (0..n) |j| o[j] = xregs[mc.suffix.outs[j]][l];
+                        }
+                    }
+                }
+            }
+            return;
+        }
         var p0: usize = 0;
         while (p0 < count) : (p0 += step) {
             const cnt = @min(step, count - p0);

@@ -6859,7 +6859,19 @@ pub const Ctx = struct {
         const job = Job{ .c = c, .tex = tex, .map = map, .dev = region, .alpha = @floatCast(alpha), .exact = exact, .cubic = cubic, .smask = c.smaskFor(region) };
         // (desde 8K píxeles ya compensa repartir: los grupos anidados componen muchas texturas medianas)
         if (region.area() > @as(usize, if (cubic) 2048 else 8192) and parallel.threadCount() > 1) {
-            parallel.forEach(region.h(), &job, Job.rowJob);
+            const BH: usize = 8;
+            const BandJob = struct {
+                inner: *const Job,
+                h: usize,
+                fn run(bj: *const @This(), bi: usize) void {
+                    const y0 = bi * BH;
+                    const y1 = @min(y0 + BH, bj.h);
+                    for (y0..y1) |yi| bj.inner.rowJob(yi);
+                }
+            };
+            const h = region.h();
+            const bjob = BandJob{ .inner = &job, .h = h };
+            parallel.forEach((h + BH - 1) / BH, &bjob, BandJob.run);
         } else {
             for (0..region.h()) |yi| job.rowJob(yi);
         }
@@ -7065,7 +7077,23 @@ pub const Ctx = struct {
             }
         };
         const job = Job{ .inst = &inst, .mask = mask, .reg = reg, .inv = inv, .bbox = bbox, .gx = gx, .gy = gy, .bc = bc, .tr = tr };
-        if (reg.area() >= 16384) parallel.forEach(reg.h(), &job, Job.run) else for (0..reg.h()) |yi| job.run(yi);
+        if (reg.area() >= 16384 and parallel.threadCount() > 1) {
+            const BH: usize = 8;
+            const BandJob = struct {
+                inner: *const Job,
+                h: usize,
+                fn run(bj: *const @This(), bi: usize) void {
+                    const y0 = bi * BH;
+                    const y1 = @min(y0 + BH, bj.h);
+                    for (y0..y1) |yi| bj.inner.run(yi);
+                }
+            };
+            const h = reg.h();
+            const bjob = BandJob{ .inner = &job, .h = h };
+            parallel.forEach((h + BH - 1) / BH, &bjob, BandJob.run);
+        } else {
+            for (0..reg.h()) |yi| job.run(yi);
+        }
         return true;
     }
 
