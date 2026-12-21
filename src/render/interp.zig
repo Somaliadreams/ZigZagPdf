@@ -1,0 +1,7438 @@
+//! Intérprete de contenido PDF: estado gráfico, paths, recortes, color, ExtGState, formularios,
+//! grupos de transparencia (con caché de texturas por escala proyectada), máscaras suaves,
+//! sombreados, imágenes y texto.
+const std = @import("std");
+const filters = @import("../filters.zig");
+const cstream = @import("cstream.zig");
+const inflate = @import("../inflate.zig");
+const syn = @import("../syntax.zig");
+const docm = @import("../doc.zig");
+const parallel = @import("../parallel.zig");
+const geom = @import("geom.zig");
+const raster = @import("raster.zig");
+const bigpath = @import("bigpath.zig");
+const canvas = @import("canvas.zig");
+const color = @import("color.zig");
+const function = @import("function.zig");
+const shading = @import("shading.zig");
+const image = @import("image.zig");
+const text = @import("text.zig");
+const pattern = @import("pattern.zig");
+const recorte = @import("recorte.zig");
+
+const Doc = docm.Doc;
+const Obj = syn.Obj;
+const Dict = syn.Dict;
+const Stream = syn.Stream;
+const Matrix = geom.Matrix;
+const Rect = geom.Rect;
+const IRect = geom.IRect;
+const Path = geom.Path;
+const Pixmap = canvas.Pixmap;
+const Mask = canvas.Mask;
+const Blend = canvas.Blend;
+const CS = color.CS;
+const Allocator = std.mem.Allocator;
+
+/// Máscara compartida entre estados gráficos (recorte o máscara suave), con contador de uso.
+pub const Clip = struct {
+    mask: *Mask,
+    rc: u32 = 1,
+};
+
+pub const PaintState = struct {
+    cs: *const CS = &color.gray_cs,
+    c: [color.MAX_COMPS]f64 = [_]f64{0} ** color.MAX_COMPS,
+    pat: Obj = .null,
+};
+
+/// Rellenos de una copia de mosaico, para repetirlos desplazados en las demás (véase
+/// drawTileCopies). Solo rellenos lisos sobre `dst`; cualquier otra cosa la invalida.
+pub const Recording = struct {
+    dst: *const Pixmap,
+    clip: ?*Clip,
+    bad: bool = false,
+    /// solo se graba: los rellenos sobre `dst` no se pintan (recordAside, lienzo que se tira)
+    dry: bool = false,
+    /// grabación de fuera que sigue activa (los rellenos van a todas las del mismo destino)
+    parent: ?*Recording = null,
+    lines: std.ArrayList(raster.Line) = .empty,
+    fills: std.ArrayList(RFill) = .empty,
+    /// aristas ya copiadas a Renderer.dlines (desde dbase) mientras Renderer.dgen == dgen: las
+    /// repeticiones aplazadas las comparten, cada una con su desplazamiento
+    dbase: u32 = 0,
+    dgen: u32 = std.math.maxInt(u32),
+    /// semiplanos de las copias de otras grabaciones (RFill.inst)
+    planes: std.ArrayList([3]f64) = .empty,
+    /// tiene copias de otras grabaciones: solo vale con el lienzo virtual
+    has_inst: bool = false,
+    /// copiada a Renderer.gfills[g0..g1] mientras Renderer.ggen == ggen
+    g0: u32 = 0,
+    g1: u32 = 0,
+    ggen: u32 = std.math.maxInt(u32),
+
+    pub const RFill = struct {
+        l0: u32,
+        l1: u32,
+        rule: raster.FillRule,
+        rgb: [3]f32,
+        alpha: f64,
+        bb: [4]f32,
+        subpaths: u32,
+        abs_area: f64,
+        perim: f64,
+        /// copia de otra grabación ya compartida (Renderer.gfills[l0..l1]) desplazada (dx, dy),
+        /// con los semiplanos planes[p0..p1]; la caja es la de todo su contenido
+        inst: bool = false,
+        dx: f32 = 0,
+        dy: f32 = 0,
+        p0: u32 = 0,
+        p1: u32 = 0,
+    };
+
+    fn deinit(rc: *Recording, gpa: Allocator) void {
+        rc.lines.deinit(gpa);
+        rc.fills.deinit(gpa);
+        rc.planes.deinit(gpa);
+    }
+
+    /// Caja de todo lo grabado.
+    fn box(rc: *const Recording) [4]f32 {
+        var b = [4]f32{ std.math.inf(f32), std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+        for (rc.fills.items) |f| {
+            b[0] = @min(b[0], f.bb[0]);
+            b[1] = @min(b[1], f.bb[1]);
+            b[2] = @max(b[2], f.bb[2]);
+            b[3] = @max(b[3], f.bb[3]);
+        }
+        return b;
+    }
+};
+
+/// Máscara suave fijada con `gs` pero aún sin dibujar.
+pub const SmaskPend = struct {
+    smd: Dict,
+    ctm: Matrix,
+    /// región máxima (recorte y destino al fijarla)
+    region: IRect,
+    res: Dict,
+};
+
+pub const GState = struct {
+    ctm: Matrix = .{},
+    clip: ?*Clip = null,
+    clip_box: IRect = .{},
+    fill: PaintState = .{},
+    stroke: PaintState = .{},
+    lw: f64 = 1,
+    cap: raster.Cap = .butt,
+    join: raster.Join = .miter,
+    miter: f64 = 10,
+    dash: []const f64 = &.{},
+    dash_phase: f64 = 0,
+    ca: f64 = 1,
+    CA: f64 = 1,
+    blend: Blend = .normal,
+    smask: ?*Clip = null,
+    /// máscara suave aún sin dibujar: se dibuja solo donde se pinta (véase Ctx.smaskFor)
+    smask_pend: ?SmaskPend = null,
+    /// recorte convexo pendiente (semiplanos en dispositivo), aplicado a las aristas al rellenar
+    cvx: ?*const Cvx = null,
+    // texto
+    font: ?*text.Font = null,
+    fsize: f64 = 0,
+    tc: f64 = 0,
+    tw: f64 = 0,
+    th: f64 = 1,
+    tl: f64 = 0,
+    rise: f64 = 0,
+    tr: u8 = 0,
+};
+
+/// Intersección de semiplanos a·x + b·y + c ≥ 0 en dispositivo.
+pub const Cvx = struct {
+    n: usize = 0,
+    p: [32][3]f64 = undefined,
+};
+
+/// Semiplanos de un rectángulo de usuario `ur` visto con la matriz `m` (calculados con la
+/// inversa: precisos aunque la escala sea enorme).
+fn rectPlanes(ur: Rect, m: Matrix) ?[4][3]f64 {
+    const inv = m.invert() orelse return null;
+    var out = [4][3]f64{
+        .{ inv.a, inv.c, inv.e - ur.x0 },
+        .{ -inv.a, -inv.c, ur.x1 - inv.e },
+        .{ inv.b, inv.d, inv.f - ur.y0 },
+        .{ -inv.b, -inv.d, ur.y1 - inv.f },
+    };
+    for (&out) |*pl| {
+        const n = @sqrt(pl[0] * pl[0] + pl[1] * pl[1]);
+        if (!(n > 0) or !std.math.isFinite(n) or !std.math.isFinite(pl[2])) return null;
+        pl.* = .{ pl[0] / n, pl[1] / n, pl[2] / n };
+    }
+    return out;
+}
+
+/// Token de contenido ya leído (por otro hilo): número en `val` (bits de f64) o posición en la
+/// ventana (`val`) y longitud.
+pub const Tok = extern struct {
+    kind: Kind,
+    len: u32,
+    val: u64,
+    pub const Kind = enum(u8) { num, name, lit, hex, true_, false_, null_, complex, op };
+};
+
+/// Lee `data` y deja los tokens en `out`, hasta el último operador entero (si no es el final).
+/// No toca el documento ni el estado: puede ir en otro hilo. Devuelve hasta dónde llegó y si se
+/// paró en una imagen en línea (`stop`: lo que sigue lo tiene que leer el intérprete).
+pub const LexOut = struct { safe: usize, stop: bool };
+
+pub fn lexWindow(gpa: Allocator, data: []const u8, final: bool, out: *std.ArrayList(Tok), scratch: Allocator) !LexOut {
+    out.clearRetainingCapacity();
+    const r = try lexRange(gpa, data, 0, null, final, out, scratch);
+    return .{ .safe = r.safe, .stop = r.stop };
+}
+
+pub const LexRes = struct {
+    safe: usize, // tras el último operador (si has_op)
+    safe_n: usize, // tokens en `out` hasta ahí (índice absoluto)
+    has_op: bool,
+    stop: bool, // imagen en línea
+    first: usize, // inicio del primer token (maxInt si ninguno)
+    next: ?usize, // con soft_end: inicio del primer token >= soft_end (null: llegó al final)
+};
+
+/// Lee desde `begin`. Con `soft_end`, se para ante el primer token que empiece en soft_end o
+/// después (sin recortar los operandos pendientes); si no, como lexWindow. Añade a `out`.
+fn lexRange(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, final: bool, out: *std.ArrayList(Tok), scratch: Allocator) !LexRes {
+    var lex = syn.Lexer.init(data);
+    lex.pos = begin;
+    var safe: usize = begin;
+    var safe_n: usize = out.items.len;
+    var has_op = false;
+    var first: usize = std.math.maxInt(usize);
+    const lim = if (data.len > 0) data.len - 1 else 0;
+    while (true) {
+        lex.skipWs();
+        const start = lex.pos;
+        if (soft_end) |se| {
+            if (start >= se) return .{ .safe = safe, .safe_n = safe_n, .has_op = has_op, .stop = false, .first = first, .next = start };
+        }
+        if (first == std.math.maxInt(usize)) first = start;
+        // caminos rápidos (el mismo resultado que lex.next): números cortos y operadores
+        if (start < data.len) {
+            const ch = data[start];
+            if ((ch >= '0' and ch <= '9') or ch == '-' or ch == '.' or ch == '+') {
+                if (fastNum(data, start)) |fnum| {
+                    lex.pos = fnum.end;
+                    if (!final and lex.pos >= lim) break;
+                    try addTok(out, gpa, .{ .kind = .num, .len = 0, .val = @bitCast(fnum.v) });
+                    continue;
+                }
+            } else if ((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '\'' or ch == '"') {
+                var p = start + 1;
+                while (p < data.len and syn.isRegular(data[p])) p += 1;
+                lex.pos = p;
+                if (!final and lex.pos >= lim) break;
+                const kw = data[start..p];
+                if (kw.len > 3) {
+                    if (std.mem.eql(u8, kw, "true")) {
+                        try addTok(out, gpa, .{ .kind = .true_, .len = 0, .val = 0 });
+                        continue;
+                    }
+                    if (std.mem.eql(u8, kw, "false")) {
+                        try addTok(out, gpa, .{ .kind = .false_, .len = 0, .val = 0 });
+                        continue;
+                    }
+                    if (std.mem.eql(u8, kw, "null")) {
+                        try addTok(out, gpa, .{ .kind = .null_, .len = 0, .val = 0 });
+                        continue;
+                    }
+                } else if (kw.len == 2 and kw[0] == 'B' and kw[1] == 'I') {
+                    out.items.len = safe_n;
+                    return .{ .safe = safe, .safe_n = safe_n, .has_op = has_op, .stop = true, .first = first, .next = null };
+                }
+                try addTok(out, gpa, .{ .kind = .op, .len = opKey(kw), .val = start });
+                safe = lex.pos;
+                safe_n = out.items.len;
+                has_op = true;
+                continue;
+            }
+        }
+        const t = lex.next();
+        if (!final and (t == .eof or lex.pos >= lim)) break;
+        switch (t) {
+            .eof => {
+                safe = data.len;
+                safe_n = out.items.len;
+                break;
+            },
+            .int => |i| try addTok(out, gpa, .{ .kind = .num, .len = 0, .val = @bitCast(@as(f64, @floatFromInt(i))) }),
+            .real => |v| try addTok(out, gpa, .{ .kind = .num, .len = 0, .val = @bitCast(v) }),
+            .name => |n| try addTok(out, gpa, .{ .kind = .name, .len = @intCast(n.len), .val = @intFromPtr(n.ptr) - @intFromPtr(data.ptr) }),
+            .lit_string => |n| try addTok(out, gpa, .{ .kind = .lit, .len = @intCast(n.len), .val = @intFromPtr(n.ptr) - @intFromPtr(data.ptr) }),
+            .hex_string => |n| try addTok(out, gpa, .{ .kind = .hex, .len = @intCast(n.len), .val = @intFromPtr(n.ptr) - @intFromPtr(data.ptr) }),
+            .array_open, .dict_open => {
+                var p = syn.Parser.init(data, scratch);
+                p.lex.pos = lex.pos;
+                _ = p.parseFrom(t) catch {
+                    if (!final and p.lex.pos >= lim) break;
+                    // como el intérprete: se descartan los operandos
+                    lex.pos = @max(p.lex.pos, lex.pos + 1);
+                    try addTok(out, gpa, .{ .kind = .op, .len = 0, .val = 0 });
+                    continue;
+                };
+                if (!final and p.lex.pos >= lim) break;
+                lex.pos = p.lex.pos;
+                try addTok(out, gpa, .{ .kind = .complex, .len = 0, .val = start });
+            },
+            .array_close, .dict_close, .brace_open, .brace_close => {},
+            .keyword => |kw| {
+                if (std.mem.eql(u8, kw, "true")) {
+                    try addTok(out, gpa, .{ .kind = .true_, .len = 0, .val = 0 });
+                    continue;
+                }
+                if (std.mem.eql(u8, kw, "false")) {
+                    try addTok(out, gpa, .{ .kind = .false_, .len = 0, .val = 0 });
+                    continue;
+                }
+                if (std.mem.eql(u8, kw, "null")) {
+                    try addTok(out, gpa, .{ .kind = .null_, .len = 0, .val = 0 });
+                    continue;
+                }
+                if (std.mem.eql(u8, kw, "BI")) {
+                    out.items.len = safe_n;
+                    return .{ .safe = safe, .safe_n = safe_n, .has_op = has_op, .stop = true, .first = first, .next = null };
+                }
+                // el operador va ya en clave (Ctx.K): el intérprete no vuelve a leer sus bytes
+                try addTok(out, gpa, .{ .kind = .op, .len = opKey(kw), .val = @intFromPtr(kw.ptr) - @intFromPtr(data.ptr) });
+                safe = lex.pos;
+                safe_n = out.items.len;
+                has_op = true;
+            },
+        }
+    }
+    out.items.len = safe_n;
+    return .{ .safe = safe, .safe_n = safe_n, .has_op = has_op, .stop = false, .first = first, .next = null };
+}
+
+/// lexRange para otros módulos (cstream): lee desde `begin` y, con `soft_end`, se para ante el
+/// primer token que empiece ahí o después (sin recortar los operandos pendientes).
+pub fn lexFrom(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, final: bool, out: *std.ArrayList(Tok), scratch: Allocator) !LexRes {
+    return lexRange(gpa, data, begin, soft_end, final, out, scratch);
+}
+
+/// Añade un token: el caso con sitio, en línea (ArrayList.append no se expande y es una
+/// llamada por token).
+inline fn addTok(out: *std.ArrayList(Tok), gpa: Allocator, t: Tok) !void {
+    if (out.items.len < out.capacity) {
+        out.appendAssumeCapacity(t);
+    } else try out.append(gpa, t);
+}
+
+const pow10_tab = [_]f64{ 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16 };
+const FastNum = struct { v: f64, end: usize };
+
+/// Número corto ([signo] dígitos [. dígitos], hasta 15 dígitos) que acaba el token: el mismo
+/// valor que syn.parseNumber. null: otra cosa (que lo lea el camino general).
+inline fn fastNum(data: []const u8, s: usize) ?FastNum {
+    var p = s;
+    var neg = false;
+    if (data[p] == '-' or data[p] == '+') {
+        neg = data[p] == '-';
+        p += 1;
+    }
+    if (p + 16 <= data.len) {
+        const w1 = std.mem.readInt(u64, data[p..][0..8], .little);
+        const n1 = digitRun(w1);
+        if (n1 < 8) {
+            var q = p + n1;
+            var mant: u64 = if (n1 > 0) digits8(w1, n1) else 0;
+            var nd: usize = n1;
+            var frac: usize = 0;
+            var dot = false;
+            if (data[q] == '.') {
+                dot = true;
+                q += 1;
+                const w2 = std.mem.readInt(u64, data[q..][0..8], .little);
+                const n2 = digitRun(w2);
+                if (n2 == 8) return fastNumSlow(data, s);
+                if (n2 > 0) mant = mant * pow10_u64[n2] + digits8(w2, n2);
+                nd += n2;
+                frac = n2;
+                q += n2;
+            }
+            if (nd == 0 or nd > 15) return null;
+            if (q < data.len and syn.isRegular(data[q])) return null;
+            if (!dot) {
+                const v: i64 = @intCast(mant);
+                return .{ .v = @floatFromInt(if (neg) -v else v), .end = q };
+            }
+            const r = @as(f64, @floatFromInt(mant)) / pow10_tab[frac];
+            return .{ .v = if (neg) -r else r, .end = q };
+        }
+    }
+    return fastNumSlow(data, s);
+}
+
+const pow10_u64 = [_]u64{ 1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000 };
+
+inline fn digitRun(w: u64) usize {
+    const hi = (w & 0xF0F0F0F0F0F0F0F0) ^ 0x3030303030303030;
+    const lo = ((w & 0x0F0F0F0F0F0F0F0F) +% 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0;
+    const bad = hi | lo;
+    const nz = (((bad & 0x7F7F7F7F7F7F7F7F) +% 0x7F7F7F7F7F7F7F7F) | bad) & 0x8080808080808080;
+    return if (nz == 0) 8 else @ctz(nz) / 8;
+}
+
+inline fn digits8(w: u64, n: usize) u64 {
+    var v = (w -% 0x3030303030303030) << @intCast(8 * (8 - n));
+    v = (v *% 10 +% (v >> 8)) & 0x00FF00FF00FF00FF;
+    v = (v *% 100 +% (v >> 16)) & 0x0000FFFF0000FFFF;
+    v = (v *% 10000 +% (v >> 32)) & 0xFFFFFFFF;
+    return v;
+}
+
+inline fn fastNumSlow(data: []const u8, s: usize) ?FastNum {
+    var p = s;
+    var neg = false;
+    if (data[p] == '-' or data[p] == '+') {
+        neg = data[p] == '-';
+        p += 1;
+    }
+    var mant: u64 = 0;
+    var nd: u32 = 0;
+    var frac: u32 = 0;
+    var dot = false;
+    while (p < data.len) : (p += 1) {
+        const ch = data[p];
+        if (ch >= '0' and ch <= '9') {
+            mant = mant * 10 + (ch - '0');
+            nd += 1;
+            if (dot) frac += 1;
+        } else if (ch == '.' and !dot) {
+            dot = true;
+        } else break;
+    }
+    if (nd == 0 or nd > 15) return null;
+    if (p < data.len and syn.isRegular(data[p])) return null;
+    if (!dot) {
+        const v: i64 = @intCast(mant);
+        return .{ .v = @floatFromInt(if (neg) -v else v), .end = p };
+    }
+    const r = @as(f64, @floatFromInt(mant)) / pow10_tab[frac];
+    return .{ .v = if (neg) -r else r, .end = p };
+}
+
+/// Clave de un operador (como Ctx.K); los de más de 3 letras no existen: 0xFF.
+inline fn opKey(kw: []const u8) u32 {
+    if (kw.len > 3) return 0xFF;
+    var k: u32 = @intCast(kw.len);
+    for (kw, 0..) |ch, i| k |= @as(u32, ch) << @intCast(8 * (i + 1));
+    return k;
+}
+
+const GroupKey = struct { num: u32, q: i32 };
+/// Textura de un grupo con su pirámide de reducciones 2x2 (la media se conserva).
+const Texture = struct {
+    pix: Pixmap,
+    to_tex: Matrix,
+    mips: [MAX_MIPS]?Pixmap = [_]?Pixmap{null} ** MAX_MIPS,
+    nmips: usize = 0,
+    /// Cada nivel filtrado con una caja de 2x2 texeles sin diezmar (un texel más por lado, medio
+    /// texel desplazado): una muestra bilineal suya es la media de cuatro de su nivel.
+    pre: [MAX_MIPS + 1]?Pixmap = [_]?Pixmap{null} ** (MAX_MIPS + 1),
+
+    const MAX_MIPS = 14;
+
+    fn deinit(t: *Texture, gpa: Allocator) void {
+        t.pix.deinit(gpa);
+        for (t.mips[0..t.nmips]) |*m| if (m.*) |*mm| mm.deinit(gpa);
+        for (&t.pre) |*m| if (m.*) |*mm| mm.deinit(gpa);
+    }
+
+    /// Nivel `l` filtrado con la caja de 2x2 (ver `pre`); null si no hay memoria.
+    fn prefiltered(t: *Texture, gpa: Allocator, l: usize) ?*const Pixmap {
+        const src = t.level(gpa, l);
+        const k = @min(l, t.nmips);
+        if (t.pre[k]) |*p| return p;
+        const sw = src.r.w();
+        const sh = src.r.h();
+        // (se escriben todos los texeles: sin borrar antes)
+        var d = Pixmap.initUndef(gpa, .{ .x1 = @intCast(sw + 1), .y1 = @intCast(sh + 1) }) catch return null;
+        const zero = gpa.alloc(u8, sw * 4) catch {
+            d.deinit(gpa);
+            return null;
+        };
+        defer gpa.free(zero);
+        @memset(zero, 0);
+        const n = sw * 4;
+        for (0..sh + 1) |y| {
+            const a = if (y == 0) zero else src.data[(y - 1) * n ..][0..n];
+            const b = if (y == sh) zero else src.data[y * n ..][0..n];
+            const o = d.data[y * (n + 4) ..][0 .. n + 4];
+            // bordes: la mitad de la caja cae fuera (transparente)
+            for (0..4) |c| {
+                o[c] = @intCast((@as(u16, a[c]) + b[c] + 2) >> 2);
+                o[n + c] = @intCast((@as(u16, a[n - 4 + c]) + b[n - 4 + c] + 2) >> 2);
+            }
+            for (4..n) |i| o[i] = @intCast((@as(u16, a[i - 4]) + a[i] + b[i - 4] + b[i] + 2) >> 2);
+        }
+        t.pre[k] = d;
+        return &t.pre[k].?;
+    }
+
+    /// Nivel `l` de la pirámide (0 = la textura); lo construye si hace falta.
+    fn level(t: *Texture, gpa: Allocator, l: usize) *const Pixmap {
+        if (l == 0) return &t.pix;
+        while (t.nmips < l and t.nmips < MAX_MIPS) {
+            const src: *const Pixmap = if (t.nmips == 0) &t.pix else &t.mips[t.nmips - 1].?;
+            const sw = src.r.w();
+            const sh = src.r.h();
+            if (sw <= 1 and sh <= 1) break;
+            const dw = (sw + 1) / 2;
+            const dh = (sh + 1) / 2;
+            var d = Pixmap.initUndef(gpa, .{ .x1 = @intCast(dw), .y1 = @intCast(dh) }) catch break;
+            for (0..dh) |y| {
+                for (0..dw) |x| {
+                    var acc = [4]u32{ 0, 0, 0, 0 };
+                    for (0..2) |j| {
+                        const yy = 2 * y + j;
+                        if (yy >= sh) continue;
+                        for (0..2) |i| {
+                            const xx = 2 * x + i;
+                            if (xx >= sw) continue;
+                            const q = src.data[(yy * sw + xx) * 4 ..][0..4];
+                            inline for (0..4) |k| acc[k] += q[k];
+                        }
+                    }
+                    const o = d.data[(y * dw + x) * 4 ..][0..4];
+                    inline for (0..4) |k| o[k] = @intCast((acc[k] + 2) / 4);
+                }
+            }
+            t.mips[t.nmips] = d;
+            t.nmips += 1;
+        }
+        const k = @min(l, t.nmips);
+        return if (k == 0) &t.pix else &t.mips[k - 1].?;
+    }
+};
+const GroupEntry = struct { count: u32 = 0, tex: ?*Texture = null, failed: bool = false };
+
+var dbg_on: ?bool = null;
+pub var copies_drawn: usize = 0;
+pub var prof_ns = [_]i128{0} ** 12;
+/// ZPDF_PROF: medir tiempos también en los caminos muy frecuentes (Renderer.init lo fija)
+pub var prof_on: bool = false;
+/// Reloj para los perfiles: solo se lee con ZPDF_PROF o ZPDF_DEBUG (en los caminos de cada
+/// relleno no es gratis).
+fn tnow() i128 {
+    if (dbg_on == null) dbg_on = std.process.hasEnvVarConstant("ZPDF_DEBUG");
+    return if (prof_on or dbg_on.?) std.time.nanoTimestamp() else 0;
+}
+pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar" , "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
+pub fn dbg(comptime fmt: []const u8, args: anytype) void {
+    if (dbg_on == null) dbg_on = std.process.hasEnvVarConstant("ZPDF_DEBUG");
+    if (dbg_on.?) std.debug.print("zpdf: " ++ fmt ++ "\n", args);
+}
+
+/// @memset en paralelo, por trozos de 256 KB.
+fn parallelSet(data: []u8, v: u8) void {
+    const CH = 1 << 18;
+    const Z = struct {
+        d: []u8,
+        v: u8,
+        fn run(z: *const @This(), i: usize) void {
+            const a = i * CH;
+            @memset(z.d[a..@min(z.d.len, a + CH)], z.v);
+        }
+    };
+    const z = Z{ .d = data, .v = v };
+    parallel.forEach((data.len + CH - 1) / CH, &z, Z.run);
+}
+
+/// El blanco inicial de la página, en tareas sueltas del pool mientras el hilo de la página
+/// sigue (descomprimir e interpretar el contenido, preparar mosaicos): en páginas de pocos ms
+/// las faltas de página de los 4 MB se notan. Quien vaya a tocar el lienzo espera antes
+/// (Renderer.canvasReady).
+const WhiteJob = struct {
+    const CH = 1 << 19;
+    const N = 8;
+    const Part = struct {
+        a: parallel.Async = .{ .func = run },
+        d: []u8 = &.{},
+        fn run(a: *parallel.Async) void {
+            const pt: *Part = @alignCast(@fieldParentPtr("a", a));
+            @memset(pt.d, 255);
+        }
+    };
+    parts: [N]Part = .{Part{}} ** N,
+    data: []u8,
+
+    fn start(w: *WhiteJob) void {
+        const n: usize = @min(N, (w.data.len + CH - 1) / CH);
+        if (n == 0) return;
+        const per = (w.data.len + n - 1) / n;
+        for (w.parts[0..n], 0..) |*pt, i| {
+            pt.d = w.data[@min(w.data.len, i * per)..@min(w.data.len, (i + 1) * per)];
+            pt.a.start();
+        }
+    }
+
+    fn wait(w: *WhiteJob) void {
+        for (&w.parts) |*pt| pt.a.wait();
+    }
+};
+
+/// Adónde va el resultado ya reducido de un mosaico por muestras: a `small` (filas y columnas
+/// desde 0) para componerlo después (compositeSmall), o, cuando componerlo es copiar
+/// (Ctx.directOut), directamente al lienzo `dst`, con origen (ox, oy) y solo dentro de `clip`.
+const RedOut = struct {
+    small: ?*Pixmap = null,
+    dst: ?*Pixmap = null,
+    clip: IRect = .{},
+    ox: i32 = 0,
+    oy: i32 = 0,
+
+    /// Píxel (xx, yy) del resultado (RGBA premultiplicado).
+    inline fn put(o: *const RedOut, xx: usize, yy: usize, px: [4]u8) void {
+        if (o.small) |sm| {
+            sm.data[(yy * @as(usize, @intCast(sm.r.w())) + xx) * 4 ..][0..4].* = px;
+            return;
+        }
+        const d = o.dst.?;
+        const x = o.ox + @as(i32, @intCast(xx));
+        const y = o.oy + @as(i32, @intCast(yy));
+        if (x < o.clip.x0 or x >= o.clip.x1 or y < o.clip.y0 or y >= o.clip.y1) return;
+        putPx(d.data[(@as(usize, @intCast(y - d.r.y0)) * @as(usize, @intCast(d.r.w())) + @as(usize, @intCast(x - d.r.x0))) * 4 ..][0..4], px);
+    }
+
+    /// Fila yy del resultado reducida 4x4 desde las cuatro filas de muestras que empiezan en
+    /// `src` (separadas `stride` bytes; 16 bytes de muestras por píxel), en trozos de 512 píxeles.
+    fn putReduced(o: *const RedOut, yy: usize, w: usize, src: []const u8, stride: usize) void {
+        var buf: [512 * 4]u8 = undefined;
+        var x0: usize = 0;
+        while (x0 < w) : (x0 += 512) {
+            const n: usize = @min(512, w - x0); // (con tipo: @min lo estrecharía a u10)
+            const dst = buf[0 .. n * 4];
+            reduce4(src[x0 * 16 ..], stride, dst);
+            o.putRow(yy, x0, dst);
+        }
+    }
+
+    /// Píxeles seguidos (RGBA premultiplicado) desde (x0, yy) del resultado.
+    fn putRow(o: *const RedOut, yy: usize, x0: usize, px: []const u8) void {
+        const n = px.len / 4;
+        if (o.small) |sm| {
+            @memcpy(sm.data[(yy * @as(usize, @intCast(sm.r.w())) + x0) * 4 ..][0 .. n * 4], px);
+            return;
+        }
+        // el tramo de la fila dentro del recorte, de una vez; de 4 en 4 si son opacos
+        const d = o.dst.?;
+        const y = o.oy + @as(i32, @intCast(yy));
+        if (y < o.clip.y0 or y >= o.clip.y1) return;
+        const xs = o.ox + @as(i32, @intCast(x0));
+        const xa = @max(xs, o.clip.x0);
+        const xb = @min(xs + @as(i32, @intCast(n)), o.clip.x1);
+        if (xb <= xa) return;
+        const m: usize = @intCast(xb - xa);
+        const row = d.data[(@as(usize, @intCast(y - d.r.y0)) * @as(usize, @intCast(d.r.w())) + @as(usize, @intCast(xa - d.r.x0))) * 4 ..][0 .. m * 4];
+        const sr = px[@as(usize, @intCast(xa - xs)) * 4 ..][0 .. m * 4];
+        var k: usize = 0;
+        while (k + 4 <= m) : (k += 4) {
+            const v: @Vector(16, u8) = sr[k * 4 ..][0..16].*;
+            const al = @shuffle(u8, v, undefined, @Vector(4, i32){ 3, 7, 11, 15 });
+            if (@reduce(.And, al == @as(@Vector(4, u8), @splat(255)))) {
+                row[k * 4 ..][0..16].* = v;
+            } else for (k..k + 4) |q| putPx(row[q * 4 ..][0..4], sr[q * 4 ..][0..4].*);
+        }
+        while (k < m) : (k += 1) putPx(row[k * 4 ..][0..4], sr[k * 4 ..][0..4].*);
+    }
+};
+
+/// Reducción 4x4 premultiplicada: cada píxel de `dst` es la media redondeada de un bloque de
+/// 4x4 muestras RGBA (filas separadas `stride` bytes). En enteros: con vectores sale lo mismo.
+fn reduce4(src: []const u8, stride: usize, dst: []u8) void {
+    const n = dst.len / 4;
+    var k: usize = 0;
+    // cuatro píxeles a la vez: 64 bytes por fila
+    while (k + 4 <= n) : (k += 4) {
+        var acc: @Vector(64, u16) = @splat(0);
+        inline for (0..4) |sy| {
+            const v: @Vector(64, u8) = src[sy * stride + k * 16 ..][0..64].*;
+            acc += @as(@Vector(64, u16), v);
+        }
+        // lane k*4+q suma las cuatro muestras de la fila del píxel k, canal q
+        const m0 = comptime red4Idx(0);
+        const m1 = comptime red4Idx(1);
+        const m2 = comptime red4Idx(2);
+        const m3 = comptime red4Idx(3);
+        const t = @shuffle(u16, acc, undefined, m0) + @shuffle(u16, acc, undefined, m1) + @shuffle(u16, acc, undefined, m2) + @shuffle(u16, acc, undefined, m3);
+        const r: @Vector(16, u8) = @intCast((t + @as(@Vector(16, u16), @splat(8))) >> @splat(4));
+        dst[k * 4 ..][0..16].* = r;
+    }
+    while (k < n) : (k += 1) {
+        var acc = [4]u32{ 0, 0, 0, 0 };
+        for (0..4) |sy| {
+            const row = src[sy * stride + k * 16 ..][0..16];
+            inline for (0..4) |sx| {
+                inline for (0..4) |q| acc[q] += row[sx * 4 + q];
+            }
+        }
+        inline for (0..4) |q| dst[k * 4 + q] = @intCast((acc[q] + 8) / 16);
+    }
+}
+
+/// Índices de reduce4: muestra `sx` de cada uno de los cuatro píxeles, canal a canal.
+fn red4Idx(comptime sx: usize) @Vector(16, i32) {
+    var m: [16]i32 = undefined;
+    for (0..4) |px| {
+        for (0..4) |q| m[px * 4 + q] = @intCast(px * 16 + sx * 4 + q);
+    }
+    return m;
+}
+
+/// Compone un píxel premultiplicado sobre el lienzo (Normal, opaco): lo mismo que la
+/// composición general de compositeSmall, que con alfa 255 es copiarlo y con 0 no tocar nada.
+inline fn putPx(d: *[4]u8, px: [4]u8) void {
+    if (px[3] == 255) {
+        d.* = px;
+    } else if (px[3] != 0) {
+        const ia: f32 = 1.0 / @as(f32, @floatFromInt(px[3]));
+        const sp = [1][4]f32{.{ @as(f32, @floatFromInt(px[0])) * ia, @as(f32, @floatFromInt(px[1])) * ia, @as(f32, @floatFromInt(px[2])) * ia, @as(f32, @floatFromInt(px[3])) / 255.0 }};
+        canvas.compositeRow(d, &sp, .normal);
+    }
+}
+
+/// Muestras por píxel y eje de los mosaicos por muestras (fillTilingSS).
+const SS_K = 4;
+
+/// Relleno liso aplazado (ver Renderer.defer_dst).
+const DFill = struct {
+    l0: u32,
+    l1: u32,
+    minx: f32,
+    miny: f32,
+    maxx: f32,
+    maxy: f32,
+    rule: raster.FillRule,
+    rgb: [3]f32,
+    alpha: f32,
+    region: IRect,
+    /// semiplanos de recorte (en Renderer.dplanes), aplicados al pintar cada fila
+    p0: u32 = 0,
+    p1: u32 = 0,
+    /// desplazamiento de las aristas (copias repetidas de una grabación: comparten aristas)
+    dx: f32 = 0,
+    dy: f32 = 0,
+    /// copia de una grabación compartida: l0..l1 son sus elementos en Renderer.gfills (véase
+    /// drawItems) y la caja es la de todo su contenido
+    inst: bool = false,
+};
+
+/// Elemento de una grabación compartida (lienzo virtual): relleno (aristas glines[l0..l1]) o
+/// copia de otra grabación (elementos gfills[l0..l1]) desplazada (dx, dy) y recortada por los
+/// semiplanos gplanes[p0..p1] (en el sitio de la grabación que la contiene).
+const GFill = struct {
+    l0: u32,
+    l1: u32,
+    bb: [4]f32,
+    rule: raster.FillRule = .nonzero,
+    rgb: [3]f32 = .{ 0, 0, 0 },
+    alpha: f32 = 1,
+    inst: bool = false,
+    dx: f32 = 0,
+    dy: f32 = 0,
+    p0: u32 = 0,
+    p1: u32 = 0,
+    /// primero de una tanda de `run` rellenos lisos opacos seguidos, ya partida en trapecios
+    /// (Renderer.gtraps[c0..c1]) con la caja `rbb` de toda la tanda; c0 == c1: no
+    c0: u32 = 0,
+    c1: u32 = 0,
+    run: u32 = 1,
+    rbb: [4]f32 = .{ 0, 0, 0, 0 },
+};
+
+/// Arista de un trapecio, sin desplazar: en la fila de centro cy está en x0 + (cy - y0) * k.
+const TEdge = struct {
+    x0: f32,
+    y0: f32,
+    k: f32,
+    fn of(l: raster.Line) TEdge {
+        const up = l.y0 < l.y1;
+        const ya = if (up) l.y0 else l.y1;
+        const yb = if (up) l.y1 else l.y0;
+        const xa = if (up) l.x0 else l.x1;
+        const xb = if (up) l.x1 else l.x0;
+        return .{ .x0 = xa, .y0 = ya, .k = (xb - xa) / (yb - ya) };
+    }
+};
+/// aristas encadenadas por lado de un trapecio, como mucho
+const KC = 2;
+/// Trapecio de una tanda de rellenos lisos compartida: entre las filas de centro en [y0, y1)
+/// lo que va de la cadena de aristas `l` a la `r` es del color Renderer.gdith[f]. La segunda
+/// arista de una cadena vale desde la fila de centro `ls` (`rs`); sin segunda, +inf (son los
+/// trapecios seguidos de franjas consecutivas con el mismo color y aristas que siguen: menos
+/// trapecios, y más altos). `il`/`ir`: la última de cada lado (en glines), para seguir.
+/// `ym`: el mayor y1 de los trapecios de la tanda hasta este (para saltar los de arriba).
+const Trap = struct {
+    l: [KC]TEdge,
+    r: [KC]TEdge,
+    ls: f32,
+    rs: f32,
+    nl: u8 = 1,
+    nr: u8 = 1,
+    il: u32,
+    ir: u32,
+    y0: f32,
+    y1: f32,
+    f: u32,
+    ym: f32 = 0,
+};
+/// Listas donde Renderer.trapezoids deja los trapecios y los colores (de un hilo).
+const TrapOut = struct {
+    traps: *std.ArrayList(Trap),
+    dith: *std.ArrayList([4][8]u32),
+    const gpa = @import("../heap.zig").gpa;
+
+    /// Añade un trapecio, o alarga uno de la franja anterior (traps[open0..open1]) del mismo
+    /// color cuyas aristas sean las mismas o sigan en estas (el extremo de abajo de la anterior
+    /// es el de arriba de la nueva), si caben en sus cadenas.
+    fn add(o: TrapOut, open0: usize, open1: usize, lines: []const raster.Line, l: u32, rr: u32, f: u32, ya: f32, yb: f32) !void {
+        const sigue = struct {
+            fn g(ls: []const raster.Line, a: u32, b: u32, n: u8) ?bool {
+                if (a == b) return false;
+                if (n == KC) return null;
+                const la = ls[a];
+                const lb = ls[b];
+                const abajo = if (la.y0 > la.y1) [2]f32{ la.x0, la.y0 } else [2]f32{ la.x1, la.y1 };
+                const arriba = if (lb.y0 < lb.y1) [2]f32{ lb.x0, lb.y0 } else [2]f32{ lb.x1, lb.y1 };
+                return if (abajo[0] == arriba[0] and abajo[1] == arriba[1]) true else null;
+            }
+        }.g;
+        for (o.traps.items[open0..open1]) |*t| {
+            if (t.f != f or t.y1 != ya) continue;
+            const nl = sigue(lines, t.il, l, t.nl) orelse continue;
+            const nr = sigue(lines, t.ir, rr, t.nr) orelse continue;
+            if (nl) {
+                t.l[t.nl] = TEdge.of(lines[l]);
+                t.ls = ya;
+                t.nl += 1;
+                t.il = l;
+            }
+            if (nr) {
+                t.r[t.nr] = TEdge.of(lines[rr]);
+                t.rs = ya;
+                t.nr += 1;
+                t.ir = rr;
+            }
+            t.y1 = yb;
+            return;
+        }
+        const inf = std.math.inf(f32);
+        const e0 = TEdge{ .x0 = 0, .y0 = 0, .k = 0 };
+        try o.traps.append(gpa, .{
+            .l = .{ TEdge.of(lines[l]), e0 },
+            .r = .{ TEdge.of(lines[rr]), e0 },
+            .ls = inf,
+            .rs = inf,
+            .il = l,
+            .ir = rr,
+            .y0 = ya,
+            .y1 = yb,
+            .f = f,
+        });
+    }
+
+    fn undo(o: TrapOut, t0: u32, d0: usize) [2]u32 {
+        o.traps.shrinkRetainingCapacity(t0);
+        o.dith.shrinkRetainingCapacity(d0);
+        return .{ t0, t0 };
+    }
+};
+/// rellenos y aristas de una tanda partida en trapecios, como mucho
+const RUN_MAX = 32;
+const RUN_MAXE = 128;
+
+/// Grabaciones compartidas, para pintarlas (en otros hilos).
+const Groups = struct {
+    items: []const GFill = &.{},
+    lines: []const raster.Line = &.{},
+    planes: []const [3]f64 = &.{},
+    traps: []const Trap = &.{},
+    /// y0 e y1 de cada trapecio, aparte (con relleno al final: se leen de 8 en 8)
+    ty0: []const f32 = &.{},
+    ty1: []const f32 = &.{},
+    /// colores umbralizados de los rellenos de las tandas (Trap.f)
+    dith: []const [4][8]u32 = &.{},
+};
+
+/// Recorte convexo hecho al pintar: de cada fila solo pasan los píxeles cuyo centro está dentro
+/// de todos los semiplanos (lo mismo que recortar la geometría y muestrear por centro, sin
+/// tener que recortar las aristas).
+const PlaneSink = struct {
+    inner: *const canvas.FillSink,
+    planes: []const [3]f64,
+    /// píxeles [a, b) de la fila y que quedan dentro
+    fn rowRange(s: *const PlaneSink, y: i32) [2]i32 {
+        const yc = @as(f64, @floatFromInt(y)) + 0.5;
+        var lo: f64 = -1e9;
+        var hi: f64 = 1e9;
+        for (s.planes) |q| {
+            const v = q[1] * yc + q[2];
+            if (@abs(q[0]) <= 1e-12 * @abs(q[1])) {
+                if (v < 0) return .{ 0, 0 };
+                continue;
+            }
+            const t = -v / q[0];
+            if (q[0] > 0) lo = @max(lo, @ceil(t - 0.5)) else hi = @min(hi, @floor(t - 0.5) + 1);
+        }
+        if (!(hi > lo)) return .{ 0, 0 };
+        return .{ @intFromFloat(lo), @intFromFloat(hi) };
+    }
+    pub fn canFull(s: *const PlaneSink) bool {
+        return s.inner.canFull();
+    }
+    pub fn spanFull(s: *const PlaneSink, y: i32, x0: i32, n: usize) bool {
+        const rr = s.rowRange(y);
+        const a = @max(x0, rr[0]);
+        const b = @min(x0 + @as(i32, @intCast(n)), rr[1]);
+        if (b <= a) return true;
+        return s.inner.spanFull(y, a, @intCast(b - a));
+    }
+    pub fn span(s: *const PlaneSink, y: i32, x0: i32, cov: []const f32) void {
+        const rr = s.rowRange(y);
+        const a = @max(x0, rr[0]);
+        const b = @min(x0 + @as(i32, @intCast(cov.len)), rr[1]);
+        if (b <= a) return;
+        s.inner.span(y, a, cov[@intCast(a - x0)..@intCast(b - x0)]);
+    }
+};
+
+/// Tinta aplazada (text.splat) sobre los píxeles (x, y), (x+1, y), (x, y+1), (x+1, y+1).
+pub const Splat = struct {
+    x: i32,
+    y: i32,
+    a: [4]f32,
+    col: u32,
+};
+/// Filas por banda al componer la cola de tinta (finas: el texto suele llegar por franjas).
+const SPLAT_BH = 16;
+/// Columnas por casilla al componer la cola: el contenido suele llegar en franjas de pocas filas
+/// (una fila de manzanas, una línea de texto), así que también se reparte a lo ancho.
+const SPLAT_TW = 128;
+/// Peso como máximo antes de vaciar la cola (un splat pesa 1; un relleno, SPLAT_FILL_W).
+const SPLAT_MAX: usize = 1 << 15;
+/// Peso de un relleno en la cola (aplanarlo y rellenarlo cuesta lo que muchos splats).
+const SPLAT_FILL_W: usize = 16;
+/// `col` de una entrada que es un relleno pequeño (`x` es su índice en SplatBuf.fills).
+const SPLAT_FILL: u32 = std.math.maxInt(u32);
+
+/// Cuentas de la cola de tinta (con ZPDF_PROF): entradas, entradas por casilla, rellenos, lotes,
+/// espera al vaciado en curso y vaciados en este hilo (ns).
+pub var qstat = [6]std.atomic.Value(usize){ .init(0), .init(0), .init(0), .init(0), .init(0), .init(0) };
+
+/// Relleno pequeño de color liso aplazado en la cola de tinta: al componer, cada banda lo aplana
+/// y lo rellena entero, exactamente como paint/fillWith, y escribe solo sus filas.
+const QFill = struct {
+    v0: u32,
+    v1: u32,
+    p0: u32,
+    p1: u32,
+    ctm: Matrix,
+    /// zona de recorte del relleno (clip_box del estado ∩ lienzo)
+    clip: IRect,
+    rule: raster.FillRule,
+    rgb: [3]f32,
+    alpha: f64,
+    /// filas y columnas que puede tocar (caja de todos sus puntos, también los de control), en
+    /// el lienzo
+    y0: i32,
+    y1: i32,
+    x0: i32,
+    x1: i32,
+};
+
+/// Una cola de tinta: splats y rellenos pequeños, en orden de llegada.
+const SplatBuf = struct {
+    q: std.ArrayList(Splat) = .empty,
+    cols: std.ArrayList([3]f32) = .empty,
+    /// al componer, los índices de cada banda (en orden) son idx[off[b] .. off[b + 1]] (una
+    /// sola lista: con una por banda, cada una se quedaría con su máximo)
+    idx: std.ArrayList(u32) = .empty,
+    off: []u32 = &.{},
+    fills: std.ArrayList(QFill) = .empty,
+    verbs: std.ArrayList(geom.Verb) = .empty,
+    pts: std.ArrayList([2]f64) = .empty,
+
+    fn clear(b: *SplatBuf) void {
+        b.q.clearRetainingCapacity();
+        b.cols.clearRetainingCapacity();
+        b.fills.clearRetainingCapacity();
+        b.verbs.clearRetainingCapacity();
+        b.pts.clearRetainingCapacity();
+    }
+    fn deinit(b: *SplatBuf, gpa: Allocator) void {
+        b.q.deinit(gpa);
+        b.cols.deinit(gpa);
+        b.idx.deinit(@import("../heap.zig").gpa);
+        gpa.free(b.off);
+        b.fills.deinit(gpa);
+        b.verbs.deinit(gpa);
+        b.pts.deinit(gpa);
+    }
+};
+
+/// Filas [y0, y1) y columnas [xa, xb) de otro destino de relleno: lo de fuera no se escribe.
+const RowSink = struct {
+    inner: *const canvas.FillSink,
+    y0: i32,
+    y1: i32,
+    xa: i32,
+    xb: i32,
+    pub fn canFull(s: *const RowSink) bool {
+        return s.inner.canFull();
+    }
+    pub fn spanFull(s: *const RowSink, y: i32, x0: i32, n: usize) bool {
+        if (y < s.y0 or y >= s.y1) return s.inner.canFull();
+        const a = @max(x0, s.xa);
+        const b = @min(x0 + @as(i32, @intCast(n)), s.xb);
+        if (b <= a) return s.inner.canFull();
+        return s.inner.spanFull(y, a, @intCast(b - a));
+    }
+    pub fn span(s: *const RowSink, y: i32, x0: i32, cov: []const f32) void {
+        if (y < s.y0 or y >= s.y1) return;
+        const a = @max(x0, s.xa);
+        const b = @min(x0 + @as(i32, @intCast(cov.len)), s.xb);
+        if (b <= a) return;
+        s.inner.span(y, a, cov[@intCast(a - x0)..@intCast(b - x0)]);
+    }
+};
+
+const TokEntry = struct {
+    len: usize,
+    runs: u32 = 0,
+    toks: ?[]Tok = null,
+    bad: bool = false, // imagen en línea u otro problema: siempre por el camino normal
+};
+
+const FirstClip = struct {
+    valid: bool = false,
+    filled: bool = false,
+    mask: ?*Mask = null,
+    dst: ?*Pixmap = null,
+    nverbs: u16 = 0,
+    npts: u16 = 0,
+    verbs: [128]geom.Verb = undefined,
+    pts: [256][2]f64 = undefined,
+    m: Matrix = .{},
+    rule: raster.FillRule = .nonzero,
+    fill_rgb: [3]f32 = .{ 0, 0, 0 },
+};
+
+pub const Renderer = struct {
+    gpa: Allocator,
+    arena_state: std.heap.ArenaAllocator,
+    doc: *Doc,
+    fns: std.AutoHashMapUnmanaged(u32, ?*function.Function) = .empty,
+    shadings: std.AutoHashMapUnmanaged(u32, ?*shading.Shading) = .empty,
+    /// última malla rasterizada (se pinta a menudo dos veces: máscara y color)
+    mesh_cache: [2]shading.MeshSlot = .{ .{}, .{} },
+    mesh_tick: u64 = 0,
+    contents: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    /// tokens de contenidos que se ejecutan varias veces (celdas, formularios, glifos Type3),
+    /// por la dirección de los datos (de getContent: no se mueven ni se liberan)
+    tok_cache: std.AutoHashMapUnmanaged(usize, TokEntry) = .empty,
+    /// Lienzo cuyos rellenos lisos (por centro, sin máscara) se aplazan y luego se dibujan por
+    /// bandas en paralelo, en el mismo orden dentro de cada banda. Antes de cualquier otra
+    /// escritura en él (o de leerlo) hay que llamar a flushDeferred.
+    defer_dst: ?*Pixmap = null,
+    dfills: std.ArrayList(DFill) = .empty,
+    dlines: std.ArrayList(raster.Line) = .empty,
+    /// lote que se dibuja en otro hilo (kickDeferred) y su hilo
+    dfills2: std.ArrayList(DFill) = .empty,
+    dlines2: std.ArrayList(raster.Line) = .empty,
+    dplanes: std.ArrayList([3]f64) = .empty,
+    dplanes2: std.ArrayList([3]f64) = .empty,
+    dthread: ?std.Thread = null,
+    dfailed: std.atomic.Value(bool) = .init(false),
+    /// cambia cada vez que dlines se vacía o se cambia de búfer (véase Recording.dgen)
+    dgen: u32 = 0,
+    /// `defer_dst` es un lienzo de muestras aún sin memoria (fillTilingSS): todo se aplaza y al
+    /// final se pinta por bandas pequeñas reduciendo directamente (drawReduce); si algo
+    /// necesita el lienzo, flushDeferred lo crea y se sigue como siempre
+    defer_virtual: bool = false,
+    /// grabaciones compartidas del lienzo virtual (véase drawItems); se vacían con él
+    gfills: std.ArrayList(GFill) = .empty,
+    glines: std.ArrayList(raster.Line) = .empty,
+    gplanes: std.ArrayList([3]f64) = .empty,
+    gtraps: std.ArrayList(Trap) = .empty,
+    /// y0 e y1 de cada uno de gtraps aparte (para leerlos de 8 en 8; con 8 de relleno al final)
+    gty0: std.ArrayList(f32) = .empty,
+    gty1: std.ArrayList(f32) = .empty,
+    gdith: std.ArrayList([4][8]u32) = .empty,
+    /// tramos de gfills aún sin partir en tandas de trapecios (véase prepTraps)
+    gsegs: std.ArrayList([2]u32) = .empty,
+    ggen: u32 = 0,
+    /// lienzo de la página en curso (renderRect) y aplazamiento "perezoso" sobre él: lo
+    /// activan los trazos de guiones menores que un píxel; se compone en coma flotante (un solo
+    /// redondeo para todas las capas) y se desactiva en el primer volcado
+    page_pix: ?*Pixmap = null,
+    defer_lazy: bool = false,
+    /// lienzo pintándose de blanco en otro hilo (véase WhiteJob)
+    white: ?*WhiteJob = null,
+    fonts: std.AutoHashMapUnmanaged(u32, ?*text.Font) = .empty,
+    groups: std.AutoHashMapUnmanaged(GroupKey, GroupEntry) = .empty,
+    /// formularios cuyo dibujo no depende de la caché de grupos (ver countFree)
+    count_free: std.AutoHashMapUnmanaged(u32, bool) = .empty,
+    patterns: std.AutoHashMapUnmanaged(u32, ?*pattern.Tiling) = .empty,
+    /// color medio (premultiplicado) de la celda de cada patrón de mosaico
+    tile_avg: std.AutoHashMapUnmanaged(u32, [4]f32) = .empty,
+    /// texturas de celda ya dibujadas
+    tile_tex: std.AutoHashMapUnmanaged(pattern.TexKey, *Pixmap) = .empty,
+    tile_tex_bytes: usize = 0,
+    fonts_direct: std.ArrayList(*text.Font) = .empty,
+    path: Path = .{},
+    /// path gigante en curso (por bloques: véase bigpath.zig)
+    big: ?*bigpath.Big = null,
+    edges: raster.Edges = .{},
+    depth: u32 = 0,
+    /// muestras por píxel y eje del dibujo en curso (>1: muestreo por centro, sin suavizar)
+    ss: f64 = 1,
+    /// calculando la media de una celda: los mosaicos de dentro usan también su media
+    avg_all: bool = false,
+    lex_only: bool = false,
+    tex_small: bool = false,
+    /// grabación de la copia de mosaico en curso (drawTileCopies)
+    rec: ?*Recording = null,
+    no_rec: bool = false,
+    avg_k: f64 = 1,
+    no_ss: bool = false,
+    /// Sobremuestreo del lienzo en curso respecto al dispositivo (texturas de grupo, véase
+    /// TEX_OS_Q): las anchuras mínimas de trazo se miden en píxeles de dispositivo.
+    os: f64 = 1,
+    no_defer: bool = false,
+    group_cache: bool = true,
+    /// Cola de tinta (glifos y polígonos diminutos, color liso, sin recorte ni máscara) sobre
+    /// el lienzo de la página: se compone luego por bandas de filas en paralelo, cada banda en
+    /// el orden de llegada (el resultado es el mismo). Cualquier otra escritura en ese lienzo
+    /// tiene que llamar antes a flushSplats.
+    splat_dst: ?*Pixmap = null,
+    /// la cola que se llena y su peso; llena, pasa a componerse en el pool (sq_bg) mientras
+    /// se llena la otra
+    sq: SplatBuf = .{},
+    splat_n: usize = 0,
+    sq_bg: SplatBuf = .{},
+    splat_bg: parallel.Async = .{ .func = splatBgRun },
+    splat_bg_on: bool = false,
+    splat_bg_dst: ?*Pixmap = null,
+    /// si se pone a true (desde otro hilo), el dibujo en curso acaba pronto con error.Cancelled
+    cancel: ?*const std.atomic.Value(bool) = null,
+    ops_count: u32 = 0,
+    oc_init: bool = false,
+    oc_base_off: bool = false,
+    oc_off: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    oc_on: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// API en C: si mide justo lo del rectángulo (RGBA), renderRect dibuja aquí sin copiar; el
+    /// Pixmap devuelto apunta entonces a esta memoria y no hay que liberarlo.
+    target: ?[]u8 = null,
+    first_clip: FirstClip = .{},
+
+    pub fn init(gpa: Allocator, doc: *Doc) Renderer {
+        prof_on = std.process.hasEnvVarConstant("ZPDF_PROF");
+        raster.stat_on = prof_on;
+        return .{ .gpa = gpa, .arena_state = std.heap.ArenaAllocator.init(gpa), .doc = doc, .group_cache = !std.process.hasEnvVarConstant("ZPDF_NOCACHE"), .lex_only = std.process.hasEnvVarConstant("ZPDF_LEXONLY"), .tex_small = std.process.hasEnvVarConstant("ZPDF_TEX"), .no_ss = std.process.hasEnvVarConstant("ZPDF_NOSS"), .no_defer = std.process.hasEnvVarConstant("ZPDF_NODEFER"), .no_rec = std.process.hasEnvVarConstant("ZPDF_NOREC"), .avg_k = if (std.process.getEnvVarOwned(@import("../heap.zig").page, "ZPDF_AVGK")) |v| (std.fmt.parseFloat(f64, v) catch 1) else |_| 1 };
+    }
+
+    pub fn deinit(r: *Renderer) void {
+        for (&r.mesh_cache) |*mc| if (mc.buf) |b| r.gpa.free(b);
+        r.waitDeferred() catch {};
+        r.dfills.deinit(r.gpa);
+        r.dlines.deinit(r.gpa);
+        r.dfills2.deinit(r.gpa);
+        r.dlines2.deinit(r.gpa);
+        r.dplanes.deinit(r.gpa);
+        r.dplanes2.deinit(r.gpa);
+        r.gfills.deinit(r.gpa);
+        r.glines.deinit(r.gpa);
+        r.gplanes.deinit(r.gpa);
+        r.gtraps.deinit(r.gpa);
+        r.gty0.deinit(r.gpa);
+        r.gty1.deinit(r.gpa);
+        r.gdith.deinit(r.gpa);
+        r.gsegs.deinit(r.gpa);
+        r.waitSplatBg();
+        r.sq.deinit(r.gpa);
+        r.sq_bg.deinit(r.gpa);
+        var kit = r.tok_cache.valueIterator();
+        while (kit.next()) |e| if (e.toks) |t| r.gpa.free(t);
+        r.tok_cache.deinit(r.gpa);
+        r.oc_off.deinit(r.gpa);
+        r.oc_on.deinit(r.gpa);
+        var it = r.groups.valueIterator();
+        while (it.next()) |e| {
+            if (e.tex) |t| {
+                t.deinit(r.gpa);
+                r.gpa.destroy(t);
+            }
+        }
+        r.groups.deinit(r.gpa);
+        r.count_free.deinit(r.gpa);
+        var fit = r.fonts.valueIterator();
+        while (fit.next()) |f| if (f.*) |ff| ff.deinit();
+        for (r.fonts_direct.items) |f| f.deinit();
+        r.fonts_direct.deinit(r.gpa);
+        r.fonts.deinit(r.gpa);
+        r.fns.deinit(r.gpa);
+        r.shadings.deinit(r.gpa);
+        r.contents.deinit(r.gpa);
+        r.patterns.deinit(r.gpa);
+        r.tile_avg.deinit(r.gpa);
+        var tit = r.tile_tex.valueIterator();
+        while (tit.next()) |p| {
+            p.*.deinit(r.gpa);
+            r.gpa.destroy(p.*);
+        }
+        r.tile_tex.deinit(r.gpa);
+        r.path.deinit(r.gpa);
+        if (r.big) |b| b.destroy();
+        r.edges.deinit(r.gpa);
+        r.arena_state.deinit();
+    }
+
+    pub fn arena(r: *Renderer) Allocator {
+        return r.arena_state.allocator();
+    }
+
+    pub fn getFunction(r: *Renderer, o: Obj) ?*const function.Function {
+        if (o == .ref) {
+            // (marca nula antes de cargar: corta ciclos; luego `put`, porque la carga puede
+            // insertar en el mapa y dejar inválidos sus punteros)
+            if (r.fns.get(o.ref.num)) |v| return v;
+            r.fns.put(r.gpa, o.ref.num, null) catch return null;
+            const v = function.load(r.doc, r.arena(), o, 0) catch null;
+            r.fns.put(r.gpa, o.ref.num, v) catch {};
+            return v;
+        }
+        return function.load(r.doc, r.arena(), o, 0) catch null;
+    }
+
+    pub fn getShading(r: *Renderer, o: Obj) ?*shading.Shading {
+        if (o == .ref) {
+            if (r.shadings.get(o.ref.num)) |v| return v;
+            r.shadings.put(r.gpa, o.ref.num, null) catch return null;
+            const v = shading.load(r, o) catch |e| blk: {
+                dbg("shading {d}: {s}", .{ o.ref.num, @errorName(e) });
+                break :blk null;
+            };
+            r.shadings.put(r.gpa, o.ref.num, v) catch {};
+            return v;
+        }
+        return shading.load(r, o) catch null;
+    }
+
+    fn deferFill(r: *Renderer, edges: *const raster.Edges, rule: raster.FillRule, rgb: [3]f32, alpha: f64, region: IRect, planes: []const [3]f64) !void {
+        const p0: u32 = @intCast(r.dplanes.items.len);
+        try r.dplanes.appendSlice(r.gpa, planes);
+        const l0: u32 = @intCast(r.dlines.items.len);
+        try r.dlines.appendSlice(r.gpa, edges.lines.items);
+        try r.dfills.append(r.gpa, .{
+            .l0 = l0,
+            .l1 = @intCast(r.dlines.items.len),
+            .minx = edges.minx,
+            .miny = edges.miny,
+            .maxx = edges.maxx,
+            .maxy = edges.maxy,
+            .rule = rule,
+            .rgb = rgb,
+            .alpha = @floatCast(alpha),
+            .region = region,
+            .p0 = p0,
+            .p1 = @intCast(r.dplanes.items.len),
+        });
+        try r.deferredGrew();
+    }
+
+    /// Tras aplazar: si el lote ya es grande, se dibuja (en otro hilo si se puede).
+    fn deferredGrew(r: *Renderer) !void {
+        if (r.defer_virtual) {
+            // lienzo virtual: la lista entera espera al final; si crece demasiado, se crea el
+            // lienzo (flushDeferred) y se sigue por lotes
+            const bytes = r.dlines.items.len * @sizeOf(raster.Line) + r.dfills.items.len * @sizeOf(DFill) + r.dplanes.items.len * @sizeOf([3]f64);
+            if (bytes > (32 << 20)) try r.flushDeferred();
+            return;
+        }
+        if (r.dlines.items.len > (1 << 22)) {
+            try r.flushDeferred();
+        } else if (r.dlines.items.len > (1 << 16) and !r.defer_lazy and parallel.threadCount() > 2) {
+            try r.kickDeferred();
+        }
+    }
+
+    fn shared(r: *const Renderer) Groups {
+        return .{ .items = r.gfills.items, .lines = r.glines.items, .planes = r.gplanes.items, .traps = r.gtraps.items, .ty0 = r.gty0.items, .ty1 = r.gty1.items, .dith = r.gdith.items };
+    }
+
+    /// Copia la grabación a las compartidas (una vez por lienzo virtual).
+    fn shareRec(r: *Renderer, rec: *Recording) !void {
+        if (rec.ggen == r.ggen) return;
+        const lb: u32 = @intCast(r.glines.items.len);
+        try r.glines.appendSlice(r.gpa, rec.lines.items);
+        const pb: u32 = @intCast(r.gplanes.items.len);
+        try r.gplanes.appendSlice(r.gpa, rec.planes.items);
+        const g0: u32 = @intCast(r.gfills.items.len);
+        try r.gfills.ensureUnusedCapacity(r.gpa, rec.fills.items.len);
+        for (rec.fills.items) |f| {
+            if (f.inst) {
+                r.gfills.appendAssumeCapacity(.{ .l0 = f.l0, .l1 = f.l1, .bb = f.bb, .inst = true, .dx = f.dx, .dy = f.dy, .p0 = pb + f.p0, .p1 = pb + f.p1 });
+            } else r.gfills.appendAssumeCapacity(.{ .l0 = lb + f.l0, .l1 = lb + f.l1, .bb = f.bb, .rule = f.rule, .rgb = f.rgb, .alpha = @floatCast(f.alpha), .rbb = f.bb });
+        }
+        // (las tandas de trapecios se hacen antes de pintar, todas a la vez: prepTraps)
+        try r.gsegs.append(r.gpa, .{ g0, @intCast(r.gfills.items.len) });
+        rec.g0 = g0;
+        rec.g1 = @intCast(r.gfills.items.len);
+        rec.ggen = r.ggen;
+    }
+
+    /// Parte en tandas de trapecios los rellenos compartidos que aún no lo están (gsegs), en
+    /// paralelo (cada tramo en sus listas; luego se juntan en gtraps y gdith, en orden).
+    fn prepTraps(r: *Renderer) !void {
+        const segs = r.gsegs.items;
+        if (segs.len == 0) return;
+        const Seg = struct {
+            traps: std.ArrayList(Trap) = .empty,
+            dith: std.ArrayList([4][8]u32) = .empty,
+        };
+        const outs = try r.gpa.alloc(Seg, segs.len);
+        defer r.gpa.free(outs);
+        @memset(outs, .{});
+        const hgpa = @import("../heap.zig").gpa;
+        defer for (outs) |*o| {
+            o.traps.deinit(hgpa);
+            o.dith.deinit(hgpa);
+        };
+        const Job = struct {
+            segs: []const [2]u32,
+            outs: []Seg,
+            items: []GFill,
+            lines: []const raster.Line,
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(j: *@This(), k: usize) void {
+                const o = &j.outs[k];
+                runs(j.items[j.segs[k][0]..j.segs[k][1]], j.lines, .{ .traps = &o.traps, .dith = &o.dith }) catch j.failed.store(true, .monotonic);
+            }
+        };
+        var job = Job{ .segs = segs, .outs = outs, .items = r.gfills.items, .lines = r.glines.items };
+        parallel.forEach(segs.len, &job, Job.run);
+        if (job.failed.load(.monotonic)) return error.OutOfMemory;
+        // (sitio para todos de una vez)
+        var ntr: usize = 0;
+        var ndi: usize = 0;
+        for (outs) |o| {
+            ntr += o.traps.items.len;
+            ndi += o.dith.items.len;
+        }
+        try r.gtraps.ensureUnusedCapacity(r.gpa, ntr);
+        try r.gdith.ensureUnusedCapacity(r.gpa, ndi);
+        for (segs, outs) |sg, *o| {
+            const tb: u32 = @intCast(r.gtraps.items.len);
+            const db: u32 = @intCast(r.gdith.items.len);
+            try r.gtraps.ensureUnusedCapacity(r.gpa, o.traps.items.len);
+            for (o.traps.items) |t| {
+                var t2 = t;
+                t2.f += db;
+                r.gtraps.appendAssumeCapacity(t2);
+            }
+            try r.gdith.appendSlice(r.gpa, o.dith.items);
+            for (r.gfills.items[sg[0]..sg[1]]) |*g| {
+                if (g.c1 > g.c0) {
+                    g.c0 += tb;
+                    g.c1 += tb;
+                }
+            }
+        }
+        r.gsegs.clearRetainingCapacity();
+        // y0 e y1 aparte, con 8 de relleno
+        const nt = r.gtraps.items.len;
+        r.gty0.shrinkRetainingCapacity(@min(r.gty0.items.len, nt));
+        r.gty1.shrinkRetainingCapacity(@min(r.gty1.items.len, nt));
+        try r.gty0.ensureTotalCapacity(r.gpa, nt + 8);
+        try r.gty1.ensureTotalCapacity(r.gpa, nt + 8);
+        for (r.gtraps.items[r.gty0.items.len..]) |t| {
+            r.gty0.appendAssumeCapacity(t.y0);
+            r.gty1.appendAssumeCapacity(t.y1);
+        }
+        r.gty0.appendNTimesAssumeCapacity(std.math.inf(f32), 8);
+        r.gty1.appendNTimesAssumeCapacity(std.math.inf(f32), 8);
+        r.gty0.shrinkRetainingCapacity(nt);
+        r.gty1.shrinkRetainingCapacity(nt);
+    }
+
+    /// Tandas de rellenos lisos opacos seguidos de un tramo de gfills: cada una se pinta de una
+    /// vez (trapecios con el color del de más arriba); si no se puede, cada relleno solo.
+    fn runs(fills: []GFill, lines: []const raster.Line, out: TrapOut) !void {
+        // (sitio de una vez: crecer de uno en uno copia los trapecios varias veces)
+        try out.traps.ensureUnusedCapacity(TrapOut.gpa, 128);
+        var i: usize = 0;
+        while (i < fills.len) {
+            if (fills[i].inst) {
+                i += 1;
+                continue;
+            }
+            var j = i;
+            while (j < fills.len and j - i < RUN_MAX and !fills[j].inst and fills[j].alpha >= 1) j += 1;
+            var cc = [2]u32{ 0, 0 };
+            if (j > i) {
+                cc = try trapezoids(out, lines, fills[i..j]);
+                if (cc[1] == cc[0] and j > i + 1) {
+                    j = i + 1;
+                    cc = try trapezoids(out, lines, fills[i..j]);
+                }
+            }
+            if (j == i) j = i + 1;
+            if (cc[1] == cc[0]) j = i + 1;
+            var ym = -std.math.inf(f32);
+            for (out.traps.items[cc[0]..cc[1]]) |*t| {
+                ym = @max(ym, t.y1);
+                t.ym = ym;
+            }
+            var rbb = [4]f32{ std.math.inf(f32), std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+            for (fills[i..j]) |g| {
+                rbb[0] = @min(rbb[0], g.bb[0]);
+                rbb[1] = @min(rbb[1], g.bb[1]);
+                rbb[2] = @max(rbb[2], g.bb[2]);
+                rbb[3] = @max(rbb[3], g.bb[3]);
+            }
+            for (fills[i..j], 0..) |*g, k| {
+                g.c0 = if (k == 0) cc[0] else 0;
+                g.c1 = if (k == 0) cc[1] else 0;
+                g.run = if (k == 0) @intCast(j - i) else 1;
+                g.rbb = rbb;
+            }
+            i = j;
+        }
+    }
+
+    /// Parte una tanda de rellenos lisos opacos en trapecios, si se puede: entre dos alturas
+    /// seguidas de vértices o de cortes de aristas, las aristas que la cruzan no cambian de
+    /// orden, así que cada tramo entre dos de ellas es del color del relleno de más arriba que
+    /// lo cubre (o de ninguno), igual en toda la franja; los tramos seguidos del mismo color se
+    /// juntan, y los trapecios seguidos con las mismas aristas y color, también. Al pintar
+    /// (trapsFill) cada fila es un tramo por trapecio, sin ordenar cortes, con los mismos
+    /// cálculos de cada arista que bandFill: cada muestra queda del color que dejaría pintar
+    /// los rellenos uno a uno. Devuelve el rango en out.traps (vacío: no se puede; se pinta
+    /// como siempre); los colores van a out.dith (Trap.f, índice ahí).
+    fn trapezoids(out: TrapOut, lines: []const raster.Line, fills: []const GFill) ![2]u32 {
+        const MAXE = RUN_MAXE;
+        const t0: u32 = @intCast(out.traps.items.len);
+        const d0 = out.dith.items.len;
+        const none = [2]u32{ t0, t0 };
+        if (fills.len > RUN_MAX) return none;
+        // aristas (f64): x arriba, y arriba, pendiente, y abajo, x mínima y máxima
+        const Lx = struct {
+            xa: f64,
+            ya: f64,
+            k: f64,
+            yb: f64,
+            x0: f64,
+            x1: f64,
+            fn of(l: raster.Line) @This() {
+                const up = l.y0 < l.y1;
+                const xa: f64 = if (up) l.x0 else l.x1;
+                const ya: f64 = if (up) l.y0 else l.y1;
+                const xb: f64 = if (up) l.x1 else l.x0;
+                const yb: f64 = if (up) l.y1 else l.y0;
+                return .{ .xa = xa, .ya = ya, .k = (xb - xa) / (yb - ya), .yb = yb, .x0 = @min(xa, xb), .x1 = @max(xa, xb) };
+            }
+            fn at(e: @This(), y: f64) f64 {
+                return e.xa + (y - e.ya) * e.k;
+            }
+        };
+        var lx: [MAXE]Lx = undefined;
+        var es: [MAXE]u32 = undefined;
+        var ef: [MAXE]u8 = undefined;
+        var ne: usize = 0;
+        // alturas: en la pila si caben (la de todos los cortes posibles son 33 KB, que en cada
+        // hilo nuevo cuestan faltas de página); si no, en el montón
+        var ys_buf: [1024]f32 = undefined;
+        var ys: []f32 = &ys_buf;
+        var ys_heap: ?[]f32 = null;
+        defer if (ys_heap) |h| TrapOut.gpa.free(h);
+        var ny: usize = 0;
+        for (fills, 0..) |f, fi| {
+            for (lines[f.l0..f.l1], f.l0..) |l, k| {
+                if (l.y0 == l.y1) continue;
+                if (!(std.math.isFinite(l.x0) and std.math.isFinite(l.x1) and std.math.isFinite(l.y0) and std.math.isFinite(l.y1))) return none;
+                if (ne == MAXE) return none;
+                es[ne] = @intCast(k);
+                ef[ne] = @intCast(fi);
+                lx[ne] = Lx.of(l);
+                ne += 1;
+                ys[ny] = l.y0;
+                ys[ny + 1] = l.y1;
+                ny += 2;
+            }
+        }
+        if (ne < 2) return none;
+        const ymax = 2 * ne + ne * (ne - 1) / 2;
+        if (ymax > ys.len) {
+            const h = try TrapOut.gpa.alloc(f32, ymax);
+            @memcpy(h[0..ny], ys[0..ny]);
+            ys_heap = h;
+            ys = h;
+        }
+        // alturas donde se cortan dos aristas: ahí también cambia el orden
+        for (lx[0..ne], 0..) |la, a| {
+            for (lx[a + 1 .. ne]) |lb| {
+                if (la.x1 < lb.x0 or lb.x1 < la.x0) continue;
+                const y0 = @max(la.ya, lb.ya);
+                const y1 = @min(la.yb, lb.yb);
+                if (!(y1 > y0)) continue;
+                const v0 = la.at(y0) - lb.at(y0);
+                const v1 = la.at(y1) - lb.at(y1);
+                if ((v0 < 0 and v1 > 0) or (v0 > 0 and v1 < 0)) {
+                    const yc: f32 = @floatCast(y0 + (y1 - y0) * (v0 / (v0 - v1)));
+                    if (yc > y0 and yc < y1) {
+                        ys[ny] = yc;
+                        ny += 1;
+                    }
+                }
+            }
+        }
+        std.sort.pdq(f32, ys[0..ny], {}, std.sort.asc(f32));
+        var nu: usize = 1;
+        for (ys[1..ny]) |v| {
+            if (v != ys[nu - 1]) {
+                ys[nu] = v;
+                nu += 1;
+            }
+        }
+        // colores umbralizados de los rellenos
+        for (fills) |f| {
+            var t4: [4][4]u32 = undefined;
+            ditherWords(f.rgb, &t4);
+            var t8: [4][8]u32 = undefined;
+            for (0..4) |yy| t8[yy] = t4[yy] ++ t4[yy];
+            try out.dith.append(TrapOut.gpa, t8);
+        }
+        // trapecios de la franja anterior, aún abiertos
+        var open0: usize = t0;
+        for (0..nu - 1) |k| {
+            const ya = ys[k];
+            const yb = ys[k + 1];
+            const ym = (@as(f64, ya) + yb) / 2;
+            var act: [MAXE]u8 = undefined;
+            var xm: [MAXE]f64 = undefined;
+            var na: usize = 0;
+            for (lx[0..ne], 0..) |e, q| {
+                if (e.ya <= ya and e.yb >= yb) {
+                    const x = e.at(ym);
+                    var z = na;
+                    while (z > 0 and xm[z - 1] > x) : (z -= 1) {
+                        xm[z] = xm[z - 1];
+                        act[z] = act[z - 1];
+                    }
+                    xm[z] = x;
+                    act[z] = @intCast(q);
+                    na += 1;
+                }
+            }
+            // el orden no cambia en la franja (con margen: la altura de un corte va redondeada)
+            for ([2]f64{ ya, yb }) |yy| {
+                var prev = -std.math.inf(f64);
+                for (act[0..na]) |q| {
+                    const x = lx[q].at(yy);
+                    if (x < prev - 1e-2) return out.undo(t0, d0);
+                    prev = x;
+                }
+            }
+            const open1 = out.traps.items.len;
+            var wind = [_]i32{0} ** RUN_MAX;
+            var mask: u32 = 0;
+            var cur: ?u32 = null;
+            var start: u32 = 0;
+            for (act[0..na]) |q| {
+                const ei = es[q];
+                const fi = ef[q];
+                const l = lines[ei];
+                wind[fi] += if (l.y0 < l.y1) 1 else -1;
+                const in = if (fills[fi].rule == .nonzero) wind[fi] != 0 else (wind[fi] & 1) != 0;
+                const bit = @as(u32, 1) << @intCast(fi);
+                mask = if (in) mask | bit else mask & ~bit;
+                const top: ?u32 = if (mask != 0) 31 - @as(u32, @clz(mask)) else null;
+                if (top == cur) continue;
+                // cambia el color de lo que sigue: se cierra el tramo anterior
+                if (cur) |cf| try out.add(open0, open1, lines, start, ei, @intCast(d0 + cf), ya, yb);
+                cur = top;
+                start = ei;
+            }
+            // abiertos: los que acaban en yb (van al final, en orden)
+            var o = open0;
+            while (o < out.traps.items.len and out.traps.items[o].y1 != yb) : (o += 1) {}
+            open0 = o;
+        }
+        return .{ t0, @intCast(out.traps.items.len) };
+    }
+
+    /// Vacía la lista de rellenos aplazados (las aristas de grabaciones copiadas ahí dejan de valer).
+    fn clearDeferred(r: *Renderer) void {
+        r.dfills.clearRetainingCapacity();
+        r.dlines.clearRetainingCapacity();
+        r.dplanes.clearRetainingCapacity();
+        r.dgen +%= 1;
+    }
+
+    /// Dibuja los rellenos aplazados (los pendientes en otro hilo y luego los de ahora), por
+    /// bandas de filas en paralelo.
+    pub fn flushDeferred(r: *Renderer) !void {
+        try r.waitDeferred();
+        const dst = r.defer_dst orelse return;
+        r.canvasReady(dst);
+        if (r.defer_virtual) {
+            // algo necesita el lienzo de muestras: se crea ahora (páginas nuevas del sistema, ya
+            // a cero; o el de una banda anterior, ya borrado) y se sigue como siempre
+            r.defer_virtual = false;
+            if (dst.data.len == 0) dst.data = try @import("../heap.zig").page.alloc(u8, dst.r.area() * 4);
+        }
+        if (r.dfills.items.len == 0) return;
+        defer r.clearDeferred();
+        const t0 = tnow();
+        defer prof_ns[4] += tnow() - t0;
+        if (r.defer_lazy) {
+            // (los rellenos de este modo nunca llevan semiplanos ni van en otro hilo)
+            r.defer_lazy = false;
+            r.defer_dst = null;
+            return flushFloat(dst, r.dfills.items, r.dlines.items);
+        }
+        try r.prepTraps();
+        try drawDeferred(r.gpa, dst, r.dfills.items, r.dlines.items, r.dplanes.items, r.shared());
+    }
+
+    /// Espera al lote de rellenos aplazados que se dibuja en otro hilo (véase kickDeferred).
+    pub fn waitDeferred(r: *Renderer) !void {
+        const t = r.dthread orelse return;
+        t.join();
+        r.dthread = null;
+        r.dfills2.clearRetainingCapacity();
+        r.dlines2.clearRetainingCapacity();
+        r.dplanes2.clearRetainingCapacity();
+        if (r.dfailed.load(.monotonic)) {
+            r.dfailed.store(false, .monotonic);
+            return error.OutOfMemory;
+        }
+    }
+
+    /// Lote grande de rellenos aplazados: se dibuja en otro hilo (con el resto de núcleos)
+    /// mientras este sigue interpretando y aplazando en el otro búfer. Solo un lote a la vez y
+    /// siempre en orden: el siguiente espera a que acabe este, y flushDeferred también.
+    fn kickDeferred(r: *Renderer) !void {
+        const dst = r.defer_dst orelse return;
+        r.canvasReady(dst);
+        try r.waitDeferred();
+        std.mem.swap(std.ArrayList(DFill), &r.dfills, &r.dfills2);
+        std.mem.swap(std.ArrayList(raster.Line), &r.dlines, &r.dlines2);
+        std.mem.swap(std.ArrayList([3]f64), &r.dplanes, &r.dplanes2);
+        r.dgen +%= 1;
+        const Bg = struct {
+            fn run(rr: *Renderer, d: *Pixmap) void {
+                // (sin grupos: solo los hay con el lienzo virtual, que nunca pinta en otro hilo)
+                drawDeferred(@import("../heap.zig").gpa, d, rr.dfills2.items, rr.dlines2.items, rr.dplanes2.items, .{}) catch rr.dfailed.store(true, .monotonic);
+            }
+        };
+        r.dthread = std.Thread.spawn(.{ .stack_size = parallel.STACK }, Bg.run, .{ r, dst }) catch {
+            // sin hilo: aquí mismo
+            Bg.run(r, dst);
+            return r.waitDeferredSync();
+        };
+    }
+
+    fn waitDeferredSync(r: *Renderer) !void {
+        r.dfills2.clearRetainingCapacity();
+        r.dlines2.clearRetainingCapacity();
+        r.dplanes2.clearRetainingCapacity();
+        if (r.dfailed.load(.monotonic)) {
+            r.dfailed.store(false, .monotonic);
+            return error.OutOfMemory;
+        }
+    }
+
+    fn drawDeferred(gpa: Allocator, dst: *Pixmap, fills_in: []const DFill, lines: []raster.Line, planes: []const [3]f64, gr: Groups) !void {
+        if (fills_in.len == 0) return;
+        const fills = fills_in;
+        const Rng = struct {
+            /// filas [a, b) que toca un relleno
+            fn rows(f: DFill) [2]f32 {
+                const reg = f.region;
+                return .{ @max(@as(f32, @floatFromInt(reg.y0)), f.miny), @min(@as(f32, @floatFromInt(reg.y1)), f.maxy + 1) };
+            }
+            /// filas enteras [a, b) relativas a y0 (dentro de [0, h))
+            fn irows(f: DFill, y0: i32, h: usize) [2]usize {
+                const ab = rows(f);
+                if (!(ab[1] > ab[0])) return .{ 1, 0 };
+                const fy0: f32 = @floatFromInt(y0);
+                const top: f32 = @floatFromInt(h - 1);
+                const a: usize = @intFromFloat(std.math.clamp(@floor(ab[0] - fy0), 0, top));
+                const b: usize = @intFromFloat(std.math.clamp(@floor(ab[1] - fy0), 0, top));
+                return .{ a, b };
+            }
+        };
+        // bandas solo sobre las filas que toca el lote
+        var ya: f32 = std.math.inf(f32);
+        var yb: f32 = -std.math.inf(f32);
+        for (fills) |f| {
+            const ab = Rng.rows(f);
+            if (!(ab[1] > ab[0])) continue;
+            ya = @min(ya, ab[0]);
+            yb = @max(yb, ab[1]);
+        }
+        if (!(yb > ya)) return;
+        const y0: i32 = std.math.clamp(@as(i32, @intFromFloat(@floor(ya))), dst.r.y0, dst.r.y1);
+        const y1: i32 = std.math.clamp(@as(i32, @intFromFloat(@ceil(yb))), y0, dst.r.y1);
+        if (y1 <= y0) return;
+        const h: usize = @intCast(y1 - y0);
+        // Bandas de trabajo parecido (los rellenos de un lote suelen amontonarse en pocas
+        // filas): coste estimado de cada fila = suma de los anchos que la cruzan (más un fijo).
+        const want = parallel.threadCount() * 4;
+        const rowc = try gpa.alloc(f64, h + 1);
+        defer gpa.free(rowc);
+        @memset(rowc, 0);
+        for (fills) |f| {
+            const ir = Rng.irows(f, y0, h);
+            if (ir[0] > ir[1]) continue;
+            const wd = std.math.clamp(@as(f64, f.maxx) - @as(f64, f.minx), 0, @as(f64, @floatFromInt(f.region.w()))) + 16;
+            rowc[ir[0]] += wd;
+            rowc[ir[1] + 1] -= wd;
+        }
+        var total: f64 = 0;
+        for (rowc[0..h]) |*v| {
+            total += v.*;
+            v.* = total; // coste de la fila
+        }
+        var sum_all: f64 = 0;
+        for (rowc[0..h]) |v| sum_all += v;
+        // límites de banda (en filas relativas) y banda de cada fila
+        const bnd = try gpa.alloc(u32, want + 1);
+        defer gpa.free(bnd);
+        const band_of = try gpa.alloc(u32, h);
+        defer gpa.free(band_of);
+        var nb: usize = 0;
+        {
+            const target = sum_all / @as(f64, @floatFromInt(want));
+            bnd[0] = 0;
+            var acc: f64 = 0;
+            var start: usize = 0;
+            for (0..h) |yy| {
+                acc += rowc[yy];
+                band_of[yy] = @intCast(nb);
+                const last = yy + 1 == h;
+                if (last or (acc >= target * @as(f64, @floatFromInt(nb + 1)) and yy + 1 - start >= 4 and nb + 1 < want)) {
+                    nb += 1;
+                    bnd[nb] = @intCast(yy + 1);
+                    start = yy + 1;
+                }
+            }
+        }
+        // rellenos de cada banda (en su orden), para no recorrerlos todos en cada una
+        const cnt = try gpa.alloc(u32, nb + 1);
+        defer gpa.free(cnt);
+        @memset(cnt, 0);
+        for (fills) |f| {
+            const ir = Rng.irows(f, y0, h);
+            if (ir[0] > ir[1]) continue;
+            for (band_of[ir[0]]..band_of[ir[1]] + 1) |b| cnt[b + 1] += 1;
+        }
+        for (0..nb) |b| cnt[b + 1] += cnt[b];
+        const idx = try gpa.alloc(u32, cnt[nb]);
+        defer gpa.free(idx);
+        {
+            const pos = try gpa.alloc(u32, nb);
+            defer gpa.free(pos);
+            @memcpy(pos, cnt[0..nb]);
+            for (fills, 0..) |f, fi| {
+                const ir = Rng.irows(f, y0, h);
+                if (ir[0] > ir[1]) continue;
+                for (band_of[ir[0]]..band_of[ir[1]] + 1) |b| {
+                    idx[pos[b]] = @intCast(fi);
+                    pos[b] += 1;
+                }
+            }
+        }
+        const Job = struct {
+            dst: *Pixmap,
+            fills: []const DFill,
+            lines: []raster.Line,
+            planes: []const [3]f64,
+            gr: Groups,
+            cnt: []const u32,
+            idx: []const u32,
+            y0: i32,
+            bnd: []const u32,
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(j: *@This(), bi: usize) void {
+                const band = IRect{ .x0 = j.dst.r.x0, .y0 = j.y0 + @as(i32, @intCast(j.bnd[bi])), .x1 = j.dst.r.x1, .y1 = j.y0 + @as(i32, @intCast(j.bnd[bi + 1])) };
+                var stack: std.ArrayList([3]f64) = .empty;
+                defer stack.deinit(@import("../heap.zig").gpa);
+                for (j.idx[j.cnt[bi]..j.cnt[bi + 1]]) |fi| {
+                    const f = &j.fills[fi];
+                    const reg = f.region.intersect(band);
+                    if (reg.isEmpty()) continue;
+                    drawOne(j.dst, f, j.lines, j.planes, j.gr, reg, &stack) catch j.failed.store(true, .monotonic);
+                }
+            }
+        };
+        var job = Job{ .dst = dst, .fills = fills, .lines = lines, .planes = planes, .gr = gr, .cnt = cnt, .idx = idx, .y0 = y0, .bnd = bnd };
+        parallel.forEach(nb, &job, Job.run);
+        if (job.failed.load(.monotonic)) return error.OutOfMemory;
+    }
+
+    /// Relleno liso ya desplazado listo para pintar: aristas (compartidas) más su
+    /// desplazamiento, caja ya desplazada y semiplanos de recorte.
+    const FillDesc = struct {
+        lines: []const raster.Line,
+        dx: f32 = 0,
+        dy: f32 = 0,
+        minx: f32,
+        miny: f32,
+        maxx: f32,
+        maxy: f32,
+        rule: raster.FillRule,
+        rgb: [3]f32,
+        alpha: f32,
+        planes: []const [3]f64,
+
+        fn ofDFill(f: *const DFill, lines: []const raster.Line, planes: []const [3]f64) FillDesc {
+            return .{ .lines = lines[f.l0..f.l1], .dx = f.dx, .dy = f.dy, .minx = f.minx, .miny = f.miny, .maxx = f.maxx, .maxy = f.maxy, .rule = f.rule, .rgb = f.rgb, .alpha = f.alpha, .planes = planes[f.p0..f.p1] };
+        }
+    };
+
+    /// Pinta un relleno aplazado (o la copia de grabación que es) en `dst`, solo dentro de `reg`.
+    /// `stack`: memoria de trabajo para los semiplanos de las copias anidadas.
+    fn drawOne(dst: *Pixmap, f: *const DFill, lines: []const raster.Line, planes: []const [3]f64, gr: Groups, reg: IRect, stack: *std.ArrayList([3]f64)) !void {
+        if (f.inst) {
+            stack.clearRetainingCapacity();
+            try stack.appendSlice(@import("../heap.zig").gpa, planes[f.p0..f.p1]);
+            return drawItems(dst, gr, f.l0, f.l1, f.dx, f.dy, stack, 0, reg);
+        }
+        const d = FillDesc.ofDFill(f, lines, planes);
+        if (bandFill(dst, &d, reg)) return;
+        try drawDFill(dst, &d, reg);
+    }
+
+    /// Pinta los elementos gr.items[g0..g1] de una grabación compartida desplazados (dx, dy), con
+    /// los semiplanos stack[lvl..] (ya desplazados) como recorte: lo mismo que haría
+    /// replayDeferred con cada relleno (los que quedan fuera de algún semiplano no se pintan; a
+    /// cada uno solo le llegan los que cortan su caja), anidando las copias de dentro.
+    fn drawItems(dst: *Pixmap, gr: Groups, g0: u32, g1: u32, dx: f32, dy: f32, stack: *std.ArrayList([3]f64), lvl: usize, reg: IRect) error{OutOfMemory}!void {
+        const hgpa = @import("../heap.zig").gpa;
+        const ry0: f32 = @floatFromInt(reg.y0);
+        const ry1: f32 = @floatFromInt(reg.y1);
+        const rx0: f32 = @floatFromInt(reg.x0);
+        const rx1: f32 = @floatFromInt(reg.x1);
+        const top = stack.items.len;
+        defer stack.shrinkRetainingCapacity(top);
+        var gi = g0;
+        items: while (gi < g1) {
+            const it = &gr.items[gi];
+            // tanda en trapecios: de una vez, con la caja de toda ella
+            const run = it.c1 > it.c0 and dst.dither;
+            gi += if (run) it.run else 1;
+            const bx = if (run) it.rbb else it.bb;
+            const minx = bx[0] + dx;
+            const miny = bx[1] + dy;
+            const maxx = bx[2] + dx;
+            const maxy = bx[3] + dy;
+            // (filas [miny, maxy + 1) como los rellenos aplazados; columnas con margen)
+            if (!(maxy + 1 > ry0 and miny < ry1 and maxx + 1 > rx0 and minx - 1 < rx1)) continue;
+            stack.shrinkRetainingCapacity(top);
+            // semiplanos que cortan la caja; si alguno la deja fuera entera, no se pinta
+            const cs = [4][2]f64{ .{ minx, miny }, .{ maxx, miny }, .{ minx, maxy }, .{ maxx, maxy } };
+            const Cut = struct {
+                fn count(q: [3]f64, pts: [4][2]f64) u32 {
+                    var nin: u32 = 0;
+                    for (pts) |pt| {
+                        if (q[0] * pt[0] + q[1] * pt[1] + q[2] >= 1e-6) nin += 1;
+                    }
+                    return nin;
+                }
+            };
+            for (lvl..top) |k| {
+                const q = stack.items[k];
+                const nin = Cut.count(q, cs);
+                if (nin == 0) continue :items;
+                if (nin < 4) try stack.append(hgpa, q);
+            }
+            if (it.inst) {
+                // los semiplanos propios de la copia, llevados al sitio de esta repetición
+                for (gr.planes[it.p0..it.p1]) |q0| {
+                    const q = [3]f64{ q0[0], q0[1], q0[2] - q0[0] * @as(f64, dx) - q0[1] * @as(f64, dy) };
+                    const nin = Cut.count(q, cs);
+                    if (nin == 0) continue :items;
+                    if (nin < 4) try stack.append(hgpa, q);
+                }
+                try drawItems(dst, gr, it.l0, it.l1, dx + it.dx, dy + it.dy, stack, top, reg);
+                continue;
+            }
+            if (run) {
+                trapsFill(dst, gr, it, dx, dy, stack.items[top..], reg);
+                continue;
+            }
+            const d = FillDesc{ .lines = gr.lines[it.l0..it.l1], .dx = dx, .dy = dy, .minx = minx, .miny = miny, .maxx = maxx, .maxy = maxy, .rule = it.rule, .rgb = it.rgb, .alpha = it.alpha, .planes = stack.items[top..] };
+            if (bandFill(dst, &d, reg)) continue;
+            try drawDFill(dst, &d, reg);
+        }
+    }
+
+    /// bandFill para un relleno partido en trapecios (trapezoids), desplazado (dx, dy): cada
+    /// fila de cada trapecio es un tramo entre sus dos aristas, sin ordenar cortes.
+    fn trapsFill(pix: *Pixmap, gr: Groups, it: *const GFill, dx: f32, dy: f32, planes: []const [3]f64, reg_in: IRect) void {
+        const bb = it.rbb;
+        if (!(bb[2] >= bb[0]) or !(bb[3] >= bb[1])) return;
+        const reg = IRect.fromRect(.{ .x0 = bb[0] + dx, .y0 = bb[1] + dy, .x1 = bb[2] + dx, .y1 = bb[3] + dy }).intersect(reg_in).intersect(pix.r);
+        if (reg.isEmpty()) return;
+        const fw: f32 = @floatFromInt(reg.w());
+        const rx0: f32 = @floatFromInt(reg.x0);
+        const pw: usize = @intCast(pix.r.w());
+        const ps = PlaneSink{ .inner = undefined, .planes = planes };
+        // recorte de los semiplanos de cada fila de la zona, una vez (PlaneSink.rowRange)
+        const MAXR = 64;
+        const N = 8;
+        var plo: [MAXR + N]i32 = undefined;
+        var phi: [MAXR + N]i32 = undefined;
+        const pre = planes.len > 0 and reg.h() <= MAXR;
+        if (pre) planeRows(planes, reg.y0, reg.y1, plo[0..MAXR], phi[0..MAXR]);
+        const fry0: f32 = @floatFromInt(reg.y0);
+        const fry1: f32 = @floatFromInt(reg.y1);
+        // los de arriba de la zona, de una vez (búsqueda binaria por el y1 mayor hasta cada uno)
+        const ts = gr.traps[it.c0..it.c1];
+        var lo: usize = 0;
+        var hi: usize = ts.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if ((ts[mid].ym + dy) + 1 < fry0) lo = mid + 1 else hi = mid;
+        }
+        // filas de 8 trapecios a la vez: con el centro en [y0, y1) (desplazados como los
+        // extremos de las aristas); ceil(t - 0.5) en f32 es exacto aquí (|t| < 2^22: restar
+        // 0,5 no redondea). Van por y0 creciente: el primero que empieza bajo la zona acaba.
+        const VT = @Vector(8, f32);
+        const VTI = @Vector(8, i32);
+        const c0: usize = it.c0;
+        var gi: usize = lo;
+        grupos: while (gi < ts.len) : (gi += 8) {
+            const ty0: VT = gr.ty0.ptr[c0 + gi ..][0..8].*;
+            const ty1: VT = gr.ty1.ptr[c0 + gi ..][0..8].*;
+            const a0 = ty0 + @as(VT, @splat(dy));
+            const a1 = ty1 + @as(VT, @splat(dy));
+            const lim = @as(VT, @splat(-4e6));
+            const lsup = @as(VT, @splat(4e6));
+            const y0v = @max(@as(VTI, @intFromFloat(@ceil(@min(@max(a0, lim), lsup) - @as(VT, @splat(0.5))))), @as(VTI, @splat(reg.y0)));
+            const y1v = @min(@as(VTI, @intFromFloat(@ceil(@min(@max(a1, lim), lsup) - @as(VT, @splat(0.5))))), @as(VTI, @splat(reg.y1)));
+            const dentro = std.simd.iota(u32, 8) < @as(@Vector(8, u32), @splat(@intCast(ts.len - gi)));
+            const fin = dentro & (a0 - @as(VT, @splat(1)) > @as(VT, @splat(fry1)));
+            const nfin: u8 = @bitCast(fin);
+            const hasta: u8 = if (nfin != 0) (@as(u8, 1) << @intCast(@ctz(nfin))) -% 1 else 0xff;
+            var tb: u8 = @as(u8, @bitCast(dentro & (y1v > y0v))) & hasta;
+            const y0a: [8]i32 = y0v;
+            const y1a: [8]i32 = y1v;
+            while (tb != 0) {
+                const kt: usize = @ctz(tb);
+                tb &= tb - 1;
+                const t = &ts[gi + kt];
+                const y0 = y0a[kt];
+                const y1 = y1a[kt];
+                // filas de 8 en 8: la arista de cada cadena (la última que ya vale) y los extremos
+                // de cada fila a la vez (las mismas cuentas que fila a fila)
+                const VF = @Vector(N, f32);
+                const VI = @Vector(N, i32);
+                const sp = struct {
+                    inline fn f(v: f32) VF {
+                        return @splat(v);
+                    }
+                }.f;
+                var y = y0;
+                while (y < y1) : (y += N) {
+                    const cy = sp(@floatFromInt(y)) + std.simd.iota(f32, N) + sp(0.5);
+                    const ml = cy >= sp(t.ls + dy);
+                    const mr = cy >= sp(t.rs + dy);
+                    const lX = @select(f32, ml, sp(t.l[1].x0 + dx), sp(t.l[0].x0 + dx));
+                    const lY = @select(f32, ml, sp(t.l[1].y0 + dy), sp(t.l[0].y0 + dy));
+                    const lK = @select(f32, ml, sp(t.l[1].k), sp(t.l[0].k));
+                    const rX = @select(f32, mr, sp(t.r[1].x0 + dx), sp(t.r[0].x0 + dx));
+                    const rY = @select(f32, mr, sp(t.r[1].y0 + dy), sp(t.r[0].y0 + dy));
+                    const rK = @select(f32, mr, sp(t.r[1].k), sp(t.r[0].k));
+                    const xl = lX + (cy - lY) * lK;
+                    const xr = rX + (cy - rY) * rK;
+                    const ia: VI = @intFromFloat(@min(@max(@ceil(xl - sp(0.5)) - sp(rx0), sp(0)), sp(fw)));
+                    const ib: VI = @intFromFloat(@min(@max(@ceil(xr - sp(0.5)) - sp(rx0), sp(0)), sp(fw)));
+                    var av = ia + @as(VI, @splat(reg.x0));
+                    var bv = ib + @as(VI, @splat(reg.x0));
+                    if (pre) {
+                        const k0: usize = @intCast(y - reg.y0);
+                        av = @max(av, @as(VI, plo[k0..][0..N].*));
+                        bv = @min(bv, @as(VI, phi[k0..][0..N].*));
+                    }
+                    const aa: [N]i32 = av;
+                    const ba: [N]i32 = bv;
+                    // solo las filas con algo (con el recorte ya puesto, si lo está)
+                    const en = std.simd.iota(i32, N) < @as(VI, @splat(y1 - y));
+                    const lleno = if (planes.len > 0 and !pre) en else en & (bv > av);
+                    var bits: u8 = @bitCast(lleno);
+                    const dt = &gr.dith[t.f];
+                    while (bits != 0) {
+                        const kk: usize = @ctz(bits);
+                        bits &= bits - 1;
+                        var a = aa[kk];
+                        var b = ba[kk];
+                        const yr = y + @as(i32, @intCast(kk));
+                        if (planes.len > 0 and !pre) {
+                            const rr = ps.rowRange(yr);
+                            a = @max(a, rr[0]);
+                            b = @min(b, rr[1]);
+                        }
+                        const row: [*]u32 = @ptrCast(@alignCast(pix.data.ptr + @as(usize, @intCast(yr - pix.r.y0)) * pw * 4));
+                        const ph: usize = @intCast(a & 3);
+                        const drow = &dt[@as(usize, @intCast(yr & 3))];
+                        const vs: [4]u32 = drow[ph..][0..4].*;
+                        const V16 = @Vector(16, u32);
+                        const pat: V16 = @shuffle(u32, @as(@Vector(4, u32), vs), undefined, @Vector(16, i32){ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 });
+                        const off: usize = @intCast(a - pix.r.x0);
+                        const n = b - a;
+                        if (n <= 16 and off + 16 <= pw) {
+                            // tramo corto: 16 palabras leídas y reescritas, solo cambian las del
+                            // tramo (sin saltos que dependan de su largo; no sale de la fila)
+                            const m = std.simd.iota(i32, 16) < @as(@Vector(16, i32), @splat(n));
+                            const p16: *align(4) [16]u32 = @ptrCast(row + off);
+                            p16.* = @select(u32, m, pat, @as(V16, p16.*));
+                            continue;
+                        }
+                        if (n <= 0) continue;
+                        const dw = row[off..][0..@intCast(n)];
+                        if (dw.len >= 16) {
+                            // de 16 en 16 y los 16 últimos solapados (sin cola)
+                            var q: usize = 0;
+                            while (q + 16 < dw.len) : (q += 16) dw[q..][0..16].* = pat;
+                            const ve: [4]u32 = drow[(ph + dw.len) & 3 ..][0..4].*;
+                            dw[dw.len - 16 ..][0..16].* = @shuffle(u32, @as(@Vector(4, u32), ve), undefined, @Vector(16, i32){ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 });
+                        } else for (dw, 0..) |*d, q| {
+                            d.* = drow[(ph + q) & 3];
+                        }
+                    }
+                }
+            }
+            if (nfin != 0) break :grupos;
+        }
+    }
+
+    /// PlaneSink.rowRange de las filas [y0, y1) (como mucho 64), de 8 en 8 (las mismas cuentas)
+    fn planeRows(planes: []const [3]f64, y0: i32, y1: i32, olo: *[64]i32, ohi: *[64]i32) void {
+        const N = 8;
+        const V = @Vector(N, f64);
+        var y = y0;
+        while (y < y1) : (y += N) {
+            const yc = @as(V, @splat(@as(f64, @floatFromInt(y)))) + std.simd.iota(f64, N) + @as(V, @splat(0.5));
+            var lo: V = @splat(-1e9);
+            var hi: V = @splat(1e9);
+            var vacia: @Vector(N, bool) = @splat(false);
+            for (planes) |q| {
+                const v = @as(V, @splat(q[1])) * yc + @as(V, @splat(q[2]));
+                if (@abs(q[0]) <= 1e-12 * @abs(q[1])) {
+                    vacia = vacia | (v < @as(V, @splat(0)));
+                    continue;
+                }
+                const t = -v / @as(V, @splat(q[0]));
+                if (q[0] > 0) lo = @max(lo, @ceil(t - @as(V, @splat(0.5)))) else hi = @min(hi, @floor(t - @as(V, @splat(0.5))) + @as(V, @splat(1)));
+            }
+            vacia = vacia | !(hi > lo);
+            const z: V = @splat(0);
+            const li: @Vector(N, i32) = @intFromFloat(@select(f64, vacia, z, lo));
+            const hj: @Vector(N, i32) = @intFromFloat(@select(f64, vacia, z, hi));
+            const la: [N]i32 = li;
+            const ha: [N]i32 = hj;
+            const n: usize = @intCast(@min(N, y1 - y));
+            const k0: usize = @intCast(y - y0);
+            for (0..n) |k| {
+                olo[k0 + k] = la[k];
+                ohi[k0 + k] = ha[k];
+            }
+        }
+    }
+
+    /// Colores umbralizados de `rgb` en palabras RGBA (como FillSink.ditherTable).
+    fn ditherWords(rgb: [3]f32, tb: *[4][4]u32) void {
+        const V = @Vector(4, f32);
+        const c255 = [3]f32{ rgb[0] * 255, rgb[1] * 255, rgb[2] * 255 };
+        for (0..4) |yy| {
+            var tv: V = undefined;
+            inline for (0..4) |xx| tv[xx] = (@as(f32, @floatFromInt(canvas.BAYER4[yy][xx])) + 0.5) * (1.0 / 16.0);
+            var ch: [3]@Vector(4, u8) = undefined;
+            inline for (0..3) |q| ch[q] = @intFromFloat(@min(@as(V, @splat(255)), @as(V, @splat(c255[q])) + tv));
+            inline for (0..4) |xx| tb[yy][xx] = @bitCast([4]u8{ ch[0][xx], ch[1][xx], ch[2][xx], 255 });
+        }
+    }
+
+    /// Pinta el relleno `d` en `dst`, solo dentro de `reg` (las copias repetidas trasladan aquí
+    /// sus aristas compartidas, en una copia local).
+    fn drawDFill(dst: *Pixmap, d: *const FillDesc, reg: IRect) !void {
+        const hgpa = @import("../heap.zig").gpa;
+        var e = raster.Edges{ .minx = d.minx, .miny = d.miny, .maxx = d.maxx, .maxy = d.maxy };
+        const src = d.lines;
+        var tmp: [256]raster.Line = undefined;
+        var owned: []raster.Line = &.{};
+        defer if (owned.len > 0) hgpa.free(owned);
+        if (d.dx != 0 or d.dy != 0) {
+            const t = if (src.len <= tmp.len) tmp[0..src.len] else blk: {
+                owned = try hgpa.alloc(raster.Line, src.len);
+                break :blk owned;
+            };
+            for (t, src) |*o, ln| o.* = .{ .x0 = ln.x0 + d.dx, .y0 = ln.y0 + d.dy, .x1 = ln.x1 + d.dx, .y1 = ln.y1 + d.dy };
+            e.lines = .{ .items = t, .capacity = t.len };
+        } else e.lines = .{ .items = @constCast(src), .capacity = src.len };
+        var sink = canvas.FillSink{ .dst = dst, .paint = .{ .solid = d.rgb }, .alpha = d.alpha, .clip = null, .smask = null, .blend = .normal };
+        const tb = if (dst.dither) canvas.FillSink.ditherTable(d.rgb) else undefined;
+        if (dst.dither) sink.dith = &tb;
+        if (d.planes.len > 0) {
+            const ps = PlaneSink{ .inner = &sink, .planes = d.planes };
+            try raster.fill(hgpa, &e, d.rule, .center, reg, &ps);
+        } else try raster.fill(hgpa, &e, d.rule, .center, reg, &sink);
+    }
+
+    /// drawDFill para un relleno opaco de pocas aristas sobre un lienzo de muestras con umbral
+    /// ordenado: los mismos cálculos que raster.fill (.center) con FillSink y PlaneSink, pero
+    /// sin sus comprobaciones por tramo (el rango de los semiplanos se calcula una vez por fila
+    /// y los colores umbralizados, una vez por relleno). false: no aplica.
+    fn bandFill(pix: *Pixmap, d: *const FillDesc, reg_in: IRect) bool {
+        const MAXE = 64;
+        const src = d.lines;
+        if (!(d.alpha >= 1) or src.len > MAXE or !pix.dither) return false;
+        if (!(d.maxx >= d.minx) or !(d.maxy >= d.miny)) return true;
+        const reg = IRect.fromRect(.{ .x0 = d.minx, .y0 = d.miny, .x1 = d.maxx, .y1 = d.maxy }).intersect(reg_in).intersect(pix.r);
+        if (reg.isEmpty()) return true;
+        // aristas no horizontales que cruzan algún centro de fila de la zona, por y mínima
+        const Ed = struct { ymin: f32, ymax: f32, x0: f32, dxdy: f32, dir: i32 };
+        var es: [MAXE]Ed = undefined;
+        var n: usize = 0;
+        const ylo = @as(f32, @floatFromInt(reg.y0)) + 0.5;
+        const yhi = @as(f32, @floatFromInt(reg.y1 - 1)) + 0.5;
+        for (src) |sl| {
+            const l = raster.Line{ .x0 = sl.x0 + d.dx, .y0 = sl.y0 + d.dy, .x1 = sl.x1 + d.dx, .y1 = sl.y1 + d.dy };
+            if (l.y0 == l.y1) continue;
+            const up = l.y0 < l.y1;
+            const ya = if (up) l.y0 else l.y1;
+            const yb = if (up) l.y1 else l.y0;
+            if (yb <= ylo or ya > yhi) continue;
+            const xa = if (up) l.x0 else l.x1;
+            const xb = if (up) l.x1 else l.x0;
+            const e = Ed{ .ymin = ya, .ymax = yb, .x0 = xa, .dxdy = (xb - xa) / (yb - ya), .dir = if (up) 1 else -1 };
+            var z = n;
+            while (z > 0 and es[z - 1].ymin > e.ymin) : (z -= 1) es[z] = es[z - 1];
+            es[z] = e;
+            n += 1;
+        }
+        if (n < 2) return true;
+        // colores ya umbralizados (como FillSink.ditherTable)
+        var tb: [4][4]u32 = undefined;
+        {
+            const V = @Vector(4, f32);
+            const c255 = [3]f32{ d.rgb[0] * 255, d.rgb[1] * 255, d.rgb[2] * 255 };
+            for (0..4) |yy| {
+                var tv: V = undefined;
+                inline for (0..4) |xx| tv[xx] = (@as(f32, @floatFromInt(canvas.BAYER4[yy][xx])) + 0.5) * (1.0 / 16.0);
+                var ch: [3]@Vector(4, u8) = undefined;
+                inline for (0..3) |q| ch[q] = @intFromFloat(@min(@as(V, @splat(255)), @as(V, @splat(c255[q])) + tv));
+                inline for (0..4) |xx| tb[yy][xx] = @bitCast([4]u8{ ch[0][xx], ch[1][xx], ch[2][xx], 255 });
+            }
+        }
+        // aristas activas, en el orden de x de la fila anterior (casi siempre sigue valiendo:
+        // la ordenación por inserción de cada fila es casi lineal)
+        const X = struct { x: f32, d: i32, e: u8 };
+        var xs: [MAXE]X = undefined;
+        var nx: usize = 0;
+        const fw: f32 = @floatFromInt(reg.w());
+        const rx0: f32 = @floatFromInt(reg.x0);
+        const pw: usize = @intCast(pix.r.w());
+        const ps = PlaneSink{ .inner = undefined, .planes = d.planes };
+        var next: usize = 0;
+        var y = reg.y0;
+        while (y < reg.y1) : (y += 1) {
+            const cy = @as(f32, @floatFromInt(y)) + 0.5;
+            // quitar las que acaban y poner al día la x de las demás (sin cambiar su orden)
+            var m: usize = 0;
+            for (xs[0..nx]) |v| {
+                const e = es[v.e];
+                if (e.ymax <= cy) continue;
+                xs[m] = .{ .x = e.x0 + (cy - e.ymin) * e.dxdy, .d = v.d, .e = v.e };
+                m += 1;
+            }
+            nx = m;
+            while (next < n and es[next].ymin <= cy) : (next += 1) {
+                const e = es[next];
+                if (e.ymax <= cy) continue;
+                xs[nx] = .{ .x = e.x0 + (cy - e.ymin) * e.dxdy, .d = e.dir, .e = @intCast(next) };
+                nx += 1;
+            }
+            {
+                var q: usize = 1;
+                while (q < nx) : (q += 1) {
+                    const v = xs[q];
+                    var z = q;
+                    while (z > 0 and xs[z - 1].x > v.x) : (z -= 1) xs[z] = xs[z - 1];
+                    xs[z] = v;
+                }
+            }
+            if (nx < 2) {
+                if (nx == 0 and next >= n) break;
+                continue;
+            }
+            // recorte de los semiplanos en esta fila (PlaneSink.rowRange)
+            var lo: i32 = pix.r.x0;
+            var hi: i32 = pix.r.x1;
+            if (d.planes.len > 0) {
+                const rr = ps.rowRange(y);
+                lo = @max(lo, rr[0]);
+                hi = @min(hi, rr[1]);
+                if (hi <= lo) continue;
+            }
+            const words: []align(1) u32 = std.mem.bytesAsSlice(u32, pix.data[@as(usize, @intCast(y - pix.r.y0)) * pw * 4 ..][0 .. pw * 4]);
+            const trow = &tb[@as(usize, @intCast(y & 3))];
+            var wind: i32 = 0;
+            for (xs[0 .. nx - 1], 0..) |c, i| {
+                wind += c.d;
+                const inside = if (d.rule == .nonzero) wind != 0 else (wind & 1) != 0;
+                if (!inside) continue;
+                const ia: i32 = @intFromFloat(std.math.clamp(@ceil(c.x - 0.5) - rx0, 0, fw));
+                const ib: i32 = @intFromFloat(std.math.clamp(@ceil(xs[i + 1].x - 0.5) - rx0, 0, fw));
+                if (ib <= ia) continue;
+                const a = @max(reg.x0 + ia, lo);
+                const b = @min(reg.x0 + ib, hi);
+                if (b <= a) continue;
+                var vs: [4]u32 = undefined;
+                inline for (0..4) |q| vs[q] = trow[@as(usize, @intCast((a + @as(i32, q)) & 3))];
+                const dw = words[@intCast(a - pix.r.x0)..@intCast(b - pix.r.x0)];
+                var t: usize = 0;
+                while (t + 4 <= dw.len) : (t += 4) dw[t..][0..4].* = vs;
+                while (t < dw.len) : (t += 1) dw[t] = vs[t & 3];
+            }
+        }
+        return true;
+    }
+
+    /// Lienzo de muestras virtual (`vr`, origen 0,0; SS_K×SS_K muestras por píxel): los rellenos
+    /// aplazados se pintan por bandas de filas, cada una en un búfer del hilo que cabe en caché,
+    /// y cada banda se reduce directamente a sus filas de `small`. Igual que pintarlos en el
+    /// lienzo entero y reducirlo, sin ese lienzo (16 veces la zona) ni su ancho de banda.
+    fn drawReduce(gpa: Allocator, vr: IRect, fills: []const DFill, lines: []const raster.Line, planes: []const [3]f64, gr: Groups, out: RedOut) !void {
+        const S = SS_K;
+        // filas de muestras por banda (múltiplo de S): 4000 muestras de ancho son 512 KB
+        const BH = 32;
+        const H: usize = @intCast(vr.h());
+        const W: usize = @intCast(vr.w());
+        const nb = (H + BH - 1) / BH;
+        if (nb == 0 or W == 0) return;
+        const Rng = struct {
+            /// bandas [a, b] que puede tocar un relleno
+            fn bands(f: *const DFill, vr_: IRect, nb_: usize) ?[2]usize {
+                const reg = f.region.intersect(vr_);
+                if (reg.isEmpty()) return null;
+                const a = @max(@as(f32, @floatFromInt(reg.y0)), f.miny);
+                const b = @min(@as(f32, @floatFromInt(reg.y1)), f.maxy + 1);
+                if (!(b > a)) return null;
+                const fy0: f32 = @floatFromInt(vr_.y0);
+                const top: f32 = @floatFromInt(nb_ * BH - 1);
+                const ia: usize = @intFromFloat(std.math.clamp(@floor(a - fy0), 0, top));
+                const ib: usize = @intFromFloat(std.math.clamp(@floor(b - fy0), 0, top));
+                return .{ ia / BH, ib / BH };
+            }
+        };
+        // rellenos de cada banda (en su orden)
+        const cnt = try gpa.alloc(u32, nb + 1);
+        defer gpa.free(cnt);
+        @memset(cnt, 0);
+        for (fills) |*f| {
+            const ab = Rng.bands(f, vr, nb) orelse continue;
+            for (ab[0]..ab[1] + 1) |b| cnt[b + 1] += 1;
+        }
+        for (0..nb) |b| cnt[b + 1] += cnt[b];
+        const idx = try gpa.alloc(u32, cnt[nb]);
+        defer gpa.free(idx);
+        {
+            const pos = try gpa.alloc(u32, nb);
+            defer gpa.free(pos);
+            @memcpy(pos, cnt[0..nb]);
+            for (fills, 0..) |*f, fi| {
+                const ab = Rng.bands(f, vr, nb) orelse continue;
+                for (ab[0]..ab[1] + 1) |b| {
+                    idx[pos[b]] = @intCast(fi);
+                    pos[b] += 1;
+                }
+            }
+        }
+        // memoria de cada hilo: búfer de banda (se crea al primer uso) y pila de semiplanos
+        const nt = parallel.threadCount();
+        const bufs = try gpa.alloc([]u8, nt);
+        defer gpa.free(bufs);
+        @memset(bufs, &.{});
+        const stacks = try gpa.alloc(std.ArrayList([3]f64), nt);
+        defer gpa.free(stacks);
+        @memset(stacks, .empty);
+        defer {
+            const hgpa = @import("../heap.zig").gpa;
+            for (bufs) |b| if (b.len > 0) hgpa.free(b);
+            for (stacks) |*st| st.deinit(hgpa);
+        }
+        const Job = struct {
+            vr: IRect,
+            w: usize,
+            fills: []const DFill,
+            lines: []const raster.Line,
+            planes: []const [3]f64,
+            gr: Groups,
+            cnt: []const u32,
+            idx: []const u32,
+            bufs: [][]u8,
+            stacks: []std.ArrayList([3]f64),
+            out: RedOut,
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(j: *@This(), wk: usize, bi: usize) void {
+                const y0 = j.vr.y0 + @as(i32, @intCast(bi * BH));
+                const band = IRect{ .x0 = j.vr.x0, .y0 = y0, .x1 = j.vr.x1, .y1 = @min(j.vr.y1, y0 + BH) };
+                const bw: usize = @intCast(band.w());
+                if (j.bufs[wk].len == 0) j.bufs[wk] = @import("../heap.zig").gpa.alloc(u8, bw * BH * 4) catch {
+                    j.failed.store(true, .monotonic);
+                    return;
+                };
+                var pix = Pixmap{ .r = band, .data = j.bufs[wk][0 .. band.area() * 4], .dither = true };
+                @memset(pix.data, 0);
+                for (j.idx[j.cnt[bi]..j.cnt[bi + 1]]) |fi| {
+                    const f = &j.fills[fi];
+                    const reg = f.region.intersect(band);
+                    if (reg.isEmpty()) continue;
+                    drawOne(&pix, f, j.lines, j.planes, j.gr, reg, &j.stacks[wk]) catch j.failed.store(true, .monotonic);
+                }
+                // reducción SxS (premultiplicada), como en fillTilingSS
+                const rows: usize = @intCast(@divExact(band.h(), S));
+                const py0: usize = @intCast(@divExact(band.y0 - j.vr.y0, S));
+                for (0..rows) |ry| j.out.putReduced(py0 + ry, j.w, pix.data[ry * S * bw * 4 ..], bw * 4);
+            }
+        };
+        var job = Job{ .vr = vr, .w = W / S, .fills = fills, .lines = lines, .planes = planes, .gr = gr, .cnt = cnt, .idx = idx, .bufs = bufs, .stacks = stacks, .out = out };
+        parallel.forEachWorker(nb, &job, Job.run);
+        if (job.failed.load(.monotonic)) return error.OutOfMemory;
+    }
+
+    /// Arista de un relleno aplazado en coma flotante, preparada una vez para todas las bandas
+    /// (las mismas cuentas que raster.fillCenterSmall).
+    const FEdge = struct { ymin: f32, ymax: f32, x0: f32, dxdy: f32, dir: i32 };
+
+    /// Como flushDeferred, pero cada banda se pasa a coma flotante, se le componen todos sus
+    /// rellenos y se redondea una vez (capas semitransparentes superpuestas sin error acumulado).
+    fn flushFloat(dst: *Pixmap, fills: []const DFill, lines: []raster.Line) !void {
+        const wpx = dst.r.w();
+        if (wpx == 0) return;
+        const hgpa = @import("../heap.zig").gpa;
+        // bandas finas (~128 KB de coma flotante) y un búfer por hilo para todas las suyas: uno
+        // por banda pedía páginas nuevas al sistema cada vez (y sus fallos de página)
+        const BH: usize = std.math.clamp((1 << 13) / wpx, 1, 32);
+        const h: usize = @intCast(dst.r.h());
+        const nb = (h + BH - 1) / BH;
+        const nt = parallel.threadCount();
+        const bufs = try hgpa.alloc([]f32, nt);
+        defer hgpa.free(bufs);
+        @memset(bufs, &.{});
+        defer for (bufs) |b| hgpa.free(b);
+        // aristas de cada relleno pequeño, ordenadas una sola vez (antes, en cada banda: miles
+        // de rellenos por pocas filas cada uno)
+        const fo = try hgpa.alloc(u32, fills.len + 1);
+        defer hgpa.free(fo);
+        var fe: std.ArrayList(FEdge) = .empty;
+        defer fe.deinit(hgpa);
+        try fe.ensureTotalCapacity(hgpa, lines.len);
+        for (fills, 0..) |f, fi| {
+            fo[fi] = @intCast(fe.items.len);
+            if (f.l1 - f.l0 > raster.SMALL_EDGES) continue;
+            const e0 = fe.items.len;
+            for (lines[f.l0..f.l1]) |l| {
+                if (l.y0 == l.y1) continue;
+                const up = l.y0 < l.y1;
+                const ya = if (up) l.y0 else l.y1;
+                const yb = if (up) l.y1 else l.y0;
+                const xa = if (up) l.x0 else l.x1;
+                const xb = if (up) l.x1 else l.x0;
+                const e = FEdge{ .ymin = ya, .ymax = yb, .x0 = xa, .dxdy = (xb - xa) / (yb - ya), .dir = if (up) 1 else -1 };
+                // inserción estable por y mínima
+                fe.appendAssumeCapacity(e);
+                const it = fe.items;
+                var z = it.len - 1;
+                while (z > e0 and it[z - 1].ymin > e.ymin) : (z -= 1) it[z] = it[z - 1];
+                it[z] = e;
+            }
+        }
+        fo[fills.len] = @intCast(fe.items.len);
+        // rellenos de cada banda, en su orden (con una banda de margen a cada lado: la prueba
+        // exacta se repite dentro)
+        const cnt = try hgpa.alloc(u32, nb + 1);
+        defer hgpa.free(cnt);
+        @memset(cnt, 0);
+        const Bands = struct {
+            fn of(f: *const DFill, y0: i32, bh: usize, nb_: usize) ?[2]usize {
+                if (!(f.maxy >= f.miny)) return null;
+                const top: f32 = @floatFromInt(nb_ - 1);
+                const fy0: f32 = @floatFromInt(y0);
+                const fbh: f32 = @floatFromInt(bh);
+                const a: usize = @intFromFloat(std.math.clamp(@floor((f.miny - fy0) / fbh) - 1, 0, top));
+                const b: usize = @intFromFloat(std.math.clamp(@floor((f.maxy - fy0) / fbh) + 1, 0, top));
+                return .{ a, b };
+            }
+        };
+        for (fills) |*f| {
+            const ab = Bands.of(f, dst.r.y0, BH, nb) orelse continue;
+            for (ab[0]..ab[1] + 1) |b| cnt[b + 1] += 1;
+        }
+        for (0..nb) |b| cnt[b + 1] += cnt[b];
+        const idx = try hgpa.alloc(u32, cnt[nb]);
+        defer hgpa.free(idx);
+        {
+            const pos = try hgpa.alloc(u32, nb);
+            defer hgpa.free(pos);
+            @memcpy(pos, cnt[0..nb]);
+            for (fills, 0..) |*f, fi| {
+                const ab = Bands.of(f, dst.r.y0, BH, nb) orelse continue;
+                for (ab[0]..ab[1] + 1) |b| {
+                    idx[pos[b]] = @intCast(fi);
+                    pos[b] += 1;
+                }
+            }
+        }
+        const Job = struct {
+            dst: *Pixmap,
+            fills: []const DFill,
+            lines: []raster.Line,
+            fe: []const FEdge,
+            fo: []const u32,
+            cnt: []const u32,
+            idx: []const u32,
+            bh: usize,
+            bufs: [][]f32,
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(j: *@This(), wk: usize, bi: usize) void {
+                const by0 = j.dst.r.y0 + @as(i32, @intCast(bi * j.bh));
+                const band = IRect{ .x0 = j.dst.r.x0, .y0 = by0, .x1 = j.dst.r.x1, .y1 = @min(j.dst.r.y1, by0 + @as(i32, @intCast(j.bh))) };
+                const fy0: f32 = @floatFromInt(band.y0);
+                const fy1: f32 = @floatFromInt(band.y1);
+                const mine = j.idx[j.cnt[bi]..j.cnt[bi + 1]];
+                // solo el rectángulo que tocan los rellenos de la banda pasa a coma flotante
+                var u = IRect{ .x0 = std.math.maxInt(i32), .y0 = std.math.maxInt(i32), .x1 = std.math.minInt(i32), .y1 = std.math.minInt(i32) };
+                for (mine) |fi| {
+                    const f = &j.fills[fi];
+                    if (f.maxy < fy0 or f.miny > fy1) continue;
+                    const e = raster.Edges{ .minx = f.minx, .miny = f.miny, .maxx = f.maxx, .maxy = f.maxy };
+                    const reg = e.bbox().intersect(f.region).intersect(band);
+                    if (reg.isEmpty()) continue;
+                    u = .{ .x0 = @min(u.x0, reg.x0), .y0 = @min(u.y0, reg.y0), .x1 = @max(u.x1, reg.x1), .y1 = @max(u.y1, reg.y1) };
+                }
+                if (u.isEmpty()) return;
+                const w = u.w();
+                if (j.bufs[wk].len < u.area() * 4) {
+                    @import("../heap.zig").gpa.free(j.bufs[wk]);
+                    j.bufs[wk] = &.{};
+                    j.bufs[wk] = @import("../heap.zig").gpa.alloc(f32, j.dst.r.w() * j.bh * 4) catch {
+                        j.failed.store(true, .monotonic);
+                        return;
+                    };
+                }
+                const buf = j.bufs[wk][0 .. u.area() * 4];
+                const xoff: usize = @intCast((u.x0 - j.dst.r.x0) * 4);
+                var y = u.y0;
+                while (y < u.y1) : (y += 1) {
+                    const src = j.dst.row(y)[xoff..][0 .. w * 4];
+                    const fb = buf[@as(usize, @intCast(y - u.y0)) * w * 4 ..][0 .. w * 4];
+                    var q: usize = 0;
+                    while (q + 16 <= src.len) : (q += 16) {
+                        const bv: @Vector(16, u8) = src[q..][0..16].*;
+                        fb[q..][0..16].* = @as(@Vector(16, f32), @floatFromInt(bv));
+                    }
+                    for (src[q..], fb[q..]) |b, *v| v.* = @floatFromInt(b);
+                }
+                for (mine) |fi| {
+                    const f = &j.fills[fi];
+                    if (f.maxy < fy0 or f.miny > fy1) continue;
+                    const reg = f.region.intersect(u);
+                    if (reg.isEmpty()) continue;
+                    var e = raster.Edges{ .minx = f.minx, .miny = f.miny, .maxx = f.maxx, .maxy = f.maxy };
+                    const sink = canvas.FloatSink{ .r = u, .data = buf, .rgb = .{ f.rgb[0] * 255, f.rgb[1] * 255, f.rgb[2] * 255 }, .alpha = f.alpha };
+                    if (f.l1 - f.l0 > raster.SMALL_EDGES) {
+                        e.lines = .{ .items = j.lines[f.l0..f.l1], .capacity = f.l1 - f.l0 };
+                        raster.fill(@import("../heap.zig").gpa, &e, f.rule, .center, reg, &sink) catch j.failed.store(true, .monotonic);
+                        continue;
+                    }
+                    // lo mismo que raster.fill(.center) con las aristas ya preparadas
+                    const region = e.bbox().intersect(reg);
+                    if (region.isEmpty() or f.l1 == f.l0) continue;
+                    centerFloat(j.fe[j.fo[fi]..j.fo[fi + 1]], f.rule, region, &sink);
+                }
+                y = u.y0;
+                while (y < u.y1) : (y += 1) {
+                    const dr = j.dst.row(y)[xoff..][0 .. w * 4];
+                    const fb = buf[@as(usize, @intCast(y - u.y0)) * w * 4 ..][0 .. w * 4];
+                    // (lo mismo que clamp(v + 0.5, 0, 255) truncado, de dieciséis en dieciséis)
+                    var q: usize = 0;
+                    while (q + 16 <= dr.len) : (q += 16) {
+                        const V = @Vector(16, f32);
+                        const v: V = fb[q..][0..16].*;
+                        const cl = @max(@as(V, @splat(0)), @min(v + @as(V, @splat(0.5)), @as(V, @splat(255))));
+                        dr[q..][0..16].* = @as(@Vector(16, u8), @intFromFloat(cl));
+                    }
+                    for (dr[q..], fb[q..]) |*b, v| b.* = @intFromFloat(std.math.clamp(v + 0.5, 0, 255));
+                }
+            }
+        };
+        var job = Job{ .dst = dst, .fills = fills, .lines = lines, .fe = fe.items, .fo = fo, .cnt = cnt, .idx = idx, .bh = BH, .bufs = bufs };
+        // pocos rellenos (un trazo suelto entre texto, p. ej.): en este hilo, sin despertar a nadie
+        if (fills.len < 8) {
+            for (0..nb) |bi| Job.run(&job, 0, bi);
+        } else parallel.forEachWorker(nb, &job, Job.run);
+        if (job.failed.load(.monotonic)) return error.OutOfMemory;
+    }
+
+    /// Filas de `region` de un relleno por centros de píxel (raster.fillCenterSmall con las
+    /// aristas ya ordenadas por y mínima): activas son las de ymin <= cy < ymax, y los tramos
+    /// salen igual sea cual sea el orden de dos cortes con la misma x. De ocho en ocho filas,
+    /// arista por arista: las filas con dos cortes (casi todas) son el tramo entre el menor y el
+    /// mayor, sin ordenar ni contar vueltas; las demás, como siempre.
+    fn centerFloat(es: []const FEdge, rule: raster.FillRule, region: IRect, sink: *const canvas.FloatSink) void {
+        if (es.len < 2) return;
+        const V = @Vector(8, f32);
+        const fw: f32 = @floatFromInt(region.w());
+        const rx0: f32 = @floatFromInt(region.x0);
+        const iota: @Vector(8, i32) = std.simd.iota(i32, 8);
+        // (con una y que no es un número, el orden de activación del camino general es el que
+        // decide qué aristas cuentan: todas las filas por ese camino)
+        for (es) |e| if (std.math.isNan(e.ymin) or std.math.isNan(e.ymax)) {
+            var yy = region.y0;
+            while (yy < region.y1) : (yy += 1) centerRow(es, rule, yy, @as(f32, @floatFromInt(yy)) + 0.5, rx0, fw, region.x0, sink);
+            return;
+        };
+        var y = region.y0;
+        while (y < region.y1) : (y += 8) {
+            const n: usize = @intCast(@min(8, region.y1 - y));
+            const cy = @as(V, @floatFromInt(@as(@Vector(8, i32), @splat(y)) + iota)) + @as(V, @splat(0.5));
+            var lo: V = @splat(std.math.inf(f32));
+            var hi: V = @splat(-std.math.inf(f32));
+            var cnt: @Vector(8, u32) = @splat(0);
+            var odd: @Vector(8, bool) = @splat(false);
+            for (es) |e| {
+                const m = (@as(V, @splat(e.ymin)) <= cy) & (cy < @as(V, @splat(e.ymax)));
+                if (!@reduce(.Or, m)) {
+                    if (e.ymin > cy[n - 1]) break;
+                    continue;
+                }
+                const x = @as(V, @splat(e.x0)) + (cy - @as(V, @splat(e.ymin))) * @as(V, @splat(e.dxdy));
+                cnt += @select(u32, m, @as(@Vector(8, u32), @splat(1)), @as(@Vector(8, u32), @splat(0)));
+                odd = odd | (m & (x != x));
+                lo = @select(f32, m, @min(lo, x), lo);
+                hi = @select(f32, m, @max(hi, x), hi);
+            }
+            for (0..n) |k| {
+                const yk = y + @as(i32, @intCast(k));
+                if (cnt[k] < 2) continue;
+                if (cnt[k] > 2 or odd[k]) {
+                    centerRow(es, rule, yk, cy[k], rx0, fw, region.x0, sink);
+                    continue;
+                }
+                const ia: usize = @intFromFloat(std.math.clamp(@ceil(lo[k] - 0.5) - rx0, 0, fw));
+                const ib: usize = @intFromFloat(std.math.clamp(@ceil(hi[k] - 0.5) - rx0, 0, fw));
+                if (ib <= ia) continue;
+                _ = sink.spanFull(yk, region.x0 + @as(i32, @intCast(ia)), ib - ia);
+            }
+        }
+    }
+
+    /// Una fila de centerFloat por el camino general (cortes ordenados y regla de relleno).
+    fn centerRow(es: []const FEdge, rule: raster.FillRule, y: i32, cy: f32, rx0: f32, fw: f32, x0: i32, sink: *const canvas.FloatSink) void {
+        const X = struct { x: f32, d: i32 };
+        var xs: [raster.SMALL_EDGES]X = undefined;
+        var nx: usize = 0;
+        for (es) |e| {
+            if (!(e.ymin <= cy)) break;
+            if (e.ymax <= cy) continue;
+            const v = X{ .x = e.x0 + (cy - e.ymin) * e.dxdy, .d = e.dir };
+            var z = nx;
+            while (z > 0 and xs[z - 1].x > v.x) : (z -= 1) xs[z] = xs[z - 1];
+            xs[z] = v;
+            nx += 1;
+        }
+        if (nx < 2) return;
+        var wind: i32 = 0;
+        for (xs[0 .. nx - 1], 0..) |c, i| {
+            wind += c.d;
+            const inside = if (rule == .nonzero) wind != 0 else (wind & 1) != 0;
+            if (!inside) continue;
+            const ia: usize = @intFromFloat(std.math.clamp(@ceil(c.x - 0.5) - rx0, 0, fw));
+            const ib: usize = @intFromFloat(std.math.clamp(@ceil(xs[i + 1].x - 0.5) - rx0, 0, fw));
+            if (ib <= ia) continue;
+            _ = sink.spanFull(y, x0 + @as(i32, @intCast(ia)), ib - ia);
+        }
+    }
+
+    /// Pone en la cola la tinta de un splat ya resuelto (alfas por píxel, 0 fuera de la zona).
+    /// false: no cabe (sin memoria); entonces hay que dibujarlo directamente.
+    pub fn queueSplat(r: *Renderer, x: i32, y: i32, a: [4]f32, rgb: [3]f32) bool {
+        const dst = r.splat_dst orelse return false;
+        const items = r.sq.cols.items;
+        if (items.len == 0 or !std.mem.eql(f32, &items[items.len - 1], &rgb)) {
+            r.sq.cols.append(r.gpa, rgb) catch return false;
+        }
+        const col: u32 = @intCast(r.sq.cols.items.len - 1);
+        // filas dentro del lienzo y con tinta (fuera de la zona las alfas ya son 0)
+        const top_ok = y >= dst.r.y0 and y < dst.r.y1 and (a[0] > 0 or a[1] > 0);
+        const bot_ok = y + 1 >= dst.r.y0 and y + 1 < dst.r.y1 and (a[2] > 0 or a[3] > 0);
+        if (!top_ok and !bot_ok) return true;
+        var e = Splat{ .x = x, .y = y, .a = a, .col = col };
+        if (!top_ok) e.a = .{ 0, 0, a[2], a[3] };
+        if (!bot_ok) e.a = .{ a[0], a[1], 0, 0 };
+        r.sq.q.append(r.gpa, e) catch return false;
+        r.splat_n += 1;
+        if (r.splat_n >= SPLAT_MAX) r.kickSplats();
+        return true;
+    }
+
+    /// Pone en la cola un relleno pequeño de color liso (véase QFill). false: no cabe.
+    fn queueFill(r: *Renderer, path: *const Path, f_in: QFill) bool {
+        const b = &r.sq;
+        var f = f_in;
+        f.v0 = @intCast(b.verbs.items.len);
+        f.p0 = @intCast(b.pts.items.len);
+        f.v1 = f.v0 + @as(u32, @intCast(path.verbs.items.len));
+        f.p1 = f.p0 + @as(u32, @intCast(path.pts.items.len));
+        b.verbs.ensureUnusedCapacity(r.gpa, path.verbs.items.len) catch return false;
+        b.pts.ensureUnusedCapacity(r.gpa, path.pts.items.len) catch return false;
+        b.fills.ensureUnusedCapacity(r.gpa, 1) catch return false;
+        b.q.ensureUnusedCapacity(r.gpa, 1) catch return false;
+        b.verbs.appendSliceAssumeCapacity(path.verbs.items);
+        b.pts.appendSliceAssumeCapacity(path.pts.items);
+        b.q.appendAssumeCapacity(.{ .x = @intCast(b.fills.items.len), .y = f.y0, .a = .{ 0, 0, 0, 0 }, .col = SPLAT_FILL });
+        b.fills.appendAssumeCapacity(f);
+        r.splat_n += SPLAT_FILL_W;
+        if (r.splat_n >= SPLAT_MAX) r.kickSplats();
+        return true;
+    }
+
+    /// Cola llena: se compone en el pool mientras sigue la interpretación (una a la vez y en
+    /// orden; flushSplats la espera).
+    fn kickSplats(r: *Renderer) void {
+        const dst = r.splat_dst orelse return;
+        r.waitSplatBg();
+        r.canvasReady(dst);
+        if (parallel.threadCount() <= 2) return r.flushSplats();
+        std.mem.swap(SplatBuf, &r.sq, &r.sq_bg);
+        r.splat_n = 0;
+        r.splat_bg_dst = dst;
+        r.splat_bg_on = true;
+        r.splat_bg.start();
+    }
+
+    fn splatBgRun(a: *parallel.Async) void {
+        const r: *Renderer = @alignCast(@fieldParentPtr("splat_bg", a));
+        compositeBuf(r.splat_bg_dst.?, &r.sq_bg);
+    }
+
+    fn waitSplatBg(r: *Renderer) void {
+        if (!r.splat_bg_on) return;
+        const tw = tnow();
+        r.splat_bg.wait();
+        if (prof_on) _ = qstat[4].fetchAdd(@intCast(tnow() - tw), .monotonic);
+        r.splat_bg_on = false;
+        r.sq_bg.clear();
+    }
+
+    /// ¿Hay tinta en la cola o componiéndose?
+    pub inline fn splatPending(r: *const Renderer) bool {
+        return r.splat_n != 0 or r.splat_bg_on;
+    }
+
+    pub fn queueSplats(r: *Renderer, q: []const Splat, cols: []const [3]f32) bool {
+        if (q.len == 0) return true;
+        if (r.splat_dst == null) return false;
+        const b = &r.sq;
+        const n0 = b.cols.items.len;
+        const same_col = n0 > 0 and std.mem.eql(f32, &b.cols.items[n0 - 1], &cols[0]);
+        const base: u32 = @intCast(if (same_col) n0 - 1 else n0);
+        b.cols.appendSlice(r.gpa, cols[@intFromBool(same_col)..]) catch return false;
+        b.q.ensureUnusedCapacity(r.gpa, q.len) catch return false;
+        for (q) |e| {
+            var x = e;
+            x.col += base;
+            b.q.appendAssumeCapacity(x);
+        }
+        r.splat_n += q.len;
+        if (r.splat_n >= SPLAT_MAX) r.kickSplats();
+        return true;
+    }
+
+    /// `dst` se va a leer o escribir: si es el lienzo que se está pintando de blanco, se espera.
+    pub inline fn canvasReady(r: *Renderer, dst: *const Pixmap) void {
+        if (r.white) |w| {
+            const a = @intFromPtr(dst.data.ptr);
+            const b = @intFromPtr(w.data.ptr);
+            if (a >= b and a < b + w.data.len) r.waitWhite();
+        }
+    }
+
+    fn waitWhite(r: *Renderer) void {
+        const w = r.white orelse return;
+        r.white = null;
+        w.wait();
+    }
+
+    /// Compone la tinta pendiente sobre splat_dst, por bandas en paralelo (y espera a la que se
+    /// esté componiendo en el pool).
+    pub fn flushSplats(r: *Renderer) void {
+        r.waitSplatBg();
+        if (r.splat_n == 0) return;
+        r.splat_n = 0;
+        const dst = r.splat_dst orelse return;
+        r.canvasReady(dst);
+        defer r.sq.clear();
+        const tw = tnow();
+        compositeBuf(dst, &r.sq);
+        if (prof_on) _ = qstat[5].fetchAdd(@intCast(tnow() - tw), .monotonic);
+    }
+
+    /// Compone una cola sobre `dst`, por bandas en paralelo (cada banda en el orden de llegada).
+    fn compositeBuf(dst: *Pixmap, b: *SplatBuf) void {
+        const Q = b.q.items;
+        if (Q.len == 0) return;
+        const off = b.off;
+        const nb = off.len - 1;
+        const ntx = splatCols(dst.r.w());
+        const nby = nb / ntx;
+        // reparto por casillas (en orden): una entrada que cae en varias va en todas, y cada
+        // casilla compone solo sus píxeles
+        const Tile = struct {
+            fn of(e: Splat, fills: []const QFill, r: IRect, ny: usize, nx: usize) [4]usize {
+                const mx: i32 = @intCast(nx - 1);
+                const my: i32 = @intCast(ny - 1);
+                if (e.col == SPLAT_FILL) {
+                    const f = fills[@intCast(e.x)];
+                    return .{
+                        @intCast(std.math.clamp(@divFloor(f.y0 - r.y0, SPLAT_BH), 0, my)),
+                        @intCast(std.math.clamp(@divFloor(f.y1 - 1 - r.y0, SPLAT_BH), 0, my)),
+                        @intCast(std.math.clamp(@divFloor(f.x0 - r.x0, SPLAT_TW), 0, mx)),
+                        @intCast(std.math.clamp(@divFloor(f.x1 - 1 - r.x0, SPLAT_TW), 0, mx)),
+                    };
+                }
+                const top = e.a[0] > 0 or e.a[1] > 0;
+                const bot = e.a[2] > 0 or e.a[3] > 0;
+                const left = e.a[0] > 0 or e.a[2] > 0;
+                const right = e.a[1] > 0 or e.a[3] > 0;
+                const ya = if (top) e.y else e.y + 1;
+                const yb = if (bot) e.y + 1 else e.y;
+                const xa = if (left) e.x else e.x + 1;
+                const xb = if (right) e.x + 1 else e.x;
+                return .{
+                    @intCast(std.math.clamp(@divFloor(ya - r.y0, SPLAT_BH), 0, my)),
+                    @intCast(std.math.clamp(@divFloor(yb - r.y0, SPLAT_BH), 0, my)),
+                    @intCast(std.math.clamp(@divFloor(xa - r.x0, SPLAT_TW), 0, mx)),
+                    @intCast(std.math.clamp(@divFloor(xb - r.x0, SPLAT_TW), 0, mx)),
+                };
+            }
+        };
+        const fills = b.fills.items;
+        @memset(off, 0);
+        var total: usize = 0;
+        for (Q) |e| {
+            const t = Tile.of(e, fills, dst.r, nby, ntx);
+            for (t[0]..t[1] + 1) |ty| {
+                for (t[2]..t[3] + 1) |tx| off[ty * ntx + tx + 1] += 1;
+            }
+            total += (t[1] + 1 - t[0]) * (t[3] + 1 - t[2]);
+        }
+        for (0..nb) |k| off[k + 1] += off[k];
+        if (prof_on) {
+            _ = qstat[0].fetchAdd(Q.len, .monotonic);
+            _ = qstat[1].fetchAdd(total, .monotonic);
+            _ = qstat[2].fetchAdd(fills.len, .monotonic);
+            _ = qstat[3].fetchAdd(1, .monotonic);
+        }
+        const big = std.math.maxInt(i32);
+        b.idx.resize(@import("../heap.zig").gpa, total) catch {
+            // sin memoria para los índices: todo en este hilo, en orden
+            var edges = raster.Edges{};
+            defer edges.deinit(@import("../heap.zig").gpa);
+            for (Q) |e| compositeEntry(dst, b, e, .{ .x0 = -big, .y0 = -big, .x1 = big, .y1 = big }, &edges, @import("../heap.zig").gpa);
+            return;
+        };
+        // posiciones de llenado: off[k] avanza y luego se rehace restando
+        for (Q, 0..) |e, i| {
+            const t = Tile.of(e, fills, dst.r, nby, ntx);
+            for (t[0]..t[1] + 1) |ty| {
+                for (t[2]..t[3] + 1) |tx| {
+                    const k = ty * ntx + tx;
+                    b.idx.items[off[k]] = @intCast(i);
+                    off[k] += 1;
+                }
+            }
+        }
+        var k = nb;
+        while (k > 0) : (k -= 1) off[k] = off[k - 1];
+        off[0] = 0;
+        const Job = struct {
+            dst: *Pixmap,
+            b: *const SplatBuf,
+            ntx: usize,
+            fn run(j: *const @This(), ti: usize) void {
+                const seg = j.b.idx.items[j.b.off[ti]..j.b.off[ti + 1]];
+                if (seg.len == 0) return;
+                const y0 = j.dst.r.y0 + @as(i32, @intCast((ti / j.ntx) * SPLAT_BH));
+                const x0 = j.dst.r.x0 + @as(i32, @intCast((ti % j.ntx) * SPLAT_TW));
+                const cell = IRect{ .x0 = x0, .y0 = y0, .x1 = x0 + SPLAT_TW, .y1 = y0 + SPLAT_BH };
+                var edges = raster.Edges{};
+                defer edges.deinit(@import("../heap.zig").gpa);
+                // memoria de paso de cada relleno (pequeña: en la pila)
+                var sfa = std.heap.stackFallback(16 << 10, @import("../heap.zig").gpa);
+                const sgpa = sfa.get();
+                for (seg) |i| compositeEntry(j.dst, j.b, j.b.q.items[i], cell, &edges, sgpa);
+            }
+        };
+        const job = Job{ .dst = dst, .b = b, .ntx = ntx };
+        parallel.forEach(nb, &job, Job.run);
+    }
+
+    /// Columnas de casillas de la cola de tinta para un lienzo de `w` píxeles.
+    fn splatCols(w: usize) usize {
+        return @max(1, (w + SPLAT_TW - 1) / SPLAT_TW);
+    }
+
+    /// Compone una entrada de la cola (splat o relleno) en sus píxeles dentro de `cell`.
+    fn compositeEntry(dst: *Pixmap, b: *const SplatBuf, e: Splat, cell: IRect, edges: *raster.Edges, sgpa: Allocator) void {
+        if (e.col != SPLAT_FILL) return compositeSplat(dst, b.cols.items, e, cell);
+        // lo mismo que paint (flattenPath) y fillEdges/fillWith con color liso, sin recorte,
+        // máscara ni fusión: el relleno se calcula entero (las mismas cuentas) y se escriben
+        // solo las filas de la banda
+        const f = b.fills.items[@intCast(e.x)];
+        const gpa = @import("../heap.zig").gpa;
+        const path = Path{
+            .verbs = .{ .items = b.verbs.items[f.v0..f.v1], .capacity = f.v1 - f.v0 },
+            .pts = .{ .items = b.pts.items[f.p0..f.p1], .capacity = f.p1 - f.p0 },
+        };
+        edges.reset();
+        raster.flattenPath(gpa, &path, f.ctm, edges) catch return;
+        if (edges.lines.items.len == 0 or !(f.alpha > 0)) return;
+        if (f.clip.intersect(edges.bbox()).isEmpty()) return;
+        const mode: raster.CovMode = if (edges.isThinCloud()) .density else .normal;
+        const sink = canvas.FillSink{ .dst = dst, .paint = .{ .solid = f.rgb }, .alpha = @floatCast(f.alpha) };
+        const rs = RowSink{ .inner = &sink, .y0 = cell.y0, .y1 = cell.y1, .xa = cell.x0, .xb = cell.x1 };
+        raster.fill(sgpa, edges, f.rule, mode, f.clip, &rs) catch {};
+    }
+
+    /// Compone un splat de la cola en sus píxeles dentro de `cell`.
+    fn compositeSplat(dst: *Pixmap, cols: []const [3]f32, e: Splat, cell: IRect) void {
+        inline for (0..4) |k| {
+            const py = e.y + @as(i32, k / 2);
+            const px = e.x + @as(i32, k % 2);
+            if (e.a[k] > 0 and py >= cell.y0 and py < cell.y1 and px >= cell.x0 and px < cell.x1) {
+                const off: usize = @intCast((px - dst.r.x0) * 4);
+                const a = [1]f32{e.a[k]};
+                canvas.compositeSolid(dst.row(py)[off .. off + 4], cols[e.col], &a, .normal);
+            }
+        }
+    }
+
+    fn initOC(r: *Renderer) void {
+        if (r.oc_init) return;
+        r.oc_init = true;
+        const cat = r.doc.catalog();
+        const ocp = r.doc.resolve(cat.get("OCProperties") orelse return).getDict() orelse return;
+        const d = r.doc.resolve(ocp.get("D") orelse return).getDict() orelse return;
+        if (r.doc.getDictKey(d, "BaseState").isName("OFF")) r.oc_base_off = true;
+        if (r.doc.getDictKey(d, "OFF").getArray()) |arr| {
+            for (arr) |it| {
+                if (it == .ref) r.oc_off.put(r.gpa, it.ref.num, {}) catch {};
+            }
+        }
+        if (r.doc.getDictKey(d, "ON").getArray()) |arr| {
+            for (arr) |it| {
+                if (it == .ref) r.oc_on.put(r.gpa, it.ref.num, {}) catch {};
+            }
+        }
+    }
+
+    fn ocgNumVisible(r: *const Renderer, num: u32) bool {
+        if (r.oc_off.contains(num)) return false;
+        if (r.oc_base_off) return r.oc_on.contains(num);
+        return true;
+    }
+
+    pub fn ocVisible(r: *Renderer, obj: Obj) bool {
+        r.initOC();
+        if (!r.oc_base_off and r.oc_off.count() == 0) return true;
+        const ro = r.doc.resolve(obj);
+        if (ro.getDict()) |d| {
+            if (r.doc.getDictKey(d, "Type").isName("OCMD")) {
+                const pol = r.doc.getDictKey(d, "P").getName() orelse "AnyOn";
+                const ocgs_raw = d.get("OCGs") orelse return true;
+                var total: usize = 0;
+                var on_cnt: usize = 0;
+                var off_cnt: usize = 0;
+                if (ocgs_raw == .ref and r.doc.resolve(ocgs_raw).getArray() == null) {
+                    total = 1;
+                    if (r.ocgNumVisible(ocgs_raw.ref.num)) on_cnt += 1 else off_cnt += 1;
+                } else if (r.doc.resolve(ocgs_raw).getArray()) |arr| {
+                    for (arr) |it| {
+                        if (it == .ref) {
+                            total += 1;
+                            if (r.ocgNumVisible(it.ref.num)) on_cnt += 1 else off_cnt += 1;
+                        }
+                    }
+                }
+                if (total == 0) return true;
+                if (std.mem.eql(u8, pol, "AllOn")) return off_cnt == 0;
+                if (std.mem.eql(u8, pol, "AnyOff")) return off_cnt > 0;
+                if (std.mem.eql(u8, pol, "AllOff")) return on_cnt == 0;
+                return on_cnt > 0;
+            }
+        }
+        if (obj == .ref) return r.ocgNumVisible(obj.ref.num);
+        return true;
+    }
+
+    pub fn getContent(r: *Renderer, s: *const Stream) []const u8 {
+        if (s.ref.num != 0) {
+            if (r.contents.get(s.ref.num)) |c| return c;
+        }
+        const data = r.doc.decodeStreamRaw(s, r.arena(), 256 << 20) catch return "";
+        if (s.ref.num != 0) r.contents.put(r.gpa, s.ref.num, data) catch {};
+        return data;
+    }
+
+    /// Antes de cargar un mosaico de la página: los contenidos de los mosaicos anidados que
+    /// alcanza (por sus /Resources /Pattern) se descomprimen a la vez, en paralelo; cargarlos
+    /// al ir bajando de nivel es una cadena en serie. Solo Flate sin parámetros ni cifrado (lo
+    /// demás, como siempre, al cargarlo); el resultado es el de getContent.
+    fn prefetchTilings(r: *Renderer, o0: Obj) void {
+        const MAXN = 4096;
+        if (r.doc.crypt != null) return;
+        const hgpa = @import("../heap.zig").gpa;
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen.deinit(hgpa);
+        var queue: std.ArrayList(u32) = .empty;
+        defer queue.deinit(hgpa);
+        var jobs: std.ArrayList(struct { num: u32, raw: []const u8, out: ?[]u8 = null }) = .empty;
+        defer jobs.deinit(hgpa);
+        seen.put(hgpa, o0.ref.num, {}) catch return;
+        queue.append(hgpa, o0.ref.num) catch return;
+        var qi: usize = 0;
+        while (qi < queue.items.len and queue.items.len < MAXN) : (qi += 1) {
+            const num = queue.items[qi];
+            const so = r.doc.resolve(.{ .ref = .{ .num = num } });
+            const st = switch (so) {
+                .stream => |st| st,
+                else => continue,
+            };
+            const d = st.dict;
+            if (r.doc.getInt(d, "PatternType", 0) != 1) continue;
+            // (los grandes van solos, con su propio Deflate en paralelo)
+            if (!r.contents.contains(num) and st.ref.num == num and st.raw.len < (1 << 20) and d.get("DecodeParms") == null and d.get("DP") == null) {
+                const f = r.doc.resolve(d.get("Filter") orelse d.get("F") orelse Obj.null);
+                const fname: ?[]const u8 = switch (f) {
+                    .name => f.getName(),
+                    .array => |a| if (a.len == 1) r.doc.resolve(a[0]).getName() else null,
+                    else => null,
+                };
+                if (fname) |fnm| if (std.mem.eql(u8, fnm, "FlateDecode") or std.mem.eql(u8, fnm, "Fl")) {
+                    jobs.append(hgpa, .{ .num = num, .raw = st.raw }) catch return;
+                };
+            }
+            const res = r.doc.resolve(d.get("Resources") orelse continue).getDict() orelse continue;
+            const pats = r.doc.resolve(res.get("Pattern") orelse continue).getDict() orelse continue;
+            for (pats.entries) |e| {
+                if (e.val != .ref) continue;
+                const gop = seen.getOrPut(hgpa, e.val.ref.num) catch return;
+                if (gop.found_existing) continue;
+                queue.append(hgpa, e.val.ref.num) catch return;
+            }
+        }
+        if (jobs.items.len < 2) return;
+        const J = struct {
+            items: @TypeOf(jobs.items),
+            fn run(j: *const @This(), k: usize) void {
+                const it = &j.items[k];
+                it.out = filters.flate(@import("../heap.zig").gpa, it.raw, 0, 1 << 34) catch null;
+            }
+        };
+        const job = J{ .items = jobs.items };
+        parallel.forEach(jobs.items.len, &job, J.run);
+        for (jobs.items) |it| {
+            const out = it.out orelse continue;
+            defer hgpa.free(out);
+            const data = r.arena().dupe(u8, out) catch continue;
+            r.contents.put(r.gpa, it.num, data) catch {};
+        }
+    }
+
+    pub fn getFont(r: *Renderer, o: Obj) ?*text.Font {
+        if (o == .ref) {
+            if (r.fonts.get(o.ref.num)) |v| return v;
+            r.fonts.put(r.gpa, o.ref.num, null) catch return null;
+            const v = text.Font.load(r, r.doc.resolve(o)) catch null;
+            r.fonts.put(r.gpa, o.ref.num, v) catch {};
+            return v;
+        }
+        const f = text.Font.load(r, r.doc.resolve(o)) catch return null;
+        r.fonts_direct.append(r.gpa, f) catch {};
+        return f;
+    }
+
+    pub fn getTiling(r: *Renderer, o: Obj) ?*pattern.Tiling {
+        if (o == .ref) {
+            if (r.patterns.get(o.ref.num)) |v| return v;
+            if (r.depth == 0) r.prefetchTilings(o);
+            r.patterns.put(r.gpa, o.ref.num, null) catch return null;
+            const v = pattern.Tiling.load(r, o) catch null;
+            r.patterns.put(r.gpa, o.ref.num, v) catch {};
+            return v;
+        }
+        return pattern.Tiling.load(r, o) catch null;
+    }
+
+    /// Matriz de la página a píxeles (y hacia abajo), con giro.
+    pub fn pageMatrix(page: docm.PageInfo, wpx: u32, hpx: u32) Matrix {
+        const x0 = @min(page.crop[0], page.crop[2]);
+        const y0 = @min(page.crop[1], page.crop[3]);
+        const pw = @abs(page.crop[2] - page.crop[0]);
+        const ph = @abs(page.crop[3] - page.crop[1]);
+        const rot = @mod(page.rotate, 360);
+        const dw: f64 = if (rot == 90 or rot == 270) ph else pw;
+        const dh: f64 = if (rot == 90 or rot == 270) pw else ph;
+        const sx = @as(f64, @floatFromInt(wpx)) / @max(dw, 1e-300);
+        const sy = @as(f64, @floatFromInt(hpx)) / @max(dh, 1e-300);
+        const t = Matrix.translate(-x0, -y0);
+        const m: Matrix = switch (rot) {
+            90 => .{ .a = 0, .b = sy, .c = sx, .d = 0, .e = 0, .f = 0 },
+            180 => .{ .a = -sx, .b = 0, .c = 0, .d = sy, .e = pw * sx, .f = 0 },
+            270 => .{ .a = 0, .b = -sy, .c = -sx, .d = 0, .e = ph * sx, .f = pw * sy },
+            else => .{ .a = sx, .b = 0, .c = 0, .d = -sy, .e = 0, .f = ph * sy },
+        };
+        return t.mul(m);
+    }
+
+    /// Dibuja la página sobre fondo blanco.
+    /// Contenido grande (Flate): se ejecuta por bloques mientras otro hilo descomprime.
+    /// false: no aplica (pequeño, cifrado u otros filtros), que se use el camino normal.
+    fn runStreamed(r: *Renderer, ctx: *Ctx, c: Obj) !bool {
+        const doc = r.doc;
+        if (doc.crypt != null) return false;
+        var list: [64]Obj = undefined;
+        var items: []const Obj = undefined;
+        switch (c) {
+            .stream => {
+                list[0] = c;
+                items = list[0..1];
+            },
+            .array => |a| items = a,
+            else => return false,
+        }
+        var raw_total: usize = 0;
+        for (items) |it| {
+            const so = doc.resolve(it);
+            if (so != .stream) continue;
+            raw_total += so.stream.raw.len;
+        }
+        if (raw_total < (2 << 20)) return false;
+        const gpa = r.gpa;
+        var pieces: std.ArrayList(cstream.Piece) = .empty;
+        defer pieces.deinit(gpa);
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |o| gpa.free(o);
+            owned.deinit(gpa);
+        }
+        for (items) |it| {
+            const so = doc.resolve(it);
+            if (so != .stream) continue;
+            const s = so.stream;
+            if (isPlainFlate(doc, s.dict)) {
+                const z = s.raw[inflate.skipZlibHeader(s.raw)..];
+                try pieces.append(gpa, .{ .flate = z });
+            } else {
+                const d = doc.decodeStreamRaw(s, gpa, 512 << 20) catch continue;
+                try owned.append(gpa, d);
+                try pieces.append(gpa, .{ .plain = d });
+            }
+        }
+        try cstream.run(ctx, pieces.items);
+        return true;
+    }
+
+    fn isPlainFlate(doc: *Doc, d: Dict) bool {
+        const fo = doc.resolve(d.get("Filter") orelse return false);
+        const name = fo.getName() orelse blk: {
+            const a = fo.getArray() orelse return false;
+            if (a.len != 1) return false;
+            break :blk doc.resolve(a[0]).getName() orelse return false;
+        };
+        if (!std.mem.eql(u8, name, "FlateDecode") and !std.mem.eql(u8, name, "Fl")) return false;
+        const pa = doc.resolve(d.get("DecodeParms") orelse return true);
+        const parms = if (pa.getArray()) |pp| (if (pp.len > 0) doc.resolve(pp[0]).getDict() else null) else pa.getDict();
+        if (parms) |p| {
+            if (doc.getInt(p, "Predictor", 1) > 1) return false;
+        }
+        return true;
+    }
+
+    pub fn renderPage(r: *Renderer, page: docm.PageInfo, wpx: u32, hpx: u32) !Pixmap {
+        return r.renderRect(page, wpx, hpx, .{ .x1 = @intCast(wpx), .y1 = @intCast(hpx) });
+    }
+
+    /// Solo el trozo `rect` (en píxeles del dispositivo) de la página dibujada a wpx×hpx:
+    /// mosaicos de zoom grande. El Pixmap tiene `r` = rect.
+    pub fn renderRect(r: *Renderer, page: docm.PageInfo, wpx: u32, hpx: u32, rect: geom.IRect) !Pixmap {
+        r.ops_count = 0;
+        const in_target = if (r.target) |t| t.len == rect.area() * 4 else false;
+        // (sin el borrado a cero de Pixmap.init: se pinta de blanco entero justo después)
+        var pix = if (in_target) Pixmap{ .r = rect, .data = r.target.? } else Pixmap{ .r = rect, .data = try r.gpa.alloc(u8, rect.area() * 4) };
+        errdefer if (!in_target) pix.deinit(r.gpa);
+        // en blanco, en paralelo y sin esperar (véase WhiteJob)
+        var white = WhiteJob{ .data = pix.data };
+        if (r.white == null) {
+            white.start();
+            r.white = &white;
+        } else parallelSet(pix.data, 255);
+        defer r.waitWhite();
+        const m = pageMatrix(page, wpx, hpx);
+        var ctx = Ctx.init(r, &pix, page.resources, m);
+        defer ctx.finish();
+        ctx.gs.clip_box = pix.r;
+        // cola de tinta sobre este lienzo (se vacía al salir)
+        const nb: usize = @as(usize, @intCast(@divTrunc(rect.h() + SPLAT_BH - 1, SPLAT_BH))) * splatCols(rect.w());
+        r.waitSplatBg();
+        for ([2]*SplatBuf{ &r.sq, &r.sq_bg }) |sb| {
+            if (sb.off.len != nb + 1 and nb > 0) {
+                if (r.gpa.alloc(u32, nb + 1)) |off| {
+                    r.gpa.free(sb.off);
+                    sb.off = off;
+                } else |_| {}
+            }
+        }
+        if (r.sq.off.len == nb + 1 and r.sq_bg.off.len == nb + 1 and nb > 0) r.splat_dst = &pix;
+        defer {
+            r.flushSplats();
+            r.splat_dst = null;
+        }
+        const c = r.doc.resolve(page.dict.get("Contents") orelse return pix);
+        r.page_pix = &pix;
+        r.first_clip.valid = false;
+        defer {
+            // (también si hay error: nada aplazado debe sobrevivir a la página)
+            r.first_clip.valid = false;
+            r.path.reset();
+            if (r.big) |b| {
+                r.big = null;
+                b.destroy();
+            }
+            if (r.defer_lazy) {
+                r.defer_lazy = false;
+                r.defer_dst = null;
+                r.clearDeferred();
+            }
+            r.page_pix = null;
+        }
+        if (try r.runStreamed(&ctx, c)) {
+            try ctx.preDirect();
+            return pix;
+        }
+        switch (c) {
+            .stream => |s| try ctx.run(r.getContent(s)),
+            .array => |a| {
+                // los trozos se unen con un separador (los cortes caen entre tokens)
+                var all: std.ArrayList(u8) = .empty;
+                defer all.deinit(r.gpa);
+                const td = tnow();
+                // los trozos Flate sin más, a la vez en el pool (el resultado es el de
+                // decodeStreamRaw; un error también descarta el trozo); los demás, aquí
+                const hgpa = @import("../heap.zig").gpa;
+                const MAXP = 16;
+                const P = struct {
+                    raw: [MAXP][]const u8 = undefined,
+                    out: [MAXP]?[]u8 = .{null} ** MAXP,
+                    fl: [MAXP]bool = .{false} ** MAXP,
+                    fn run(p: *@This(), k: usize) void {
+                        if (p.fl[k]) p.out[k] = filters.flate(@import("../heap.zig").gpa, p.raw[k], 0, 1 << 34) catch null;
+                    }
+                };
+                var pp = P{};
+                defer for (pp.out) |o| if (o) |d| hgpa.free(d);
+                if (a.len >= 2 and a.len <= MAXP and r.doc.crypt == null) {
+                    var tot: usize = 0;
+                    for (a, 0..) |item, k| {
+                        const so = r.doc.resolve(item);
+                        if (so != .stream or !isPlainFlate(r.doc, so.stream.dict)) continue;
+                        pp.raw[k] = so.stream.raw;
+                        pp.fl[k] = true;
+                        tot += so.stream.raw.len;
+                    }
+                    if (tot >= (16 << 10)) parallel.forEach(a.len, &pp, P.run) else pp.fl = .{false} ** MAXP;
+                }
+                for (a, 0..) |item, k| {
+                    const so = r.doc.resolve(item);
+                    if (so == .stream) {
+                        if (k < MAXP and pp.fl[k]) {
+                            try all.appendSlice(r.gpa, pp.out[k] orelse continue);
+                            try all.append(r.gpa, '\n');
+                            continue;
+                        }
+                        const d = r.doc.decodeStreamRaw(so.stream, r.gpa, 1 << 34) catch continue;
+                        defer r.gpa.free(d);
+                        try all.appendSlice(r.gpa, d);
+                        try all.append(r.gpa, '\n');
+                    }
+                }
+                prof_ns[7] += tnow() - td;
+                try ctx.run(all.items);
+            },
+            else => {},
+        }
+        try ctx.preDirect();
+        return pix;
+    }
+};
+
+const MAXARGS = 48;
+
+const Arg = union(enum) {
+    num: f64,
+    name: []const u8, // en bruto
+    lit: []const u8,
+    hex: []const u8,
+    obj: Obj,
+};
+
+const TextObj = struct {
+    tm: Matrix = .{},
+    tlm: Matrix = .{},
+};
+
+pub const Ctx = struct {
+    r: *Renderer,
+    dst: *Pixmap,
+    res: Dict,
+    gs: GState,
+    stack: std.ArrayList(GState) = .empty,
+    base: Matrix,
+    t: TextObj = .{},
+    pending_clip: ?raster.FillRule = null,
+    scratch: std.heap.ArenaAllocator,
+    args: [MAXARGS]Arg = undefined,
+    nargs: usize = 0,
+    /// Fuente Type 3 en curso (para no recursar sin fin).
+    t3_depth: u32 = 0,
+    center_mode: bool = false,
+    /// rectángulo (usuario, con gs.ctm) del relleno en curso, si lo es
+    fill_rect: ?Rect = null,
+    /// recortes por centro de píxel (sin suavizar): copias de mosaico contiguas sin costuras
+    clip_center: bool = false,
+    /// recortes que encogen con rellenos opacos entre ellos, sin q/Q (recorte.zig); lo que no
+    /// sea eso lo termina antes (onionEnd)
+    onion: ?*recorte.Onion = null,
+    /// caché de Tf: último nombre de fuente y su fuente
+    tf_name: [32]u8 = undefined,
+    tf_len: usize = std.math.maxInt(usize),
+    tf_res: usize = 0,
+    tf_font: ?*text.Font = null,
+    mc_depth: u32 = 0,
+    oc_hide_at: u32 = 0,
+
+    pub inline fn ocHidden(c: *const Ctx) bool {
+        return c.oc_hide_at != 0;
+    }
+
+    fn beginMarkedContent(c: *Ctx) void {
+        c.mc_depth += 1;
+        if (c.oc_hide_at != 0 or c.nargs < 2) return;
+        if (c.args[c.nargs - 2] != .name) return;
+        const tag = c.decodeName(c.args[c.nargs - 2].name);
+        if (!std.mem.eql(u8, tag, "OC")) return;
+        const prop_obj: Obj = switch (c.args[c.nargs - 1]) {
+            .name => |raw| c.resource("Properties", c.decodeName(raw)) orelse return,
+            .obj => |o| o,
+            else => return,
+        };
+        if (!c.r.ocVisible(prop_obj)) c.oc_hide_at = c.mc_depth;
+    }
+
+    pub fn init(r: *Renderer, dst: *Pixmap, res: Dict, ctm: Matrix) Ctx {
+        return .{
+            .r = r,
+            .dst = dst,
+            .res = res,
+            .gs = .{ .ctm = ctm, .clip_box = dst.r },
+            .base = ctm,
+            .scratch = std.heap.ArenaAllocator.init(r.gpa),
+        };
+    }
+
+    /// Libera todo lo que retiene el contexto.
+    pub fn finish(c: *Ctx) void {
+        c.onionEnd() catch {};
+        while (c.stack.items.len > 0) c.popState();
+        c.releaseState(&c.gs);
+        c.stack.deinit(c.r.gpa);
+        c.scratch.deinit();
+    }
+
+    fn retainState(g: *GState) void {
+        if (g.clip) |k| k.rc += 1;
+        if (g.smask) |k| k.rc += 1;
+    }
+
+    fn releaseClip(c: *Ctx, k: ?*Clip) void {
+        const cl = k orelse return;
+        cl.rc -= 1;
+        if (cl.rc == 0) {
+            cl.mask.deinit(c.r.gpa);
+            c.r.gpa.destroy(cl);
+        }
+    }
+
+    fn releaseState(c: *Ctx, g: *GState) void {
+        c.releaseClip(g.clip);
+        c.releaseClip(g.smask);
+        g.clip = null;
+        g.smask = null;
+        g.smask_pend = null;
+    }
+
+    /// Algo se dibuja en el destino sin pasar por un relleno liso: la grabación no sirve.
+    pub fn recBad(c: *Ctx) void {
+        var it = c.r.rec;
+        while (it) |rc| : (it = rc.parent) {
+            if (rc.dst == c.dst) rc.bad = true;
+        }
+    }
+
+    /// ¿Se está grabando lo que se pinta en c.dst?
+    fn recording(c: *const Ctx) bool {
+        var it = c.r.rec;
+        while (it) |rc| : (it = rc.parent) {
+            if (rc.dst == c.dst) return true;
+        }
+        return false;
+    }
+
+    /// ¿Hay máscara suave (dibujada o pendiente)?
+    pub fn hasSmask(c: *const Ctx) bool {
+        return c.gs.smask != null or c.gs.smask_pend != null;
+    }
+
+    /// Máscara suave válida al menos en `need` (dispositivo). La primera vez se dibuja solo esa
+    /// zona; si luego hace falta otra, se dibuja la región entera (dos veces como mucho).
+    pub fn smaskFor(c: *Ctx, need_in: IRect) ?*const canvas.Mask {
+        const p = c.gs.smask_pend orelse return if (c.gs.smask) |k| k.mask else null;
+        const need = need_in.intersect(p.region);
+        var reg = need;
+        if (c.gs.smask) |k| {
+            if (need.isEmpty() or k.mask.r.containsRect(need)) return k.mask;
+            reg = p.region;
+        }
+        const tsm = tnow();
+        defer prof_ns[5] += tnow() - tsm;
+        const nk = c.makeSoftMask(p.smd, p.ctm, reg, p.res) catch null;
+        c.releaseClip(c.gs.smask);
+        c.gs.smask = nk;
+        // región entera dibujada (o fallo): nada más pendiente
+        if (nk == null or reg.eql(p.region)) c.gs.smask_pend = null;
+        return if (nk) |k| k.mask else null;
+    }
+
+    fn pushState(c: *Ctx) !void {
+        var g = c.gs;
+        retainState(&g);
+        try c.stack.append(c.r.gpa, g);
+    }
+
+    fn popState(c: *Ctx) void {
+        const g = c.stack.pop() orelse return;
+        c.releaseState(&c.gs);
+        c.gs = g;
+    }
+
+    /// Estado heredado por un contexto hijo (formularios): copia con referencias propias.
+    pub fn childState(c: *Ctx) GState {
+        var g = c.gs;
+        retainState(&g);
+        return g;
+    }
+
+    // ------------------------------------------------------------ operandos
+
+    fn push(c: *Ctx, a: Arg) void {
+        if (c.nargs == MAXARGS) {
+            std.mem.copyForwards(Arg, c.args[0 .. MAXARGS - 1], c.args[1..MAXARGS]);
+            c.nargs -= 1;
+        }
+        c.args[c.nargs] = a;
+        c.nargs += 1;
+    }
+
+    fn num(c: *Ctx, i: usize) f64 {
+        if (i >= c.nargs) return 0;
+        return switch (c.args[i]) {
+            .num => |v| v,
+            .obj => |o| o.asNum() orelse 0,
+            else => 0,
+        };
+    }
+
+    /// Operando i contando desde el final (0 = el último).
+    fn numBack(c: *Ctx, k: usize, of: usize) f64 {
+        if (c.nargs < of) return 0;
+        return c.num(c.nargs - of + k);
+    }
+
+    fn lastName(c: *Ctx) ?[]const u8 {
+        var i = c.nargs;
+        while (i > 0) {
+            i -= 1;
+            if (c.args[i] == .name) return c.decodeName(c.args[i].name);
+        }
+        return null;
+    }
+
+    fn decodeName(c: *Ctx, raw: []const u8) []const u8 {
+        if (std.mem.indexOfScalar(u8, raw, '#') == null) return raw;
+        return syn.decodeName(c.scratch.allocator(), raw) catch raw;
+    }
+
+    fn argString(c: *Ctx, a: Arg) []const u8 {
+        switch (a) {
+            .lit => |raw| {
+                const buf = c.scratch.allocator().alloc(u8, raw.len) catch return "";
+                return buf[0..syn.decodeLiteral(buf, raw)];
+            },
+            .hex => |raw| {
+                const buf = c.scratch.allocator().alloc(u8, raw.len / 2 + 1) catch return "";
+                return buf[0..syn.decodeHex(buf, raw)];
+            },
+            .obj => |o| return o.getString() orelse "",
+            else => return "",
+        }
+    }
+
+    /// La fuente que pondría Tf con el nombre `raw` (en bruto): found = false si la deja como
+    /// está. Sin tocar la caché de Tf.
+    pub fn resolveFontRaw(c: *Ctx, raw: []const u8) struct { found: bool, font: ?*text.Font } {
+        if (c.tf_len == raw.len and raw.len <= c.tf_name.len and c.tf_res == @intFromPtr(c.res.entries.ptr) and std.mem.eql(u8, c.tf_name[0..c.tf_len], raw))
+            return .{ .found = true, .font = c.tf_font };
+        const fo = c.resource("Font", c.decodeName(raw)) orelse return .{ .found = false, .font = null };
+        return .{ .found = true, .font = c.r.getFont(fo) };
+    }
+
+    fn resource(c: *Ctx, cat: []const u8, name: []const u8) ?Obj {
+        const d = c.r.doc.resolve(c.res.get(cat) orelse return null).getDict() orelse return null;
+        return d.get(name);
+    }
+
+    // ------------------------------------------------------------ bucle principal
+
+    /// Antes de escribir en c.dst sin pasar por fillWith.
+    pub fn preDirect(c: *Ctx) !void {
+        c.r.first_clip.valid = false;
+        try c.onionEnd();
+        c.r.canvasReady(c.dst);
+        c.flushSplats();
+        if (c.r.defer_dst) |dd| {
+            if (dd == c.dst) try c.r.flushDeferred();
+        }
+    }
+
+    pub fn run(c: *Ctx, data: []const u8) anyerror!void {
+        _ = try c.runWindow(data, true);
+    }
+
+    inline fn checkCancel(c: *Ctx) !void {
+        if (c.r.cancel) |cf| {
+            c.r.ops_count +%= 1;
+            if (c.r.ops_count & 1023 == 0 and cf.load(.monotonic)) return error.Cancelled;
+        }
+    }
+
+    /// Como run, para contenidos de getContent que se repiten: desde la segunda vez se ejecutan
+    /// sus tokens ya leídos.
+    pub fn runCached(c: *Ctx, data: []const u8) anyerror!void {
+        const r = c.r;
+        if (data.len < 16 or data.len > (16 << 20)) return c.run(data);
+        const gop = r.tok_cache.getOrPut(r.gpa, @intFromPtr(data.ptr)) catch return c.run(data);
+        if (!gop.found_existing or gop.value_ptr.len != data.len) gop.value_ptr.* = .{ .len = data.len };
+        const e = gop.value_ptr;
+        if (e.toks == null and !e.bad) {
+            e.runs += 1;
+            if (e.runs >= 2) {
+                var list: std.ArrayList(Tok) = .empty;
+                var arena = std.heap.ArenaAllocator.init(r.gpa);
+                defer arena.deinit();
+                const res = lexWindow(r.gpa, data, true, &list, arena.allocator()) catch null;
+                if (res == null or res.?.stop) {
+                    list.deinit(r.gpa);
+                    e.bad = true;
+                } else {
+                    e.toks = list.toOwnedSlice(r.gpa) catch blk: {
+                        list.deinit(r.gpa);
+                        e.bad = true;
+                        break :blk null;
+                    };
+                }
+            }
+        }
+        // (e puede quedar inválido durante la ejecución: el mapa crece con contenidos anidados)
+        if (e.toks) |t| return c.execTokens(data, t);
+        return c.run(data);
+    }
+
+    /// Ejecuta `data`. Si no es el final del contenido (`final` = false), se para antes del
+    /// primer token que pueda estar cortado y devuelve hasta dónde se ejecutó (justo después del
+    /// último operador); los operandos pendientes se descartan y se volverán a leer.
+    pub fn runWindow(c: *Ctx, data: []const u8, final: bool) anyerror!usize {
+        const lex_only = c.r.lex_only;
+        var lex = syn.Lexer.init(data);
+        var safe: usize = 0;
+        const lim = if (data.len > 0) data.len - 1 else 0;
+        while (true) {
+            if (c.nargs == 0) {
+                var ws = lex.pos;
+                while (ws < data.len and syn.isWs(data[ws])) ws += 1;
+                lex.pos = ws;
+                if (!final) safe = @min(ws, lim);
+            }
+            const t = lex.next();
+            if (!final and (t == .eof or lex.pos >= lim)) {
+                c.nargs = 0;
+                return safe;
+            }
+            switch (t) {
+                .eof => break,
+                .int => |i| c.push(.{ .num = @floatFromInt(i) }),
+                .real => |v| c.push(.{ .num = v }),
+                .name => |n| c.push(.{ .name = n }),
+                .lit_string => |s| c.push(.{ .lit = s }),
+                .hex_string => |s| c.push(.{ .hex = s }),
+                .array_open, .dict_open => {
+                    var p = syn.Parser.init(data, c.scratch.allocator());
+                    p.lex.pos = lex.pos;
+                    const o = p.parseFrom(t) catch {
+                        if (!final and p.lex.pos >= lim) {
+                            c.nargs = 0;
+                            return safe;
+                        }
+                        lex.pos = @max(p.lex.pos, lex.pos + 1);
+                        c.nargs = 0;
+                        continue;
+                    };
+                    if (!final and p.lex.pos >= lim) {
+                        c.nargs = 0;
+                        return safe;
+                    }
+                    lex.pos = p.lex.pos;
+                    c.push(.{ .obj = o });
+                },
+                .array_close, .dict_close, .brace_open, .brace_close => {},
+                .keyword => |kw| {
+                    if (std.mem.eql(u8, kw, "true")) {
+                        c.push(.{ .obj = .{ .boolean = true } });
+                        continue;
+                    }
+                    if (std.mem.eql(u8, kw, "false")) {
+                        c.push(.{ .obj = .{ .boolean = false } });
+                        continue;
+                    }
+                    if (std.mem.eql(u8, kw, "null")) {
+                        c.push(.{ .obj = .null });
+                        continue;
+                    }
+                    if (lex_only) {
+                        c.nargs = 0;
+                        safe = lex.pos;
+                        continue;
+                    }
+                    if (std.mem.eql(u8, kw, "BI")) {
+                        try c.flushCvx();
+                        try c.preDirect();
+                        // imagen en línea: tiene que estar entera en la ventana
+                        if (!final and !inlineImageComplete(data, lex.pos)) {
+                            c.nargs = 0;
+                            return safe;
+                        }
+                        c.inlineImage(data, &lex) catch {};
+                    } else {
+                        c.op(kw) catch |e| switch (e) {
+                            error.OutOfMemory => return e,
+                            else => dbg("op {s}: {s}", .{ kw, @errorName(e) }),
+                        };
+                    }
+                    try c.checkCancel();
+                    c.nargs = 0;
+                    safe = lex.pos;
+                    c.resetScratch();
+                },
+            }
+        }
+        return data.len;
+    }
+
+    /// Ejecuta lo que preparó `lexWindow` sobre `data` (la misma ventana).
+    pub fn execTokens(c: *Ctx, data: []const u8, toks: []const Tok) anyerror!void {
+        const lex_only = c.r.lex_only;
+        // Los operandos se quedan en `toks` hasta su operador: los operadores más frecuentes con
+        // operandos numéricos se ejecutan desde ahí (fastOp); los demás pasan por c.args.
+        var a0: usize = 0;
+        var i: usize = 0;
+        while (i < toks.len) : (i += 1) {
+            const t = toks[i];
+            if (t.kind != .op) continue;
+            const ops = toks[a0..i];
+            a0 = i + 1;
+            if (lex_only) {
+                c.nargs = 0;
+                continue;
+            }
+            if (c.nargs == 0 and try c.fastOp(t.len, ops)) {
+                try c.checkCancel();
+                if (t.len == K("l") or t.len == K("m") or t.len == K("h")) {
+                    // racha de trazado: sigue aquí mismo
+                    a0 = try c.pathRun(toks, a0);
+                    i = a0 - 1;
+                }
+                continue;
+            }
+            if (c.nargs == 0 and ops.len == 0 and t.len == K("f")) {
+                // relleno sin operandos (miles de polígonos diminutos): directo, como en opK
+                c.paint(.nonzero, false, false) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => dbg("op f: {s}", .{@errorName(e)}),
+                };
+                try c.checkCancel();
+                c.resetScratch();
+                continue;
+            }
+            if (c.nargs == 0 and ops.len == 1 and (t.len == K("Tj") or t.len == K("TJ"))) {
+                c.r.first_clip.valid = false;
+                try c.onionEnd();
+                const done = c.textFast(data, t.len, ops[0]) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => blk: {
+                        dbg("op {s}: {s}", .{ data[@intCast(t.val)..][0..@min(t.len & 0xFF, 3)], @errorName(e) });
+                        break :blk true;
+                    },
+                };
+                if (done) {
+                    try c.checkCancel();
+                    c.resetScratch();
+                    continue;
+                }
+            }
+            for (ops) |o| c.pushTok(data, o);
+            c.opK(t.len) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => dbg("op {s}: {s}", .{ data[@intCast(t.val)..][0..@min(t.len & 0xFF, 3)], @errorName(e) }),
+            };
+            try c.checkCancel();
+            c.nargs = 0;
+            c.resetScratch();
+        }
+        // operandos sin operador (final de la ventana): quedan pendientes, como siempre
+        for (toks[a0..]) |o| c.pushTok(data, o);
+    }
+
+    fn pushTok(c: *Ctx, data: []const u8, t: Tok) void {
+        switch (t.kind) {
+            .num => c.push(.{ .num = @bitCast(t.val) }),
+            .name => c.push(.{ .name = data[@intCast(t.val)..][0..t.len] }),
+            .lit => c.push(.{ .lit = data[@intCast(t.val)..][0..t.len] }),
+            .hex => c.push(.{ .hex = data[@intCast(t.val)..][0..t.len] }),
+            .true_ => c.push(.{ .obj = .{ .boolean = true } }),
+            .false_ => c.push(.{ .obj = .{ .boolean = false } }),
+            .null_ => c.push(.{ .obj = .null }),
+            .complex => {
+                var p = syn.Parser.init(data, c.scratch.allocator());
+                p.lex.pos = @intCast(t.val);
+                const first = p.lex.next();
+                const o = p.parseFrom(first) catch {
+                    c.nargs = 0;
+                    return;
+                };
+                c.push(.{ .obj = o });
+            },
+            .op => {},
+        }
+    }
+
+    /// Operadores frecuentes con exactamente sus operandos numéricos (o ninguno), sin copiarlos a
+    /// c.args. Hace lo mismo que opK; false: no aplica (se va por el camino general).
+    inline fn fastOp(c: *Ctx, k: u32, ops: []const Tok) !bool {
+        const r = c.r;
+        const gpa = r.gpa;
+        var v: [6]f64 = undefined;
+        if (ops.len > 6) return false;
+        for (ops, 0..) |o, j| {
+            if (o.kind != .num) return false;
+            v[j] = @bitCast(o.val);
+        }
+        switch (ops.len) {
+            0 => switch (k) {
+                K("h") => try r.path.close(gpa),
+                K("BT") => c.t = .{},
+                K("ET") => {},
+                else => return false,
+            },
+            2 => switch (k) {
+                K("l") => {
+                    try r.path.lineTo(gpa, v[0], v[1]);
+                    if (r.path.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+                },
+                K("sc"), K("scn") => @memcpy(c.gs.fill.c[0..2], v[0..2]),
+                K("SC"), K("SCN") => @memcpy(c.gs.stroke.c[0..2], v[0..2]),
+                K("m") => {
+                    try r.path.moveTo(gpa, v[0], v[1]);
+                    if (r.path.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+                },
+                K("Td") => c.textMove(v[0], v[1]),
+                else => return false,
+            },
+            1 => switch (k) {
+                K("w") => c.gs.lw = v[0],
+                K("sc"), K("scn") => c.gs.fill.c[0] = v[0],
+                K("SC"), K("SCN") => c.gs.stroke.c[0] = v[0],
+                K("g") => c.setDeviceV(&c.gs.fill, &color.gray_cs, v[0..1]),
+                K("G") => c.setDeviceV(&c.gs.stroke, &color.gray_cs, v[0..1]),
+                else => return false,
+            },
+            3 => switch (k) {
+                K("sc"), K("scn") => @memcpy(c.gs.fill.c[0..3], v[0..3]),
+                K("SC"), K("SCN") => @memcpy(c.gs.stroke.c[0..3], v[0..3]),
+                K("RG") => c.setDeviceV(&c.gs.stroke, &color.rgb_cs, v[0..3]),
+                K("rg") => {
+                    c.gs.fill.cs = &color.rgb_cs;
+                    c.gs.fill.pat = .null;
+                    c.gs.fill.c[0..3].* = v[0..3].*;
+                },
+                else => return false,
+            },
+            4 => switch (k) {
+                K("re") => {
+                    try r.path.rect(gpa, v[0], v[1], v[2], v[3]);
+                    if (r.path.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+                },
+                K("sc"), K("scn") => @memcpy(c.gs.fill.c[0..4], v[0..4]),
+                K("SC"), K("SCN") => @memcpy(c.gs.stroke.c[0..4], v[0..4]),
+                K("k") => c.setDeviceV(&c.gs.fill, &color.cmyk_cs, v[0..4]),
+                K("K") => c.setDeviceV(&c.gs.stroke, &color.cmyk_cs, v[0..4]),
+                else => return false,
+            },
+            6 => switch (k) {
+                K("c") => {
+                    try r.path.cubicOrLine(gpa, v[0], v[1], v[2], v[3], v[4], v[5]);
+                    if (r.path.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+                },
+                K("Tm") => {
+                    c.t.tlm = .{ .a = v[0], .b = v[1], .c = v[2], .d = v[3], .e = v[4], .f = v[5] };
+                    c.t.tm = c.t.tlm;
+                },
+                K("cm") => {
+                    const m = Matrix{ .a = v[0], .b = v[1], .c = v[2], .d = v[3], .e = v[4], .f = v[5] };
+                    c.gs.ctm = m.mul(c.gs.ctm);
+                },
+                else => return false,
+            },
+            else => return false,
+        }
+        return true;
+    }
+
+    /// Rachas de m, l y h (casi todo en los contenidos enormes), una tras otra sin pasar por el
+    /// reparto general: lo mismo que fastOp con cada una. Devuelve el primer token sin usar.
+    fn pathRun(c: *Ctx, toks: []const Tok, start: usize) !usize {
+        const r = c.r;
+        const gpa = r.gpa;
+        const p = &r.path;
+        var j = start;
+        while (true) {
+            if (j + 2 < toks.len and toks[j].kind == .num and toks[j + 1].kind == .num and toks[j + 2].kind == .op) {
+                const k = toks[j + 2].len;
+                const x: f64 = @bitCast(toks[j].val);
+                const y: f64 = @bitCast(toks[j + 1].val);
+                if (k == K("l")) {
+                    try p.lineTo(gpa, x, y);
+                } else if (k == K("m")) {
+                    try p.moveTo(gpa, x, y);
+                } else break;
+                if (p.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+                try c.checkCancel();
+                j += 3;
+            } else if (j < toks.len and toks[j].kind == .op and toks[j].len == K("h")) {
+                try p.close(gpa);
+                try c.checkCancel();
+                j += 1;
+            } else break;
+        }
+        return j;
+    }
+
+    /// Tj y TJ con su único operando tal cual en el flujo: las cadenas se decodifican en la pila
+    /// y el arreglo se recorre sin construir objetos (la memoria de paso cuesta luego vaciarla).
+    /// Hace lo mismo que opK; false: no aplica y no se ha hecho nada.
+    fn textFast(c: *Ctx, data: []const u8, k: u32, o: Tok) !bool {
+        c.r.canvasReady(c.dst);
+        var buf: [1024]u8 = undefined;
+        if (k == K("Tj")) {
+            if ((o.kind != .lit and o.kind != .hex) or o.len >= buf.len) return false;
+            const raw = data[@intCast(o.val)..][0..o.len];
+            const s = buf[0..if (o.kind == .lit) syn.decodeLiteral(&buf, raw) else syn.decodeHex(&buf, raw)];
+            if (c.r.defer_dst != null) try c.preDirect();
+            try c.flushCvx();
+            try c.showText(s);
+            return true;
+        }
+        if (o.kind != .complex) return false;
+        var lex = syn.Lexer.init(data);
+        lex.pos = @intCast(o.val);
+        if (lex.next() != .array_open) return false;
+        // solo cadenas y números, como los deja el analizador general; si no, el camino general
+        var items: [32]Obj = undefined;
+        var n: usize = 0;
+        var used: usize = 0;
+        while (true) {
+            const t = lex.next();
+            if (t == .array_close) break;
+            if (n == items.len) return false;
+            switch (t) {
+                .lit_string => |raw| {
+                    if (used + raw.len > buf.len) return false;
+                    const m = syn.decodeLiteral(buf[used..], raw);
+                    items[n] = .{ .string = buf[used..][0..m] };
+                    used += m;
+                },
+                .hex_string => |raw| {
+                    if (used + raw.len / 2 + 1 > buf.len) return false;
+                    const m = syn.decodeHex(buf[used..], raw);
+                    items[n] = .{ .string = buf[used..][0..m] };
+                    used += m;
+                },
+                .int => |i| items[n] = .{ .int = i },
+                .real => |r| items[n] = .{ .real = r },
+                else => return false,
+            }
+            n += 1;
+        }
+        if (c.r.defer_dst != null) try c.preDirect();
+        try c.flushCvx();
+        for (items[0..n]) |it| try c.tjItem(it);
+        return true;
+    }
+
+    /// Un elemento del arreglo de TJ: cadena o desplazamiento.
+    fn tjItem(c: *Ctx, item: Obj) !void {
+        switch (item) {
+            .string => |s| try c.showText(s),
+            .int, .real => {
+                const v = item.asNum().?;
+                const tx = -v / 1000 * c.gs.fsize * c.gs.th;
+                if (c.gs.font) |f| {
+                    if (f.vertical) {
+                        c.t.tm = Matrix.translate(0, -v / 1000 * c.gs.fsize).mul(c.t.tm);
+                        return;
+                    }
+                }
+                c.t.tm = Matrix.translate(tx, 0).mul(c.t.tm);
+            },
+            else => {},
+        }
+    }
+
+    /// ¿Hay un "EI" (entre separadores) después de `pos`, con algo detrás?
+    fn inlineImageComplete(data: []const u8, pos: usize) bool {
+        var i = pos;
+        while (std.mem.indexOfPos(u8, data, i, "EI")) |k| {
+            if (k + 3 >= data.len) return false;
+            if (k > 0 and syn.isWs(data[k - 1]) and (syn.isWs(data[k + 2]) or syn.isDelim(data[k + 2]))) return true;
+            i = k + 1;
+        }
+        return false;
+    }
+
+    fn K(comptime s: []const u8) u32 {
+        var k: u32 = s.len;
+        for (s, 0..) |ch, i| k |= @as(u32, ch) << @intCast(8 * (i + 1));
+        return k;
+    }
+
+    /// Antes de escribir en c.dst sin pasar por text.splat: la tinta aplazada va antes.
+    pub inline fn flushSplats(c: *Ctx) void {
+        if (c.r.splatPending() and c.r.splat_dst == c.dst) c.r.flushSplats();
+    }
+
+    /// ¿Puede ir a la cola de tinta un splat ahora?
+    pub fn canQueueSplat(c: *const Ctx) bool {
+        const r = c.r;
+        return r.splat_dst == c.dst and c.gs.clip == null and !c.hasSmask() and c.gs.blend == .normal and r.rec == null and r.defer_dst != c.dst;
+    }
+
+    /// Vacía la memoria de paso del operador, si la usó (reset cuesta aunque esté vacía).
+    inline fn resetScratch(c: *Ctx) void {
+        const st = &c.scratch.state;
+        if (st.end_index != 0 or (st.buffer_list.first != null and st.buffer_list.first.?.next != null))
+            _ = c.scratch.reset(.retain_capacity);
+    }
+
+    fn op(c: *Ctx, kw: []const u8) !void {
+        return c.opK(opKey(kw));
+    }
+
+    fn opK(c: *Ctx, k: u32) !void {
+        if (k == 0xFF) return;
+        const r = c.r;
+        const gpa = r.gpa;
+        const n = c.nargs;
+        if (c.onion != null) switch (k) {
+            // no tocan el lienzo ni el recorte, o se ocupa paint
+            K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*"), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k") => {},
+            else => try c.onionEnd(),
+        };
+        if (r.first_clip.valid) switch (k) {
+            K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*"), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k") => {},
+            else => r.first_clip.valid = false,
+        };
+        if (r.splatPending()) switch (k) {
+            // no escriben, o vacían la cola ellos mismos antes de escribir sin text.splat
+            K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("q"), K("Q"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*"), K("S"), K("s"), K("B"), K("B*"), K("b"), K("b*"), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k"), K("BT"), K("ET"), K("Tc"), K("Tw"), K("Tz"), K("TL"), K("Ts"), K("Tr"), K("Tf"), K("Td"), K("TD"), K("Tm"), K("T*"), K("Tj"), K("TJ"), K("'"), K("\""), K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX") => {},
+            else => c.flushSplats(),
+        };
+        if (r.white != null) switch (k) {
+            // no tocan el lienzo, o esperan ellos mismos justo antes (paint y lo que sigue)
+            K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("q"), K("Q"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("gs"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*"), K("S"), K("s"), K("B"), K("B*"), K("b"), K("b*"), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k"), K("BT"), K("ET"), K("Tc"), K("Tw"), K("Tz"), K("TL"), K("Ts"), K("Tr"), K("Tf"), K("Td"), K("TD"), K("Tm"), K("T*"), K("d0"), K("d1"), K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX") => {},
+            else => r.canvasReady(c.dst),
+        };
+        if (r.defer_dst != null) switch (k) {
+            K("Do"), K("sh"), K("Tj"), K("TJ"), K("'"), K("\""), K("ID"), K("EI") => try c.preDirect(),
+            else => {},
+        };
+        switch (k) {
+            // estado gráfico
+            K("q") => try c.pushState(),
+            K("Q") => c.popState(),
+            K("cm") => {
+                if (n < 6) return;
+                const m = Matrix{ .a = c.numBack(0, 6), .b = c.numBack(1, 6), .c = c.numBack(2, 6), .d = c.numBack(3, 6), .e = c.numBack(4, 6), .f = c.numBack(5, 6) };
+                c.gs.ctm = m.mul(c.gs.ctm);
+            },
+            K("w") => c.gs.lw = c.numBack(0, 1),
+            K("J") => c.gs.cap = @enumFromInt(@as(u8, @intCast(std.math.clamp(@as(i64, @intFromFloat(c.numBack(0, 1))), 0, 2)))),
+            K("j") => c.gs.join = @enumFromInt(@as(u8, @intCast(std.math.clamp(@as(i64, @intFromFloat(c.numBack(0, 1))), 0, 2)))),
+            K("M") => c.gs.miter = c.numBack(0, 1),
+            K("d") => {
+                if (n < 2) return;
+                const a = c.args[n - 2];
+                c.gs.dash_phase = c.num(n - 1);
+                if (a == .obj) {
+                    if (a.obj.getArray()) |arr| {
+                        const d = try r.arena().alloc(f64, arr.len);
+                        for (arr, 0..) |v, i| d[i] = r.doc.resolve(v).asNum() orelse 0;
+                        c.gs.dash = d;
+                    }
+                }
+            },
+            K("ri"), K("i") => {},
+            K("gs") => {
+                const nm = c.lastName() orelse return;
+                const o = c.resource("ExtGState", nm) orelse return;
+                try c.applyExtGState(r.doc.resolve(o).getDict() orelse return);
+            },
+            // paths
+            K("m") => {
+                try r.path.moveTo(gpa, c.numBack(0, 2), c.numBack(1, 2));
+                if (r.path.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+            },
+            K("l") => {
+                try r.path.lineTo(gpa, c.numBack(0, 2), c.numBack(1, 2));
+                if (r.path.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+            },
+            K("c") => {
+                try r.path.cubicOrLine(gpa, c.numBack(0, 6), c.numBack(1, 6), c.numBack(2, 6), c.numBack(3, 6), c.numBack(4, 6), c.numBack(5, 6));
+                if (r.path.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+            },
+            K("v") => {
+                const p0 = r.path.cur;
+                try r.path.cubicOrLine(gpa, p0[0], p0[1], c.numBack(0, 4), c.numBack(1, 4), c.numBack(2, 4), c.numBack(3, 4));
+                if (r.path.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+            },
+            K("y") => {
+                const x3 = c.numBack(2, 4);
+                const y3 = c.numBack(3, 4);
+                try r.path.cubicOrLine(gpa, c.numBack(0, 4), c.numBack(1, 4), x3, y3, x3, y3);
+                if (r.path.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+            },
+            K("h") => try r.path.close(gpa),
+            K("re") => {
+                try r.path.rect(gpa, c.numBack(0, 4), c.numBack(1, 4), c.numBack(2, 4), c.numBack(3, 4));
+                if (r.path.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+            },
+            // pintado
+            K("S") => try c.paint(null, true, false),
+            K("s") => try c.paint(null, true, true),
+            K("f"), K("F") => try c.paint(.nonzero, false, false),
+            K("f*") => try c.paint(.evenodd, false, false),
+            K("B") => try c.paint(.nonzero, true, false),
+            K("B*") => try c.paint(.evenodd, true, false),
+            K("b") => try c.paint(.nonzero, true, true),
+            K("b*") => try c.paint(.evenodd, true, true),
+            K("n") => try c.paint(null, false, false),
+            K("W") => c.pending_clip = .nonzero,
+            K("W*") => c.pending_clip = .evenodd,
+            // color
+            K("CS") => try c.setCS(&c.gs.stroke),
+            K("cs") => try c.setCS(&c.gs.fill),
+            K("SC"), K("SCN") => c.setColor(&c.gs.stroke),
+            K("sc"), K("scn") => c.setColor(&c.gs.fill),
+            K("G") => c.setDevice(&c.gs.stroke, &color.gray_cs, 1),
+            K("g") => c.setDevice(&c.gs.fill, &color.gray_cs, 1),
+            K("RG") => c.setDevice(&c.gs.stroke, &color.rgb_cs, 3),
+            K("rg") => c.setDevice(&c.gs.fill, &color.rgb_cs, 3),
+            K("K") => c.setDevice(&c.gs.stroke, &color.cmyk_cs, 4),
+            K("k") => c.setDevice(&c.gs.fill, &color.cmyk_cs, 4),
+            // objetos
+            K("sh") => {
+                try c.flushCvx();
+                const nm = c.lastName() orelse return;
+                const o = c.resource("Shading", nm) orelse return;
+                try c.paintShading(o);
+            },
+            K("Do") => {
+                try c.flushCvx();
+                const nm = c.lastName() orelse return;
+                const o = c.resource("XObject", nm) orelse return;
+                try c.doXObject(o);
+            },
+            // texto
+            K("BT") => c.t = .{},
+            K("ET") => {},
+            K("Tc") => c.gs.tc = c.numBack(0, 1),
+            K("Tw") => c.gs.tw = c.numBack(0, 1),
+            K("Tz") => c.gs.th = c.numBack(0, 1) / 100,
+            K("TL") => c.gs.tl = c.numBack(0, 1),
+            K("Ts") => c.gs.rise = c.numBack(0, 1),
+            K("Tr") => c.gs.tr = @intCast(std.math.clamp(@as(i64, @intFromFloat(c.numBack(0, 1))), 0, 7)),
+            K("Tf") => {
+                c.gs.fsize = c.numBack(0, 1);
+                // caché del último nombre (mismo diccionario de recursos)
+                if (n >= 2 and c.args[n - 2] == .name) {
+                    const raw = c.args[n - 2].name;
+                    if (c.tf_len == raw.len and raw.len <= c.tf_name.len and c.tf_res == @intFromPtr(c.res.entries.ptr) and std.mem.eql(u8, c.tf_name[0..c.tf_len], raw)) {
+                        c.gs.font = c.tf_font;
+                        return;
+                    }
+                }
+                var nm: ?[]const u8 = null;
+                if (n >= 2 and c.args[n - 2] == .name) nm = c.decodeName(c.args[n - 2].name);
+                if (nm) |name| {
+                    if (c.resource("Font", name)) |fo| {
+                        c.gs.font = r.getFont(fo);
+                        const raw = c.args[n - 2].name;
+                        if (raw.len <= c.tf_name.len) {
+                            @memcpy(c.tf_name[0..raw.len], raw);
+                            c.tf_len = raw.len;
+                            c.tf_res = @intFromPtr(c.res.entries.ptr);
+                            c.tf_font = c.gs.font;
+                        }
+                    }
+                }
+            },
+            K("Td") => c.textMove(c.numBack(0, 2), c.numBack(1, 2)),
+            K("TD") => {
+                c.gs.tl = -c.numBack(1, 2);
+                c.textMove(c.numBack(0, 2), c.numBack(1, 2));
+            },
+            K("Tm") => {
+                if (n < 6) return;
+                c.t.tlm = .{ .a = c.numBack(0, 6), .b = c.numBack(1, 6), .c = c.numBack(2, 6), .d = c.numBack(3, 6), .e = c.numBack(4, 6), .f = c.numBack(5, 6) };
+                c.t.tm = c.t.tlm;
+            },
+            K("T*") => c.textMove(0, -c.gs.tl),
+            K("Tj") => {
+                try c.flushCvx();
+                if (n < 1) return;
+                try c.showText(c.argString(c.args[n - 1]));
+            },
+            K("'") => {
+                try c.flushCvx();
+                c.textMove(0, -c.gs.tl);
+                if (n < 1) return;
+                try c.showText(c.argString(c.args[n - 1]));
+            },
+            K("\"") => {
+                try c.flushCvx();
+                if (n < 3) return;
+                c.gs.tw = c.num(n - 3);
+                c.gs.tc = c.num(n - 2);
+                c.textMove(0, -c.gs.tl);
+                try c.showText(c.argString(c.args[n - 1]));
+            },
+            K("TJ") => {
+                try c.flushCvx();
+                if (n < 1 or c.args[n - 1] != .obj) return;
+                const arr = c.args[n - 1].obj.getArray() orelse return;
+                for (arr) |item| try c.tjItem(item);
+            },
+            K("d0"), K("d1") => {},
+            K("BMC") => c.mc_depth += 1,
+            K("BDC") => c.beginMarkedContent(),
+            K("EMC") => {
+                if (c.mc_depth > 0) {
+                    c.mc_depth -= 1;
+                    if (c.mc_depth < c.oc_hide_at) c.oc_hide_at = 0;
+                }
+            },
+            K("MP"), K("DP"), K("BX"), K("EX") => {},
+            else => {},
+        }
+    }
+
+    // ------------------------------------------------------------ ExtGState
+
+    fn applyExtGState(c: *Ctx, d: Dict) !void {
+        const doc = c.r.doc;
+        for (d.entries) |e| {
+            const v = doc.resolve(e.val);
+            const key = e.key;
+            if (std.mem.eql(u8, key, "LW")) {
+                c.gs.lw = v.asNum() orelse c.gs.lw;
+            } else if (std.mem.eql(u8, key, "LC")) {
+                c.gs.cap = @enumFromInt(@as(u8, @intCast(std.math.clamp(v.asInt() orelse 0, 0, 2))));
+            } else if (std.mem.eql(u8, key, "LJ")) {
+                c.gs.join = @enumFromInt(@as(u8, @intCast(std.math.clamp(v.asInt() orelse 0, 0, 2))));
+            } else if (std.mem.eql(u8, key, "ML")) {
+                c.gs.miter = v.asNum() orelse c.gs.miter;
+            } else if (std.mem.eql(u8, key, "D")) {
+                if (v.getArray()) |a| {
+                    if (a.len == 2) {
+                        if (doc.resolve(a[0]).getArray()) |da| {
+                            const dd = try c.r.arena().alloc(f64, da.len);
+                            for (da, 0..) |x, i| dd[i] = doc.resolve(x).asNum() orelse 0;
+                            c.gs.dash = dd;
+                        }
+                        c.gs.dash_phase = doc.resolve(a[1]).asNum() orelse 0;
+                    }
+                }
+            } else if (std.mem.eql(u8, key, "CA")) {
+                c.gs.CA = std.math.clamp(v.asNum() orelse 1, 0, 1);
+            } else if (std.mem.eql(u8, key, "ca")) {
+                c.gs.ca = std.math.clamp(v.asNum() orelse 1, 0, 1);
+            } else if (std.mem.eql(u8, key, "BM")) {
+                switch (v) {
+                    .name => |nm| c.gs.blend = Blend.fromName(nm),
+                    .array => |a| {
+                        for (a) |x| {
+                            if (doc.resolve(x).getName()) |nm| {
+                                c.gs.blend = Blend.fromName(nm);
+                                break;
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            } else if (std.mem.eql(u8, key, "SMask")) {
+                c.releaseClip(c.gs.smask);
+                c.gs.smask = null;
+                c.gs.smask_pend = null;
+                // se dibuja cuando se pinte algo, y solo donde haga falta (matriz y región de ahora)
+                if (v.getDict()) |smd| c.gs.smask_pend = .{ .smd = smd, .ctm = c.gs.ctm, .region = c.gs.clip_box.intersect(c.dst.r), .res = c.res };
+            } else if (std.mem.eql(u8, key, "Font")) {
+                if (v.getArray()) |a| {
+                    if (a.len == 2) {
+                        c.gs.font = c.r.getFont(a[0]);
+                        c.gs.fsize = doc.resolve(a[1]).asNum() orelse c.gs.fsize;
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ color
+
+    fn setCS(c: *Ctx, ps: *PaintState) !void {
+        const nm = c.lastName() orelse return;
+        // los de dispositivo no miran los recursos (como color.load)
+        const cs = if (std.mem.eql(u8, nm, "DeviceRGB")) &color.rgb_cs else if (std.mem.eql(u8, nm, "DeviceGray")) &color.gray_cs else if (std.mem.eql(u8, nm, "DeviceCMYK")) &color.cmyk_cs else blk: {
+            const res_cs = if (c.res.get("ColorSpace")) |o| c.r.doc.resolve(o).getDict() else null;
+            break :blk color.load(c.r.doc, c.r.arena(), .{ .name = nm }, res_cs, 0) catch &color.gray_cs;
+        };
+        ps.cs = cs;
+        ps.pat = .null;
+        cs.initial(ps.c[0..]);
+    }
+
+    fn setColor(c: *Ctx, ps: *PaintState) void {
+        var k: usize = 0;
+        for (c.args[0..c.nargs]) |a| {
+            switch (a) {
+                .num => |v| {
+                    if (k < color.MAX_COMPS) ps.c[k] = v;
+                    k += 1;
+                },
+                .name => |nm| {
+                    if (ps.cs.* == .pattern) ps.pat = c.resource("Pattern", c.decodeName(nm)) orelse .null;
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn setDeviceV(_: *Ctx, ps: *PaintState, cs: *const CS, v: []const f64) void {
+        ps.cs = cs;
+        ps.pat = .null;
+        @memcpy(ps.c[0..v.len], v);
+    }
+
+    fn setDevice(c: *Ctx, ps: *PaintState, cs: *const CS, nc: usize) void {
+        ps.cs = cs;
+        ps.pat = .null;
+        for (0..nc) |i| ps.c[i] = c.numBack(i, nc);
+    }
+
+    /// Prepara la pintura de un relleno. `holder` guarda el estado del sombreador.
+    fn resolvePaint(c: *Ctx, ps: *const PaintState, holder: *PaintHolder) ?canvas.Paint {
+        if (ps.cs.* != .pattern) return .{ .solid = ps.cs.toRGB(ps.c[0..]) };
+        const po = ps.pat;
+        if (po == .null) return null;
+        const pd = c.r.doc.resolve(po).getDict() orelse return null;
+        const ptype = c.r.doc.getInt(pd, "PatternType", 1);
+        var pm = Matrix{};
+        if (c.r.doc.getDictKey(pd, "Matrix").getArray()) |a| {
+            if (a.len == 6) {
+                var v: [6]f64 = undefined;
+                for (a, 0..) |x, i| v[i] = c.r.doc.resolve(x).asNum() orelse 0;
+                pm = Matrix.fromArray(v);
+            }
+        }
+        const m = pm.mul(c.base);
+        if (ptype == 2) {
+            const sho = pd.get("Shading") orelse return null;
+            const sh = c.r.getShading(sho) orelse return null;
+            holder.inst = shading.Inst.init(c.r, sh, m, c.gs.clip_box.intersect(c.dst.r), true) catch return null;
+            holder.has_inst = true;
+            return .{ .shader = holder.inst.shader() };
+        }
+        const tl = c.r.getTiling(po) orelse return null;
+        const under: ?[3]f32 = if (ps.cs.pattern) |u| u.toRGB(ps.c[0..]) else null;
+        holder.tile = pattern.Inst.init(c, tl, m, under) catch return null;
+        holder.has_tile = true;
+        return .{ .shader = holder.tile.shader() };
+    }
+
+    // ------------------------------------------------------------ pintado de paths
+
+    fn paint(c: *Ctx, fill: ?raster.FillRule, stroke: bool, close: bool) !void {
+        const r = c.r;
+        if (c.ocHidden()) {
+            if (r.big) |b| {
+                r.big = null;
+                b.destroy();
+            }
+            r.path.reset();
+            c.pending_clip = null;
+            return;
+        }
+        if (c.onion != null and (r.big != null or stroke)) try c.onionEnd();
+        if (r.big != null or stroke) r.first_clip.valid = false;
+        if (r.big) |b| {
+            r.big = null;
+            return c.paintBig(b, fill, stroke, close);
+        }
+        defer r.path.reset();
+        if (close) try r.path.close(r.gpa);
+        // (el blanco en curso: solo los trazos y los mosaicos esperan más adentro, al pintar)
+        if (fill != null and c.gs.fill.cs.* != .pattern) r.canvasReady(c.dst);
+        if (!r.path.isEmpty()) {
+            if (fill) |rule| fill_blk: {
+                if (c.onion != null) {
+                    if (try c.onionFill()) break :fill_blk;
+                    try c.onionEnd();
+                }
+                var rec_fc_fill = false;
+                var rec_fc_rgb: [3]f32 = .{ 0, 0, 0 };
+                if (c.onion == null and r.first_clip.valid) {
+                    const fc = &r.first_clip;
+                    if (!fc.filled and !stroke and c.gs.clip != null and c.gs.clip.?.mask == fc.mask and c.dst == fc.dst and
+                        c.gs.fill.cs.* != .pattern and @as(f32, @floatCast(c.gs.ca)) == 1 and c.gs.blend == .normal and !c.hasSmask())
+                    {
+                        if (r.path.asRect()) |ur| {
+                            const reg = c.gs.clip_box.intersect(c.dst.r);
+                            if (rectCoverage(ur, c.gs.ctm, reg) == .full) {
+                                rec_fc_fill = true;
+                                rec_fc_rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
+                            } else fc.valid = false;
+                        } else fc.valid = false;
+                    } else fc.valid = false;
+                }
+                defer if (rec_fc_fill) {
+                    r.first_clip.filled = true;
+                    r.first_clip.fill_rgb = rec_fc_rgb;
+                };
+                if (c.fillTiny()) break :fill_blk;
+                if (c.queueSmallFill(rule)) break :fill_blk;
+                c.flushSplats();
+                r.edges.reset();
+                if (r.path.asRect()) |ur| {
+                    const reg = c.gs.clip_box.intersect(c.dst.r);
+                    switch (rectCoverage(ur, c.gs.ctm, reg)) {
+                        .none => break :fill_blk,
+                        .full => {
+                            // la zona entera, con aristas exactas
+                            var p = Path{};
+                            defer p.deinit(r.gpa);
+                            const q = reg.toRect();
+                            try p.rect(r.gpa, q.x0, q.y0, q.x1 - q.x0, q.y1 - q.y0);
+                            try raster.flattenPath(r.gpa, &p, .{}, &r.edges);
+                            try c.fillEdges(&r.edges, rule, &c.gs.fill, c.gs.ca);
+                            break :fill_blk;
+                        },
+                        .partial => {},
+                    }
+                }
+                // nube de agujas (miles de triángulos finísimos): tinta a lo largo de cada una
+                if (r.path.verbs.items.len >= 4000 and r.ss == 1 and c.gs.cvx == null and c.gs.fill.cs.* != .pattern) {
+                    const reg = c.gs.clip_box.intersect(c.dst.r);
+                    const sink = canvas.FillSink{
+                        .dst = c.dst,
+                        .paint = .{ .solid = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]) },
+                        .alpha = @floatCast(c.gs.ca),
+                        .clip = if (c.gs.clip) |k| k.mask else null,
+                        .smask = c.smaskFor(reg),
+                        .blend = c.gs.blend,
+                    };
+                    try c.preDirect();
+                    c.recBad();
+                    const tn = tnow();
+                    const done = try raster.fillNeedles(r.gpa, &r.path, c.gs.ctm, reg, &sink);
+                    prof_ns[4] += tnow() - tn;
+                    if (done) break :fill_blk;
+                }
+                try raster.flattenPath(r.gpa, &r.path, c.gs.ctm, &r.edges);
+                c.fill_rect = r.path.asRect();
+                defer c.fill_rect = null;
+                try c.fillEdges(&r.edges, rule, &c.gs.fill, c.gs.ca);
+            }
+            if (stroke) stroke_blk: {
+                c.flushSplats();
+                const lw = c.strokeWidth();
+                // trazo muy fino con color liso: tinta directa, sin polígonos
+                const wdev = lw * c.gs.ctm.scale();
+                if (lw > 0 and wdev < c.thinLimit() and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.r.ss == 1) {
+                    const region = c.gs.clip_box.intersect(c.dst.r);
+                    const sink = canvas.FillSink{
+                        .dst = c.dst,
+                        .paint = .{ .solid = c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]) },
+                        .alpha = @floatCast(c.gs.CA),
+                        .clip = if (c.gs.clip) |k| k.mask else null,
+                        .smask = c.smaskFor(region),
+                        .blend = c.gs.blend,
+                    };
+                    try c.preDirect();
+                    c.recBad();
+                    const tps = tnow();
+                    try raster.thinStroke(r.gpa, &r.path, c.gs.ctm, wdev, region, &sink);
+                    prof_ns[6] += tnow() - tps;
+                    break :stroke_blk;
+                }
+                r.edges.reset();
+                const style = raster.StrokeStyle{
+                    .width = lw,
+                    .cap = c.gs.cap,
+                    .join = c.gs.join,
+                    .miter_limit = c.gs.miter,
+                    .dash = c.gs.dash,
+                    .dash_phase = c.gs.dash_phase,
+                };
+                const tps = tnow();
+                const ink = try raster.strokePath(r.gpa, &r.path, c.gs.ctm, style, &r.edges);
+                prof_ns[6] += tnow() - tps;
+                // guiones menores que un píxel: el tono ya es la media, así que se muestrea el
+                // centro de cada píxel (sin suavizar bordes, que mezclaría tiras contiguas)
+                c.center_mode = ink < 1;
+                defer c.center_mode = false;
+                // guiones de la página: aplazados y compuestos en coma flotante (las capas
+                // semitransparentes de tinta se suman sin redondeos intermedios)
+                if (ink < 1 and r.defer_dst == null and !r.no_defer and r.page_pix == c.dst and r.ss == 1) {
+                    r.defer_dst = c.dst;
+                    r.defer_lazy = true;
+                }
+                try c.fillEdges(&r.edges, .nonzero, &c.gs.stroke, c.gs.CA * ink);
+            }
+        }
+        if (c.pending_clip) |rule| {
+            c.pending_clip = null;
+            try c.clipPath(&r.path, rule);
+        }
+    }
+
+    /// Anchura mínima de los trazos, en píxeles de dispositivo. Cómo sale un trazo más fino
+    /// que el píxel depende del dispositivo (8.4.3.2); sin mínimo, las líneas de un contenido
+    /// muy reducido se desvanecen del todo, mientras que a más resolución conservan algo de
+    /// tinta. Medido contra referencias sobremuestreadas: ~1/25 de píxel.
+    const MIN_STROKE_DEV = 0.04;
+
+    /// Grosor efectivo del trazo (la anchura 0 sigue siendo la línea más fina posible).
+    fn strokeWidth(c: *const Ctx) f64 {
+        const lw = c.gs.lw;
+        if (!(lw > 0)) return lw;
+        const sc = c.gs.ctm.scale();
+        const k = MIN_STROKE_DEV * c.r.os;
+        if (lw * sc < k and sc > 0) return k / sc;
+        return lw;
+    }
+
+    /// Anchura (píxeles del lienzo) por debajo de la cual el trazo va como tinta directa: un
+    /// cuarto de píxel de dispositivo; en texturas sobremuestreadas, hasta un texel.
+    fn thinLimit(c: *const Ctx) f64 {
+        return @max(0.25, @min(1, 0.25 * c.r.os));
+    }
+
+    // ------------------------------------------------------------ paths gigantes (bigpath.zig)
+
+    /// El path pasa de bigpath.SPILL_PTS puntos: lo construido sale por bloques. El estado gráfico
+    /// (que no cambia hasta el operador de pintado) decide a dónde van.
+    fn spillPath(c: *Ctx) !void {
+        const r = c.r;
+        if (r.big == null) {
+            const region = c.gs.clip_box.intersect(c.dst.r);
+            const lw = c.strokeWidth();
+            const wdev = lw * c.gs.ctm.scale();
+            const fill_solid = c.gs.fill.cs.* != .pattern;
+            r.big = try bigpath.Big.create(r.gpa, .{
+                .m = c.gs.ctm,
+                .region = region,
+                .wdev = wdev,
+                // las mismas condiciones que en paint
+                .thin_ok = lw > 0 and wdev < c.thinLimit() and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and r.ss == 1,
+                .area_ok = r.ss == 1 and c.gs.cvx == null and !c.center_mode and !c.clip_center and fill_solid and r.rec == null and !r.avg_all,
+                .needle_ok = r.ss == 1 and c.gs.cvx == null and fill_solid and !region.isEmpty() and region.area() <= (4 << 20),
+            });
+        }
+        try r.big.?.spill(&r.path);
+    }
+
+    /// Pintado de un path gigante: lo mismo que paint con el path entero.
+    fn paintBig(c: *Ctx, b: *bigpath.Big, fill: ?raster.FillRule, stroke: bool, close: bool) anyerror!void {
+        const r = c.r;
+        r.canvasReady(c.dst);
+        defer b.destroy();
+        defer if (prof_on) std.debug.print("bigpath {s}: espera {d} ms, preparar {d} ms, bandas {d} ms\n", .{ @tagName(b.mode), @divTrunc(bigpath.prof_wait, 1000000), bigpath.prof_prep.load(.monotonic) / 1000000, @divTrunc(bigpath.prof_bands, 1000000) });
+        if (close) try r.path.close(r.gpa);
+        b.finishBuild(&r.path) catch |e| {
+            r.path.reset();
+            return e;
+        };
+        const region = c.gs.clip_box.intersect(c.dst.r);
+        const same = region.eql(b.p.region) and std.meta.eql(c.gs.ctm, b.p.m);
+        const needles_now = r.ss == 1 and c.gs.cvx == null and c.gs.fill.cs.* != .pattern;
+        if (b.mode == .store) {
+            // nube de agujas que solo se rellena: su tinta ya está sumada
+            if (fill != null and !stroke and c.pending_clip == null and b.hasNeedles() and same and needles_now) {
+                defer r.path.reset();
+                c.flushSplats();
+                r.edges.reset();
+                try c.paintNeedlesBig(b, region);
+                return;
+            }
+            // lo demás, con el path entero, como siempre
+            try b.materialize(&r.path);
+            return c.paint(fill, stroke, false);
+        }
+        defer r.path.reset();
+        if (!same) {
+            // (contenido anómalo: el estado cambió a mitad del path; se pinta con el del principio)
+            dbg("path gigante: el estado gráfico cambió al construirlo", .{});
+            if (!c.dst.r.containsRect(b.p.region)) return;
+        }
+        if (fill) |rule| fill_blk: {
+            c.flushSplats();
+            r.edges.reset();
+            if (b.hasNeedles() and needles_now) {
+                try c.paintNeedlesBig(b, b.p.region);
+                break :fill_blk;
+            }
+            try c.fillBig(b, rule);
+        }
+        if (stroke) {
+            c.flushSplats();
+            const sink = canvas.FillSink{
+                .dst = c.dst,
+                .paint = .{ .solid = c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]) },
+                .alpha = @floatCast(c.gs.CA),
+                .clip = if (c.gs.clip) |k| k.mask else null,
+                .smask = c.smaskFor(b.p.region),
+                .blend = c.gs.blend,
+            };
+            try c.preDirect();
+            c.recBad();
+            const tps = tnow();
+            try b.emitThin(&sink);
+            prof_ns[6] += tnow() - tps;
+        }
+        if (c.pending_clip) |rule| {
+            c.pending_clip = null;
+            try c.clipBig(b, rule);
+        }
+    }
+
+    fn paintNeedlesBig(c: *Ctx, b: *bigpath.Big, reg: IRect) !void {
+        const sink = canvas.FillSink{
+            .dst = c.dst,
+            .paint = .{ .solid = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]) },
+            .alpha = @floatCast(c.gs.ca),
+            .clip = if (c.gs.clip) |k| k.mask else null,
+            .smask = c.smaskFor(reg),
+            .blend = c.gs.blend,
+        };
+        try c.preDirect();
+        c.recBad();
+        const tn = tnow();
+        b.emitNeedles(&sink);
+        prof_ns[4] += tnow() - tn;
+    }
+
+    /// Relleno liso desde el acumulador de área: como fillEdges → fillWith → raster.fill.
+    fn fillBig(c: *Ctx, b: *bigpath.Big, rule: raster.FillRule) !void {
+        const r = c.r;
+        const st = b.edgeStats();
+        const alpha = c.gs.ca;
+        if (b.lineCount() == 0 or !(alpha > 0)) return;
+        const region = c.gs.clip_box.intersect(c.dst.r).intersect(b.p.region);
+        if (region.intersect(st.bbox()).isEmpty()) return;
+        const mode: raster.CovMode = if (st.isThinCloud()) .density else .normal;
+        // (sin aristas que grabar: la copia de mosaico en curso no se puede repetir)
+        if (r.rec != null) c.recBad();
+        if (r.defer_dst) |dd| {
+            if (dd == c.dst) try r.flushDeferred();
+        }
+        const sm_need = region.intersect(IRect.fromRect(.{ .x0 = st.minx, .y0 = st.miny, .x1 = st.maxx, .y1 = st.maxy }).outset(1));
+        const sink = canvas.FillSink{
+            .dst = c.dst,
+            .paint = .{ .solid = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]) },
+            .alpha = @floatCast(alpha),
+            .clip = if (c.gs.clip) |k| k.mask else null,
+            .smask = c.smaskFor(sm_need),
+            .blend = c.gs.blend,
+        };
+        const t0 = tnow();
+        try b.emitArea(rule, mode, region.intersect(st.bbox()), &sink);
+        prof_ns[4] += tnow() - t0;
+    }
+
+    /// Recorte desde el acumulador de área: como clipPath → clipEdges.
+    fn clipBig(c: *Ctx, b: *bigpath.Big, rule: raster.FillRule) !void {
+        const r = c.r;
+        const st = b.edgeStats();
+        const region = c.gs.clip_box.intersect(c.dst.r).intersect(b.p.region).intersect(st.bbox());
+        if (region.isEmpty() or b.lineCount() == 0) {
+            c.gs.clip_box = .{};
+            return;
+        }
+        const tp = tnow();
+        defer prof_ns[5] += tnow() - tp;
+        const m = try Mask.init(r.gpa, region, 0);
+        errdefer m.deinit(r.gpa);
+        const sink = canvas.MaskSink{ .m = m };
+        const mode: raster.CovMode = if (st.isThinCloud()) .density else .normal;
+        try b.emitArea(rule, mode, region, &sink);
+        if (c.gs.clip) |old| {
+            // intersección con el recorte anterior
+            const w = region.w();
+            var y = region.y0;
+            while (y < region.y1) : (y += 1) {
+                const row = m.data[@as(usize, @intCast(y - region.y0)) * w ..][0..w];
+                for (row, 0..) |*v, i| {
+                    if (v.* == 0) continue;
+                    const o = old.mask.at(region.x0 + @as(i32, @intCast(i)), y);
+                    v.* = @intCast((@as(u32, v.*) * o + 127) / 255);
+                }
+            }
+        }
+        const k = try r.gpa.create(Clip);
+        k.* = .{ .mask = m };
+        c.releaseClip(c.gs.clip);
+        c.gs.clip = k;
+        c.gs.clip_box = region;
+    }
+
+    /// Polígono (solo rectas) más pequeño que un píxel con color liso: su tinta (área) en el
+    /// centroide, como los glifos diminutos. false: no aplica.
+    /// Relleno pequeño de color liso sobre el lienzo de la cola de tinta: a la cola (se aplana
+    /// y se rellena al componerla, por bandas en paralelo, con las mismas cuentas que aquí).
+    fn queueSmallFill(c: *Ctx, rule: raster.FillRule) bool {
+        const r = c.r;
+        const path = &r.path;
+        const nv = path.verbs.items.len;
+        if (nv == 0 or nv > 128 or r.ss != 1 or c.gs.cvx != null or c.center_mode or r.avg_all) return false;
+        if (c.gs.fill.cs.* == .pattern or !c.canQueueSplat() or !(c.gs.ca > 0)) return false;
+        const m = c.gs.ctm;
+        var minx: f64 = std.math.inf(f64);
+        var maxx: f64 = -std.math.inf(f64);
+        var miny: f64 = std.math.inf(f64);
+        var maxy: f64 = -std.math.inf(f64);
+        for (path.pts.items) |p| {
+            const q = m.apply(p[0], p[1]);
+            minx = @min(minx, q[0]);
+            maxx = @max(maxx, q[0]);
+            miny = @min(miny, q[1]);
+            maxy = @max(maxy, q[1]);
+        }
+        // pequeño (sin el camino de bandas de fillWith ni el de raster.fill) y con coordenadas
+        // normales
+        if (!(maxx - minx <= 64 and maxy - miny <= 64)) return false;
+        if (!(@abs(minx) < 1e6 and @abs(maxx) < 1e6 and @abs(miny) < 1e6 and @abs(maxy) < 1e6)) return false;
+        const clip = c.gs.clip_box.intersect(c.dst.r);
+        if (clip.isEmpty()) return true;
+        // un rectángulo que cubre la zona entera (o nada) va por su camino propio en paint
+        if (path.asRect()) |ur| {
+            if (rectCoverage(ur, m, clip) != .partial) return false;
+        }
+        // filas que puede tocar (las aristas quedan dentro de la caja de los puntos)
+        const y0 = @max(@as(i32, @intFromFloat(@floor(miny))) - 1, clip.y0);
+        const y1 = @min(@as(i32, @intFromFloat(@floor(maxy))) + 2, clip.y1);
+        const x0 = @max(@as(i32, @intFromFloat(@floor(minx))) - 1, clip.x0);
+        const x1 = @min(@as(i32, @intFromFloat(@floor(maxx))) + 2, clip.x1);
+        if (y1 <= y0 or x1 <= x0) return true;
+        return r.queueFill(path, .{
+            .v0 = 0,
+            .v1 = 0,
+            .p0 = 0,
+            .p1 = 0,
+            .ctm = m,
+            .clip = clip,
+            .rule = rule,
+            .rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]),
+            .alpha = c.gs.ca,
+            .y0 = y0,
+            .y1 = y1,
+            .x0 = x0,
+            .x1 = x1,
+        });
+    }
+
+    fn fillTiny(c: *Ctx) bool {
+        const r = c.r;
+        const path = &r.path;
+        const pts = path.pts.items;
+        if (pts.len < 3 or pts.len > 64 or r.ss != 1 or c.gs.cvx != null or c.center_mode) return false;
+        if (c.gs.fill.cs.* == .pattern) return false;
+        const t = switch (tinyPoly(path, c.gs.ctm)) {
+            .no => return false,
+            .empty => return true, // sin área: no pinta
+            .ok => |t| t,
+        };
+        // los rellenos aplazados van antes (la cola de tinta la gestiona el propio splat: vaciarla
+        // aquí, uno a uno, la hundiría)
+        if (c.r.defer_dst) |dd| {
+            if (dd == c.dst) c.r.flushDeferred() catch return false;
+        }
+        text.splat(c, t.x, t.y, t.area, c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
+        return true;
+    }
+
+    pub fn fillEdges(c: *Ctx, edges_in: *raster.Edges, rule: raster.FillRule, ps: *const PaintState, alpha: f64) !void {
+        if (edges_in.lines.items.len == 0 or !(alpha > 0)) return;
+        const region = c.gs.clip_box.intersect(c.dst.r).intersect(edges_in.bbox());
+        if (region.isEmpty()) return;
+        // Un patrón ejecuta contenido anidado, que usa el trazado y las aristas del renderizador:
+        // mientras tanto, los del relleno en curso quedan aparte.
+        const r = c.r;
+        var own_edges: raster.Edges = undefined;
+        var edges = edges_in;
+        const swap = ps.cs.* == .pattern;
+        var saved_path: Path = undefined;
+        if (swap) {
+            saved_path = r.path;
+            r.path = .{};
+            if (edges_in == &r.edges) {
+                own_edges = r.edges;
+                r.edges = .{};
+                edges = &own_edges;
+            }
+        }
+        defer if (swap) {
+            r.path.deinit(r.gpa);
+            r.path = saved_path;
+            if (edges != edges_in) {
+                r.edges.deinit(r.gpa);
+                r.edges = own_edges;
+            }
+        };
+        if (ps.cs.* == .pattern and ps.pat == .ref) {
+            if (try c.fillTiling(edges, rule, ps, alpha, region)) return;
+        }
+        var holder = PaintHolder{};
+        defer holder.deinit(c.r.gpa);
+        const p = c.resolvePaint(ps, &holder) orelse return;
+        try c.fillWith(edges, rule, p, alpha);
+    }
+
+    /// Celdas menores que esto (en píxeles) se pintan con su color medio.
+    const TILE_AVG_PX = 100.0 / 60.0;
+    /// Copias como máximo para dibujar un mosaico directamente (sin textura).
+    const TILE_DIRECT_MAX = 4096;
+
+    fn patternMatrix(c: *Ctx, pd: Dict) Matrix {
+        var pm = Matrix{};
+        if (c.r.doc.getDictKey(pd, "Matrix").getArray()) |a| {
+            if (a.len == 6) {
+                var v: [6]f64 = undefined;
+                for (a, 0..) |x, i| v[i] = c.r.doc.resolve(x).asNum() orelse 0;
+                pm = Matrix.fromArray(v);
+            }
+        }
+        return pm.mul(c.base);
+    }
+
+    /// Mosaicos: celdas diminutas con su color medio; pocas copias grandes, dibujadas
+    /// directamente con el recorte del relleno. false: que se encargue la textura.
+    fn fillTiling(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule, ps: *const PaintState, alpha: f64, region: IRect) !bool {
+        const r = c.r;
+        const tft = tnow();
+        const depth0 = r.depth;
+        defer if (depth0 == 21) {
+            prof_ns[11] += tnow() - tft;
+        };
+        const tex_small = r.tex_small;
+        const po = ps.pat;
+        const pd = r.doc.resolve(po).getDict() orelse return false;
+        if (r.doc.getInt(pd, "PatternType", 1) != 1) return false;
+        const tl = r.getTiling(po) orelse return false;
+        const m = c.patternMatrix(pd);
+        if (!m.isFinite()) return false;
+        const vx = m.applyVec(tl.xstep, 0);
+        const vy = m.applyVec(0, tl.ystep);
+        const lx = @sqrt(vx[0] * vx[0] + vx[1] * vx[1]);
+        const ly = @sqrt(vy[0] * vy[0] + vy[1] * vy[1]);
+        if (!(lx > 0 and ly > 0)) return false;
+        const under: ?[3]f32 = if (tl.colored) null else if (ps.cs.pattern) |u| u.toRGB(ps.c[0..]) else .{ 0, 0, 0 };
+        if (r.avg_all or @max(lx, ly) < TILE_AVG_PX * r.ss * r.avg_k) {
+            const avg = c.tileAverage(po.ref.num, tl) orelse return r.avg_all;
+            if (!(avg[3] > 0)) return true;
+            const rgb: [3]f32 = under orelse .{ avg[0] / avg[3], avg[1] / avg[3], avg[2] / avg[3] };
+            try c.fillWith(edges, rule, .{ .solid = rgb }, alpha * avg[3]);
+            return true;
+        }
+        // dibujo directo: opaco, sin mezcla especial ni máscara suave
+        if (under != null) return false;
+        const n = tileCopyRange(tl, m, region) orelse {
+            dbg("mosaico {d}: sin rango (celda {d}x{d} px)", .{ po.ref.num, lx, ly });
+            return false;
+        };
+        dbg("mosaico {d}: celda {d}x{d} px, {d} copias, region {d},{d}-{d},{d} ss {d}", .{ po.ref.num, lx, ly, n.count(), region.x0, region.y0, region.x1, region.y1, r.ss });
+        if (n.count() > TILE_DIRECT_MAX) return false;
+        if (r.ss > 1 and tex_small and @max(lx, ly) <= 64 and n.count() > 8) return false;
+        if (r.depth > 40) return true;
+        if (r.ss == 1 and !r.no_ss) return try c.fillTilingSS(edges, rule, tl, m, region, alpha);
+        r.canvasReady(c.dst);
+        if (alpha < 1 or c.gs.blend != .normal or c.hasSmask()) return false;
+        try c.pushState();
+        defer c.popState();
+        var cst = Cvx{};
+        if (c.fill_rect) |fr| {
+            try c.pushCvxRect(&cst, fr, c.gs.ctm);
+        } else {
+            try c.clipEdges(edges, rule);
+        }
+        if (c.gs.clip_box.isEmpty()) return true;
+        const tdc = tnow();
+        try c.drawTileCopies(tl, m);
+        if (r.depth < 30) dbg("copias {d} px prof {d}: {d} us", .{ lx, r.depth, @divTrunc(tnow() - tdc, 1000) });
+        return true;
+    }
+
+    const CopyRange = struct {
+        ib: i64,
+        i1: i64,
+        j0: i64,
+        j1: i64,
+        fn count(cr: CopyRange) i64 {
+            return (cr.i1 - cr.ib + 1) * (cr.j1 - cr.j0 + 1);
+        }
+    };
+
+    /// Copias del mosaico (índices de periodo) que pueden tocar `region` (dispositivo).
+    fn tileCopyRange(tl: *const pattern.Tiling, m: Matrix, region: IRect) ?CopyRange {
+        const inv = m.invert() orelse return null;
+        var umin: f64 = std.math.inf(f64);
+        var umax: f64 = -std.math.inf(f64);
+        var vmin: f64 = std.math.inf(f64);
+        var vmax: f64 = -std.math.inf(f64);
+        const rr = region.toRect();
+        for ([_][2]f64{ .{ rr.x0, rr.y0 }, .{ rr.x1, rr.y0 }, .{ rr.x0, rr.y1 }, .{ rr.x1, rr.y1 } }) |pt| {
+            const q = inv.apply(pt[0], pt[1]);
+            umin = @min(umin, q[0]);
+            umax = @max(umax, q[0]);
+            vmin = @min(vmin, q[1]);
+            vmax = @max(vmax, q[1]);
+        }
+        const bb = tl.bbox;
+        const ia = (umin - bb.x1) / tl.xstep;
+        const ib = (umax - bb.x0) / tl.xstep;
+        const ja = (vmin - bb.y1) / tl.ystep;
+        const jb = (vmax - bb.y0) / tl.ystep;
+        const fi0 = @floor(@min(ia, ib));
+        const fi1 = @ceil(@max(ia, ib));
+        const fj0 = @floor(@min(ja, jb));
+        const fj1 = @ceil(@max(ja, jb));
+        if (!std.math.isFinite(fi0 + fi1 + fj0 + fj1)) return null;
+        if ((fi1 - fi0 + 1) * (fj1 - fj0 + 1) > 1e9) return null;
+        return .{ .ib = @intFromFloat(fi0), .i1 = @intFromFloat(fi1), .j0 = @intFromFloat(fj0), .j1 = @intFromFloat(fj1) };
+    }
+
+    /// Dibuja las copias del mosaico que caen en el recorte actual (cada una recortada a su BBox
+    /// por centro de píxel: las contiguas no dejan costuras).
+    fn drawTileCopies(c: *Ctx, tl: *const pattern.Tiling, m: Matrix) !void {
+        const r = c.r;
+        const cr = tileCopyRange(tl, m, c.gs.clip_box) orelse return;
+        if (cr.count() > TILE_DIRECT_MAX * 4) return;
+        r.depth += 1;
+        defer r.depth -= 1;
+        if (r.ss > 1 and cr.count() >= 3) {
+            if (try c.stampTileCopies(tl, m, cr)) return;
+        }
+        // Grabación: la primera copia entera dentro del recorte se dibuja grabando sus
+        // rellenos; las demás copias interiores los repiten desplazados (son la misma copia
+        // movida), sin interpretar ni recortar. Las del borde también, recortadas por el estado
+        // de `c`, si lo grabado no se sale de la BBox de su copia.
+        var rec = Recording{ .dst = c.dst, .clip = c.gs.clip };
+        defer rec.deinit(r.gpa);
+        // (la repetición usa el estado de `c`: debe pintar como el de una copia recién creada)
+        const can_rec = !r.no_rec and cr.count() >= 4 and !c.center_mode and c.gs.blend == .normal and !c.hasSmask();
+        var rec_state: enum { none, ok, bad } = .none;
+        var rec_ij = [2]i64{ 0, 0 };
+        var rec_edge = false;
+        var j = cr.j0;
+        while (j <= cr.j1) : (j += 1) {
+            var i = cr.ib;
+            while (i <= cr.i1) : (i += 1) {
+                // (una grabación con copias de otras solo se puede repetir como referencia: si ya
+                // no se puede, p. ej. porque se ha creado el lienzo, las demás copias van enteras)
+                if (rec_state == .ok and rec.has_inst and c.instMode() == null) rec_state = .bad;
+                const ctm = Matrix.translate(@as(f64, @floatFromInt(i)) * tl.xstep, @as(f64, @floatFromInt(j)) * tl.ystep).mul(m);
+                const interior = can_rec and rec_state != .bad and c.copyInterior(ctm, tl.bbox);
+                if (interior and rec_state == .ok) {
+                    const off = m.applyVec(@as(f64, @floatFromInt(i - rec_ij[0])) * tl.xstep, @as(f64, @floatFromInt(j - rec_ij[1])) * tl.ystep);
+                    copies_drawn += 1;
+                    try c.replay(&rec, off, false);
+                    continue;
+                }
+                if (rectCoverage(tl.bbox, ctm, c.gs.clip_box) == .none) continue;
+                const big = @abs(ctm.a) + @abs(ctm.b) + @abs(ctm.c) + @abs(ctm.d) > 1e6;
+                if (!big) {
+                    const dr = IRect.fromRect(ctm.transformRect(tl.bbox)).intersect(c.gs.clip_box);
+                    if (dr.isEmpty()) continue;
+                    // fuera de algún semiplano del recorte convexo
+                    if (c.gs.cvx) |cv| {
+                        const bb = tl.bbox;
+                        const cs = [4][2]f64{ ctm.apply(bb.x0, bb.y0), ctm.apply(bb.x1, bb.y0), ctm.apply(bb.x0, bb.y1), ctm.apply(bb.x1, bb.y1) };
+                        var out = false;
+                        for (cv.p[0..cv.n]) |q| {
+                            var all = true;
+                            for (cs) |pt| {
+                                if (q[0] * pt[0] + q[1] * pt[1] + q[2] > -1e-3) {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                            if (all) {
+                                out = true;
+                                break;
+                            }
+                        }
+                        if (out) continue;
+                    }
+                }
+                if (can_rec and rec_state == .none and !interior and c.gs.clip == null) {
+                    // Primera copia y del borde: se graba aparte (pintando en un lienzo de
+                    // usar y tirar del tamaño de la copia, sin el recorte de `c`) para poder
+                    // repetirla ya en esta y en las demás.
+                    try c.recordAside(tl, ctm, &rec);
+                    if (rec.fills.items.len > 0 or rec.bad) {
+                        rec_state = if (rec.bad) .bad else .ok;
+                        rec_ij = .{ i, j };
+                        if (rec_state == .ok) rec_edge = recWithin(&rec, ctm.transformRect(tl.bbox));
+                        if (rec_state == .ok and rec.has_inst and c.instMode() == null) rec_state = .bad;
+                    }
+                }
+                if (rec_edge and rec_state == .ok) {
+                    const off = m.applyVec(@as(f64, @floatFromInt(i - rec_ij[0])) * tl.xstep, @as(f64, @floatFromInt(j - rec_ij[1])) * tl.ystep);
+                    copies_drawn += 1;
+                    try c.replay(&rec, off, true);
+                    continue;
+                }
+                if (rec_state == .ok and can_rec and !rec_edge) {
+                    // Copia del borde con una grabación cuya caja se sale de la de su copia (el
+                    // recorte por semiplanos no la ajusta en y): se repite igual, añadiendo al
+                    // recorte de `c` el de la BBox de esta copia.
+                    try c.pushState();
+                    defer c.popState();
+                    const k0 = c.gs.clip;
+                    var cst = Cvx{};
+                    try c.pushCvxRect(&cst, tl.bbox, ctm);
+                    if (c.gs.clip == k0) {
+                        if (c.gs.clip_box.isEmpty()) continue;
+                        const off = m.applyVec(@as(f64, @floatFromInt(i - rec_ij[0])) * tl.xstep, @as(f64, @floatFromInt(j - rec_ij[1])) * tl.ystep);
+                        copies_drawn += 1;
+                        try c.replay(&rec, off, true);
+                        continue;
+                    }
+                }
+                var sub = Ctx.init(r, c.dst, tl.res, ctm);
+                defer sub.finish();
+                sub.gs.clip_box = c.gs.clip_box;
+                if (c.gs.clip) |k| {
+                    k.rc += 1;
+                    sub.gs.clip = k;
+                }
+                sub.gs.cvx = c.gs.cvx;
+                sub.t3_depth = c.t3_depth;
+                var cst = Cvx{};
+                try sub.pushCvxRect(&cst, tl.bbox, ctm);
+                if (sub.gs.clip_box.isEmpty()) continue;
+                copies_drawn += 1;
+                if (interior and rec_state == .none) {
+                    rec.parent = r.rec;
+                    r.rec = &rec;
+                    defer r.rec = rec.parent;
+                    try sub.runCached(tl.content);
+                    try sub.onionEnd();
+                    rec_state = if (rec.bad) .bad else .ok;
+                    rec_ij = .{ i, j };
+                    // ¿todo lo grabado dentro de la caja de la copia? (entonces ya va recortado a
+                    // su BBox y vale también para las copias del borde)
+                    if (rec_state == .ok) rec_edge = recWithin(&rec, ctm.transformRect(tl.bbox));
+                } else {
+                    try sub.runCached(tl.content);
+                    try sub.onionEnd();
+                }
+            }
+        }
+    }
+
+    /// ¿La copia con matriz `ctm` (y BBox `bb`) queda entera dentro del recorte (caja y
+    /// semiplanos), con margen? Entonces el recorte no la toca y sus rellenos solo dependen de
+    /// la propia copia.
+    fn copyInterior(c: *Ctx, ctm: Matrix, bb: Rect) bool {
+        const dr = ctm.transformRect(bb);
+        const box = c.gs.clip_box.intersect(c.dst.r).toRect();
+        if (!(dr.x0 >= box.x0 + 1 and dr.y0 >= box.y0 + 1 and dr.x1 <= box.x1 - 1 and dr.y1 <= box.y1 - 1)) return false;
+        if (c.gs.cvx) |cv| {
+            const cs = [4][2]f64{ ctm.apply(bb.x0, bb.y0), ctm.apply(bb.x1, bb.y0), ctm.apply(bb.x0, bb.y1), ctm.apply(bb.x1, bb.y1) };
+            for (cv.p[0..cv.n]) |q| {
+                for (cs) |pt| {
+                    if (q[0] * pt[0] + q[1] * pt[1] + q[2] < 1) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// ¿Todos los rellenos grabados dentro de la caja `cb` de su copia?
+    fn recWithin(rec: *const Recording, cb: Rect) bool {
+        for (rec.fills.items) |f| {
+            if (f.bb[0] < cb.x0 - 0.01 or f.bb[1] < cb.y0 - 0.01 or f.bb[2] > cb.x1 + 0.01 or f.bb[3] > cb.y1 + 0.01) return false;
+        }
+        return true;
+    }
+
+    /// Graba los rellenos de la copia de matriz `ctm` dibujándola en un lienzo aparte (que se
+    /// tira): con el recorte de su BBox, sin el de `c`. Si la copia es enorme no graba nada.
+    fn recordAside(c: *Ctx, tl: *const pattern.Tiling, ctm: Matrix, rec: *Recording) !void {
+        const r = c.r;
+        const dr = ctm.transformRect(tl.bbox);
+        if (!(dr.x1 - dr.x0 < 1024 and dr.y1 - dr.y0 < 1024 and @abs(dr.x0) < 1e7 and @abs(dr.y0) < 1e7)) return;
+        const R = IRect.fromRect(dr).outset(1);
+        if (R.isEmpty()) return;
+        // Los rellenos solo se graban (dry): el lienzo es para lo demás, que invalida la
+        // grabación; páginas nuevas del sistema, sin tocar (no ocupan memoria si nadie escribe).
+        const big_alloc = @import("../heap.zig").page;
+        var scratch = Pixmap{ .r = R, .data = try big_alloc.alloc(u8, R.area() * 4) };
+        defer scratch.deinit(big_alloc);
+        scratch.dither = c.dst.dither;
+        rec.dst = &scratch;
+        rec.dry = true;
+        defer {
+            rec.dst = c.dst;
+            rec.dry = false;
+        }
+        var sub = Ctx.init(r, &scratch, tl.res, ctm);
+        defer sub.finish();
+        sub.gs.clip_box = R;
+        sub.t3_depth = c.t3_depth;
+        var cst = Cvx{};
+        try sub.pushCvxRect(&cst, tl.bbox, ctm);
+        if (sub.gs.clip_box.isEmpty()) return;
+        rec.parent = r.rec;
+        r.rec = rec;
+        defer r.rec = rec.parent;
+        try sub.runCached(tl.content);
+        try sub.onionEnd();
+    }
+
+    fn replayDeferred(c: *Ctx, rec: *Recording, off: [2]f64, clipped: bool) !void {
+        const r = c.r;
+        const region = c.gs.clip_box.intersect(c.dst.r);
+        if (region.isEmpty()) return;
+        // las aristas de la grabación se copian una vez a la lista aplazada; cada copia solo
+        // lleva su desplazamiento
+        if (rec.dgen != r.dgen) {
+            rec.dbase = @intCast(r.dlines.items.len);
+            try r.dlines.appendSlice(r.gpa, rec.lines.items);
+            rec.dgen = r.dgen;
+        }
+        const dx: f32 = @floatCast(off[0]);
+        const dy: f32 = @floatCast(off[1]);
+        const planes: []const [3]f64 = if (!clipped) &.{} else if (c.gs.cvx) |cv| cv.p[0..cv.n] else &.{};
+        fills: for (rec.fills.items) |f| {
+            const minx = f.bb[0] + dx;
+            const miny = f.bb[1] + dy;
+            const maxx = f.bb[2] + dx;
+            const maxy = f.bb[3] + dy;
+            // semiplanos que cortan la caja (véase fillWith)
+            var cut: [32][3]f64 = undefined;
+            var ncut: usize = 0;
+            const cs = [4][2]f64{ .{ minx, miny }, .{ maxx, miny }, .{ minx, maxy }, .{ maxx, maxy } };
+            for (planes) |q| {
+                var nin: u32 = 0;
+                for (cs) |pt| {
+                    if (q[0] * pt[0] + q[1] * pt[1] + q[2] >= 1e-6) nin += 1;
+                }
+                if (nin == 0) continue :fills;
+                if (nin < 4) {
+                    cut[ncut] = q;
+                    ncut += 1;
+                }
+            }
+            const p0: u32 = @intCast(r.dplanes.items.len);
+            try r.dplanes.appendSlice(r.gpa, cut[0..ncut]);
+            try r.dfills.append(r.gpa, .{
+                .l0 = rec.dbase + f.l0,
+                .l1 = rec.dbase + f.l1,
+                .dx = dx,
+                .dy = dy,
+                .minx = minx,
+                .miny = miny,
+                .maxx = maxx,
+                .maxy = maxy,
+                .rule = f.rule,
+                .rgb = f.rgb,
+                .alpha = @floatCast(f.alpha),
+                .region = region,
+                .p0 = p0,
+                .p1 = @intCast(r.dplanes.items.len),
+            });
+            try r.deferredGrew();
+            // (una vuelta de lote cambia dlines: lo que queda se vuelve a copiar)
+            if (rec.dgen != r.dgen) {
+                rec.dbase = @intCast(r.dlines.items.len);
+                try r.dlines.appendSlice(r.gpa, rec.lines.items);
+                rec.dgen = r.dgen;
+            }
+        }
+    }
+
+    /// ¿Puede ir una copia entera como referencia a su grabación (replayInst)? null: no; si
+    /// no, si además se pinta (false: solo se graba, en un lienzo aparte que se tira).
+    fn instMode(c: *const Ctx) ?bool {
+        const r = c.r;
+        if (!r.defer_virtual or r.ss <= 1 or c.center_mode or c.gs.clip != null or c.gs.blend != .normal or c.hasSmask()) return null;
+        var dry = false;
+        var it = r.rec;
+        while (it) |rc| : (it = rc.parent) {
+            if (rc.dst != c.dst) continue;
+            if (rc.clip != null) return null;
+            if (rc.dry) dry = true;
+        }
+        if (dry) return false;
+        if (!((if (r.defer_dst) |dd| dd == c.dst else false) and !r.defer_lazy)) return null;
+        return true;
+    }
+
+    /// Lienzo virtual: la copia entera va como una referencia a su grabación (compartida), a la
+    /// lista aplazada si se pinta y a las grabaciones en curso sobre este lienzo; los hilos que
+    /// pintan la despliegan (drawItems) con los mismos recortes que replayDeferred. false: no
+    /// se puede.
+    fn replayInst(c: *Ctx, rec: *Recording, off: [2]f64, clipped: bool) !bool {
+        const r = c.r;
+        const draws = c.instMode() orelse return false;
+        const region = c.gs.clip_box.intersect(c.dst.r);
+        if (region.isEmpty() or rec.fills.items.len == 0) return true;
+        try r.shareRec(rec);
+        const dx: f32 = @floatCast(off[0]);
+        const dy: f32 = @floatCast(off[1]);
+        const rb = rec.box();
+        const bb = [4]f32{ rb[0] + dx, rb[1] + dy, rb[2] + dx, rb[3] + dy };
+        // semiplanos del recorte que cortan la copia (si alguno la deja fuera entera, nada)
+        var cut: [32][3]f64 = undefined;
+        var ncut: usize = 0;
+        if (clipped) if (c.gs.cvx) |cv| {
+            const cs = [4][2]f64{ .{ bb[0], bb[1] }, .{ bb[2], bb[1] }, .{ bb[0], bb[3] }, .{ bb[2], bb[3] } };
+            for (cv.p[0..cv.n]) |q| {
+                var nin: u32 = 0;
+                for (cs) |pt| {
+                    if (q[0] * pt[0] + q[1] * pt[1] + q[2] >= 1e-6) nin += 1;
+                }
+                if (nin == 0) return true;
+                if (nin < 4) {
+                    cut[ncut] = q;
+                    ncut += 1;
+                }
+            }
+        };
+        var it = r.rec;
+        while (it) |rc| : (it = rc.parent) {
+            if (rc.dst != c.dst or rc.bad) continue;
+            const p0: u32 = @intCast(rc.planes.items.len);
+            try rc.planes.appendSlice(r.gpa, cut[0..ncut]);
+            try rc.fills.append(r.gpa, .{ .l0 = rec.g0, .l1 = rec.g1, .rule = .nonzero, .rgb = .{ 0, 0, 0 }, .alpha = 1, .bb = bb, .subpaths = 0, .abs_area = 0, .perim = 0, .inst = true, .dx = dx, .dy = dy, .p0 = p0, .p1 = @intCast(rc.planes.items.len) });
+            rc.has_inst = true;
+        }
+        if (!draws) return true;
+        const p0: u32 = @intCast(r.dplanes.items.len);
+        try r.dplanes.appendSlice(r.gpa, cut[0..ncut]);
+        try r.dfills.append(r.gpa, .{ .l0 = rec.g0, .l1 = rec.g1, .inst = true, .dx = dx, .dy = dy, .minx = bb[0], .miny = bb[1], .maxx = bb[2], .maxy = bb[3], .rule = .nonzero, .rgb = .{ 0, 0, 0 }, .alpha = 1, .region = region, .p0 = p0, .p1 = @intCast(r.dplanes.items.len) });
+        try r.deferredGrew();
+        return true;
+    }
+
+    /// Repite los rellenos grabados desplazados `off` (dispositivo), con el estado de `c`
+    /// (con su recorte convexo si `clipped`: copias del borde).
+    fn replay(c: *Ctx, rec: *Recording, off: [2]f64, clipped: bool) !void {
+        const r = c.r;
+        if (try c.replayInst(rec, off, clipped)) return;
+        // (una grabación con copias de otras solo se repite así: drawTileCopies lo comprueba)
+        std.debug.assert(!rec.has_inst);
+        // lo normal en un lienzo de muestras: directamente a la lista aplazada (lo mismo que
+        // haría fillWith con cada relleno, sin rehacer sus comprobaciones una a una)
+        const direct = (c.center_mode or r.ss > 1) and c.gs.clip == null and c.gs.blend == .normal and !c.hasSmask() and
+            (if (r.defer_dst) |dd| dd == c.dst else false) and !r.defer_lazy and !c.recording();
+        if (direct) return c.replayDeferred(rec, off, clipped);
+        var e = raster.Edges{};
+        defer e.deinit(r.gpa);
+        const dx: f32 = @floatCast(off[0]);
+        const dy: f32 = @floatCast(off[1]);
+        const old_cvx = c.gs.cvx;
+        if (!clipped) c.gs.cvx = null; // la copia es interior: el recorte convexo no la toca
+        defer c.gs.cvx = old_cvx;
+        for (rec.fills.items) |f| {
+            e.reset();
+            try e.lines.ensureTotalCapacity(r.gpa, f.l1 - f.l0);
+            for (rec.lines.items[f.l0..f.l1]) |ln| e.lines.appendAssumeCapacity(.{ .x0 = ln.x0 + dx, .y0 = ln.y0 + dy, .x1 = ln.x1 + dx, .y1 = ln.y1 + dy });
+            e.minx = f.bb[0] + dx;
+            e.miny = f.bb[1] + dy;
+            e.maxx = f.bb[2] + dx;
+            e.maxy = f.bb[3] + dy;
+            e.subpaths = f.subpaths;
+            e.abs_area = f.abs_area;
+            e.perim = f.perim;
+            try c.fillWith(&e, f.rule, .{ .solid = f.rgb }, f.alpha);
+        }
+    }
+
+    /// Si el periodo del mosaico es un número entero de píxeles, una copia dibujada vale para
+    /// todas: se dibuja una vez y se estampa (los recortes son binarios en el modo por muestras,
+    /// así que el resultado es el mismo que dibujando cada copia). false: no se puede.
+    fn stampTileCopies(c: *Ctx, tl: *const pattern.Tiling, m: Matrix, cr: CopyRange) !bool {
+        const r = c.r;
+        const tp = tnow();
+        defer prof_ns[2] += tnow() - tp;
+        const vx = m.applyVec(tl.xstep, 0);
+        const vy = m.applyVec(0, tl.ystep);
+        const near = struct {
+            fn int(v: f64) ?i64 {
+                if (!(@abs(v) < 1e7)) return null;
+                const k = @round(v);
+                if (@abs(v - k) > 1e-6) return null;
+                return @intFromFloat(k);
+            }
+        };
+        const dxi = near.int(vx[0]) orelse return false;
+        const dxj = near.int(vx[1]) orelse return false;
+        const dyi = near.int(vy[0]) orelse return false;
+        const dyj = near.int(vy[1]) orelse return false;
+        // la copia (0, 0), con su recorte de BBox
+        const cell_r = m.transformRect(tl.bbox);
+        if (!(cell_r.x1 - cell_r.x0 < 4096 and cell_r.y1 - cell_r.y0 < 4096)) return false;
+        const R0 = IRect.fromRect(cell_r);
+        if (R0.isEmpty()) return false;
+        try c.flushCvx();
+        var tex = try Pixmap.init(r.gpa, R0);
+        defer tex.deinit(r.gpa);
+        tex.dither = r.ss == 4;
+        {
+            var sub = Ctx.init(r, &tex, tl.res, m);
+            defer sub.finish();
+            sub.t3_depth = c.t3_depth;
+            sub.clip_center = true;
+            try sub.clipRect(tl.bbox);
+            sub.clip_center = false;
+            try sub.runCached(tl.content);
+            try sub.onionEnd();
+        }
+        try c.preDirect();
+        const clip = if (c.gs.clip) |k| k.mask else null;
+        const box = c.gs.clip_box.intersect(c.dst.r);
+        const tw = R0.w();
+        var j = cr.j0;
+        while (j <= cr.j1) : (j += 1) {
+            var i = cr.ib;
+            while (i <= cr.i1) : (i += 1) {
+                const ox: i32 = @intCast(i * dxi + j * dyi);
+                const oy: i32 = @intCast(i * dxj + j * dyj);
+                const dr = IRect{ .x0 = R0.x0 + ox, .y0 = R0.y0 + oy, .x1 = R0.x1 + ox, .y1 = R0.y1 + oy };
+                const ir = dr.intersect(box);
+                if (ir.isEmpty()) continue;
+                var y = ir.y0;
+                while (y < ir.y1) : (y += 1) {
+                    const src = tex.data[(@as(usize, @intCast(y - oy - R0.y0)) * tw + @as(usize, @intCast(ir.x0 - ox - R0.x0))) * 4 ..][0 .. ir.w() * 4];
+                    const drow = c.dst.row(y)[@as(usize, @intCast(ir.x0 - c.dst.r.x0)) * 4 ..][0 .. ir.w() * 4];
+                    var x: usize = 0;
+                    while (x < ir.w()) : (x += 1) {
+                        const sa: u32 = src[x * 4 + 3];
+                        if (sa == 0) continue;
+                        var cov: u32 = 255;
+                        if (clip) |mk| cov = mk.at(ir.x0 + @as(i32, @intCast(x)), y);
+                        if (cov == 0) continue;
+                        if (cov == 255 and sa == 255) {
+                            @memcpy(drow[x * 4 ..][0..4], src[x * 4 ..][0..4]);
+                            continue;
+                        }
+                        const a = (sa * cov + 127) / 255;
+                        inline for (0..4) |q| {
+                            const sv = (@as(u32, src[x * 4 + q]) * cov + 127) / 255;
+                            const dv: u32 = drow[x * 4 + q];
+                            drow[x * 4 + q] = @intCast(@min(255, sv + (dv * (255 - a) + 127) / 255));
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Mosaico dibujado a 4x4 muestras por píxel, cada muestra por su centro (sin suavizado):
+    /// cada muestra cae en una sola copia, como en la geometría exacta, y la media de las 16 da
+    /// el borde suavizado sin las costuras de componer copias semitransparentes.
+    fn fillTilingSS(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule, tl: *const pattern.Tiling, m: Matrix, region: IRect, alpha: f64) !bool {
+        const r = c.r;
+        const gpa = r.gpa;
+        const S = 4;
+        if (try c.stampTiling1x(edges, rule, tl, m, region, alpha)) return true;
+        const w: usize = @intCast(region.w());
+        const h_all: usize = @intCast(region.h());
+        const hs: usize = std.math.clamp((1 << 20) / @max(w, 1), 1, h_all);
+        // Páginas nuevas del sistema: ya vienen a cero (la primera banda no se borra y las
+        // faltas de página se reparten entre los hilos que pintan); las demás bandas se borran.
+        const big_alloc = @import("../heap.zig").page;
+        // con rellenos aplazados propios el lienzo empieza virtual, sin memoria (véase drawReduce)
+        const virt = r.defer_dst == null and !r.no_defer;
+        var big = Pixmap{ .r = .{ .x1 = @intCast(w * S), .y1 = @intCast(hs * S) }, .data = if (virt) &.{} else try big_alloc.alloc(u8, w * S * hs * S * 4), .dither = true };
+        defer big.deinit(big_alloc);
+        // el resultado va directamente al lienzo si componerlo es copiar
+        const direct = c.directOut(alpha);
+        var small = Pixmap{ .r = .{ .x1 = @intCast(w), .y1 = @intCast(hs) }, .data = if (direct) &.{} else try gpa.alloc(u8, w * hs * 4) };
+        defer if (!direct) small.deinit(gpa);
+        var e2 = raster.Edges{};
+        defer e2.deinit(gpa);
+        try e2.lines.ensureTotalCapacity(gpa, edges.lines.items.len);
+        var y0: usize = 0;
+        while (y0 < h_all) : (y0 += hs) {
+            const hh = @min(hs, h_all - y0);
+            const tq0 = tnow();
+            if (y0 > 0 and big.data.len > 0) parallelZero(big.data);
+            const tq1 = tnow();
+            const oy = region.y0 + @as(i32, @intCast(y0));
+            const ox = region.x0;
+            const sf: f64 = S;
+            const to_big = Matrix.translate(-@as(f64, @floatFromInt(ox)), -@as(f64, @floatFromInt(oy))).mul(Matrix.scaling(sf, sf));
+            // aristas del relleno, en el espacio ampliado
+            e2.reset();
+            for (edges.lines.items) |ln| {
+                const p0 = to_big.apply(ln.x0, ln.y0);
+                const p1 = to_big.apply(ln.x1, ln.y1);
+                const l2 = raster.Line{ .x0 = @floatCast(p0[0]), .y0 = @floatCast(p0[1]), .x1 = @floatCast(p1[0]), .y1 = @floatCast(p1[1]) };
+                e2.lines.appendAssumeCapacity(l2);
+                e2.minx = @min(e2.minx, @min(l2.x0, l2.x1));
+                e2.maxx = @max(e2.maxx, @max(l2.x0, l2.x1));
+                e2.miny = @min(e2.miny, @min(l2.y0, l2.y1));
+                e2.maxy = @max(e2.maxy, @max(l2.y0, l2.y1));
+            }
+            // rellenos aplazados y dibujados por bandas en paralelo (si no hay ya otro lienzo así)
+            const own_defer = r.defer_dst == null and !r.no_defer;
+            if (own_defer) {
+                r.defer_dst = &big;
+                r.defer_virtual = true;
+            }
+            defer if (own_defer) {
+                r.defer_virtual = false;
+                r.waitDeferred() catch {};
+                r.clearDeferred();
+                r.gfills.clearRetainingCapacity();
+                r.glines.clearRetainingCapacity();
+                r.gplanes.clearRetainingCapacity();
+                r.gtraps.clearRetainingCapacity();
+                r.gty0.clearRetainingCapacity();
+                r.gty1.clearRetainingCapacity();
+                r.gdith.clearRetainingCapacity();
+                r.gsegs.clearRetainingCapacity();
+                r.ggen +%= 1;
+                r.defer_dst = null;
+            };
+            {
+                var sub = Ctx.init(r, &big, tl.res, to_big);
+                defer sub.finish();
+                sub.gs.clip_box = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(w * S), .y1 = @intCast(hh * S) };
+                sub.t3_depth = c.t3_depth;
+                const old_ss = r.ss;
+                r.ss = S;
+                defer r.ss = old_ss;
+                try sub.clipEdges(&e2, rule);
+                if (!sub.gs.clip_box.isEmpty()) try sub.drawTileCopies(tl, m.mul(to_big));
+                try sub.onionEnd();
+            }
+            var reduced = false;
+            r.canvasReady(c.dst);
+            const rout: RedOut = if (direct) .{ .dst = c.dst, .clip = c.gs.clip_box.intersect(c.dst.r), .ox = ox, .oy = oy } else .{ .small = &small };
+            if (own_defer and r.defer_virtual) {
+                // todo aplazado: se pinta por bandas y se reduce ya (a `small` o al lienzo)
+                try r.prepTraps();
+                try Renderer.drawReduce(gpa, .{ .x1 = @intCast(w * S), .y1 = @intCast(hh * S) }, r.dfills.items, r.dlines.items, r.dplanes.items, r.shared(), rout);
+                reduced = true;
+            } else if (own_defer) try r.flushDeferred();
+            const tq2 = tnow();
+            defer dbg("ss: borrar {d} ms, dibujar {d} ms, reducir y componer {d} ms", .{ @divTrunc(tq1 - tq0, 1000000), @divTrunc(tq2 - tq1, 1000000), @divTrunc(tnow() - tq2, 1000000) });
+            // reducción 4x4 (premultiplicada), por filas en paralelo
+            const Red = struct {
+                big: *const Pixmap,
+                out: RedOut,
+                w: usize,
+                fn run(j: *const @This(), yy: usize) void {
+                    const bw = j.w * S;
+                    j.out.putReduced(yy, j.w, j.big.data[yy * S * bw * 4 ..], bw * 4);
+                }
+            };
+            const red = Red{ .big = &big, .out = rout, .w = w };
+            if (!reduced) parallel.forEach(hh, &red, Red.run);
+            if (!direct) try c.compositeSmall(&small, ox, oy, w, hh, alpha);
+        }
+        return true;
+    }
+
+    /// ¿Componer el resultado de un mosaico por muestras es copiar (RedOut, putPx)? Opaco, modo
+    /// Normal, sin recorte (salvo el de caja) ni máscara, sin copia en coma flotante ni grabación
+    /// ni aplazamiento sobre este lienzo: lo que hace fillWith con el sombreador de compositeSmall.
+    fn directOut(c: *Ctx, alpha: f64) bool {
+        return alpha >= 1 and c.gs.clip == null and c.gs.cvx == null and !c.hasSmask() and c.gs.blend == .normal and c.dst.fdata == null and
+            c.r.rec == null and !(if (c.r.defer_dst) |dd| dd == c.dst else false) and !c.r.defer_lazy;
+    }
+
+    /// Compone el resultado ya reducido (`small`, w×hh píxeles con origen ox, oy) con el estado
+    /// actual (recorte, alfa, fusión, máscara suave).
+    fn compositeSmall(c: *Ctx, small: *const Pixmap, ox: i32, oy: i32, w: usize, hh: usize, alpha: f64) !void {
+        const gpa = c.r.gpa;
+        const Sh = struct {
+            pix: *const Pixmap,
+            ox: i32,
+            oy: i32,
+            fn row(ctx: *const anyopaque, y: i32, x0: i32, out: [][4]f32) void {
+                const sh: *const @This() = @ptrCast(@alignCast(ctx));
+                const pw: usize = @intCast(sh.pix.r.w());
+                const yy: usize = @intCast(y - sh.oy);
+                for (out, 0..) |*o, k| {
+                    const xx: usize = @intCast(x0 + @as(i32, @intCast(k)) - sh.ox);
+                    const px = sh.pix.data[(yy * pw + xx) * 4 ..][0..4];
+                    if (px[3] == 0) {
+                        o.* = .{ 0, 0, 0, 0 };
+                        continue;
+                    }
+                    const ia: f32 = 1.0 / @as(f32, @floatFromInt(px[3]));
+                    o.* = .{ @as(f32, @floatFromInt(px[0])) * ia, @as(f32, @floatFromInt(px[1])) * ia, @as(f32, @floatFromInt(px[2])) * ia, @as(f32, @floatFromInt(px[3])) / 255.0 };
+                }
+            }
+        };
+        const shd = Sh{ .pix = small, .ox = ox, .oy = oy };
+        var re = raster.Edges{};
+        defer re.deinit(gpa);
+        var p = Path{};
+        defer p.deinit(gpa);
+        try p.rect(gpa, @floatFromInt(ox), @floatFromInt(oy), @floatFromInt(w), @floatFromInt(hh));
+        try raster.flattenPath(gpa, &p, .{}, &re);
+        try c.fillWith(&re, .nonzero, .{ .shader = .{ .ctx = &shd, .rowFn = Sh.row } }, alpha);
+    }
+
+    /// Mosaico de periodo entero en píxeles, sin giro, que cubre todas las muestras de la zona:
+    /// la copia (0, 0) se dibuja a 4x4 muestras y se reduce a sumas por píxel, y cada píxel suma
+    /// las de las copias que lo tocan (no se solapan). Es lo mismo que estampar las copias en el
+    /// lienzo de muestras y reducirlo, sin ese lienzo (16 veces la zona). false: no aplica.
+    fn stampTiling1x(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule, tl: *const pattern.Tiling, m: Matrix, region: IRect, alpha: f64) !bool {
+        const r = c.r;
+        const gpa = r.gpa;
+        const S = 4;
+        const near = struct {
+            fn int(v: f64) ?i64 {
+                if (!(@abs(v) < 1e6)) return null;
+                const k = @round(v);
+                if (@abs(v - k) > 1e-6) return null;
+                return @intFromFloat(k);
+            }
+        };
+        const vx = m.applyVec(tl.xstep, 0);
+        const vy = m.applyVec(0, tl.ystep);
+        if (!(@abs(vx[1]) < 1e-9 and @abs(vy[0]) < 1e-9)) return false;
+        const dx = near.int(vx[0]) orelse return false;
+        const dy = near.int(vy[1]) orelse return false;
+        if (dx == 0 or dy == 0) return false;
+        if (raster.regionCoverage(edges, rule, region) != .full) return false;
+        const cr = tileCopyRange(tl, m, region) orelse return false;
+        if (cr.count() > TILE_DIRECT_MAX * 4) return false;
+        // la copia (0, 0) en muestras, con bordes en múltiplos de 4 (píxeles enteros)
+        const m4 = m.mul(Matrix.scaling(S, S));
+        const cell = m4.transformRect(tl.bbox);
+        if (!(cell.x1 - cell.x0 < 4096 and cell.y1 - cell.y0 < 4096 and @abs(cell.x0) < 1e7 and @abs(cell.y0) < 1e7)) return false;
+        const cb = IRect.fromRect(cell);
+        if (cb.isEmpty()) return false;
+        const R0 = IRect{ .x0 = @divFloor(cb.x0, S) * S, .y0 = @divFloor(cb.y0, S) * S, .x1 = @divFloor(cb.x1 + S - 1, S) * S, .y1 = @divFloor(cb.y1 + S - 1, S) * S };
+        var tex = try Pixmap.init(gpa, R0);
+        defer tex.deinit(gpa);
+        tex.dither = true;
+        {
+            const own_defer = r.defer_dst == null and !r.no_defer;
+            if (own_defer) r.defer_dst = &tex;
+            defer if (own_defer) {
+                r.waitDeferred() catch {};
+                r.clearDeferred();
+                r.defer_dst = null;
+            };
+            {
+                var sub = Ctx.init(r, &tex, tl.res, m4);
+                defer sub.finish();
+                sub.t3_depth = c.t3_depth;
+                const old_ss = r.ss;
+                r.ss = S;
+                defer r.ss = old_ss;
+                r.depth += 1;
+                defer r.depth -= 1;
+                sub.clip_center = true;
+                try sub.clipRect(tl.bbox);
+                sub.clip_center = false;
+                try sub.runCached(tl.content);
+                try sub.onionEnd();
+            }
+            if (own_defer) try r.flushDeferred();
+        }
+        // sumas de las 16 muestras de cada píxel, y extensión de lo pintado (en muestras)
+        const tw: usize = @intCast(@divExact(R0.w(), S));
+        const th: usize = @intCast(@divExact(R0.h(), S));
+        const sums = try gpa.alloc(u16, tw * th * 4);
+        defer gpa.free(sums);
+        @memset(sums, 0);
+        const bw = tw * S;
+        var mnx: usize = bw;
+        var mxx: usize = 0;
+        var mny: usize = th * S;
+        var mxy: usize = 0;
+        for (0..th * S) |sy| {
+            const row = tex.data[sy * bw * 4 ..][0 .. bw * 4];
+            const srow = sums[(sy / S) * tw * 4 ..][0 .. tw * 4];
+            var any = false;
+            for (0..bw) |sx| {
+                const px = row[sx * 4 ..][0..4];
+                if (px[3] == 0) continue;
+                any = true;
+                mnx = @min(mnx, sx);
+                mxx = @max(mxx, sx);
+                inline for (0..4) |q| srow[(sx / S) * 4 + q] += px[q];
+            }
+            if (any) {
+                mny = @min(mny, sy);
+                mxy = @max(mxy, sy);
+            }
+        }
+        if (mxx < mnx) return true; // la celda no pinta nada
+        // las copias no se solapan: lo pintado cabe en un periodo
+        if (mxx - mnx + 1 > @abs(dx) * S or mxy - mny + 1 > @abs(dy) * S) return false;
+        const w: usize = @intCast(region.w());
+        const h: usize = @intCast(region.h());
+        r.canvasReady(c.dst);
+        const direct = c.directOut(alpha);
+        var small = Pixmap{ .r = region, .data = if (direct) &.{} else try gpa.alloc(u8, w * h * 4) };
+        defer if (!direct) small.deinit(gpa);
+        const tx0 = @divExact(R0.x0, S);
+        const ty0 = @divExact(R0.y0, S);
+        const BH = 32;
+        // Lo pintado de una copia, en píxeles, cabe en un periodo: cada píxel es de una sola
+        // copia (o de ninguna). Se divide una vez y se copia fila a fila, sin sumar.
+        const qx0 = mnx / S;
+        const qx1 = mxx / S + 1;
+        const qy0 = mny / S;
+        const qy1 = mxy / S + 1;
+        if (direct and qx1 - qx0 <= @abs(dx) and qy1 - qy0 <= @abs(dy)) {
+            const cw = qx1 - qx0;
+            const ch = qy1 - qy0;
+            const tpx = try gpa.alloc(u8, cw * ch * 4);
+            defer gpa.free(tpx);
+            for (0..ch) |ty| {
+                const sr = sums[((qy0 + ty) * tw + qx0) * 4 ..][0 .. cw * 4];
+                for (tpx[ty * cw * 4 ..][0 .. cw * 4], sr) |*d, sv| d.* = @intCast((@as(u32, sv) + S * S / 2) / (S * S));
+            }
+            const Cp = struct {
+                out: RedOut,
+                tpx: []const u8,
+                cw: usize,
+                ch: usize,
+                qx0: i64,
+                qy0: i64,
+                tx0: i64,
+                ty0: i64,
+                dx: i64,
+                dy: i64,
+                cr: CopyRange,
+                region: IRect,
+                fn run(j: *const @This(), bi: usize) void {
+                    const reg = j.region;
+                    const y0: i64 = reg.y0 + @as(i64, @intCast(bi * BH));
+                    const y1: i64 = @min(@as(i64, reg.y1), y0 + BH);
+                    var cj = j.cr.j0;
+                    while (cj <= j.cr.j1) : (cj += 1) {
+                        const cy0 = j.ty0 + cj * j.dy + j.qy0;
+                        const ya = @max(y0, cy0);
+                        const yb = @min(y1, cy0 + @as(i64, @intCast(j.ch)));
+                        if (yb <= ya) continue;
+                        var ci = j.cr.ib;
+                        while (ci <= j.cr.i1) : (ci += 1) {
+                            const cx0 = j.tx0 + ci * j.dx + j.qx0;
+                            const xa = @max(@as(i64, reg.x0), cx0);
+                            const xb = @min(@as(i64, reg.x1), cx0 + @as(i64, @intCast(j.cw)));
+                            if (xb <= xa) continue;
+                            const n: usize = @intCast(xb - xa);
+                            var yy = ya;
+                            while (yy < yb) : (yy += 1) {
+                                const src = j.tpx[(@as(usize, @intCast(yy - cy0)) * j.cw + @as(usize, @intCast(xa - cx0))) * 4 ..][0 .. n * 4];
+                                j.out.putRow(@intCast(yy - reg.y0), @intCast(xa - reg.x0), src);
+                            }
+                        }
+                    }
+                }
+            };
+            const cp = Cp{ .out = .{ .dst = c.dst, .clip = c.gs.clip_box.intersect(c.dst.r), .ox = region.x0, .oy = region.y0 }, .tpx = tpx, .cw = cw, .ch = ch, .qx0 = @intCast(qx0), .qy0 = @intCast(qy0), .tx0 = tx0, .ty0 = ty0, .dx = dx, .dy = dy, .cr = cr, .region = region };
+            parallel.forEach((h + BH - 1) / BH, &cp, Cp.run);
+            return true;
+        }
+        const Job = struct {
+            out: RedOut,
+            accs: [][]u16,
+            failed: std.atomic.Value(bool) = .init(false),
+            sums: []const u16,
+            tw: usize,
+            th: usize,
+            tx0: i64,
+            ty0: i64,
+            dx: i64,
+            dy: i64,
+            cr: CopyRange,
+            region: IRect,
+            fn run(j: *@This(), wk: usize, bi: usize) void {
+                const reg = j.region;
+                const y0: i64 = reg.y0 + @as(i64, @intCast(bi * BH));
+                const y1: i64 = @min(@as(i64, reg.y1), y0 + BH);
+                const rw: usize = @intCast(reg.w());
+                const nrow: usize = @intCast(y1 - y0);
+                // (sumas de la banda en un búfer del hilo)
+                if (j.accs[wk].len == 0) j.accs[wk] = @import("../heap.zig").gpa.alloc(u16, BH * rw * 4) catch {
+                    j.failed.store(true, .monotonic);
+                    return;
+                };
+                const acc = j.accs[wk][0 .. nrow * rw * 4];
+                @memset(acc, 0);
+                var cj = j.cr.j0;
+                while (cj <= j.cr.j1) : (cj += 1) {
+                    const cy0 = j.ty0 + cj * j.dy;
+                    const ya = @max(y0, cy0);
+                    const yb = @min(y1, cy0 + @as(i64, @intCast(j.th)));
+                    if (yb <= ya) continue;
+                    var ci = j.cr.ib;
+                    while (ci <= j.cr.i1) : (ci += 1) {
+                        const cx0 = j.tx0 + ci * j.dx;
+                        const xa = @max(@as(i64, reg.x0), cx0);
+                        const xb = @min(@as(i64, reg.x1), cx0 + @as(i64, @intCast(j.tw)));
+                        if (xb <= xa) continue;
+                        const n: usize = @intCast((xb - xa) * 4);
+                        var yy = ya;
+                        while (yy < yb) : (yy += 1) {
+                            const src = j.sums[(@as(usize, @intCast(yy - cy0)) * j.tw + @as(usize, @intCast(xa - cx0))) * 4 ..][0..n];
+                            const dst = acc[(@as(usize, @intCast(yy - y0)) * rw + @as(usize, @intCast(xa - reg.x0))) * 4 ..][0..n];
+                            for (dst, src) |*d, sv| d.* += sv;
+                        }
+                    }
+                }
+                const yr: usize = @intCast(y0 - reg.y0);
+                for (0..nrow) |ry| {
+                    const a = acc[ry * rw * 4 ..][0 .. rw * 4];
+                    for (0..rw) |xx| {
+                        var px: [4]u8 = undefined;
+                        inline for (0..4) |q| px[q] = @intCast((@as(u32, a[xx * 4 + q]) + S * S / 2) / (S * S));
+                        j.out.put(xx, yr + ry, px);
+                    }
+                }
+            }
+        };
+        const accs = try gpa.alloc([]u16, parallel.threadCount());
+        defer gpa.free(accs);
+        @memset(accs, &.{});
+        defer for (accs) |a| if (a.len > 0) @import("../heap.zig").gpa.free(a);
+        const rout: RedOut = if (direct) .{ .dst = c.dst, .clip = c.gs.clip_box.intersect(c.dst.r), .ox = region.x0, .oy = region.y0 } else .{ .small = &small };
+        var job = Job{ .out = rout, .accs = accs, .sums = sums, .tw = tw, .th = th, .tx0 = tx0, .ty0 = ty0, .dx = dx, .dy = dy, .cr = cr, .region = region };
+        parallel.forEachWorker((h + BH - 1) / BH, &job, Job.run);
+        if (job.failed.load(.monotonic)) return error.OutOfMemory;
+        if (!direct) try c.compositeSmall(&small, region.x0, region.y0, w, h, alpha);
+        return true;
+    }
+
+    /// Pone a cero un búfer grande por trozos en paralelo (también reparte las faltas de página
+    /// de la primera escritura).
+    fn parallelZero(data: []u8) void {
+        const CH = 1 << 20;
+        const Z = struct {
+            d: []u8,
+            fn run(z: *const @This(), i: usize) void {
+                const a = i * CH;
+                @memset(z.d[a..@min(z.d.len, a + CH)], 0);
+            }
+        };
+        const z = Z{ .d = data };
+        parallel.forEach((data.len + CH - 1) / CH, &z, Z.run);
+    }
+
+    /// Color medio (premultiplicado) de una celda: se dibuja un periodo en 16x16 píxeles
+    /// (los patrones de dentro, aún más pequeños, usan a su vez su color medio).
+    fn tileAverage(c: *Ctx, pnum: u32, tl: *const pattern.Tiling) ?[4]f32 {
+        const r = c.r;
+        if (r.tile_avg.get(pnum)) |a| return a;
+        const tp = tnow();
+        // (solo la media de fuera: las de dentro se calculan dentro de ella)
+        const outer = !r.avg_all;
+        defer if (outer) {
+            prof_ns[0] += tnow() - tp;
+        };
+        if (r.depth > 60) return null;
+        // (con áreas exactas por trapecios y la copia en coma flotante la media no depende del
+        // tamaño del lienzo: basta uno pequeño)
+        const S = 16;
+        var pix = Pixmap.init(r.gpa, .{ .x1 = S, .y1 = S }) catch return null;
+        // copia en coma flotante: la media sin redondeos a 8 bits en cada relleno (se acumulan
+        // nivel a nivel en los mosaicos anidados)
+        const fbuf = r.gpa.alloc(f32, S * S * 4) catch null;
+        defer if (fbuf) |fb| r.gpa.free(fb);
+        if (fbuf) |fb| {
+            @memset(fb, 0);
+            pix.fdata = fb;
+        }
+        // la media se calcula con cobertura exacta (suavizado normal), no por muestras
+        const old_ss = r.ss;
+        const old_all = r.avg_all;
+        r.ss = 1;
+        r.avg_all = true;
+        defer {
+            r.ss = old_ss;
+            r.avg_all = old_all;
+        }
+        defer pix.deinit(r.gpa);
+        const ax = @abs(tl.xstep);
+        const ay = @abs(tl.ystep);
+        const to_tex = Matrix.translate(-tl.bbox.x0, -tl.bbox.y0).mul(Matrix.scaling(S / ax, S / ay));
+        r.depth += 1;
+        // copias vecinas que caen en el periodo (contenido que se sale de la BBox de una copia)
+        const bw = tl.bbox.x1 - tl.bbox.x0;
+        const bh = tl.bbox.y1 - tl.bbox.y0;
+        const nx: i64 = @intFromFloat(std.math.clamp(@ceil(bw / ax) + 1, 1, 4));
+        const ny: i64 = @intFromFloat(std.math.clamp(@ceil(bh / ay) + 1, 1, 4));
+        var j: i64 = -ny;
+        while (j <= ny) : (j += 1) {
+            var i: i64 = -nx;
+            while (i <= nx) : (i += 1) {
+                const ctm = Matrix.translate(@as(f64, @floatFromInt(i)) * tl.xstep, @as(f64, @floatFromInt(j)) * tl.ystep).mul(to_tex);
+                const br = ctm.transformRect(tl.bbox);
+                // (también las que solo rozan el lienzo por redondeo: no aportan nada a la media)
+                const eps = 1e-9;
+                if (br.x1 <= eps or br.y1 <= eps or br.x0 >= S - eps or br.y0 >= S - eps) continue;
+                var sub = Ctx.init(r, &pix, tl.res, ctm);
+                defer sub.finish();
+                sub.clipRect(tl.bbox) catch continue;
+                sub.runCached(tl.content) catch {};
+            }
+        }
+        r.depth -= 1;
+        var acc = [4]f64{ 0, 0, 0, 0 };
+        for (0..S * S) |k| {
+            inline for (0..4) |q| acc[q] += @floatFromInt(pix.data[k * 4 + q]);
+        }
+        if (pix.fdata) |fd| if (!pix.fbad) {
+            // se usa la copia exacta si cuadra con la de 8 bits (si no, algo pintó sin pasar por
+            // FillSink y solo la de 8 bits lo tiene)
+            var facc = [4]f64{ 0, 0, 0, 0 };
+            for (0..S * S) |k| {
+                inline for (0..4) |q| facc[q] += fd[k * 4 + q];
+            }
+            var ok = true;
+            inline for (0..4) |q| {
+                if (!(@abs(facc[q] - acc[q]) <= S * S)) ok = false;
+            }
+            if (ok) acc = facc;
+        };
+        var a: [4]f32 = undefined;
+        inline for (0..4) |q| a[q] = @floatCast(acc[q] / (255.0 * S * S));
+        r.tile_avg.put(r.gpa, pnum, a) catch {};
+        return a;
+    }
+
+    /// ¿El relleno cubre de verdad mucho (no solo su caja)? Área del polígono (con signo, en
+    /// valor absoluto) recortada a lo sumo al área de la región.
+    fn bigArea(edges: *const raster.Edges, region: IRect) bool {
+        var a: f64 = 0;
+        for (edges.lines.items) |l| a += @as(f64, l.x0) * l.y1 - @as(f64, l.x1) * l.y0;
+        return @min(@abs(a) * 0.5, @as(f64, @floatFromInt(region.area()))) >= (1 << 17);
+    }
+
+    pub fn fillWith(c: *Ctx, edges_in: *raster.Edges, rule_in: raster.FillRule, p: canvas.Paint, alpha: f64) !void {
+        var region = c.gs.clip_box.intersect(c.dst.r);
+        if (region.isEmpty()) return;
+        // (construido en su sitio: devolverlo por valor copiaba los 8 KB en cada relleno)
+        var sfa: std.heap.StackFallbackAllocator(8192) = undefined;
+        sfa.fallback_allocator = c.r.gpa;
+        if (std.debug.runtime_safety) sfa.get_called = false;
+        const sgpa = sfa.get();
+        var clipped = raster.Edges{};
+        defer clipped.deinit(sgpa);
+        var edges = edges_in;
+        // ¿irá aplazado (y entonces el recorte convexo se hace al pintar, en paralelo)?
+        const to_defer = (c.center_mode or c.r.ss > 1) and p == .solid and c.gs.clip == null and c.gs.blend == .normal and !c.hasSmask() and
+            (if (c.r.defer_dst) |dd| dd == c.dst else false) and !c.r.defer_lazy and !c.recording();
+        var cut: [32][3]f64 = undefined;
+        var ncut: usize = 0;
+        var late_cut = false;
+        if (c.gs.cvx) |cv| cvx_blk: {
+            const tcv = tnow();
+            defer prof_ns[8] += tnow() - tcv;
+            // caja de las aristas entera dentro de todos los semiplanos: no hay que recortar;
+            // entera fuera de alguno: no se pinta nada
+            const e = edges_in;
+            const cs = [4][2]f64{ .{ e.minx, e.miny }, .{ e.maxx, e.miny }, .{ e.minx, e.maxy }, .{ e.maxx, e.maxy } };
+            // (solo cuentan los semiplanos que cortan la caja: con los demás no cambia nada)
+            for (cv.p[0..cv.n]) |q| {
+                var nin: u32 = 0;
+                for (cs) |pt| {
+                    if (q[0] * pt[0] + q[1] * pt[1] + q[2] >= 1e-6) nin += 1;
+                }
+                if (nin == 0) return;
+                if (nin < 4) {
+                    cut[ncut] = q;
+                    ncut += 1;
+                }
+            }
+            if (ncut == 0) break :cvx_blk;
+            if (to_defer) {
+                late_cut = true;
+                break :cvx_blk;
+            }
+            try raster.clipHalfPlanes(sgpa, edges_in, cut[0..ncut], &clipped);
+            edges = &clipped;
+            region = region.intersect(clipped.bbox());
+            if (region.isEmpty() or clipped.lines.items.len == 0) return;
+        }
+        const mode: raster.CovMode = if (c.center_mode or c.r.ss > 1) .center else if (edges.isThinCloud()) .density else .normal;
+        // media de una celda: área exacta de cada relleno (véase raster.toTrapezoids)
+        var trap = raster.Edges{};
+        defer trap.deinit(sgpa);
+        var rule = rule_in;
+        if (c.r.avg_all and mode == .normal) {
+            if (try raster.toTrapezoids(sgpa, edges, rule, &trap)) {
+                if (trap.lines.items.len == 0) return;
+                edges = &trap;
+                rule = .nonzero;
+            }
+        }
+        var rit = c.r.rec;
+        var dry = false;
+        while (rit) |rc| : (rit = rc.parent) {
+            if (rc.dst == c.dst and rc.dry) dry = true;
+            if (rc.dst == c.dst and !rc.bad) {
+                if (p != .solid or c.gs.blend != .normal or c.hasSmask() or c.gs.clip != rc.clip or c.center_mode) {
+                    rc.bad = true;
+                } else {
+                    const l0: u32 = @intCast(rc.lines.items.len);
+                    try rc.lines.appendSlice(c.r.gpa, edges.lines.items);
+                    try rc.fills.append(c.r.gpa, .{ .l0 = l0, .l1 = @intCast(rc.lines.items.len), .rule = rule, .rgb = p.solid, .alpha = alpha, .bb = .{ edges.minx, edges.miny, edges.maxx, edges.maxy }, .subpaths = edges.subpaths, .abs_area = edges.abs_area, .perim = edges.perim });
+                }
+            }
+        }
+        if (dry) return;
+        if (c.r.defer_dst) |dd| {
+            if (dd == c.dst) {
+                if (p == .solid and mode == .center and c.gs.clip == null and !c.hasSmask() and c.gs.blend == .normal) {
+                    const tdf = tnow();
+                    defer prof_ns[9] += tnow() - tdf;
+                    return c.r.deferFill(edges, rule, p.solid, alpha, region, if (late_cut) cut[0..ncut] else &.{});
+                }
+                try c.r.flushDeferred();
+            }
+        }
+        c.r.canvasReady(c.dst);
+        if (late_cut) {
+            // (no debería pasar: no se ha aplazado; se recorta aquí)
+            try raster.clipHalfPlanes(sgpa, edges, cut[0..ncut], &clipped);
+            edges = &clipped;
+            region = region.intersect(clipped.bbox());
+            if (region.isEmpty() or clipped.lines.items.len == 0) return;
+        }
+        const sm_need = region.intersect(IRect.fromRect(.{ .x0 = edges.minx, .y0 = edges.miny, .x1 = edges.maxx, .y1 = edges.maxy }).outset(1));
+        const sink = canvas.FillSink{
+            .dst = c.dst,
+            .paint = p,
+            .alpha = @floatCast(alpha),
+            .clip = if (c.gs.clip) |k| k.mask else null,
+            .smask = c.smaskFor(sm_need),
+            .blend = c.gs.blend,
+        };
+        const t0 = tnow();
+        if (region.area() >= (1 << 17) and edges.lines.items.len <= 256 and !c.r.no_defer and bigArea(edges, region)) {
+            // relleno grande y sencillo (composición de grupos, sombreados, fondos): por bandas
+            // de filas en paralelo (cada fila se calcula sola; los sombreadores son puros)
+            const BH = 32;
+            const nb: usize = @intCast(@divTrunc(region.h() + BH - 1, BH));
+            const Job = struct {
+                edges: *const raster.Edges,
+                rule: raster.FillRule,
+                mode: raster.CovMode,
+                region: IRect,
+                sink: *const canvas.FillSink,
+                failed: std.atomic.Value(bool) = .init(false),
+                fn run(j: *@This(), bi: usize) void {
+                    const y0 = j.region.y0 + @as(i32, @intCast(bi * BH));
+                    const band = IRect{ .x0 = j.region.x0, .y0 = y0, .x1 = j.region.x1, .y1 = @min(j.region.y1, y0 + BH) };
+                    raster.fill(@import("../heap.zig").gpa, j.edges, j.rule, j.mode, band, j.sink) catch j.failed.store(true, .monotonic);
+                }
+            };
+            var job = Job{ .edges = edges, .rule = rule, .mode = mode, .region = region, .sink = &sink };
+            parallel.forEach(nb, &job, Job.run);
+            if (job.failed.load(.monotonic)) return error.OutOfMemory;
+        } else {
+            try raster.fill(c.r.gpa, edges, rule, mode, region, &sink);
+        }
+        const dt = tnow() - t0;
+        prof_ns[4] += dt;
+        if (dt > 2_000_000) dbg("fill lento {d} ms: {d} aristas, region {d},{d}-{d},{d} alfa {d} modo {s}", .{ @divTrunc(dt, 1000000), edges.lines.items.len, region.x0, region.y0, region.x1, region.y1, alpha, @tagName(mode) });
+    }
+
+    // ------------------------------------------------------------ recortes
+
+    /// ¿Se puede llevar el recorte (y los rellenos) con recorte.Onion?
+    fn onionOk(c: *const Ctx) bool {
+        const r = c.r;
+        const k = c.gs.clip orelse return false;
+        return k.rc == 1 and k.mask.outside == 0 and k.mask.r.area() <= (16 << 20) and r.page_pix == c.dst and r.ss == 1 and !r.avg_all and !c.clip_center and
+            !c.center_mode and c.gs.cvx == null and r.rec == null and r.defer_dst == null and c.dst.fdata == null and !c.dst.dither;
+    }
+
+    fn takeInitClip(c: *Ctx, mask: *Mask) ?recorte.InitClip {
+        const fc = &c.r.first_clip;
+        defer fc.valid = false;
+        if (!fc.valid or fc.mask != mask or fc.dst != c.dst) return null;
+        return .{
+            .verbs = fc.verbs[0..fc.nverbs],
+            .pts = fc.pts[0..fc.npts],
+            .m = fc.m,
+            .rule = fc.rule,
+            .filled = fc.filled,
+            .fill_rgb = fc.fill_rgb,
+        };
+    }
+
+    /// ¿Sigue valiendo el recorte incremental en curso para el estado de ahora?
+    fn onionSame(c: *const Ctx, o: *const recorte.Onion) bool {
+        const k = c.gs.clip orelse return false;
+        return k.mask == o.mask and c.gs.clip_box.eql(o.box) and c.dst == o.dst and c.onionOk();
+    }
+
+    noinline fn onionEndSlow(c: *Ctx, o: *recorte.Onion) error{OutOfMemory}!void {
+        c.onion = null;
+        const tb = try o.destroy();
+        c.gs.clip_box = c.gs.clip_box.intersect(tb);
+    }
+
+    /// Termina el recorte incremental: escribe lo pendiente; la máscara queda como recorte normal.
+    pub fn onionEnd(c: *Ctx) error{OutOfMemory}!void {
+        const o = c.onion orelse return;
+        return c.onionEndSlow(o);
+    }
+
+    /// Recorte con cobertura normal dentro de otro recorte nuestro: en su sitio y por los bordes
+    /// (recorte.zig). false: se hace como siempre.
+    fn onionClip(c: *Ctx, edges: *const raster.Edges, rule: raster.FillRule, region: IRect, mode: raster.CovMode) !bool {
+        // (raster.fill reparte por bandas a partir de 20000 aristas: otras cuentas)
+        const ok = mode == .normal and edges.lines.items.len <= recorte.MAX_CLIP_EDGES;
+        if (c.onion) |o| {
+            if (!ok or !c.onionSame(o)) {
+                try c.onionEnd();
+                return false;
+            }
+        } else {
+            if (!ok or !c.onionOk()) return false;
+            const k = c.gs.clip.?;
+            const box = c.gs.clip_box.intersect(c.dst.r);
+            if (box.isEmpty() or !k.mask.r.containsRect(box) or !c.dst.r.containsRect(k.mask.r)) return false;
+            c.onion = try recorte.Onion.create(c.r.gpa, k.mask, c.dst, c.gs.clip_box, c.takeInitClip(k.mask));
+        }
+        try c.onion.?.clip(edges, rule, region);
+        c.gs.clip_box = region;
+        return true;
+    }
+
+    /// Relleno liso opaco de un rectángulo que cubre todo el recorte incremental en curso.
+    fn onionFill(c: *Ctx) !bool {
+        const o = c.onion orelse return false;
+        const r = c.r;
+        if (!c.onionSame(o)) return false;
+        if (c.gs.fill.cs.* == .pattern or @as(f32, @floatCast(c.gs.ca)) != 1 or c.gs.blend != .normal or c.hasSmask()) return false;
+        const ur = r.path.asRect() orelse return false;
+        const reg = c.gs.clip_box.intersect(c.dst.r);
+        if (rectCoverage(ur, c.gs.ctm, reg) != .full) return false;
+        c.flushSplats();
+        try o.fill(c.gs.fill.cs.toRGB(c.gs.fill.c[0..]));
+        return true;
+    }
+
+    fn clipPath(c: *Ctx, path: *const Path, rule: raster.FillRule) !void {
+        const r = c.r;
+        const had_clip = c.gs.clip != null;
+        if (path.asRect()) |ur| {
+            switch (rectCoverage(ur, c.gs.ctm, c.gs.clip_box.intersect(c.dst.r))) {
+                .full => return,
+                .none => {
+                    r.first_clip.valid = false;
+                    c.gs.clip_box = .{};
+                    return;
+                },
+                .partial => {},
+            }
+        }
+        // rectángulo alineado con píxeles enteros: basta con la caja
+        if (path.asRect()) |ur| {
+            const m = c.gs.ctm;
+            if (m.b == 0 and m.c == 0) {
+                const dr = m.transformRect(ur);
+                const ir = IRect.fromRect(dr);
+                if (@as(f64, @floatFromInt(ir.x0)) == dr.x0 and @as(f64, @floatFromInt(ir.x1)) == dr.x1 and
+                    @as(f64, @floatFromInt(ir.y0)) == dr.y0 and @as(f64, @floatFromInt(ir.y1)) == dr.y1)
+                {
+                    r.first_clip.valid = false;
+                    c.gs.clip_box = c.gs.clip_box.intersect(ir);
+                    return;
+                }
+            }
+        }
+        if (path.verbs.items.len > 0 and path.verbs.items.len <= 128 and path.pts.items.len <= 256) {
+            const ok = if (c.onion) |o| c.onionSame(o) else blk: {
+                if (!c.onionOk()) break :blk false;
+                const k = c.gs.clip.?;
+                const box = c.gs.clip_box.intersect(c.dst.r);
+                break :blk !box.isEmpty() and k.mask.r.containsRect(box) and c.dst.r.containsRect(k.mask.r);
+            };
+            if (ok) {
+                var minx = std.math.inf(f64);
+                var miny = std.math.inf(f64);
+                var maxx = -std.math.inf(f64);
+                var maxy = -std.math.inf(f64);
+                var finite = true;
+                for (path.pts.items) |pt| {
+                    const p = c.gs.ctm.apply(pt[0], pt[1]);
+                    if (!std.math.isFinite(p[0]) or !std.math.isFinite(p[1])) {
+                        finite = false;
+                        break;
+                    }
+                    minx = @min(minx, p[0]);
+                    miny = @min(miny, p[1]);
+                    maxx = @max(maxx, p[0]);
+                    maxy = @max(maxy, p[1]);
+                }
+                if (finite and maxx >= minx and maxy >= miny) {
+                    // Cota superior exacta de aristas tras aplanar con ONION_FLAT_TOL.
+                    var est_edges: usize = 0;
+                    var pi: usize = 0;
+                    var cur: [2]f64 = .{ 0, 0 };
+                    var start: [2]f64 = .{ 0, 0 };
+                    const pts = path.pts.items;
+                    for (path.verbs.items) |v| {
+                        switch (v) {
+                            .move => {
+                                cur = c.gs.ctm.apply(pts[pi][0], pts[pi][1]);
+                                start = cur;
+                                pi += 1;
+                            },
+                            .line => {
+                                cur = c.gs.ctm.apply(pts[pi][0], pts[pi][1]);
+                                pi += 1;
+                                est_edges += 1;
+                            },
+                            .curve => {
+                                const p1 = c.gs.ctm.apply(pts[pi][0], pts[pi][1]);
+                                const p2 = c.gs.ctm.apply(pts[pi + 1][0], pts[pi + 1][1]);
+                                const p3 = c.gs.ctm.apply(pts[pi + 2][0], pts[pi + 2][1]);
+                                pi += 3;
+                                est_edges += raster.cubicSegments(cur[0], cur[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], recorte.ONION_FLAT_TOL);
+                                cur = p3;
+                            },
+                            .close => {
+                                cur = start;
+                                est_edges += 1;
+                            },
+                        }
+                        if (est_edges > recorte.MAX_CLIP_EDGES) break;
+                    }
+                    if (est_edges <= recorte.MAX_CLIP_EDGES) {
+                        const bb = IRect.fromRect(.{ .x0 = minx, .y0 = miny, .x1 = maxx, .y1 = maxy });
+                        const region = c.gs.clip_box.intersect(c.dst.r).intersect(bb.outset(1));
+                        if (region.isEmpty()) {
+                            c.gs.clip_box = .{};
+                            return;
+                        }
+                        if (c.onion == null) {
+                            const k = c.gs.clip.?;
+                            c.onion = try recorte.Onion.create(r.gpa, k.mask, c.dst, c.gs.clip_box, c.takeInitClip(k.mask));
+                        }
+                        try c.onion.?.clipRaw(path, c.gs.ctm, rule, region);
+                        c.gs.clip_box = region;
+                        return;
+                    }
+                }
+            }
+        }
+        var edges = raster.Edges{};
+        defer edges.deinit(r.gpa);
+        try raster.flattenPath(r.gpa, path, c.gs.ctm, &edges);
+        try c.clipEdges(&edges, rule);
+        if (!had_clip and c.gs.clip != null and c.onion == null and
+            path.verbs.items.len > 0 and path.verbs.items.len <= 128 and path.pts.items.len <= 256 and c.onionOk())
+        {
+            const fc = &r.first_clip;
+            fc.valid = true;
+            fc.filled = false;
+            fc.mask = c.gs.clip.?.mask;
+            fc.dst = c.dst;
+            fc.nverbs = @intCast(path.verbs.items.len);
+            fc.npts = @intCast(path.pts.items.len);
+            @memcpy(fc.verbs[0..fc.nverbs], path.verbs.items);
+            @memcpy(fc.pts[0..fc.npts], path.pts.items);
+            fc.m = c.gs.ctm;
+            fc.rule = rule;
+        }
+    }
+
+    /// ¿El rectángulo de usuario `ur` (con la matriz `m`) cubre entera la zona `reg`, nada de
+    /// ella, o en parte? Se decide en espacio de usuario: con escalas enormes las coordenadas
+    /// de dispositivo pierden precisión, las de usuario no.
+    pub fn rectCoverage(ur: Rect, m: Matrix, reg: IRect) raster.Coverage {
+        if (reg.isEmpty()) return .none;
+        const inv = m.invert() orelse return .partial;
+        const rr = reg.toRect();
+        var inside: u32 = 0;
+        var lx: u32 = 0;
+        var rx: u32 = 0;
+        var ly: u32 = 0;
+        var ry: u32 = 0;
+        for ([_][2]f64{ .{ rr.x0, rr.y0 }, .{ rr.x1, rr.y0 }, .{ rr.x0, rr.y1 }, .{ rr.x1, rr.y1 } }) |pt| {
+            const q = inv.apply(pt[0], pt[1]);
+            if (!std.math.isFinite(q[0]) or !std.math.isFinite(q[1])) return .partial;
+            if (q[0] >= ur.x0 and q[0] <= ur.x1 and q[1] >= ur.y0 and q[1] <= ur.y1) inside += 1;
+            if (q[0] < ur.x0) lx += 1;
+            if (q[0] > ur.x1) rx += 1;
+            if (q[1] < ur.y0) ly += 1;
+            if (q[1] > ur.y1) ry += 1;
+        }
+        if (inside == 4) return .full;
+        if (lx == 4 or rx == 4 or ly == 4 or ry == 4) return .none;
+        return .partial;
+    }
+
+    pub fn clipEdges(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule) !void {
+        const r = c.r;
+        const region = c.gs.clip_box.intersect(c.dst.r).intersect(edges.bbox());
+        if (region.isEmpty() or edges.lines.items.len == 0) {
+            c.gs.clip_box = .{};
+            return;
+        }
+        // ¿ninguna arista cruza la zona recortada? Entonces el recorte la cubre entera o nada.
+        switch (raster.regionCoverage(edges, rule, c.gs.clip_box.intersect(c.dst.r))) {
+            .full => return,
+            .none => {
+                c.gs.clip_box = .{};
+                return;
+            },
+            .partial => {},
+        }
+        const tp = tnow();
+        defer prof_ns[5] += tnow() - tp;
+        const mode: raster.CovMode = if (c.clip_center or c.r.ss > 1) .center else if (edges.isThinCloud()) .density else .normal;
+        if (try c.onionClip(edges, rule, region, mode)) return;
+        r.first_clip.valid = false;
+        const m = try Mask.init(r.gpa, region, 0);
+        errdefer m.deinit(r.gpa);
+        const sink = canvas.MaskSink{ .m = m };
+        try raster.fill(r.gpa, edges, rule, mode, region, &sink);
+        if (c.gs.clip) |old| {
+            // intersección con el recorte anterior
+            const w = region.w();
+            var y = region.y0;
+            while (y < region.y1) : (y += 1) {
+                const row = m.data[@as(usize, @intCast(y - region.y0)) * w ..][0..w];
+                for (row, 0..) |*v, i| {
+                    if (v.* == 0) continue;
+                    const o = old.mask.at(region.x0 + @as(i32, @intCast(i)), y);
+                    v.* = @intCast((@as(u32, v.*) * o + 127) / 255);
+                }
+            }
+        }
+        const k = try r.gpa.create(Clip);
+        k.* = .{ .mask = m };
+        c.releaseClip(c.gs.clip);
+        c.gs.clip = k;
+        c.gs.clip_box = region;
+    }
+
+    /// Añade al recorte el rectángulo de usuario `ur` (con la matriz `m`) como semiplanos, sin
+    /// máscara; `st` guarda la lista y debe vivir mientras se use este estado.
+    pub fn pushCvxRect(c: *Ctx, st: *Cvx, ur: Rect, m: Matrix) !void {
+        const reg = c.gs.clip_box.intersect(c.dst.r);
+        switch (rectCoverage(ur, m, reg)) {
+            .full => return,
+            .none => {
+                c.gs.clip_box = .{};
+                return;
+            },
+            .partial => {},
+        }
+        const pl = rectPlanes(ur, m) orelse return c.clipRectWith(ur, m);
+        const dr = m.transformRect(ur);
+        if (@abs(dr.x0) < 1e9 and @abs(dr.y0) < 1e9 and @abs(dr.x1) < 1e9 and @abs(dr.y1) < 1e9) {
+            c.gs.clip_box = c.gs.clip_box.intersect(IRect.fromRect(dr));
+        }
+        const box = c.gs.clip_box.intersect(c.dst.r);
+        if (box.isEmpty()) return;
+        const b = box.toRect();
+        const Red = struct {
+            fn redundant(q: [3]f64, bb: Rect) bool {
+                for ([_][2]f64{ .{ bb.x0, bb.y0 }, .{ bb.x1, bb.y0 }, .{ bb.x0, bb.y1 }, .{ bb.x1, bb.y1 } }) |pt| {
+                    if (q[0] * pt[0] + q[1] * pt[1] + q[2] < 0) return false;
+                }
+                return true;
+            }
+        };
+        var tmp = Cvx{};
+        if (c.gs.cvx) |old| {
+            for (old.p[0..old.n]) |q| {
+                if (Red.redundant(q, b)) continue;
+                tmp.p[tmp.n] = q;
+                tmp.n += 1;
+            }
+        }
+        for (pl) |q| {
+            if (Red.redundant(q, b)) continue;
+            if (tmp.n == tmp.p.len) {
+                // demasiados: se hace máscara con lo pendiente y se sigue con la máscara
+                try c.flushCvx();
+                return c.clipRectWith(ur, m);
+            }
+            tmp.p[tmp.n] = q;
+            tmp.n += 1;
+        }
+        st.* = tmp;
+        c.gs.cvx = if (st.n == 0) null else st;
+    }
+
+    /// Convierte el recorte convexo pendiente en máscara (para lo que no se pinta con aristas).
+    pub fn flushCvx(c: *Ctx) !void {
+        const cv = c.gs.cvx orelse return;
+        c.gs.cvx = null;
+        const box = c.gs.clip_box.intersect(c.dst.r);
+        if (box.isEmpty()) return;
+        var e = raster.Edges{};
+        defer e.deinit(c.r.gpa);
+        var p = Path{};
+        defer p.deinit(c.r.gpa);
+        const b = box.toRect();
+        try p.rect(c.r.gpa, b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+        var full = raster.Edges{};
+        defer full.deinit(c.r.gpa);
+        try raster.flattenPath(c.r.gpa, &p, .{}, &full);
+        try raster.clipHalfPlanes(c.r.gpa, &full, cv.p[0..cv.n], &e);
+        const save = c.clip_center;
+        c.clip_center = true;
+        defer c.clip_center = save;
+        try c.clipEdges(&e, .nonzero);
+    }
+
+    fn clipRectWith(c: *Ctx, ur: Rect, m: Matrix) !void {
+        const save = c.gs.ctm;
+        c.gs.ctm = m;
+        defer c.gs.ctm = save;
+        const sc = c.clip_center;
+        c.clip_center = true;
+        defer c.clip_center = sc;
+        try c.clipRect(ur);
+    }
+
+    /// Recorta a un rectángulo en espacio de usuario (BBox de formularios y patrones).
+    pub fn clipRect(c: *Ctx, ur: Rect) !void {
+        var p = Path{};
+        defer p.deinit(c.r.gpa);
+        try p.rect(c.r.gpa, ur.x0, ur.y0, ur.x1 - ur.x0, ur.y1 - ur.y0);
+        try c.clipPath(&p, .nonzero);
+    }
+
+    // ------------------------------------------------------------ sombreados
+
+    fn paintShading(c: *Ctx, o: Obj) !void {
+        if (c.ocHidden()) return;
+        const sh = c.r.getShading(o) orelse return;
+        var region = c.gs.clip_box.intersect(c.dst.r);
+        if (sh.bbox) |bb| region = region.intersect(IRect.fromRect(c.gs.ctm.transformRect(bb)));
+        dbg("sh tipo {d} region {d},{d}-{d},{d} m {d} {d} {d} {d} {d} {d} funcs {d}", .{ sh.kind, region.x0, region.y0, region.x1, region.y1, sh.matrix.a, sh.matrix.b, sh.matrix.c, sh.matrix.d, sh.matrix.e, sh.matrix.f, sh.funcs.len });
+        if (region.isEmpty()) return;
+        var inst = try shading.Inst.init(c.r, sh, c.gs.ctm, region, false);
+        defer inst.deinit(c.r.gpa);
+        var edges = raster.Edges{};
+        defer edges.deinit(c.r.gpa);
+        // contorno: el dominio (tipo 1), la BBox, o la región entera
+        var p = Path{};
+        defer p.deinit(c.r.gpa);
+        if (sh.domainRect()) |dr| {
+            try p.rect(c.r.gpa, dr.x0, dr.y0, dr.x1 - dr.x0, dr.y1 - dr.y0);
+            try raster.flattenPath(c.r.gpa, &p, sh.matrix.mul(c.gs.ctm), &edges);
+        } else {
+            const rr = region.toRect();
+            try p.rect(c.r.gpa, rr.x0, rr.y0, rr.x1 - rr.x0, rr.y1 - rr.y0);
+            try raster.flattenPath(c.r.gpa, &p, .{}, &edges);
+        }
+        try c.fillWith(&edges, .nonzero, .{ .shader = inst.shader() }, c.gs.ca);
+    }
+
+    // ------------------------------------------------------------ XObjects
+
+    fn doXObject(c: *Ctx, o: Obj) !void {
+        if (c.ocHidden()) return;
+        const so = c.r.doc.resolve(o);
+        const s = switch (so) {
+            .stream => |s| s,
+            else => return,
+        };
+        if (s.dict.get("OC")) |oc| if (!c.r.ocVisible(oc)) return;
+        const st = c.r.doc.getDictKey(s.dict, "Subtype").getName() orelse "";
+        if (std.mem.eql(u8, st, "Image")) {
+            try image.draw(c, s.dict, s, null);
+        } else if (std.mem.eql(u8, st, "Form")) {
+            try c.drawForm(s);
+        }
+    }
+
+    fn formMatrix(c: *Ctx, d: Dict) Matrix {
+        if (c.r.doc.getDictKey(d, "Matrix").getArray()) |a| {
+            if (a.len == 6) {
+                var v: [6]f64 = undefined;
+                for (a, 0..) |x, i| v[i] = c.r.doc.resolve(x).asNum() orelse 0;
+                return Matrix.fromArray(v);
+            }
+        }
+        return .{};
+    }
+
+    pub fn readRect(doc: *Doc, o: Obj) ?Rect {
+        const a = doc.resolve(o).getArray() orelse return null;
+        if (a.len != 4) return null;
+        var v: [4]f64 = undefined;
+        for (a, 0..) |x, i| v[i] = doc.resolve(x).asNum() orelse return null;
+        return .{ .x0 = @min(v[0], v[2]), .y0 = @min(v[1], v[3]), .x1 = @max(v[0], v[2]), .y1 = @max(v[1], v[3]) };
+    }
+
+    fn drawForm(c: *Ctx, s: *const Stream) !void {
+        const r = c.r;
+        if (r.depth > 48) return;
+        r.depth += 1;
+        defer r.depth -= 1;
+        const d = s.dict;
+        const m = c.formMatrix(d).mul(c.gs.ctm);
+        if (!m.isFinite()) return;
+        const bbox = readRect(r.doc, d.get("BBox") orelse .null) orelse return;
+        const res = if (d.get("Resources")) |ro| (r.doc.resolve(ro).getDict() orelse c.res) else c.res;
+        const content = r.getContent(s);
+        const grp = r.doc.getDictKey(d, "Group").getDict();
+        if (grp) |g| {
+            if (r.doc.getDictKey(g, "S").isName("Transparency")) {
+                try c.drawGroup(s, m, bbox, res, content);
+                return;
+            }
+        }
+        var sub = Ctx.init(r, c.dst, res, m);
+        defer sub.finish();
+        sub.gs = c.childState();
+        sub.gs.ctm = m;
+        sub.t3_depth = c.t3_depth;
+        try sub.clipRect(bbox);
+        try sub.runCached(content);
+        try sub.onionEnd();
+    }
+
+    fn hasDo(content: []const u8) bool {
+        return std.mem.indexOf(u8, content, "Do") != null;
+    }
+
+    /// ¿El dibujo del formulario `s` es independiente de la caché de grupos? Lo es si en su
+    /// árbol no hay grupos de transparencia (que se dibujan directos o con textura según
+    /// cuántas veces se hayan pedido) ni nada que pueda llegar a ellos: fuentes (Type3),
+    /// patrones, máscaras suaves que llamen a otros formularios.
+    fn countFree(r: *Renderer, s: *const Stream, depth: u32) bool {
+        const onum = s.ref.num;
+        if (onum == 0 or depth > 64) return false;
+        if (r.count_free.get(onum)) |v| return v;
+        // (falso mientras se calcula: corta ciclos)
+        r.count_free.put(r.gpa, onum, false) catch return false;
+        const v = countFreeCalc(r, s, depth);
+        r.count_free.put(r.gpa, onum, v) catch return false;
+        return v;
+    }
+
+    fn noCallsRes(r: *Renderer, res: Dict) bool {
+        const doc = r.doc;
+        if (res.get("Font") != null or res.get("Pattern") != null) return false;
+        const egs = doc.getDictKey(res, "ExtGState").getDict() orelse return true;
+        for (egs.entries) |e| {
+            const gd = doc.resolve(e.val).getDict() orelse continue;
+            if (gd.get("Font") != null) return false;
+            const smd = doc.getDictKey(gd, "SMask").getDict() orelse continue;
+            const g = switch (doc.resolve(smd.get("G") orelse continue)) {
+                .stream => |gs_| gs_,
+                else => continue,
+            };
+            if (hasDo(r.getContent(g))) return false;
+            if (doc.getDictKey(g.dict, "Resources").getDict()) |gr| {
+                if (gr.get("Font") != null or gr.get("Pattern") != null) return false;
+            }
+        }
+        return true;
+    }
+
+    fn countFreeCalc(r: *Renderer, s: *const Stream, depth: u32) bool {
+        const doc = r.doc;
+        // sin recursos propios heredaría los de quien lo llama: no se sabe
+        const res = doc.resolve(s.dict.get("Resources") orelse return false).getDict() orelse return false;
+        if (!noCallsRes(r, res)) return false;
+        const content = r.getContent(s);
+        if (!hasDo(content)) return true;
+        const xo = doc.getDictKey(res, "XObject").getDict() orelse return false;
+        var lx = syn.Lexer.init(content);
+        var last_name: ?[]const u8 = null;
+        while (true) {
+            switch (lx.next()) {
+                .eof => break,
+                .name => |nm| last_name = nm,
+                .keyword => |kw| {
+                    // (imágenes en línea: el lector no sabe saltar sus datos)
+                    if (std.mem.eql(u8, kw, "BI") or std.mem.eql(u8, kw, "ID")) return false;
+                    if (std.mem.eql(u8, kw, "Do")) {
+                        const nm = last_name orelse return false;
+                        if (std.mem.indexOfScalar(u8, nm, '#') != null) return false;
+                        const fs = switch (doc.resolve(xo.get(nm) orelse return false)) {
+                            .stream => |x| x,
+                            else => return false,
+                        };
+                        if (doc.getDictKey(fs.dict, "Subtype").isName("Form")) {
+                            if (doc.getDictKey(fs.dict, "Group").getDict()) |g| {
+                                if (doc.getDictKey(g, "S").isName("Transparency")) return false;
+                            }
+                            if (!countFree(r, fs, depth + 1)) return false;
+                        }
+                    }
+                    last_name = null;
+                },
+                else => {},
+            }
+        }
+        return true;
+    }
+
+    const MIN_TEX = 32.0;
+    /// Las texturas de grupo van hasta 2^(TEX_OS_Q/4) = 2 texeles por píxel de dispositivo...
+    const TEX_OS_Q: i32 = 4;
+    const TEX_OS = 2.0;
+    /// ...sin pasar por ello de este lado (texeles): en grupos grandes el coste del
+    /// sobremuestreo (área) pesa más que el emborronado, que es menor en proporción.
+    const TEX_OS_MAX = 640.0;
+    /// Clave de escala de las texturas que quedan al tamaño mínimo (fuera del rango de quantScale).
+    const TEX_MIN_Q: i32 = -100000;
+
+    /// Escala de la textura de un grupo: la de `q`, o TEX_MIN_Q si buildTexture la subiría al
+    /// tamaño mínimo (mismo cálculo que allí, así que la textura es idéntica).
+    fn texQuant(q: i32, bbox: Rect) i32 {
+        const sq = std.math.pow(f64, 2, @as(f64, @floatFromInt(q)) / 4);
+        const big = @max(bbox.x1 - bbox.x0, bbox.y1 - bbox.y0);
+        if (big > 0 and big * sq < MIN_TEX) return TEX_MIN_Q;
+        return q;
+    }
+
+    fn quantScale(s: f64) i32 {
+        // pasos de 2^(1/4), redondeando hacia arriba (la textura nunca es más pequeña)
+        return @intFromFloat(std.math.clamp(@ceil(@log2(s) * 4), -400, 400));
+    }
+
+    fn drawGroup(c: *Ctx, s: *const Stream, m: Matrix, bbox: Rect, res: Dict, content: []const u8) !void {
+        const r = c.r;
+        const dev = IRect.fromRect(m.transformRect(bbox)).intersect(c.gs.clip_box).intersect(c.dst.r);
+        if (dev.isEmpty()) return;
+        // Caché por escala proyectada: la segunda vez que se pide el mismo grupo a la misma
+        // escala se dibuja una vez en una textura alineada con sus ejes y se reutiliza. La
+        // textura va sobremuestreada (TEX_OS_Q) para que el remuestreo no emborrone: cada
+        // nivel de grupos anidados lo vuelve a remuestrear.
+        if (r.group_cache and s.ref.num != 0) {
+            const sc = m.maxScale();
+            if (sc > 0 and std.math.isFinite(sc)) {
+                // (escala de dispositivo: dentro de otra textura el lienzo ya va sobremuestreado)
+                const big_dev = @max(1e-6, @max(bbox.x1 - bbox.x0, bbox.y1 - bbox.y0) * sc / r.os);
+                const up: i32 = @intFromFloat(std.math.clamp(@floor(4 * @log2(TEX_OS_MAX / big_dev)), 0, @as(f64, TEX_OS_Q)));
+                const key = GroupKey{ .num = s.ref.num, .q = quantScale(sc / r.os) + up };
+                const gop = try r.groups.getOrPut(r.gpa, key);
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                const e = gop.value_ptr;
+                e.count += 1;
+                if (e.count >= 2 and !e.failed) {
+                    // Por debajo del tamaño mínimo la textura de un grupo sale igual a cualquier
+                    // escala; si además su dibujo no depende de la caché (countFree: dentro no
+                    // hay grupos que unas veces se dibujen directos y otras con textura), esas
+                    // escalas comparten una sola textura (clave TEX_MIN_Q), idéntica a la que
+                    // se construiría para cada una. La cuenta de usos sigue siendo por escala.
+                    var tkey = key;
+                    const tq = texQuant(key.q, bbox);
+                    if (tq != key.q and r.ss == 1 and !r.avg_all and countFree(r, s, 0)) {
+                        tkey.q = tq;
+                        const tg = try r.groups.getOrPut(r.gpa, tkey);
+                        if (!tg.found_existing) tg.value_ptr.* = .{};
+                    }
+                    const te = r.groups.getPtr(tkey).?;
+                    if (te.tex == null and !te.failed) {
+                        const tbt = tnow();
+                        defer prof_ns[10] += tnow() - tbt;
+                        // la construcción dibuja grupos anidados que insertan en `r.groups`:
+                        // `e` puede quedar invalidado, hay que volver a buscar la entrada
+                        const built = c.buildTexture(tkey.q, up, bbox, res, content) catch null;
+                        if (r.groups.getPtr(tkey)) |e3| {
+                            if (e3.tex) |old| {
+                                // (no debería pasar: un grupo no se contiene a sí mismo)
+                                if (built) |b| {
+                                    b.deinit(r.gpa);
+                                    r.gpa.destroy(b);
+                                }
+                                _ = old;
+                            } else {
+                                e3.tex = built;
+                                if (built == null) e3.failed = true;
+                            }
+                        }
+                    }
+                    if (r.groups.get(tkey)) |e2| {
+                        if (e2.tex) |t| {
+                            const inv = m.invert() orelse return;
+                            var map = inv.mul(t.to_tex);
+                            // texeles por píxel de dispositivo: se baja de nivel en la pirámide
+                            const fp = @sqrt(@abs(map.det()));
+                            if (fp > 1.5 and std.math.isFinite(fp)) pre: {
+                                // textura más fina que el píxel: nivel con 1.5..3 texeles por
+                                // píxel y caja de 2x2 texeles (~ el área del píxel) antes de la
+                                // bilineal; muestrear sin filtrar dejaría escalones y moiré
+                                const lp: usize = @intFromFloat(@min(13, @max(0, @ceil(@log2(fp / 3)))));
+                                const pv = t.prefiltered(r.gpa, lp) orelse break :pre;
+                                const lv = t.level(r.gpa, lp);
+                                var mp = map;
+                                if (lv != &t.pix) {
+                                    const k = @as(f64, @floatFromInt(lv.r.w())) / @as(f64, @floatFromInt(t.pix.r.w()));
+                                    const kh = @as(f64, @floatFromInt(lv.r.h())) / @as(f64, @floatFromInt(t.pix.r.h()));
+                                    mp = mp.mul(Matrix.scaling(k, kh));
+                                }
+                                // (el texel i de la filtrada está centrado en la esquina i del nivel)
+                                mp = mp.mul(Matrix.translate(0.5, 0.5));
+                                const tct = tnow();
+                                defer prof_ns[9] += tnow() - tct;
+                                c.compositeTexture(pv, mp, dev, c.gs.ca);
+                                return;
+                            }
+                            var l: usize = 0;
+                            if (fp > 1.5 and std.math.isFinite(fp)) l = @intFromFloat(@min(13, @floor(@log2(fp / 1.5)) + 1));
+                            const lv = t.level(r.gpa, l);
+                            if (lv != &t.pix) {
+                                const k = @as(f64, @floatFromInt(lv.r.w())) / @as(f64, @floatFromInt(t.pix.r.w()));
+                                const kh = @as(f64, @floatFromInt(lv.r.h())) / @as(f64, @floatFromInt(t.pix.r.h()));
+                                map = map.mul(Matrix.scaling(k, kh));
+                            }
+                            const tct = tnow();
+                            defer prof_ns[9] += tnow() - tct;
+                            c.compositeTexture(lv, map, dev, c.gs.ca);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        const tpi = tnow();
+        var pix = try Pixmap.init(r.gpa, dev);
+        prof_ns[8] += tnow() - tpi;
+        defer pix.deinit(r.gpa);
+        {
+            var sub = Ctx.init(r, &pix, res, m);
+            defer sub.finish();
+            sub.gs = c.childState();
+            c.resetGroupState(&sub);
+            sub.gs.ctm = m;
+            sub.gs.clip_box = dev;
+            try sub.clipRect(bbox);
+            try sub.runCached(content);
+            try sub.onionEnd();
+        }
+        const tct = tnow();
+        defer prof_ns[9] += tnow() - tct;
+        c.compositeTexture(&pix, Matrix{}, dev, c.gs.ca);
+    }
+
+    fn resetGroupState(c: *Ctx, sub: *Ctx) void {
+        c.releaseClip(sub.gs.clip);
+        c.releaseClip(sub.gs.smask);
+        sub.gs.clip = null;
+        sub.gs.smask = null;
+        sub.gs.smask_pend = null;
+        sub.gs.ca = 1;
+        sub.gs.CA = 1;
+        sub.gs.blend = .normal;
+    }
+
+    fn buildTexture(c: *Ctx, q: i32, up: i32, bbox: Rect, res: Dict, content: []const u8) !*Texture {
+        const r = c.r;
+        var sq = std.math.pow(f64, 2, @as(f64, @floatFromInt(q)) / 4);
+        // resolución mínima: el contenido diminuto se dibuja con detalle y luego se reduce
+        // con la pirámide, que conserva la tinta media
+        const big = @max(bbox.x1 - bbox.x0, bbox.y1 - bbox.y0);
+        if (big > 0 and big * sq < MIN_TEX) sq = MIN_TEX / big;
+        const wf = @ceil((bbox.x1 - bbox.x0) * sq);
+        const hf = @ceil((bbox.y1 - bbox.y0) * sq);
+        if (!(wf >= 1 and hf >= 1) or wf * hf > 4096 * 4096) return error.TooBig;
+        const w: i32 = @intFromFloat(wf);
+        const h: i32 = @intFromFloat(hf);
+        const to_tex = Matrix.translate(-bbox.x0, -bbox.y1).mul(Matrix.scaling(sq, -sq));
+        const t = try r.gpa.create(Texture);
+        errdefer r.gpa.destroy(t);
+        t.* = .{ .pix = try Pixmap.init(r.gpa, .{ .x1 = w, .y1 = h }), .to_tex = to_tex };
+        errdefer t.pix.deinit(r.gpa);
+        // sobremuestreo de la textura: lo que excede la escala de dispositivo del cubo de la
+        // clave (las compartidas de tamaño mínimo valen para cualquier escala menor: el nominal)
+        const old_os = r.os;
+        r.os = if (q == TEX_MIN_Q) TEX_OS else @max(1, sq / std.math.pow(f64, 2, @as(f64, @floatFromInt(q - up)) / 4));
+        defer r.os = old_os;
+        var sub = Ctx.init(r, &t.pix, res, to_tex);
+        defer sub.finish();
+        sub.gs = c.childState();
+        c.resetGroupState(&sub);
+        sub.gs.ctm = to_tex;
+        sub.gs.clip_box = t.pix.r;
+        sub.gs.dash = &.{};
+        try sub.runCached(content);
+        try sub.onionEnd();
+        return t;
+    }
+
+    /// Compone `tex` sobre el destino en la región `dev`. `map` lleva coordenadas de dispositivo
+    /// a coordenadas de la textura (relativas a su origen r.x0, r.y0).
+    pub fn compositeTexture(c: *Ctx, tex: *const Pixmap, map: Matrix, dev: IRect, alpha: f64) void {
+        const Job = struct {
+            c: *Ctx,
+            tex: *const Pixmap,
+            map: Matrix,
+            dev: IRect,
+            alpha: f32,
+            exact: bool,
+            /// remuestreo bicúbico (texturas que se componen casi a su escala, ver abajo)
+            cubic: bool,
+            smask: ?*const canvas.Mask,
+            fn rowJob(j: *const @This(), yi: usize) void {
+                const y = j.dev.y0 + @as(i32, @intCast(yi));
+                const CH = 256;
+                var pl: [4][CH]f32 align(32) = undefined;
+                var cov: [CH]f32 align(32) = undefined;
+                var x = j.dev.x0;
+                var xend = j.dev.x1;
+                if (!j.exact) {
+                    // solo el tramo de la fila cuyas muestras tocan la textura (lo demás es
+                    // transparente y no cambia el destino en ningún modo)
+                    const sp = j.texSpan(y) orelse return;
+                    x = @max(x, sp[0]);
+                    xend = @min(xend, sp[1]);
+                }
+                while (x < xend) {
+                    const n: usize = @intCast(@min(CH, xend - x));
+                    if (j.sample(y, x, n, &pl)) {
+                        @memset(cov[0..n], j.alpha);
+                        if (j.c.gs.clip) |k| k.mask.apply(y, x, cov[0..n]);
+                        if (j.smask) |k| k.apply(y, x, cov[0..n]);
+                        const off: usize = @intCast((x - j.c.dst.r.x0) * 4);
+                        canvas.compositePremul(j.c.dst.row(y)[off .. off + n * 4], pl[0][0..n], pl[1][0..n], pl[2][0..n], pl[3][0..n], cov[0..n], j.c.gs.blend);
+                    }
+                    x += @intCast(n);
+                }
+            }
+
+            /// Píxeles [x0, x1) de la fila `y` cuyas muestras pueden caer en la textura.
+            fn texSpan(j: *const @This(), y: i32) ?[2]i32 {
+                const m = j.map;
+                const py = @as(f64, @floatFromInt(y)) + 0.5;
+                // margen: el radio del filtro y lo que se mueve la muestra en un píxel
+                const mg = @as(f64, if (j.cubic) 2 else 1) + @abs(m.a) + @abs(m.c);
+                var lo: f64 = @floatFromInt(j.dev.x0);
+                var hi: f64 = @floatFromInt(j.dev.x1);
+                const lims = [2][4]f64{
+                    .{ m.a, m.c * py + m.e, -mg, @as(f64, @floatFromInt(j.tex.r.w())) + mg },
+                    .{ m.b, m.d * py + m.f, -mg, @as(f64, @floatFromInt(j.tex.r.h())) + mg },
+                };
+                for (lims) |l| {
+                    // l[1] + l[0]*(x + 0.5) dentro de (l[2], l[3])
+                    const k = l[0];
+                    const b0 = l[1] + 0.5 * k;
+                    if (k == 0) {
+                        if (!(b0 > l[2] and b0 < l[3])) return null;
+                        continue;
+                    }
+                    const t1 = (l[2] - b0) / k;
+                    const t2 = (l[3] - b0) / k;
+                    lo = @max(lo, @min(t1, t2));
+                    hi = @min(hi, @max(t1, t2));
+                }
+                if (!(hi > lo)) return null;
+                const x0: i32 = @intFromFloat(@floor(lo));
+                const x1: i32 = @intFromFloat(@ceil(hi));
+                if (x1 <= x0) return null;
+                return .{ x0, x1 };
+            }
+
+            /// Muestras premultiplicadas (0..1) en planos de la fila `y` desde `x`; falso si
+            /// todas son transparentes.
+            fn sample(j: *const @This(), y: i32, x: i32, n: usize, pl: *[4][256]f32) bool {
+                const LF = @Vector(8, f32);
+                const t = j.tex;
+                if (j.exact) {
+                    // misma rejilla: lectura directa
+                    const ty = y - t.r.y0;
+                    const tx0 = x - t.r.x0;
+                    if (ty >= 0 and ty < t.r.h() and tx0 >= 0 and tx0 + @as(i32, @intCast(n)) <= t.r.w()) {
+                        const row = t.data[(@as(usize, @intCast(ty)) * t.r.w() + @as(usize, @intCast(tx0))) * 4 ..][0 .. n * 4];
+                        var i: usize = 0;
+                        var mx: LF = @splat(0);
+                        while (i + 8 <= n) : (i += 8) {
+                            // píxel a píxel y luego a planos (ver planes8)
+                            var px: [8]@Vector(4, f32) = undefined;
+                            inline for (0..8) |l| px[l] = @as(@Vector(4, f32), @floatFromInt(@as(@Vector(4, u8), row[(i + l) * 4 ..][0..4].*))) * @as(@Vector(4, f32), @splat(1.0 / 255.0));
+                            const pv = planes8(px);
+                            inline for (0..4) |q| pl[q][i..][0..8].* = pv[q];
+                            mx = @max(mx, pv[3]);
+                        }
+                        var any = @reduce(.Max, mx) > 0;
+                        while (i < n) : (i += 1) {
+                            inline for (0..4) |q| pl[q][i] = @as(f32, @floatFromInt(row[i * 4 + q])) * (1.0 / 255.0);
+                            if (row[i * 4 + 3] > 0) any = true;
+                        }
+                        return any;
+                    }
+                    var any = false;
+                    for (0..n) |i| {
+                        const tx = tx0 + @as(i32, @intCast(i));
+                        if (ty < 0 or ty >= t.r.h() or tx < 0 or tx >= t.r.w()) {
+                            inline for (0..4) |q| pl[q][i] = 0;
+                            continue;
+                        }
+                        const px = t.data[(@as(usize, @intCast(ty)) * t.r.w() + @as(usize, @intCast(tx))) * 4 ..][0..4];
+                        inline for (0..4) |q| pl[q][i] = @as(f32, @floatFromInt(px[q])) * (1.0 / 255.0);
+                        if (px[3] > 0) any = true;
+                    }
+                    return any;
+                }
+                var anyv: LF = @splat(0);
+                const py = @as(f64, @floatFromInt(y)) + 0.5;
+                if (j.cubic) {
+                    var ic: usize = 0;
+                    while (ic < n) {
+                        if (ic + 8 <= n) {
+                            const p0 = j.map.apply(@as(f64, @floatFromInt(x + @as(i32, @intCast(ic)))) + 0.5, py);
+                            if (cubicRow8(t, p0[0], p0[1], j.map.a, j.map.b)) |ch| {
+                                inline for (0..4) |q| pl[q][ic..][0..8].* = ch[q];
+                                anyv += ch[3];
+                                ic += 8;
+                                continue;
+                            }
+                        }
+                        const e = @min(n, ic + 8);
+                        for (ic..e) |i| {
+                            const p = j.map.apply(@as(f64, @floatFromInt(x + @as(i32, @intCast(i)))) + 0.5, py);
+                            const sv = sampleCubic(t, p[0], p[1]);
+                            inline for (0..4) |q| pl[q][i] = sv[q];
+                            if (sv[3] > 0) anyv[0] = 1;
+                        }
+                        ic = e;
+                    }
+                    return @reduce(.Max, anyv) > 0;
+                }
+                var ib: usize = 0;
+                while (ib < n) {
+                    // de 8 en 8 si las ocho muestras caen dentro de la textura
+                    if (ib + 8 <= n) {
+                        const p0 = j.map.apply(@as(f64, @floatFromInt(x + @as(i32, @intCast(ib)))) + 0.5, py);
+                        if (bilinRow8(t, p0[0], p0[1], j.map.a, j.map.b)) |ch| {
+                            inline for (0..4) |q| pl[q][ib..][0..8].* = ch[q];
+                            anyv += ch[3];
+                            ib += 8;
+                            continue;
+                        }
+                    }
+                    // (en el borde: una a una)
+                    const e = @min(n, ib + 8);
+                    for (ib..e) |i| {
+                        const p = j.map.apply(@as(f64, @floatFromInt(x + @as(i32, @intCast(i)))) + 0.5, py);
+                        const sv = sampleBilinearV(t, p[0], p[1]);
+                        inline for (0..4) |q| pl[q][i] = sv[q];
+                        if (sv[3] > 0) anyv[0] = 1;
+                    }
+                    ib = e;
+                }
+                return @reduce(.Max, anyv) > 0;
+            }
+        };
+        const region = dev.intersect(c.dst.r).intersect(c.gs.clip_box);
+        if (region.isEmpty()) return;
+        c.recBad();
+        const exact = map.a == 1 and map.b == 0 and map.c == 0 and map.d == 1 and map.e == 0 and map.f == 0;
+        // Textura sobremuestreada compuesta en otra (o ampliada): Catmull-Rom en vez de bilineal.
+        // Con grupos anidados cada nivel remuestrea el anterior, y el emborronado de la bilineal
+        // (media de cuatro texeles) se acumula; el filtro bicúbico conserva el detalle.
+        const cubic = !exact and @sqrt(@abs(map.det())) < 1.5;
+        const job = Job{ .c = c, .tex = tex, .map = map, .dev = region, .alpha = @floatCast(alpha), .exact = exact, .cubic = cubic, .smask = c.smaskFor(region) };
+        // (desde 8K píxeles ya compensa repartir: los grupos anidados componen muchas texturas medianas)
+        if (region.area() > @as(usize, if (cubic) 2048 else 8192) and parallel.threadCount() > 1) {
+            parallel.forEach(region.h(), &job, Job.rowJob);
+        } else {
+            for (0..region.h()) |yi| job.rowJob(yi);
+        }
+    }
+
+    // ------------------------------------------------------------ máscaras suaves
+
+    /// Máscara suave de `smd` dibujada en `region`, con la matriz `ctm` y los recursos `res`
+    /// que había al fijarla.
+    fn makeSoftMask(c: *Ctx, smd: Dict, ctm: Matrix, region: IRect, cres: Dict) !*Clip {
+        const r = c.r;
+        const doc = r.doc;
+        const go = doc.resolve(smd.get("G") orelse return error.Bad);
+        const gs_ = switch (go) {
+            .stream => |s| s,
+            else => return error.Bad,
+        };
+        const lum = !doc.getDictKey(smd, "S").isName("Alpha");
+        var bc = [3]f32{ 0, 0, 0 };
+        if (lum) {
+            if (doc.getDictKey(smd, "BC").getArray()) |a| {
+                var v: [color.MAX_COMPS]f64 = undefined;
+                const nn = @min(a.len, color.MAX_COMPS);
+                for (0..nn) |i| v[i] = doc.resolve(a[i]).asNum() orelse 0;
+                // espacio del grupo
+                var cs: *const CS = switch (nn) {
+                    1 => &color.gray_cs,
+                    4 => &color.cmyk_cs,
+                    else => &color.rgb_cs,
+                };
+                if (doc.getDictKey(gs_.dict, "Group").getDict()) |g| {
+                    if (g.get("CS")) |cso| cs = color.load(doc, r.arena(), cso, null, 0) catch cs;
+                }
+                if (cs.ncomps() <= nn) bc = cs.toRGB(v[0..nn]);
+            }
+        }
+        const outside: u8 = if (lum) lumByte(bc) else 0;
+        const mask = try Mask.init(r.gpa, region, outside);
+        errdefer mask.deinit(r.gpa);
+        if (!region.isEmpty()) {
+            const d = gs_.dict;
+            const m = c.formMatrix(d).mul(ctm);
+            const bbox = readRect(doc, d.get("BBox") orelse .null) orelse Rect{ .x0 = -1e9, .y0 = -1e9, .x1 = 1e9, .y1 = 1e9 };
+            const res = if (d.get("Resources")) |ro| (doc.resolve(ro).getDict() orelse cres) else cres;
+            const tr = if (smd.get("TR")) |t| (if (doc.resolve(t).isName("Identity")) null else r.getFunction(t)) else null;
+            if (lum and r.depth < 48 and try c.shadingMask(mask, gs_, m, bbox, res, bc, tr)) {
+                const k = try r.gpa.create(Clip);
+                k.* = .{ .mask = mask };
+                return k;
+            }
+            // (el lienzo, solo si hay que dibujar el grupo: la vía del sombreado no lo usa)
+            var pix = try Pixmap.init(r.gpa, region);
+            defer pix.deinit(r.gpa);
+            if (lum) pix.fill(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]), 255 });
+            {
+                var sub = Ctx.init(r, &pix, res, m);
+                defer sub.finish();
+                sub.gs.ctm = m;
+                sub.gs.clip_box = region;
+                r.depth += 1;
+                defer r.depth -= 1;
+                if (r.depth < 48) {
+                    try sub.clipRect(bbox);
+                    try sub.runCached(r.getContent(gs_));
+                    try sub.onionEnd();
+                }
+            }
+            for (mask.data, 0..) |*v, i| {
+                const p = pix.data[i * 4 ..][0..4];
+                var val: f32 = if (lum)
+                    (0.3 * @as(f32, @floatFromInt(p[0])) + 0.59 * @as(f32, @floatFromInt(p[1])) + 0.11 * @as(f32, @floatFromInt(p[2]))) / 255.0
+                else
+                    @as(f32, @floatFromInt(p[3])) / 255.0;
+                if (tr) |f| {
+                    var o: [1]f64 = .{0};
+                    f.eval(&.{val}, &o);
+                    val = @floatCast(o[0]);
+                }
+                v.* = to8(val);
+            }
+        }
+        const k = try r.gpa.create(Clip);
+        k.* = .{ .mask = mask };
+        return k;
+    }
+
+    /// Máscara de luminosidad cuyo grupo solo pinta un sombreado (`[q] /nombre sh [Q]`, el
+    /// degradado de fundido de siempre) con matriz sin giro: luminosidad directa del sombreado
+    /// sobre el fondo BC, por filas y en paralelo, sin pixmap intermedio. false: no es el caso.
+    fn shadingMask(c: *Ctx, mask: *Mask, gs_: *const Stream, m: Matrix, bbox: Rect, res: Dict, bc: [3]f32, tr: ?*const function.Function) !bool {
+        const r = c.r;
+        const doc = r.doc;
+        const inv = m.invert() orelse return false;
+        // gradientes de x e y de la forma por píxel de dispositivo: distancia a los bordes de la caja
+        const gx = @sqrt(inv.a * inv.a + inv.c * inv.c);
+        const gy = @sqrt(inv.b * inv.b + inv.d * inv.d);
+        if (!(gx > 0) or !(gy > 0) or !std.math.isFinite(gx) or !std.math.isFinite(gy)) return false;
+        const content = r.getContent(gs_);
+        var lx = syn.Lexer.init(content);
+        var t = lx.next();
+        if (t == .keyword and std.mem.eql(u8, t.keyword, "q")) t = lx.next();
+        const name = switch (t) {
+            .name => |n| n,
+            else => return false,
+        };
+        t = lx.next();
+        if (!(t == .keyword and std.mem.eql(u8, t.keyword, "sh"))) return false;
+        t = lx.next();
+        if (t == .keyword and std.mem.eql(u8, t.keyword, "Q")) t = lx.next();
+        if (t != .eof) return false;
+        const shd = doc.getDictKey(res, "Shading").getDict() orelse return false;
+        const sho = shd.get(name) orelse return false;
+        const sh = r.getShading(sho) orelse return false;
+        // caja de la forma en dispositivo (eje alineado): cobertura exacta por píxel
+        const db = m.transformRect(bbox);
+        var reg = mask.r.intersect(IRect.fromRect(db));
+        if (sh.bbox) |bb| reg = reg.intersect(IRect.fromRect(m.transformRect(bb)));
+        if (reg.isEmpty()) return true; // todo fuera: el valor de fuera (BC) ya está puesto
+        var inst = try shading.Inst.init(r, sh, m, reg, false);
+        defer inst.deinit(r.gpa);
+        // fondo: BC en toda la máscara; luego las filas de la zona pintada
+        const bcv = maskVal(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]) }, tr);
+        @memset(mask.data, bcv);
+        const Job = struct {
+            inst: *const shading.Inst,
+            mask: *Mask,
+            reg: IRect,
+            inv: Matrix,
+            bbox: Rect,
+            gx: f64,
+            gy: f64,
+            bc: [3]f32,
+            tr: ?*const function.Function,
+            fn run(j: *const @This(), yi: usize) void {
+                const y = j.reg.y0 + @as(i32, @intCast(yi));
+                const py = @as(f64, @floatFromInt(y)) + 0.5;
+                const mw = j.mask.r.w();
+                const row_off = @as(usize, @intCast(y - j.mask.r.y0)) * mw;
+                var x = j.reg.x0;
+                var buf: [256][4]f32 = undefined;
+                while (x < j.reg.x1) {
+                    const n: usize = @intCast(@min(256, j.reg.x1 - x));
+                    j.inst.row(y, x, buf[0..n]);
+                    var ib: usize = 0;
+                    if (j.tr == null) {
+                        // de 8 en 8 con vectores: mismas operaciones por píxel que abajo
+                        const L = 8;
+                        const F64 = @Vector(L, f64);
+                        const F32 = @Vector(L, f32);
+                        while (ib + L <= n) : (ib += L) {
+                            var pxv: F64 = undefined;
+                            var c0: F32 = undefined;
+                            var c1: F32 = undefined;
+                            var c2: F32 = undefined;
+                            var c3: F32 = undefined;
+                            inline for (0..L) |k| {
+                                pxv[k] = @as(f64, @floatFromInt(x + @as(i32, @intCast(ib + k)))) + 0.5;
+                                c0[k] = buf[ib + k][0];
+                                c1[k] = buf[ib + k][1];
+                                c2[k] = buf[ib + k][2];
+                                c3[k] = buf[ib + k][3];
+                            }
+                            const pyv: F64 = @splat(py);
+                            const q0 = @as(F64, @splat(j.inv.a)) * pxv + @as(F64, @splat(j.inv.c)) * pyv + @as(F64, @splat(j.inv.e));
+                            const q1 = @as(F64, @splat(j.inv.b)) * pxv + @as(F64, @splat(j.inv.d)) * pyv + @as(F64, @splat(j.inv.f));
+                            const z64: F64 = @splat(0);
+                            const o64: F64 = @splat(1);
+                            const h64: F64 = @splat(0.5);
+                            const cx = @max(z64, @min(@min(q0 - @as(F64, @splat(j.bbox.x0)), @as(F64, @splat(j.bbox.x1)) - q0) / @as(F64, @splat(j.gx)) + h64, o64));
+                            const cy = @max(z64, @min(@min(q1 - @as(F64, @splat(j.bbox.y0)), @as(F64, @splat(j.bbox.y1)) - q1) / @as(F64, @splat(j.gy)) + h64, o64));
+                            const a = c3 * @as(F32, @floatCast(cx * cy));
+                            const one: F32 = @splat(1);
+                            const k255: F32 = @splat(255);
+                            const h32: F32 = @splat(0.5);
+                            const z32: F32 = @splat(0);
+                            // to8 por canal: clamp(v*255 + 0.5, 0, 255) y truncar
+                            const r8: F32 = @floor(@max(z32, @min((@as(F32, @splat(j.bc[0])) * (one - a) + c0 * a) * k255 + h32, k255)));
+                            const g8: F32 = @floor(@max(z32, @min((@as(F32, @splat(j.bc[1])) * (one - a) + c1 * a) * k255 + h32, k255)));
+                            const b8: F32 = @floor(@max(z32, @min((@as(F32, @splat(j.bc[2])) * (one - a) + c2 * a) * k255 + h32, k255)));
+                            // maskVal sin función de transferencia
+                            const val = (@as(F32, @splat(0.3)) * r8 + @as(F32, @splat(0.59)) * g8 + @as(F32, @splat(0.11)) * b8) / k255;
+                            const mv: @Vector(L, u8) = @intFromFloat(@max(z32, @min(val * k255 + h32, k255)));
+                            const off = row_off + @as(usize, @intCast(x + @as(i32, @intCast(ib)) - j.mask.r.x0));
+                            j.mask.data[off..][0..L].* = mv;
+                        }
+                    }
+                    for (ib..n) |i| {
+                        const xx = x + @as(i32, @intCast(i));
+                        // cobertura de la caja: distancia (en píxeles) del centro a cada borde
+                        const q = j.inv.apply(@as(f64, @floatFromInt(xx)) + 0.5, py);
+                        const cx = std.math.clamp(@min(q[0] - j.bbox.x0, j.bbox.x1 - q[0]) / j.gx + 0.5, 0, 1);
+                        const cy = std.math.clamp(@min(q[1] - j.bbox.y0, j.bbox.y1 - q[1]) / j.gy + 0.5, 0, 1);
+                        const a = buf[i][3] * @as(f32, @floatCast(cx * cy));
+                        const rgb = [3]u8{
+                            to8(j.bc[0] * (1 - a) + buf[i][0] * a),
+                            to8(j.bc[1] * (1 - a) + buf[i][1] * a),
+                            to8(j.bc[2] * (1 - a) + buf[i][2] * a),
+                        };
+                        j.mask.data[row_off + @as(usize, @intCast(xx - j.mask.r.x0))] = maskVal(rgb, j.tr);
+                    }
+                    x += @intCast(n);
+                }
+            }
+        };
+        const job = Job{ .inst = &inst, .mask = mask, .reg = reg, .inv = inv, .bbox = bbox, .gx = gx, .gy = gy, .bc = bc, .tr = tr };
+        if (reg.area() >= 16384) parallel.forEach(reg.h(), &job, Job.run) else for (0..reg.h()) |yi| job.run(yi);
+        return true;
+    }
+
+    /// Valor de máscara de luminosidad de un píxel (como en el camino general).
+    fn maskVal(p: [3]u8, tr: ?*const function.Function) u8 {
+        var val: f32 = (0.3 * @as(f32, @floatFromInt(p[0])) + 0.59 * @as(f32, @floatFromInt(p[1])) + 0.11 * @as(f32, @floatFromInt(p[2]))) / 255.0;
+        if (tr) |f| {
+            var o: [1]f64 = .{0};
+            f.eval(&.{val}, &o);
+            val = @floatCast(o[0]);
+        }
+        return to8(val);
+    }
+
+    // ------------------------------------------------------------ texto
+
+    fn textMove(c: *Ctx, tx: f64, ty: f64) void {
+        c.t.tlm = Matrix.translate(tx, ty).mul(c.t.tlm);
+        c.t.tm = c.t.tlm;
+    }
+
+    fn showText(c: *Ctx, s: []const u8) !void {
+        const f = c.gs.font orelse return;
+        if (c.ocHidden()) {
+            const old = c.gs.tr;
+            c.gs.tr = 3;
+            defer c.gs.tr = old;
+            try text.show(c, f, s);
+            return;
+        }
+        try text.show(c, f, s);
+    }
+
+    // ------------------------------------------------------------ imágenes en línea
+
+    fn inlineImage(c: *Ctx, data: []const u8, lex: *syn.Lexer) !void {
+        const alloc = c.scratch.allocator();
+        var entries: std.ArrayList(syn.Entry) = .empty;
+        var p = syn.Parser.init(data, alloc);
+        p.lex.pos = lex.pos;
+        while (true) {
+            const t = p.lex.next();
+            switch (t) {
+                .eof => {
+                    lex.pos = p.lex.pos;
+                    return;
+                },
+                .keyword => |kw| {
+                    if (std.mem.eql(u8, kw, "ID")) break;
+                    continue;
+                },
+                .name => |raw| {
+                    const key = expandKey(syn.decodeName(alloc, raw) catch raw);
+                    const v = p.parseObj() catch {
+                        lex.pos = p.lex.pos;
+                        return;
+                    };
+                    try entries.append(alloc, .{ .key = key, .val = expandVal(key, v) });
+                },
+                else => {},
+            }
+        }
+        var pos = p.lex.pos;
+        if (pos < data.len and syn.isWs(data[pos])) pos += 1;
+        const dict = Dict{ .entries = entries.items };
+        // longitud: sin filtro se puede calcular; si no, se busca "EI"
+        var end: usize = data.len;
+        const doc = c.r.doc;
+        const has_filter = dict.get("Filter") != null;
+        if (!has_filter) {
+            const w: usize = @intCast(std.math.clamp(doc.getInt(dict, "Width", 0), 0, 1 << 20));
+            const h: usize = @intCast(std.math.clamp(doc.getInt(dict, "Height", 0), 0, 1 << 20));
+            const bpc: usize = @intCast(std.math.clamp(doc.getInt(dict, "BitsPerComponent", 1), 1, 16));
+            var nc: usize = 1;
+            if (!(doc.getDictKey(dict, "ImageMask").getBool() orelse false)) {
+                const cso = dict.get("ColorSpace") orelse Obj{ .name = "DeviceGray" };
+                const res_cs = if (c.res.get("ColorSpace")) |o| doc.resolve(o).getDict() else null;
+                const cs = color.load(doc, c.r.arena(), cso, res_cs, 0) catch &color.gray_cs;
+                nc = cs.ncomps();
+            }
+            const len = (w * nc * bpc + 7) / 8 * h;
+            if (pos + len <= data.len) end = pos + len;
+        }
+        if (end == data.len or has_filter) {
+            var i = if (has_filter) pos else end;
+            end = data.len;
+            while (i + 2 <= data.len) : (i += 1) {
+                if (data[i] == 'E' and data[i + 1] == 'I' and (i == 0 or syn.isWs(data[i - 1])) and (i + 2 == data.len or syn.isWs(data[i + 2]) or syn.isDelim(data[i + 2]))) {
+                    end = i;
+                    break;
+                }
+            }
+            if (end > pos and syn.isWs(data[end - 1]) and end != data.len) end -= 1;
+        }
+        const img = data[pos..@min(end, data.len)];
+        // saltar hasta después de EI
+        var q = end;
+        while (q + 2 <= data.len) : (q += 1) {
+            if (data[q] == 'E' and data[q + 1] == 'I') {
+                q += 2;
+                break;
+            }
+        }
+        lex.pos = @min(q, data.len);
+        const st = Stream{ .dict = dict, .raw = img };
+        if (!c.ocHidden()) image.draw(c, dict, &st, null) catch {};
+    }
+};
+
+fn expandKey(k: []const u8) []const u8 {
+    const map = .{
+        .{ "BPC", "BitsPerComponent" }, .{ "CS", "ColorSpace" }, .{ "D", "Decode" },
+        .{ "DP", "DecodeParms" },       .{ "F", "Filter" },      .{ "H", "Height" },
+        .{ "IM", "ImageMask" },         .{ "I", "Interpolate" }, .{ "W", "Width" },
+        .{ "L", "Length" },
+    };
+    inline for (map) |e| {
+        if (std.mem.eql(u8, k, e[0])) return e[1];
+    }
+    return k;
+}
+
+fn expandVal(key: []const u8, v: Obj) Obj {
+    if (std.mem.eql(u8, key, "ColorSpace")) {
+        if (v.getName()) |n| {
+            if (std.mem.eql(u8, n, "G")) return .{ .name = "DeviceGray" };
+            if (std.mem.eql(u8, n, "RGB")) return .{ .name = "DeviceRGB" };
+            if (std.mem.eql(u8, n, "CMYK")) return .{ .name = "DeviceCMYK" };
+        }
+    }
+    return v;
+}
+
+/// Guarda el estado de un sombreador o patrón mientras dura un relleno.
+pub const PaintHolder = struct {
+    inst: shading.Inst = undefined,
+    has_inst: bool = false,
+    tile: pattern.Inst = undefined,
+    has_tile: bool = false,
+    fn deinit(h: *PaintHolder, gpa: Allocator) void {
+        if (h.has_inst) h.inst.deinit(gpa);
+        if (h.has_tile) h.tile.deinit(gpa);
+    }
+};
+
+inline fn to8(v: f32) u8 {
+    return @intFromFloat(std.math.clamp(v * 255 + 0.5, 0, 255));
+}
+
+fn lumByte(c: [3]f32) u8 {
+    return to8(0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]);
+}
+
+/// Ocho muestras bilineales seguidas de una fila del dispositivo: la primera en (ux, vy) de la
+/// textura y cada una (du, dv) más allá. Premultiplicadas en planos (0..1); null si alguna
+/// cae fuera (el llamador las toma una a una). Pesos de 8 bits y aritmética entera: el error
+/// es menor que medio nivel.
+inline fn bilinRow8(p: *const Pixmap, ux: f64, vy: f64, du: f64, dv: f64) ?[4]@Vector(8, f32) {
+    const w = p.r.w();
+    const h = p.r.h();
+    if (w < 2 or h < 2 or w * h >= (1 << 31)) return null;
+    const fx0 = ux - 0.5;
+    const fy0 = vy - 0.5;
+    const fx7 = fx0 + 7 * du;
+    const fy7 = fy0 + 7 * dv;
+    // la fila es recta: basta mirar los extremos
+    if (!(@min(fx0, fx7) >= 0 and @min(fy0, fy7) >= 0 and @max(fx0, fx7) < @as(f64, @floatFromInt(w - 1)) and @max(fy0, fy7) < @as(f64, @floatFromInt(h - 1)))) return null;
+    const F = @Vector(8, f32);
+    const kk = F{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    // (desplazamientos pequeños en f32 sobre la base en f64)
+    const bx = @floor(fx0);
+    const by = @floor(fy0);
+    const rx = @as(F, @splat(@floatCast(fx0 - bx))) + kk * @as(F, @splat(@floatCast(du)));
+    const ry = @as(F, @splat(@floatCast(fy0 - by))) + kk * @as(F, @splat(@floatCast(dv)));
+    const flx = @floor(rx);
+    const fly = @floor(ry);
+    const I = @Vector(8, i32);
+    const xi: I = @as(I, @intFromFloat(flx)) + @as(I, @splat(@intFromFloat(bx)));
+    const yi: I = @as(I, @intFromFloat(fly)) + @as(I, @splat(@intFromFloat(by)));
+    // (el redondeo en f32 puede dejar un índice justo fuera: se recorta)
+    const xc = @max(@as(I, @splat(0)), @min(xi, @as(I, @splat(@intCast(w - 2)))));
+    const yc = @max(@as(I, @splat(0)), @min(yi, @as(I, @splat(@intCast(h - 2)))));
+    const wx: @Vector(8, u16) = @intFromFloat(@max(@as(F, @splat(0)), @min(@round((rx - flx) * @as(F, @splat(256))), @as(F, @splat(256)))));
+    const wy: @Vector(8, u32) = @intFromFloat(@max(@as(F, @splat(0)), @min(@round((ry - fly) * @as(F, @splat(256))), @as(F, @splat(256)))));
+    const idx = @as(@Vector(8, u32), @intCast(yc)) * @as(@Vector(8, u32), @splat(@intCast(w))) + @as(@Vector(8, u32), @intCast(xc));
+    // Píxel a píxel, con los cuatro canales en un vector: los dos texeles de cada fila en una
+    // lectura de 8 bytes. (Sacar bytes sueltos de vectores de 64 bytes, como antes, va canal a
+    // canal por registros generales en NEON.) Aritmética entera exacta: el mismo resultado.
+    const base = p.data.ptr;
+    const U8 = @Vector(8, u16);
+    const U4 = @Vector(4, u32);
+    var px: [8]@Vector(4, f32) = undefined;
+    inline for (0..8) |i| {
+        const k: usize = idx[i] * 4;
+        const t0: U8 = @as(@Vector(8, u8), base[k..][0..8].*);
+        const t1: U8 = @as(@Vector(8, u8), base[k + w * 4 ..][0..8].*);
+        const wl: u16 = wx[i];
+        const wv = U8{ 256 - wl, 256 - wl, 256 - wl, 256 - wl, wl, wl, wl, wl };
+        const m0 = t0 * wv;
+        const m1 = t1 * wv;
+        const row0: U4 = @shuffle(u16, m0, undefined, @Vector(4, i32){ 0, 1, 2, 3 }) + @shuffle(u16, m0, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+        const row1: U4 = @shuffle(u16, m1, undefined, @Vector(4, i32){ 0, 1, 2, 3 }) + @shuffle(u16, m1, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+        const v: U4 = row0 * @as(U4, @splat(256 - wy[i])) + row1 * @as(U4, @splat(wy[i]));
+        px[i] = @as(@Vector(4, f32), @floatFromInt(v)) * @as(@Vector(4, f32), @splat(1.0 / (65536.0 * 255.0)));
+    }
+    return planes8(px);
+}
+
+/// Ocho píxeles RGBA (un vector por píxel) en cuatro planos de ocho.
+inline fn planes8(px: [8]@Vector(4, f32)) [4]@Vector(8, f32) {
+    const V4 = @Vector(4, f32);
+    var h: [2][4]V4 = undefined;
+    inline for (0..2) |g| {
+        const p0 = px[g * 4];
+        const p1 = px[g * 4 + 1];
+        const p2 = px[g * 4 + 2];
+        const p3 = px[g * 4 + 3];
+        const t0 = @shuffle(f32, p0, p1, @Vector(4, i32){ 0, ~@as(i32, 0), 1, ~@as(i32, 1) });
+        const t1 = @shuffle(f32, p2, p3, @Vector(4, i32){ 0, ~@as(i32, 0), 1, ~@as(i32, 1) });
+        const t2 = @shuffle(f32, p0, p1, @Vector(4, i32){ 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
+        const t3 = @shuffle(f32, p2, p3, @Vector(4, i32){ 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
+        h[g] = .{
+            @shuffle(f32, t0, t1, @Vector(4, i32){ 0, 1, ~@as(i32, 0), ~@as(i32, 1) }),
+            @shuffle(f32, t0, t1, @Vector(4, i32){ 2, 3, ~@as(i32, 2), ~@as(i32, 3) }),
+            @shuffle(f32, t2, t3, @Vector(4, i32){ 0, 1, ~@as(i32, 0), ~@as(i32, 1) }),
+            @shuffle(f32, t2, t3, @Vector(4, i32){ 2, 3, ~@as(i32, 2), ~@as(i32, 3) }),
+        };
+    }
+    var out: [4]@Vector(8, f32) = undefined;
+    inline for (0..4) |q| out[q] = @shuffle(f32, h[0][q], h[1][q], @Vector(8, i32){ 0, 1, 2, 3, ~@as(i32, 0), ~@as(i32, 1), ~@as(i32, 2), ~@as(i32, 3) });
+    return out;
+}
+
+/// Como sampleBilinear, con los cuatro canales en un vector. Si las cuatro muestras caen
+/// dentro no hace comprobaciones: un peso nulo suma +0, así que el resultado es el mismo.
+inline fn sampleBilinearV(p: *const Pixmap, x: f64, y: f64) @Vector(4, f32) {
+    const V4 = @Vector(4, f32);
+    const w = p.r.w();
+    const h = p.r.h();
+    const fx = x - 0.5;
+    const fy = y - 0.5;
+    if (fx >= 0 and fy >= 0 and fx < @as(f64, @floatFromInt(w -| 1)) and fy < @as(f64, @floatFromInt(h -| 1))) {
+        const x0f = @floor(fx);
+        const y0f = @floor(fy);
+        const tx: f32 = @floatCast(fx - x0f);
+        const ty: f32 = @floatCast(fy - y0f);
+        const x0: usize = @intFromFloat(x0f);
+        const y0: usize = @intFromFloat(y0f);
+        const r0 = p.data[(y0 * w + x0) * 4 ..][0..8];
+        const r1 = p.data[((y0 + 1) * w + x0) * 4 ..][0..8];
+        const p00: V4 = @floatFromInt(@as(@Vector(4, u8), r0[0..4].*));
+        const p01: V4 = @floatFromInt(@as(@Vector(4, u8), r0[4..8].*));
+        const p10: V4 = @floatFromInt(@as(@Vector(4, u8), r1[0..4].*));
+        const p11: V4 = @floatFromInt(@as(@Vector(4, u8), r1[4..8].*));
+        // mismos pesos y mismo orden de suma que sampleBilinear
+        const w00: f32 = (1 - tx) * (1 - ty) * (1.0 / 255.0);
+        const w01: f32 = tx * (1 - ty) * (1.0 / 255.0);
+        const w10: f32 = (1 - tx) * ty * (1.0 / 255.0);
+        const w11: f32 = tx * ty * (1.0 / 255.0);
+        var acc = p00 * @as(V4, @splat(w00));
+        acc = acc + p01 * @as(V4, @splat(w01));
+        acc = acc + p10 * @as(V4, @splat(w10));
+        acc = acc + p11 * @as(V4, @splat(w11));
+        return acc;
+    }
+    const s = sampleBilinear(p, x, y);
+    return .{ s[0], s[1], s[2], s[3] };
+}
+
+/// Pesos de Catmull-Rom de los cuatro texeles alrededor (fracción `t`).
+inline fn crWeights(t: f32) [4]f32 {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    return .{ -0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1, -1.5 * t3 + 2 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2 };
+}
+
+/// Como sampleCubic para ocho píxeles seguidos de una fila (la primera muestra en (ux, vy) y
+/// cada una (du, dv) más allá), en planos; null si alguna toca el borde.
+inline fn cubicRow8(p: *const Pixmap, ux: f64, vy: f64, du: f64, dv: f64) ?[4]@Vector(8, f32) {
+    const w = p.r.w();
+    const h = p.r.h();
+    if (w < 4 or h < 4 or w * h >= (1 << 31)) return null;
+    const fx0 = ux - 0.5;
+    const fy0 = vy - 0.5;
+    const fx7 = fx0 + 7 * du;
+    const fy7 = fy0 + 7 * dv;
+    // (los cuatro texeles van de floor-1 a floor+2; la fila es recta: basta con los extremos)
+    if (!(@min(fx0, fx7) >= 1 and @min(fy0, fy7) >= 1 and @max(fx0, fx7) < @as(f64, @floatFromInt(w - 3)) and @max(fy0, fy7) < @as(f64, @floatFromInt(h - 3)))) return null;
+    const F = @Vector(8, f32);
+    const kk = F{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const bx = @floor(fx0);
+    const by = @floor(fy0);
+    const rx = @as(F, @splat(@floatCast(fx0 - bx))) + kk * @as(F, @splat(@floatCast(du)));
+    const ry = @as(F, @splat(@floatCast(fy0 - by))) + kk * @as(F, @splat(@floatCast(dv)));
+    const flx = @floor(rx);
+    const fly = @floor(ry);
+    const I = @Vector(8, i32);
+    const xi: I = @as(I, @intFromFloat(flx)) + @as(I, @splat(@as(i32, @intFromFloat(bx)) - 1));
+    const yi: I = @as(I, @intFromFloat(fly)) + @as(I, @splat(@as(i32, @intFromFloat(by)) - 1));
+    const xc = @max(@as(I, @splat(0)), @min(xi, @as(I, @splat(@intCast(w - 4)))));
+    const yc = @max(@as(I, @splat(0)), @min(yi, @as(I, @splat(@intCast(h - 4)))));
+    // pesos de Catmull-Rom de los ocho píxeles a la vez
+    const tx = rx - flx;
+    const ty = ry - fly;
+    const tx2 = tx * tx;
+    const ty2 = ty * ty;
+    const tx3 = tx2 * tx;
+    const ty3 = ty2 * ty;
+    const hf: F = @splat(0.5);
+    const wx = [4]F{ -hf * tx3 + tx2 - hf * tx, @as(F, @splat(1.5)) * tx3 - @as(F, @splat(2.5)) * tx2 + @as(F, @splat(1)), @as(F, @splat(-1.5)) * tx3 + @as(F, @splat(2)) * tx2 + hf * tx, hf * tx3 - hf * tx2 };
+    const wy = [4]F{ -hf * ty3 + ty2 - hf * ty, @as(F, @splat(1.5)) * ty3 - @as(F, @splat(2.5)) * ty2 + @as(F, @splat(1)), @as(F, @splat(-1.5)) * ty3 + @as(F, @splat(2)) * ty2 + hf * ty, hf * ty3 - hf * ty2 };
+    const idx = @as(@Vector(8, u32), @intCast(yc)) * @as(@Vector(8, u32), @splat(@intCast(w))) + @as(@Vector(8, u32), @intCast(xc));
+    const base = p.data.ptr;
+    // Píxel a píxel: los cuatro texeles de cada fila (16 bytes) en un vector de 16 canales
+    // (texel, canal); primero la suma vertical y luego la horizontal, en el mismo orden que la
+    // versión en planos: el mismo resultado, sin sacar bytes sueltos de vectores anchos (que en
+    // NEON se hace canal a canal por registros generales).
+    const V16 = @Vector(16, f32);
+    const V4 = @Vector(4, f32);
+    var px: [8]V4 = undefined;
+    inline for (0..8) |l| {
+        var col: V16 = @splat(0);
+        inline for (0..4) |jj| {
+            const k: usize = (idx[l] + jj * w) * 4;
+            const b: @Vector(16, u8) = base[k..][0..16].*;
+            col += @as(V16, @floatFromInt(b)) * @as(V16, @splat(wy[jj][l]));
+        }
+        const c0 = @shuffle(f32, col, undefined, @Vector(4, i32){ 0, 1, 2, 3 });
+        const c1 = @shuffle(f32, col, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+        const c2 = @shuffle(f32, col, undefined, @Vector(4, i32){ 8, 9, 10, 11 });
+        const c3 = @shuffle(f32, col, undefined, @Vector(4, i32){ 12, 13, 14, 15 });
+        px[l] = c0 * @as(V4, @splat(wx[0][l])) + c1 * @as(V4, @splat(wx[1][l])) + c2 * @as(V4, @splat(wx[2][l])) + c3 * @as(V4, @splat(wx[3][l]));
+    }
+    const out = planes8(px);
+    // a 0..1 y a un color premultiplicado válido (los lóbulos negativos se salen)
+    const s255: F = @splat(1.0 / 255.0);
+    const z: F = @splat(0);
+    const a = @max(z, @min(out[3] * s255, @as(F, @splat(1))));
+    return .{ @max(z, @min(out[0] * s255, a)), @max(z, @min(out[1] * s255, a)), @max(z, @min(out[2] * s255, a)), a };
+}
+
+/// Muestra bicúbica (Catmull-Rom, premultiplicada, 0..1) en coordenadas relativas al origen
+/// del pixmap; fuera, transparente. El resultado se recorta a un color premultiplicado válido
+/// (los lóbulos negativos pueden salirse).
+fn sampleCubic(p: *const Pixmap, x: f64, y: f64) @Vector(4, f32) {
+    const V4 = @Vector(4, f32);
+    const V16 = @Vector(16, f32);
+    const w: i64 = @intCast(p.r.w());
+    const h: i64 = @intCast(p.r.h());
+    const fx = x - 0.5;
+    const fy = y - 0.5;
+    if (!(fx > -2 and fy > -2 and fx < @as(f64, @floatFromInt(w + 1)) and fy < @as(f64, @floatFromInt(h + 1)))) return @splat(0);
+    const x0f = @floor(fx);
+    const y0f = @floor(fy);
+    const wx = crWeights(@floatCast(fx - x0f));
+    const wy = crWeights(@floatCast(fy - y0f));
+    const xa: i64 = @as(i64, @intFromFloat(x0f)) - 1;
+    const ya: i64 = @as(i64, @intFromFloat(y0f)) - 1;
+    var acc: V4 = @splat(0);
+    if (xa >= 0 and xa + 4 <= w and ya >= 0 and ya + 4 <= h) {
+        // dentro: cuatro texeles seguidos por fila
+        const wxv = V16{ wx[0], wx[0], wx[0], wx[0], wx[1], wx[1], wx[1], wx[1], wx[2], wx[2], wx[2], wx[2], wx[3], wx[3], wx[3], wx[3] };
+        var a16: V16 = @splat(0);
+        inline for (0..4) |jj| {
+            const off: usize = @intCast(((ya + jj) * w + xa) * 4);
+            const b: @Vector(16, u8) = p.data[off..][0..16].*;
+            a16 += @as(V16, @floatFromInt(b)) * wxv * @as(V16, @splat(wy[jj]));
+        }
+        acc = @shuffle(f32, a16, undefined, @Vector(4, i32){ 0, 1, 2, 3 }) + @shuffle(f32, a16, undefined, @Vector(4, i32){ 4, 5, 6, 7 }) +
+            @shuffle(f32, a16, undefined, @Vector(4, i32){ 8, 9, 10, 11 }) + @shuffle(f32, a16, undefined, @Vector(4, i32){ 12, 13, 14, 15 });
+    } else {
+        for (0..4) |jj| {
+            const yy = ya + @as(i64, @intCast(jj));
+            if (yy < 0 or yy >= h) continue;
+            for (0..4) |ii| {
+                const xx = xa + @as(i64, @intCast(ii));
+                if (xx < 0 or xx >= w) continue;
+                const q = p.data[@as(usize, @intCast(yy * w + xx)) * 4 ..][0..4];
+                acc += @as(V4, @floatFromInt(@as(@Vector(4, u8), q.*))) * @as(V4, @splat(wx[ii] * wy[jj]));
+            }
+        }
+    }
+    acc *= @as(V4, @splat(1.0 / 255.0));
+    const a = std.math.clamp(acc[3], 0, 1);
+    return .{ std.math.clamp(acc[0], 0, a), std.math.clamp(acc[1], 0, a), std.math.clamp(acc[2], 0, a), a };
+}
+
+/// Muestra bilineal (premultiplicada, 0..1) de un pixmap en coordenadas relativas a su origen.
+/// Fuera del pixmap, transparente.
+pub fn sampleBilinear(p: *const Pixmap, x: f64, y: f64) [4]f32 {
+    const w: i64 = @intCast(p.r.w());
+    const h: i64 = @intCast(p.r.h());
+    const fx = x - 0.5;
+    const fy = y - 0.5;
+    if (!(fx > -1 and fy > -1 and fx < @as(f64, @floatFromInt(w)) and fy < @as(f64, @floatFromInt(h)))) return .{ 0, 0, 0, 0 };
+    const x0f = @floor(fx);
+    const y0f = @floor(fy);
+    const tx: f32 = @floatCast(fx - x0f);
+    const ty: f32 = @floatCast(fy - y0f);
+    const x0: i64 = @intFromFloat(x0f);
+    const y0: i64 = @intFromFloat(y0f);
+    var acc = [4]f32{ 0, 0, 0, 0 };
+    const ws = [2]f32{ 1 - tx, tx };
+    const hs = [2]f32{ 1 - ty, ty };
+    for (0..2) |j| {
+        const yy = y0 + @as(i64, @intCast(j));
+        if (yy < 0 or yy >= h or hs[j] == 0) continue;
+        const rowd = p.data[@as(usize, @intCast(yy)) * @as(usize, @intCast(w)) * 4 ..];
+        for (0..2) |i| {
+            const xx = x0 + @as(i64, @intCast(i));
+            if (xx < 0 or xx >= w or ws[i] == 0) continue;
+            const wt = ws[i] * hs[j] * (1.0 / 255.0);
+            const px = rowd[@as(usize, @intCast(xx)) * 4 ..][0..4];
+            inline for (0..4) |k| acc[k] += @as(f32, @floatFromInt(px[k])) * wt;
+        }
+    }
+    return acc;
+}
+
+pub const TinyPoly = union(enum) {
+    no,
+    empty,
+    ok: struct { x: f64, y: f64, area: f64 },
+};
+
+/// Polígono (solo rectas, de 3 a 64 puntos) que cabe en menos de un píxel con `m`: su tinta
+/// como un splat (lo que hace Ctx.fillTiny). No toca nada.
+pub fn tinyPoly(path: *const Path, m: Matrix) TinyPoly {
+    const pts = path.pts.items;
+    var dp: [64][2]f64 = undefined;
+    var minx: f64 = std.math.inf(f64);
+    var maxx: f64 = -std.math.inf(f64);
+    var miny: f64 = std.math.inf(f64);
+    var maxy: f64 = -std.math.inf(f64);
+    for (pts, 0..) |p, i| {
+        const q = m.apply(p[0], p[1]);
+        dp[i] = q;
+        minx = @min(minx, q[0]);
+        maxx = @max(maxx, q[0]);
+        miny = @min(miny, q[1]);
+        maxy = @max(maxy, q[1]);
+    }
+    if (!(maxx - minx < 1 and maxy - miny < 1)) return .no;
+    var area: f64 = 0;
+    var sx: f64 = 0;
+    var sy: f64 = 0;
+    var pi: usize = 0;
+    var start: usize = 0;
+    var sub_a: f64 = 0;
+    var sub_x: f64 = 0;
+    var sub_y: f64 = 0;
+    var open = false;
+    const Acc = struct {
+        fn close(a: *f64, x: *f64, y: *f64, sa: f64, sxx: f64, syy: f64) void {
+            if (sa == 0) return;
+            const k: f64 = if (sa < 0) -1 else 1;
+            a.* += sa * k;
+            x.* += sxx * k;
+            y.* += syy * k;
+        }
+    };
+    for (path.verbs.items) |v| {
+        switch (v) {
+            .move => {
+                if (open) {
+                    const p0 = dp[pi - 1];
+                    const p1 = dp[start];
+                    const cr = p0[0] * p1[1] - p1[0] * p0[1];
+                    sub_a += cr;
+                    sub_x += (p0[0] + p1[0]) * cr;
+                    sub_y += (p0[1] + p1[1]) * cr;
+                    Acc.close(&area, &sx, &sy, sub_a, sub_x, sub_y);
+                }
+                start = pi;
+                pi += 1;
+                sub_a = 0;
+                sub_x = 0;
+                sub_y = 0;
+                open = true;
+            },
+            .line => {
+                if (!open or pi == 0) return .no;
+                const p0 = dp[pi - 1];
+                const p1 = dp[pi];
+                const cr = p0[0] * p1[1] - p1[0] * p0[1];
+                sub_a += cr;
+                sub_x += (p0[0] + p1[0]) * cr;
+                sub_y += (p0[1] + p1[1]) * cr;
+                pi += 1;
+            },
+            .curve => return .no,
+            .close => {},
+        }
+    }
+    if (open) {
+        const p0 = dp[pi - 1];
+        const p1 = dp[start];
+        const cr = p0[0] * p1[1] - p1[0] * p0[1];
+        sub_a += cr;
+        sub_x += (p0[0] + p1[0]) * cr;
+        sub_y += (p0[1] + p1[1]) * cr;
+        Acc.close(&area, &sx, &sy, sub_a, sub_x, sub_y);
+    }
+    if (!(area > 0)) return .empty;
+    return .{ .ok = .{ .x = sx / (3 * area), .y = sy / (3 * area), .area = area * 0.5 } };
+}

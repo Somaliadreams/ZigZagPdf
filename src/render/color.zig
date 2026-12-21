@@ -1,0 +1,350 @@
+//! Espacios de color y conversión a RGB.
+const std = @import("std");
+const syn = @import("../syntax.zig");
+const Doc = @import("../doc.zig").Doc;
+const function = @import("function.zig");
+const Function = function.Function;
+const Obj = syn.Obj;
+
+pub const MAX_COMPS = 32;
+
+pub const CS = union(enum) {
+    gray,
+    rgb,
+    cmyk,
+    lab: struct { wp: [3]f64, range: [4]f64 },
+    indexed: struct { base: *const CS, hival: u32, lut: []const u8 },
+    /// Separation y DeviceN: n componentes de tinta, transformadas con `func` al alternativo.
+    sep: struct { n: u32, alt: *const CS, func: ?*const Function, none: bool },
+    /// Pattern: `under` es el espacio de los patrones sin color propio.
+    pattern: ?*const CS,
+
+    pub fn ncomps(cs: *const CS) usize {
+        return switch (cs.*) {
+            .gray => 1,
+            .rgb => 3,
+            .cmyk => 4,
+            .lab => 3,
+            .indexed => 1,
+            .sep => |s| s.n,
+            .pattern => |u| if (u) |b| b.ncomps() else 0,
+        };
+    }
+
+    /// Color inicial al seleccionar el espacio (cs/CS).
+    pub fn initial(cs: *const CS, out: []f64) void {
+        @memset(out, 0);
+        switch (cs.*) {
+            .cmyk => out[3] = 1,
+            .sep => |s| for (out[0..s.n]) |*v| {
+                v.* = 1;
+            },
+            .lab => |l| {
+                out[1] = @max(l.range[0], @min(0, l.range[1]));
+                out[2] = @max(l.range[2], @min(0, l.range[3]));
+            },
+            else => {},
+        }
+    }
+
+    pub fn toRGB(cs: *const CS, c: []const f64) [3]f32 {
+        return switch (cs.*) {
+            .gray => g: {
+                const v: f32 = @floatCast(clamp01(c[0]));
+                break :g .{ v, v, v };
+            },
+            .rgb => .{ @floatCast(clamp01(c[0])), @floatCast(clamp01(c[1])), @floatCast(clamp01(c[2])) },
+            .cmyk => cmykToRGB(c[0], c[1], c[2], c[3]),
+            .lab => |l| labToRGB(l.wp, c[0], c[1], c[2]),
+            .indexed => |ix| blk: {
+                const i: usize = @intFromFloat(std.math.clamp(@round(if (c[0] != c[0]) 0 else c[0]), 0, @as(f64, @floatFromInt(ix.hival))));
+                const n = ix.base.ncomps();
+                var b: [MAX_COMPS]f64 = undefined;
+                for (0..n) |k| {
+                    const off = i * n + k;
+                    b[k] = if (off < ix.lut.len) @as(f64, @floatFromInt(ix.lut[off])) / 255.0 else 0;
+                }
+                if (ix.base.* == .lab) {
+                    // los índices de Lab se escalan a sus rangos
+                    const l = ix.base.lab;
+                    b[0] *= 100;
+                    b[1] = l.range[0] + b[1] * (l.range[1] - l.range[0]);
+                    b[2] = l.range[2] + b[2] * (l.range[3] - l.range[2]);
+                }
+                break :blk ix.base.toRGB(b[0..n]);
+            },
+            .sep => |s| blk: {
+                if (s.none) break :blk .{ 1, 1, 1 };
+                const f = s.func orelse {
+                    // sin función: gris por la tinta media
+                    var t: f64 = 0;
+                    for (c[0..s.n]) |v| t += v;
+                    const g: f32 = @floatCast(1 - clamp01(t / @as(f64, @floatFromInt(s.n))));
+                    break :blk .{ g, g, g };
+                };
+                var out: [MAX_COMPS]f64 = undefined;
+                const na = s.alt.ncomps();
+                @memset(out[0..na], 0);
+                f.eval(c[0..s.n], out[0..na]);
+                break :blk s.alt.toRGB(out[0..na]);
+            },
+            .pattern => |u| if (u) |b| b.toRGB(c) else .{ 0, 0, 0 },
+        };
+    }
+
+    /// Valores por defecto de Decode para imágenes con `bpc` bits.
+    pub fn defaultDecode(cs: *const CS, bpc: u32, out: []f64) void {
+        const n = cs.ncomps();
+        for (0..n) |k| {
+            out[2 * k] = 0;
+            out[2 * k + 1] = 1;
+        }
+        switch (cs.*) {
+            .indexed => out[1] = @floatFromInt((@as(u64, 1) << @intCast(bpc)) - 1),
+            .lab => |l| {
+                out[1] = 100;
+                out[2] = l.range[0];
+                out[3] = l.range[1];
+                out[4] = l.range[2];
+                out[5] = l.range[3];
+            },
+            else => {},
+        }
+    }
+};
+
+inline fn clamp01(v: f64) f64 {
+    return if (v > 1) 1 else if (v > 0) v else 0;
+}
+
+/// CMYK -> RGB: polinomio propio de grado 4 (mínimos cuadrados sobre una rejilla 9×9×9×9
+/// medida en PDFium, blanco exacto), que imita la conversión que hacen los visores con un
+/// perfil de imprenta por defecto; la fórmula ingenua 1 - min(1, c + k) deja negros puros donde
+/// va un gris oscuro.
+const CMYK_EXP = [_][4]u2{
+    .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 1 }, .{ 0, 0, 0, 2 }, .{ 0, 0, 0, 3 }, .{ 0, 0, 1, 0 }, .{ 0, 0, 1, 1 }, .{ 0, 0, 1, 2 }, .{ 0, 0, 1, 3 }, .{ 0, 0, 2, 0 }, .{ 0, 0, 2, 1 }, .{ 0, 0, 2, 2 }, .{ 0, 0, 3, 0 }, .{ 0, 0, 3, 1 }, .{ 0, 1, 0, 0 }, .{ 0, 1, 0, 1 }, .{ 0, 1, 0, 2 }, .{ 0, 1, 0, 3 }, .{ 0, 1, 1, 0 }, .{ 0, 1, 1, 1 }, .{ 0, 1, 1, 2 }, .{ 0, 1, 2, 0 }, .{ 0, 1, 2, 1 }, .{ 0, 1, 3, 0 }, .{ 0, 2, 0, 0 }, .{ 0, 2, 0, 1 }, .{ 0, 2, 0, 2 }, .{ 0, 2, 1, 0 }, .{ 0, 2, 1, 1 }, .{ 0, 2, 2, 0 }, .{ 0, 3, 0, 0 }, .{ 0, 3, 0, 1 }, .{ 0, 3, 1, 0 }, .{ 1, 0, 0, 0 }, .{ 1, 0, 0, 1 }, .{ 1, 0, 0, 2 }, .{ 1, 0, 0, 3 }, .{ 1, 0, 1, 0 }, .{ 1, 0, 1, 1 }, .{ 1, 0, 1, 2 }, .{ 1, 0, 2, 0 }, .{ 1, 0, 2, 1 }, .{ 1, 0, 3, 0 }, .{ 1, 1, 0, 0 }, .{ 1, 1, 0, 1 }, .{ 1, 1, 0, 2 }, .{ 1, 1, 1, 0 }, .{ 1, 1, 1, 1 }, .{ 1, 1, 2, 0 }, .{ 1, 2, 0, 0 }, .{ 1, 2, 0, 1 }, .{ 1, 2, 1, 0 }, .{ 1, 3, 0, 0 }, .{ 2, 0, 0, 0 }, .{ 2, 0, 0, 1 }, .{ 2, 0, 0, 2 }, .{ 2, 0, 1, 0 }, .{ 2, 0, 1, 1 }, .{ 2, 0, 2, 0 }, .{ 2, 1, 0, 0 }, .{ 2, 1, 0, 1 }, .{ 2, 1, 1, 0 }, .{ 2, 2, 0, 0 }, .{ 3, 0, 0, 0 }, .{ 3, 0, 0, 1 }, .{ 3, 0, 1, 0 }, .{ 3, 1, 0, 0 },
+};
+const CMYK_COEF = [_]@Vector(4, f32){
+    .{ 0.9999999, 1.0, 1.0, 0 },
+    .{ -1.133102, -1.089621, -1.052062, 0 },
+    .{ 0.9090594, 0.9177361, 0.8696152, 0 },
+    .{ -0.6394168, -0.7122955, -0.7018231, 0 },
+    .{ 0.06488302, -0.04467432, -0.7915506, 0 },
+    .{ -0.0524302, -0.0292935, 1.220939, 0 },
+    .{ -0.03728629, 0.101993, -1.625031, 0 },
+    .{ -0.01440575, -0.03608945, 0.9669249, 0 },
+    .{ -0.08843345, -0.01430996, 0.08983343, 0 },
+    .{ 0.08043303, -0.007234017, -0.3465938, 0 },
+    .{ 0.001325759, 0.007654974, 0.4103549, 0 },
+    .{ 0.04347778, 0.02113112, -0.2389461, 0 },
+    .{ -0.03570245, -0.008588747, 0.172145, 0 },
+    .{ -0.0803683, -0.9374769, -0.5049142, 0 },
+    .{ 0.05071115, 1.513467, 0.6304361, 0 },
+    .{ 0.1448034, -1.94887, -0.619859, 0 },
+    .{ -0.1586919, 1.011995, 0.317519, 0 },
+    .{ -0.0691616, 0.01714321, 0.4573311, 0 },
+    .{ 0.02145408, 0.1052776, -0.5662527, 0 },
+    .{ 0.04255056, -0.08838785, 0.2910503, 0 },
+    .{ 0.01623001, 0.002553953, 0.04621239, 0 },
+    .{ -0.01710742, 0.04024996, -0.1249438, 0 },
+    .{ 0.003293738, -0.02734264, 0.1179782, 0 },
+    .{ -0.02288115, 0.614799, 0.04739408, 0 },
+    .{ 0.05959895, -0.999985, -0.1008229, 0 },
+    .{ -0.05741292, 0.7452168, 0.1129747, 0 },
+    .{ 0.03292144, 0.05582483, -0.08427577, 0 },
+    .{ 0.02666895, -0.1555789, 0.04514393, 0 },
+    .{ 0.01520405, 0.005060764, -0.005809912, 0 },
+    .{ 0.0304656, -0.6268588, 0.0004476778, 0 },
+    .{ -0.007083359, 0.5145199, -0.0007769406, 0 },
+    .{ -0.008349198, 0.04895546, 0.003385027, 0 },
+    .{ -0.8454048, -0.4050933, -0.06725708, 0 },
+    .{ 1.604595, 0.4514322, -0.02834609, 0 },
+    .{ -1.869687, -0.2714807, 0.226638, 0 },
+    .{ 0.9827387, 0.152387, -0.100308, 0 },
+    .{ 0.2513352, 0.03093967, 0.1290423, 0 },
+    .{ -0.2618725, 0.04348014, -0.03976105, 0 },
+    .{ 0.1011381, -0.04936631, -0.1747235, 0 },
+    .{ -0.05258456, -0.0151162, 0.260768, 0 },
+    .{ -0.004213803, -0.01162496, -0.2706946, 0 },
+    .{ -0.01081967, 0.004250476, 0.1158054, 0 },
+    .{ 0.5727943, 0.3618812, 0.04506444, 0 },
+    .{ -0.3408103, -0.3387892, -0.001370814, 0 },
+    .{ 0.09194451, 0.1694866, -0.04522135, 0 },
+    .{ -0.2284469, 0.0002017719, -0.1713975, 0 },
+    .{ -0.006225481, 0.06144638, 0.2420181, 0 },
+    .{ -0.02982343, -0.006279399, -0.2062609, 0 },
+    .{ -0.5201085, -0.04903391, 0.04624642, 0 },
+    .{ -0.05264252, -0.3609871, -0.0422296, 0 },
+    .{ -0.08734705, -0.04944518, 0.02474894, 0 },
+    .{ -0.04004803, 0.2931956, -0.0002400023, 0 },
+    .{ -1.124138, 0.08422274, -0.000758742, 0 },
+    .{ -0.3040474, -0.08474092, 0.01064564, 0 },
+    .{ 0.5316121, -0.01622667, -0.01169165, 0 },
+    .{ 0.08547926, -0.007554491, -0.1378794, 0 },
+    .{ 0.1323455, -0.006183358, 0.1829292, 0 },
+    .{ 0.08340536, 0.01284339, -0.08834174, 0 },
+    .{ 0.8720136, -0.08467155, 0.04765538, 0 },
+    .{ -0.1053888, 0.1825599, -0.03933764, 0 },
+    .{ 0.3445318, -0.006086244, 0.09009854, 0 },
+    .{ 0.7324302, -0.06759453, -0.01376117, 0 },
+    .{ 0.874719, 0.01347627, 0.01993186, 0 },
+    .{ 0.1046221, -0.008332798, -0.02665291, 0 },
+    .{ -0.3270429, -0.005417195, 0.02168822, 0 },
+    .{ -1.283338, -0.007448101, -0.02899263, 0 },
+};
+
+/// c, m, y, k en [0, 1] -> r, g, b (cuarto carril sin uso), en [0, 1].
+pub inline fn cmykPoly(c: f32, m: f32, y: f32, k: f32) @Vector(4, f32) {
+    const P = [4][4]f32{
+        .{ 1, c, c * c, c * c * c },
+        .{ 1, m, m * m, m * m * m },
+        .{ 1, y, y * y, y * y * y },
+        .{ 1, k, k * k, k * k * k },
+    };
+    var acc: @Vector(4, f32) = @splat(0);
+    inline for (CMYK_EXP, CMYK_COEF) |e, cf| {
+        const mono = P[0][e[0]] * P[1][e[1]] * P[2][e[2]] * P[3][e[3]];
+        acc += @as(@Vector(4, f32), @splat(mono)) * cf;
+    }
+    return @min(@max(acc, @as(@Vector(4, f32), @splat(0))), @as(@Vector(4, f32), @splat(1)));
+}
+
+pub fn cmykToRGB(c: f64, m: f64, y: f64, k: f64) [3]f32 {
+    const v = cmykPoly(@floatCast(clamp01(c)), @floatCast(clamp01(m)), @floatCast(clamp01(y)), @floatCast(clamp01(k)));
+    return .{ v[0], v[1], v[2] };
+}
+
+fn labToRGB(wp: [3]f64, l: f64, a: f64, b: f64) [3]f32 {
+    const fy = (l + 16) / 116;
+    const fx = fy + a / 500;
+    const fz = fy - b / 200;
+    const g = struct {
+        fn f(t: f64) f64 {
+            return if (t >= 6.0 / 29.0) t * t * t else 108.0 / 841.0 * (t - 4.0 / 29.0);
+        }
+    };
+    const X = wp[0] * g.f(fx);
+    const Y = wp[1] * g.f(fy);
+    const Z = wp[2] * g.f(fz);
+    // XYZ (D65 aprox.) -> sRGB lineal
+    const r = 3.2406 * X - 1.5372 * Y - 0.4986 * Z;
+    const gg = -0.9689 * X + 1.8758 * Y + 0.0415 * Z;
+    const bb = 0.0557 * X - 0.2040 * Y + 1.0570 * Z;
+    return .{ gamma(r), gamma(gg), gamma(bb) };
+}
+
+fn gamma(v: f64) f32 {
+    const c = clamp01(v);
+    return @floatCast(if (c <= 0.0031308) 12.92 * c else 1.055 * std.math.pow(f64, c, 1.0 / 2.4) - 0.055);
+}
+
+pub const gray_cs = CS{ .gray = {} };
+pub const rgb_cs = CS{ .rgb = {} };
+pub const cmyk_cs = CS{ .cmyk = {} };
+pub const pattern_cs = CS{ .pattern = null };
+
+/// Analiza un espacio de color. `res_cs` es el diccionario /ColorSpace de los recursos (para
+/// nombres). `alloc` es la memoria de vida larga (caché del renderizador).
+pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, depth: u32) error{ Bad, OutOfMemory }!*const CS {
+    if (depth > 8) return error.Bad;
+    const o = doc.resolve(o_in);
+    switch (o) {
+        .name => |n| {
+            if (eqlAny(n, &.{ "DeviceGray", "G", "CalGray" })) return &gray_cs;
+            if (eqlAny(n, &.{ "DeviceRGB", "RGB", "CalRGB" })) return &rgb_cs;
+            if (eqlAny(n, &.{ "DeviceCMYK", "CMYK" })) return &cmyk_cs;
+            if (std.mem.eql(u8, n, "Pattern")) return &pattern_cs;
+            if (eqlAny(n, &.{ "Indexed", "I" })) return error.Bad;
+            if (res_cs) |rd| {
+                if (rd.get(n)) |v| return load(doc, alloc, v, null, depth + 1);
+            }
+            return error.Bad;
+        },
+        .array => |a| {
+            if (a.len == 0) return error.Bad;
+            const fam = doc.resolve(a[0]).getName() orelse return error.Bad;
+            if (a.len == 1) return load(doc, alloc, a[0], res_cs, depth + 1);
+            if (eqlAny(fam, &.{ "CalGray", "DeviceGray", "G" })) return &gray_cs;
+            if (eqlAny(fam, &.{ "CalRGB", "DeviceRGB", "RGB" })) return &rgb_cs;
+            if (eqlAny(fam, &.{ "CalCMYK", "DeviceCMYK", "CMYK" })) return &cmyk_cs;
+            if (std.mem.eql(u8, fam, "Lab")) {
+                var wp = [3]f64{ 0.9505, 1, 1.089 };
+                var range = [4]f64{ -100, 100, -100, 100 };
+                if (doc.resolve(a[1]).getDict()) |d| {
+                    if (doc.getDictKey(d, "WhitePoint").getArray()) |w| {
+                        for (0..@min(3, w.len)) |i| wp[i] = doc.resolve(w[i]).asNum() orelse wp[i];
+                    }
+                    if (doc.getDictKey(d, "Range").getArray()) |r| {
+                        for (0..@min(4, r.len)) |i| range[i] = doc.resolve(r[i]).asNum() orelse range[i];
+                    }
+                }
+                const cs = try alloc.create(CS);
+                cs.* = .{ .lab = .{ .wp = wp, .range = range } };
+                return cs;
+            }
+            if (std.mem.eql(u8, fam, "ICCBased")) {
+                const s = doc.resolve(a[1]);
+                const d = s.getDict() orelse return &rgb_cs;
+                if (d.get("Alternate")) |alt| {
+                    if (load(doc, alloc, alt, res_cs, depth + 1)) |cs| return cs else |_| {}
+                }
+                return switch (doc.getInt(d, "N", 3)) {
+                    1 => &gray_cs,
+                    4 => &cmyk_cs,
+                    else => &rgb_cs,
+                };
+            }
+            if (eqlAny(fam, &.{ "Indexed", "I" })) {
+                if (a.len < 4) return error.Bad;
+                const base = try load(doc, alloc, a[1], res_cs, depth + 1);
+                const hival: u32 = @intCast(std.math.clamp(doc.resolve(a[2]).asInt() orelse 0, 0, 255));
+                const lo = doc.resolve(a[3]);
+                const lut: []const u8 = switch (lo) {
+                    .string => |s| s,
+                    .stream => |s| doc.decodeStreamRaw(s, alloc, 1 << 20) catch &.{},
+                    else => &.{},
+                };
+                const cs = try alloc.create(CS);
+                cs.* = .{ .indexed = .{ .base = base, .hival = hival, .lut = lut } };
+                return cs;
+            }
+            if (std.mem.eql(u8, fam, "Separation") or std.mem.eql(u8, fam, "DeviceN")) {
+                if (a.len < 4) return error.Bad;
+                const is_sep = std.mem.eql(u8, fam, "Separation");
+                var n: u32 = 1;
+                var none = false;
+                const names = doc.resolve(a[1]);
+                if (is_sep) {
+                    if (names.getName()) |nm| none = std.mem.eql(u8, nm, "None");
+                } else if (names.getArray()) |na| {
+                    n = @intCast(@min(na.len, MAX_COMPS));
+                    none = true;
+                    for (na) |x| {
+                        if (!std.mem.eql(u8, doc.resolve(x).getName() orelse "", "None")) none = false;
+                    }
+                }
+                if (n == 0) n = 1;
+                const alt = load(doc, alloc, a[2], res_cs, depth + 1) catch &gray_cs;
+                const func = function.load(doc, alloc, a[3], 0) catch null;
+                const cs = try alloc.create(CS);
+                cs.* = .{ .sep = .{ .n = n, .alt = alt, .func = func, .none = none } };
+                return cs;
+            }
+            if (std.mem.eql(u8, fam, "Pattern")) {
+                const under = load(doc, alloc, a[1], res_cs, depth + 1) catch null;
+                const cs = try alloc.create(CS);
+                cs.* = .{ .pattern = under };
+                return cs;
+            }
+            return error.Bad;
+        },
+        else => return error.Bad,
+    }
+}
+
+fn eqlAny(n: []const u8, list: []const []const u8) bool {
+    for (list) |x| {
+        if (std.mem.eql(u8, n, x)) return true;
+    }
+    return false;
+}

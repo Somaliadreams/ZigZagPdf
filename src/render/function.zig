@@ -1,0 +1,249 @@
+//! Funciones PDF: tipo 0 (muestreada), 2 (exponencial), 3 (por tramos) y 4 (PostScript).
+const std = @import("std");
+const syn = @import("../syntax.zig");
+const Doc = @import("../doc.zig").Doc;
+const ps = @import("ps.zig");
+const psc = @import("psc.zig");
+const Obj = syn.Obj;
+
+pub const MAX_IO = 32;
+
+pub const Function = struct {
+    m: usize, // entradas
+    n: usize, // salidas
+    domain: [2 * MAX_IO]f64 = undefined,
+    range: ?[2 * MAX_IO]f64 = null,
+    kind: union(enum) {
+        sampled: struct {
+            size: [MAX_IO]usize,
+            bps: u32,
+            encode: [2 * MAX_IO]f64,
+            decode: [2 * MAX_IO]f64,
+            samples: []f32, // ya normalizadas a [0,1]
+        },
+        exponential: struct { c0: [MAX_IO]f64, c1: [MAX_IO]f64, e: f64 },
+        stitching: struct { fns: []*Function, bounds: []f64, encode: []f64 },
+        postscript: struct { prog: ps.Program, compiled: ?*psc.Compiled },
+    },
+
+    pub fn eval(f: *const Function, in: []const f64, out: []f64) void {
+        var x: [MAX_IO]f64 = undefined;
+        for (0..f.m) |i| {
+            const v = if (i < in.len) in[i] else 0;
+            x[i] = std.math.clamp(v, f.domain[2 * i], f.domain[2 * i + 1]);
+            if (std.math.isNan(x[i])) x[i] = f.domain[2 * i];
+        }
+        switch (f.kind) {
+            .exponential => |e| {
+                const t = x[0];
+                const p = if (e.e == 1) t else std.math.pow(f64, t, e.e);
+                for (0..f.n) |j| out[j] = e.c0[j] + p * (e.c1[j] - e.c0[j]);
+            },
+            .stitching => |s| {
+                const t = x[0];
+                const k = s.fns.len;
+                var i: usize = 0;
+                while (i < k - 1 and t >= s.bounds[i]) i += 1;
+                const lo = if (i == 0) f.domain[0] else s.bounds[i - 1];
+                const hi = if (i == k - 1) f.domain[1] else s.bounds[i];
+                const e0 = s.encode[2 * i];
+                const e1 = s.encode[2 * i + 1];
+                const tt = if (hi > lo) e0 + (t - lo) * (e1 - e0) / (hi - lo) else e0;
+                s.fns[i].eval(&.{tt}, out);
+            },
+            .sampled => |s| evalSampled(f, &s, x[0..f.m], out),
+            .postscript => |p| {
+                if (p.compiled) |c| {
+                    c.evalOne(x[0..f.m], out[0..f.n]);
+                } else {
+                    var st: [256]f64 = undefined;
+                    @memcpy(st[0..f.m], x[0..f.m]);
+                    const sp = ps.run(p.prog.code, &st, f.m);
+                    for (0..f.n) |j| {
+                        const idx = (sp + j) -| f.n;
+                        out[j] = if (sp >= f.n) st[idx] else 0;
+                    }
+                }
+            },
+        }
+        // por puntero: el opcional es una tabla de 520 bytes (sin copiarla en cada punto)
+        if (f.range) |*r| {
+            for (0..f.n) |j| out[j] = std.math.clamp(out[j], r[2 * j], r[2 * j + 1]);
+        }
+    }
+
+    /// Evaluación en lote (count puntos consecutivos de m entradas en `in`; n salidas cada uno).
+    pub fn evalMany(f: *const Function, in: []const f64, out: []f64, count: usize) void {
+        if (f.kind == .postscript) {
+            if (f.kind.postscript.compiled) |c| {
+                // todo de una vez (el compilado recorta al dominio al cargar las entradas)
+                c.evalBatchDom(in[0 .. count * f.m], out[0 .. count * f.n], count, f.domain[0 .. 2 * f.m]);
+                if (f.range) |r| {
+                    for (0..count) |p| {
+                        for (0..f.n) |j| out[p * f.n + j] = std.math.clamp(out[p * f.n + j], r[2 * j], r[2 * j + 1]);
+                    }
+                }
+                return;
+            }
+        }
+        for (0..count) |i| f.eval(in[i * f.m .. (i + 1) * f.m], out[i * f.n .. (i + 1) * f.n]);
+    }
+};
+
+fn evalSampled(f: *const Function, s: anytype, x: []const f64, out: []f64) void {
+    // interpolación multilineal (2^m vecinos)
+    var e: [MAX_IO]f64 = undefined;
+    var ib: [MAX_IO]usize = undefined;
+    var fr: [MAX_IO]f64 = undefined;
+    for (0..f.m) |i| {
+        const d0 = f.domain[2 * i];
+        const d1 = f.domain[2 * i + 1];
+        const sz: f64 = @floatFromInt(s.size[i]);
+        var v = if (d1 != d0) s.encode[2 * i] + (x[i] - d0) * (s.encode[2 * i + 1] - s.encode[2 * i]) / (d1 - d0) else s.encode[2 * i];
+        v = std.math.clamp(v, 0, sz - 1);
+        e[i] = v;
+        const fl = @floor(v);
+        ib[i] = @intFromFloat(fl);
+        fr[i] = v - fl;
+        if (ib[i] >= s.size[i] - 1) {
+            ib[i] = s.size[i] - 1;
+            fr[i] = 0;
+        }
+    }
+    var acc: [MAX_IO]f64 = [_]f64{0} ** MAX_IO;
+    const corners: usize = @as(usize, 1) << @intCast(@min(f.m, 12));
+    for (0..corners) |cmask| {
+        var w: f64 = 1;
+        var idx: usize = 0;
+        var stride: usize = 1;
+        var skip = false;
+        for (0..f.m) |i| {
+            const bit = (cmask >> @intCast(i)) & 1;
+            if (bit == 1 and fr[i] == 0) {
+                skip = true;
+                break;
+            }
+            w *= if (bit == 1) fr[i] else 1 - fr[i];
+            idx += (ib[i] + bit) * stride;
+            stride *= s.size[i];
+        }
+        if (skip or w == 0) continue;
+        for (0..f.n) |j| acc[j] += w * s.samples[idx * f.n + j];
+    }
+    for (0..f.n) |j| out[j] = s.decode[2 * j] + acc[j] * (s.decode[2 * j + 1] - s.decode[2 * j]);
+}
+
+pub const LoadError = error{ Bad, OutOfMemory };
+
+/// Carga una función. `alloc` debe vivir tanto como la función (caché del documento).
+pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32) LoadError!*Function {
+    if (depth > 8) return error.Bad;
+    const o = doc.resolve(o_in);
+    const d = o.getDict() orelse return error.Bad;
+    const ft = doc.getInt(d, "FunctionType", -1);
+    const f = try alloc.create(Function);
+    const dom = doc.getDictKey(d, "Domain").getArray() orelse return error.Bad;
+    if (dom.len < 2 or dom.len > 2 * MAX_IO) return error.Bad;
+    f.* = .{ .m = dom.len / 2, .n = 0, .kind = undefined };
+    for (dom, 0..) |v, i| f.domain[i] = doc.resolve(v).asNum() orelse 0;
+    if (doc.getDictKey(d, "Range").getArray()) |r| {
+        if (r.len >= 2 and r.len <= 2 * MAX_IO) {
+            var rr: [2 * MAX_IO]f64 = undefined;
+            for (r, 0..) |v, i| rr[i] = doc.resolve(v).asNum() orelse 0;
+            f.range = rr;
+            f.n = r.len / 2;
+        }
+    }
+    switch (ft) {
+        2 => {
+            var c0 = [_]f64{0} ** MAX_IO;
+            var c1 = [_]f64{1} ** MAX_IO;
+            var n: usize = 1;
+            if (doc.getDictKey(d, "C0").getArray()) |a| {
+                n = @min(a.len, MAX_IO);
+                for (a[0..n], 0..) |v, i| c0[i] = doc.resolve(v).asNum() orelse 0;
+            }
+            if (doc.getDictKey(d, "C1").getArray()) |a| {
+                n = @min(a.len, MAX_IO);
+                for (a[0..n], 0..) |v, i| c1[i] = doc.resolve(v).asNum() orelse 1;
+            }
+            f.n = n;
+            f.kind = .{ .exponential = .{ .c0 = c0, .c1 = c1, .e = doc.getNum(d, "N", 1) } };
+        },
+        3 => {
+            const fa = doc.getDictKey(d, "Functions").getArray() orelse return error.Bad;
+            if (fa.len == 0) return error.Bad;
+            const fns = try alloc.alloc(*Function, fa.len);
+            for (fa, 0..) |fo, i| fns[i] = try load(doc, alloc, fo, depth + 1);
+            const bounds = try alloc.alloc(f64, fa.len - 1);
+            const ba = doc.getDictKey(d, "Bounds").getArray() orelse &.{};
+            for (bounds, 0..) |*b, i| b.* = if (i < ba.len) (doc.resolve(ba[i]).asNum() orelse 0) else f.domain[1];
+            const enc = try alloc.alloc(f64, 2 * fa.len);
+            const ea = doc.getDictKey(d, "Encode").getArray() orelse &.{};
+            for (enc, 0..) |*e, i| e.* = if (i < ea.len) (doc.resolve(ea[i]).asNum() orelse 0) else @floatFromInt(i % 2);
+            if (f.n == 0) f.n = fns[0].n;
+            f.kind = .{ .stitching = .{ .fns = fns, .bounds = bounds, .encode = enc } };
+        },
+        0 => {
+            const s = switch (o) {
+                .stream => |s| s,
+                else => return error.Bad,
+            };
+            if (f.range == null) return error.Bad;
+            var size: [MAX_IO]usize = undefined;
+            const sa = doc.getDictKey(d, "Size").getArray() orelse return error.Bad;
+            if (sa.len < f.m) return error.Bad;
+            var total: usize = 1;
+            for (0..f.m) |i| {
+                size[i] = @intCast(std.math.clamp(doc.resolve(sa[i]).asInt() orelse 1, 1, 1 << 20));
+                total *= size[i];
+                if (total > 1 << 26) return error.Bad;
+            }
+            const bps: u32 = @intCast(std.math.clamp(doc.getInt(d, "BitsPerSample", 8), 1, 32));
+            var enc: [2 * MAX_IO]f64 = undefined;
+            for (0..f.m) |i| {
+                enc[2 * i] = 0;
+                enc[2 * i + 1] = @floatFromInt(size[i] - 1);
+            }
+            if (doc.getDictKey(d, "Encode").getArray()) |ea| {
+                for (0..@min(ea.len, 2 * f.m)) |i| enc[i] = doc.resolve(ea[i]).asNum() orelse enc[i];
+            }
+            var dec: [2 * MAX_IO]f64 = f.range.?;
+            if (doc.getDictKey(d, "Decode").getArray()) |da| {
+                for (0..@min(da.len, 2 * f.n)) |i| dec[i] = doc.resolve(da[i]).asNum() orelse dec[i];
+            }
+            const raw = doc.decodeStreamRaw(s, alloc, 1 << 28) catch return error.Bad;
+            const samples = try alloc.alloc(f32, total * f.n);
+            const maxv: f64 = @floatFromInt((@as(u64, 1) << @intCast(bps)) - 1);
+            for (samples, 0..) |*v, i| {
+                const bit = i * bps;
+                var val: u64 = 0;
+                var k: u32 = 0;
+                while (k < bps) : (k += 1) {
+                    const bb = bit + k;
+                    const byte = if (bb / 8 < raw.len) raw[bb / 8] else 0;
+                    val = (val << 1) | ((byte >> @intCast(7 - (bb % 8))) & 1);
+                }
+                v.* = @floatCast(@as(f64, @floatFromInt(val)) / maxv);
+            }
+            f.kind = .{ .sampled = .{ .size = size, .bps = bps, .encode = enc, .decode = dec, .samples = samples } };
+        },
+        4 => {
+            const s = switch (o) {
+                .stream => |s| s,
+                else => return error.Bad,
+            };
+            if (f.range == null) return error.Bad;
+            const src = doc.decodeStreamRaw(s, alloc, 1 << 28) catch return error.Bad;
+            const tq0 = std.time.nanoTimestamp();
+            const prog = ps.parse(alloc, src) catch return error.Bad;
+            const tq1 = std.time.nanoTimestamp();
+            defer @import("interp.zig").dbg("ps: leer {d} ms, compilar {d} ms ({d} bytes)", .{ @divTrunc(tq1 - tq0, 1000000), @divTrunc(std.time.nanoTimestamp() - tq1, 1000000), src.len });
+            f.kind = .{ .postscript = .{ .prog = prog, .compiled = null } };
+            f.kind.postscript.compiled = psc.compileSegs(alloc, prog.code, prog.segs, f.m, f.n, f.domain[0 .. 2 * f.m]) catch null;
+        },
+        else => return error.Bad,
+    }
+    if (f.n == 0) f.n = 1;
+    return f;
+}

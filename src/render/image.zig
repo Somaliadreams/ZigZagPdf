@@ -1,0 +1,1106 @@
+//! Imágenes: decodificación (en streaming para Flate), reducción por cajas al tamaño que ocupan
+//! en el dispositivo, máscaras (stencil, /Mask, /SMask, color-key) y dibujo con muestreo
+//! bilineal.
+const std = @import("std");
+const syn = @import("../syntax.zig");
+const inflate = @import("../inflate.zig");
+const parallel = @import("../parallel.zig");
+const pinflate = @import("../pinflate.zig");
+const filters = @import("../filters.zig");
+const geom = @import("geom.zig");
+const canvas = @import("canvas.zig");
+const color = @import("color.zig");
+const raster = @import("raster.zig");
+const interp = @import("interp.zig");
+const jpeg = @import("jpeg.zig");
+const jpx = @import("jpx.zig");
+const jbig2 = @import("jbig2.zig");
+const ccitt = @import("ccitt.zig");
+
+const Obj = syn.Obj;
+const Dict = syn.Dict;
+const Stream = syn.Stream;
+const Matrix = geom.Matrix;
+const IRect = geom.IRect;
+const CS = color.CS;
+const Allocator = std.mem.Allocator;
+
+/// Imagen reducida: RGBA8 premultiplicado (las máscaras solo usan A).
+pub const Reduced = struct {
+    w: usize,
+    h: usize,
+    px: []u8,
+    fn deinit(r: *Reduced, gpa: Allocator) void {
+        gpa.free(r.px);
+    }
+};
+
+const Kind = enum { color, stencil, alpha };
+
+const Info = struct {
+    w: usize,
+    h: usize,
+    bpc: u32,
+    nc: usize,
+    cs: ?*const CS,
+    decode: [2 * color.MAX_COMPS]f64,
+    kind: Kind,
+    key: ?[2 * color.MAX_COMPS]i64 = null,
+};
+
+/// Dibuja una imagen (XObject o en línea) con la CTM actual.
+pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !void {
+    const r = c.r;
+    const doc = r.doc;
+    const ctm = c.gs.ctm;
+    if (!ctm.isFinite()) return;
+    const unit = geom.Rect{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 };
+    const dev = IRect.fromRect(ctm.transformRect(unit)).intersect(c.gs.clip_box).intersect(c.dst.r);
+    if (dev.isEmpty()) return;
+    const is_mask = doc.getDictKey(d, "ImageMask").getBool() orelse false;
+    var info = try readInfo(c, d, s, if (is_mask) .stencil else .color);
+    // factores de reducción: píxeles de imagen por píxel de dispositivo en cada eje
+    const lx = vlen(ctm.applyVec(1, 0));
+    const ly = vlen(ctm.applyVec(0, 1));
+    var img = try decodeReduced(c, d, s, &info, factor(info.w, lx), factor(info.h, ly)) orelse return;
+    defer img.deinit(r.gpa);
+    var alpha: ?Reduced = null;
+    defer if (alpha) |*a| a.deinit(r.gpa);
+    if (!is_mask) {
+        if (d.get("SMask")) |so| {
+            const sm = doc.resolve(so);
+            if (sm == .stream) {
+                var ai = readInfo(c, sm.stream.dict, sm.stream, .alpha) catch null;
+                if (ai) |*aii| alpha = decodeReduced(c, sm.stream.dict, sm.stream, aii, factor(aii.w, lx), factor(aii.h, ly)) catch null;
+            }
+        } else if (d.get("Mask")) |mo| {
+            const mm = doc.resolve(mo);
+            if (mm == .stream) {
+                var mi = readInfo(c, mm.stream.dict, mm.stream, .stencil) catch null;
+                if (mi) |*mii| alpha = decodeReduced(c, mm.stream.dict, mm.stream, mii, factor(mii.w, lx), factor(mii.h, ly)) catch null;
+            }
+        }
+    }
+    const inv = ctm.invert() orelse return;
+    const interpolate = (doc.getDictKey(d, "Interpolate").getBool() orelse false) or img.w < info.w or img.h < info.h;
+    const sh = ImgShader{
+        .img = &img,
+        .alpha = if (alpha) |*a| a else null,
+        .inv = inv,
+        .smooth = interpolate,
+        .stencil = if (is_mask) c.gs.fill.cs.toRGB(c.gs.fill.c[0..]) else null,
+    };
+    var edges = raster.Edges{};
+    defer edges.deinit(r.gpa);
+    var p = geom.Path{};
+    defer p.deinit(r.gpa);
+    try p.rect(r.gpa, 0, 0, 1, 1);
+    try raster.flattenPath(r.gpa, &p, ctm, &edges);
+    try c.fillWith(&edges, .nonzero, .{ .shader = sh.shader() }, c.gs.ca);
+}
+
+fn vlen(v: [2]f64) f64 {
+    return @sqrt(v[0] * v[0] + v[1] * v[1]);
+}
+
+fn factor(n: usize, dev_len: f64) usize {
+    if (!(dev_len >= 1)) return @max(1, n);
+    const f = @floor(@as(f64, @floatFromInt(n)) / dev_len);
+    if (!(f >= 1)) return 1;
+    return @intFromFloat(@min(f, @as(f64, @floatFromInt(n))));
+}
+
+fn readInfo(c: *interp.Ctx, d: Dict, s: *const Stream, kind: Kind) !Info {
+    const doc = c.r.doc;
+    _ = s;
+    const w = doc.getInt(d, "Width", 0);
+    const h = doc.getInt(d, "Height", 0);
+    if (w <= 0 or h <= 0 or w > 1 << 24 or h > 1 << 24) return error.Bad;
+    var info = Info{ .w = @intCast(w), .h = @intCast(h), .bpc = 8, .nc = 1, .cs = null, .decode = undefined, .kind = kind };
+    if (kind == .stencil) {
+        info.bpc = 1;
+        info.decode[0] = 0;
+        info.decode[1] = 1;
+        if (doc.getDictKey(d, "Decode").getArray()) |a| {
+            if (a.len >= 2) {
+                info.decode[0] = doc.resolve(a[0]).asNum() orelse 0;
+                info.decode[1] = doc.resolve(a[1]).asNum() orelse 1;
+            }
+        }
+        // una /Mask que no es ImageMask puede tener más bits
+        if (!(doc.getDictKey(d, "ImageMask").getBool() orelse false)) {
+            info.bpc = @intCast(std.math.clamp(doc.getInt(d, "BitsPerComponent", 1), 1, 16));
+        }
+        return info;
+    }
+    info.bpc = @intCast(std.math.clamp(doc.getInt(d, "BitsPerComponent", 8), 1, 16));
+    if (kind == .alpha) {
+        info.cs = &color.gray_cs;
+    } else {
+        const cso = d.get("ColorSpace") orelse Obj{ .name = "DeviceGray" };
+        const res_cs = if (c.res.get("ColorSpace")) |o| doc.resolve(o).getDict() else null;
+        info.cs = color.load(doc, c.r.arena(), cso, res_cs, 0) catch &color.gray_cs;
+    }
+    info.nc = info.cs.?.ncomps();
+    if (info.nc == 0) return error.Bad;
+    info.cs.?.defaultDecode(info.bpc, &info.decode);
+    if (doc.getDictKey(d, "Decode").getArray()) |a| {
+        if (a.len >= 2 * info.nc) {
+            for (0..2 * info.nc) |i| info.decode[i] = doc.resolve(a[i]).asNum() orelse info.decode[i];
+        }
+    }
+    if (kind == .color) {
+        if (doc.getDictKey(d, "Mask").getArray()) |a| {
+            if (a.len >= 2 * info.nc) {
+                var k: [2 * color.MAX_COMPS]i64 = undefined;
+                for (0..2 * info.nc) |i| k[i] = doc.resolve(a[i]).asInt() orelse 0;
+                info.key = k;
+            }
+        }
+    }
+    return info;
+}
+
+// ------------------------------------------------------------------ fuentes de filas
+
+const RowSource = struct {
+    gpa: Allocator,
+    row_bytes: usize,
+    // modo completo
+    full: []const u8 = &.{},
+    full_owned: ?[]u8 = null,
+    pos: usize = 0,
+    // modo flate en streaming
+    streaming: bool = false,
+    inf: inflate.Inflater(u8) = undefined,
+    buf: []u8 = &.{},
+    bstart: usize = 0,
+    bend: usize = 0,
+    done: bool = false,
+    // predictores
+    pred: i64 = 1,
+    colors: usize = 1,
+    bpc: usize = 8,
+    row: []u8 = &.{},
+    prev: []u8 = &.{},
+    praw: []u8 = &.{},
+
+    const WIN = 32768;
+    const CHUNK = 4 << 20;
+
+    fn deinit(rs: *RowSource) void {
+        if (rs.full_owned) |b| rs.gpa.free(b);
+        if (rs.buf.len > 0) rs.gpa.free(rs.buf);
+        if (rs.row.len > 0) rs.gpa.free(rs.row);
+        if (rs.prev.len > 0) rs.gpa.free(rs.prev);
+        if (rs.praw.len > 0) rs.gpa.free(rs.praw);
+    }
+
+    /// Lee n bytes del flujo descomprimido en dst; devuelve los leídos.
+    fn readBytes(rs: *RowSource, dst: []u8) usize {
+        if (!rs.streaming) {
+            const n = @min(dst.len, rs.full.len -| rs.pos);
+            @memcpy(dst[0..n], rs.full[rs.pos .. rs.pos + n]);
+            rs.pos += n;
+            return n;
+        }
+        var got: usize = 0;
+        while (got < dst.len) {
+            if (rs.bstart < rs.bend) {
+                const n = @min(dst.len - got, rs.bend - rs.bstart);
+                @memcpy(dst[got .. got + n], rs.buf[rs.bstart .. rs.bstart + n]);
+                rs.bstart += n;
+                got += n;
+                continue;
+            }
+            if (rs.done) break;
+            // conservar la ventana y seguir descomprimiendo
+            var o = rs.bend;
+            if (o > WIN) {
+                std.mem.copyForwards(u8, rs.buf[0..WIN], rs.buf[o - WIN .. o]);
+                o = WIN;
+            }
+            const res = rs.inf.run(rs.buf, o, null, false) catch {
+                rs.done = true;
+                rs.bstart = o;
+                rs.bend = o;
+                break;
+            };
+            rs.bstart = o;
+            rs.bend = res.o;
+            if (res.status == .done) rs.done = true;
+            if (rs.bend == rs.bstart and rs.done) break;
+        }
+        return got;
+    }
+
+    /// Siguiente fila (ya sin predictor), o null.
+    fn next(rs: *RowSource) ?[]const u8 {
+        if (rs.pred >= 10) {
+            const n = rs.readBytes(rs.praw[0 .. rs.row_bytes + 1]);
+            if (n == 0) return null;
+            if (n < rs.row_bytes + 1) @memset(rs.praw[n..], 0);
+            const bpp = @max(1, (rs.colors * rs.bpc + 7) / 8);
+            const tag = rs.praw[0];
+            const cur = rs.praw[1..];
+            for (0..rs.row_bytes) |i| {
+                const a: u32 = if (i >= bpp) rs.row[i - bpp] else 0;
+                const b: u32 = rs.prev[i];
+                const cc: u32 = if (i >= bpp) rs.prev[i - bpp] else 0;
+                const x: u32 = cur[i];
+                rs.row[i] = @truncate(switch (tag) {
+                    1 => x + a,
+                    2 => x + b,
+                    3 => x + (a + b) / 2,
+                    4 => x + paeth(a, b, cc),
+                    else => x,
+                });
+            }
+            @memcpy(rs.prev, rs.row);
+            return rs.row;
+        }
+        const n = rs.readBytes(rs.row);
+        if (n == 0) return null;
+        if (n < rs.row.len) @memset(rs.row[n..], 0);
+        if (rs.pred == 2) {
+            // TIFF: diferencias horizontales (8 bits)
+            if (rs.bpc == 8) {
+                for (rs.colors..rs.row_bytes) |i| rs.row[i] +%= rs.row[i - rs.colors];
+            }
+        }
+        return rs.row;
+    }
+};
+
+fn paeth(a: u32, b: u32, c: u32) u32 {
+    const p: i32 = @as(i32, @intCast(a)) + @as(i32, @intCast(b)) - @as(i32, @intCast(c));
+    const pa = @abs(p - @as(i32, @intCast(a)));
+    const pb = @abs(p - @as(i32, @intCast(b)));
+    const pc = @abs(p - @as(i32, @intCast(c)));
+    if (pa <= pb and pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+}
+
+fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hint: u8) !?RowSource {
+    const r = c.r;
+    const doc = r.doc;
+    const gpa = r.gpa;
+    const row_bytes = (info.w * info.nc * info.bpc + 7) / 8;
+    var rs = RowSource{ .gpa = gpa, .row_bytes = row_bytes };
+    errdefer rs.deinit();
+    rs.row = try gpa.alloc(u8, row_bytes);
+    // ¿un único FlateDecode? -> streaming (con predictor fila a fila)
+    const fo = doc.resolve(d.get("Filter") orelse .null);
+    var flate_only = false;
+    var parms: ?Dict = null;
+    if (fo.getName()) |n| {
+        flate_only = std.mem.eql(u8, n, "FlateDecode") or std.mem.eql(u8, n, "Fl");
+        parms = doc.resolve(d.get("DecodeParms") orelse .null).getDict();
+    } else if (fo.getArray()) |a| {
+        if (a.len == 1) {
+            const n = doc.resolve(a[0]).getName() orelse "";
+            flate_only = std.mem.eql(u8, n, "FlateDecode") or std.mem.eql(u8, n, "Fl");
+            const pa = doc.resolve(d.get("DecodeParms") orelse .null);
+            parms = if (pa.getArray()) |pp| (if (pp.len > 0) doc.resolve(pp[0]).getDict() else null) else pa.getDict();
+        }
+    }
+    if (flate_only and doc.crypt == null) {
+        rs.streaming = true;
+        const start = inflate.skipZlibHeader(s.raw);
+        rs.inf = inflate.Inflater(u8).init(s.raw[start..]);
+        rs.buf = try gpa.alloc(u8, RowSource.WIN + RowSource.CHUNK);
+        if (parms) |p| {
+            rs.pred = doc.getInt(p, "Predictor", 1);
+            rs.colors = @intCast(std.math.clamp(doc.getInt(p, "Colors", 1), 1, 32));
+            rs.bpc = @intCast(std.math.clamp(doc.getInt(p, "BitsPerComponent", 8), 1, 16));
+            const cols: usize = @intCast(std.math.clamp(doc.getInt(p, "Columns", 1), 1, 1 << 24));
+            if (rs.pred >= 10) {
+                const prb = (cols * rs.colors * rs.bpc + 7) / 8;
+                if (prb != row_bytes) rs.pred = 1; // filas del predictor distintas: sin streaming fino
+            }
+        }
+        if (rs.pred >= 10) {
+            rs.prev = try gpa.alloc(u8, row_bytes);
+            @memset(rs.prev, 0);
+            rs.praw = try gpa.alloc(u8, row_bytes + 1);
+        }
+        return rs;
+    }
+    const dec = doc.decodeStream(s, gpa, 1 << 33) catch return null;
+    if (dec.image_filter) |f| {
+        defer gpa.free(dec.data);
+        if (std.mem.eql(u8, f, "DCTDecode") or std.mem.eql(u8, f, "DCT")) {
+            var jinfo = jpeg.decode(gpa, dec.data) catch return null;
+            // la imagen JPEG manda en tamaño y componentes
+            info.w = jinfo.w;
+            info.h = jinfo.h;
+            info.bpc = 8;
+            if (jinfo.nc != info.nc and info.kind == .color) {
+                info.cs = switch (jinfo.nc) {
+                    1 => &color.gray_cs,
+                    4 => &color.cmyk_cs,
+                    else => &color.rgb_cs,
+                };
+                info.nc = jinfo.nc;
+                info.cs.?.defaultDecode(8, &info.decode);
+            }
+            // CMYK con marcador Adobe: en PDF no se invierte (como PDFium y pdf.js); quien
+            // escribe un CMYK invertido lo indica con /Decode [1 0 1 0 1 0 1 0]
+            gpa.free(rs.row);
+            rs.row_bytes = info.w * info.nc;
+            rs.row = try gpa.alloc(u8, rs.row_bytes);
+            rs.full_owned = jinfo.data;
+            rs.full = jinfo.data;
+            jinfo.data = &.{};
+            return rs;
+        }
+        if (std.mem.eql(u8, f, "JPXDecode")) {
+            // JPEG 2000: se descartan los niveles de resolución que no se verían
+            var img = jpx.decode(gpa, dec.data, .{ .reduce = reduce_hint }) catch return null;
+            defer gpa.free(img.data);
+            info.w = img.w;
+            info.h = img.h;
+            info.bpc = 8;
+            // canales de color (el alfa propio, si lo hay, se descarta)
+            var cn = if (img.has_alpha and img.nc > 1) img.nc - 1 else img.nc;
+            if (info.kind == .color) {
+                const pdf_cs = d.get("ColorSpace") != null;
+                if (!pdf_cs or info.nc != cn) {
+                    info.cs = switch (cn) {
+                        1, 2 => &color.gray_cs,
+                        4 => &color.cmyk_cs,
+                        else => &color.rgb_cs,
+                    };
+                    if (cn == 2) cn = 1;
+                    if (cn > 4) cn = 3;
+                    info.nc = cn;
+                    info.cs.?.defaultDecode(8, &info.decode);
+                }
+            } else {
+                info.nc = 1;
+                info.cs.?.defaultDecode(8, &info.decode);
+            }
+            const tn = info.nc;
+            const out = try gpa.alloc(u8, img.w * img.h * tn);
+            if (tn == img.nc) {
+                @memcpy(out, img.data[0..out.len]);
+            } else {
+                for (0..img.w * img.h) |i| {
+                    for (0..tn) |k| out[i * tn + k] = img.data[i * img.nc + @min(k, img.nc - 1)];
+                }
+            }
+            gpa.free(rs.row);
+            rs.row_bytes = info.w * tn;
+            rs.row = try gpa.alloc(u8, rs.row_bytes);
+            rs.full_owned = out;
+            rs.full = out;
+            return rs;
+        }
+        // bitonales (JBIG2, fax): filas de 1 bit, 0 = negro, como las daría el filtro PDF
+        var bits: []u8 = &.{};
+        var bw: usize = info.w;
+        var bh: usize = info.h;
+        if (std.mem.eql(u8, f, "JBIG2Decode")) {
+            var globals: ?[]u8 = null;
+            defer if (globals) |g| gpa.free(g);
+            if (dec.image_parms) |pp| {
+                const go = doc.getDictKey(pp, "JBIG2Globals");
+                if (go == .stream) globals = doc.decodeStreamRaw(go.stream, gpa, 64 << 20) catch null;
+            }
+            const bm = jbig2.decode(gpa, dec.data, globals) catch return null;
+            bits = bm.data;
+            bw = bm.w;
+            bh = bm.h;
+        } else if (std.mem.eql(u8, f, "CCITTFaxDecode") or std.mem.eql(u8, f, "CCF")) {
+            var cp = ccitt.Params{ .columns = 1728 };
+            if (dec.image_parms) |pp| {
+                cp.k = @intCast(std.math.clamp(doc.getInt(pp, "K", 0), -1, 1 << 20));
+                cp.columns = @intCast(std.math.clamp(doc.getInt(pp, "Columns", 1728), 1, 1 << 20));
+                cp.rows = @intCast(std.math.clamp(doc.getInt(pp, "Rows", 0), 0, 1 << 24));
+                cp.encoded_byte_align = doc.getDictKey(pp, "EncodedByteAlign").getBool() orelse false;
+                cp.end_of_line = doc.getDictKey(pp, "EndOfLine").getBool() orelse false;
+                cp.end_of_block = doc.getDictKey(pp, "EndOfBlock").getBool() orelse true;
+                cp.black_is_1 = doc.getDictKey(pp, "BlackIs1").getBool() orelse false;
+                cp.damaged_rows_before_error = @intCast(std.math.clamp(doc.getInt(pp, "DamagedRowsBeforeError", 0), 0, 1 << 20));
+            }
+            if (cp.rows == 0) cp.rows = @intCast(@min(info.h, 1 << 24));
+            bits = ccitt.decode(gpa, dec.data, cp) catch return null;
+            bw = cp.columns;
+            bh = @min(info.h, bits.len / ((bw + 7) / 8));
+        } else return null;
+        errdefer gpa.free(bits);
+        if (bw == 0 or bh == 0) {
+            gpa.free(bits);
+            return null;
+        }
+        info.w = bw;
+        info.h = bh;
+        info.bpc = 1;
+        if (info.kind == .color and info.nc != 1) {
+            info.cs = &color.gray_cs;
+            info.nc = 1;
+            info.cs.?.defaultDecode(1, &info.decode);
+        }
+        gpa.free(rs.row);
+        rs.row_bytes = (bw + 7) / 8;
+        rs.row = try gpa.alloc(u8, rs.row_bytes);
+        rs.full_owned = bits;
+        rs.full = bits[0 .. rs.row_bytes * bh];
+        return rs;
+    }
+    rs.full_owned = dec.data;
+    rs.full = dec.data;
+    return rs;
+}
+
+/// Decodifica la imagen y la reduce por cajas de fx×fy píxeles.
+fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: usize, fy_in: usize) !?Reduced {
+    const gpa = c.r.gpa;
+    if (try decodeReducedParallel(c, d, s, info, fx_in, fy_in)) |red| return red;
+    // reducción que puede hacer el propio códec (JPEG 2000: potencias de 2)
+    var reduce: u8 = 0;
+    while (reduce < 8 and (@as(usize, 2) << @intCast(reduce)) <= @min(fx_in, fy_in)) reduce += 1;
+    const w_old = info.w;
+    const h_old = info.h;
+    var src = (try openSource(c, d, s, info, reduce)) orelse return null;
+    defer src.deinit();
+    const w = info.w;
+    const h = info.h;
+    // si el códec cambió el tamaño, los factores se escalan en proporción
+    const fx = @max(1, @min(if (w != w_old) fx_in * w / w_old else fx_in, w));
+    const fy = @max(1, @min(if (h != h_old) fy_in * h / h_old else fy_in, h));
+    const w2 = (w + fx - 1) / fx;
+    const h2 = (h + fy - 1) / fy;
+    const out = try gpa.alloc(u8, w2 * h2 * 4);
+    errdefer gpa.free(out);
+    @memset(out, 0);
+    // imagen entera en memoria (JPEG, otros filtros) y grande: conversión y reducción en
+    // paralelo por filas de salida
+    if (!src.streaming and src.pred < 10 and w * h >= (1 << 18) and parallel.threadCount() > 1 and
+        src.full.len >= h * src.row_bytes)
+    {
+        var conv = try Converter.init(gpa, info);
+        defer conv.deinit(gpa);
+        const Job = struct {
+            conv: *const Converter,
+            full: []const u8,
+            row_bytes: usize,
+            w: usize,
+            h: usize,
+            fx: usize,
+            fy: usize,
+            w2: usize,
+            out: []u8,
+            fn run(j: *const @This(), oy: usize) void {
+                var acc_buf: [4096 * 4]u32 = undefined;
+                var rgba_buf: [4096 * 4]u8 = undefined;
+                const ya = oy * j.fy;
+                const yb = @min(j.h, ya + j.fy);
+                // por tramos de columnas que quepan en la pila
+                const span = 4096 - (4096 % j.fx);
+                var x0: usize = 0;
+                while (x0 < j.w) : (x0 += span) {
+                    const x1 = @min(j.w, x0 + span);
+                    const ox0 = x0 / j.fx;
+                    const nox = (x1 - x0 + j.fx - 1) / j.fx;
+                    const acc = acc_buf[0 .. nox * 4];
+                    @memset(acc, 0);
+                    for (ya..yb) |y| {
+                        const row = j.full[y * j.row_bytes ..][0..j.row_bytes];
+                        const rgba = rgba_buf[0 .. (x1 - x0) * 4];
+                        j.conv.convertRange(row, x0, x1, rgba);
+                        for (0..x1 - x0) |k| {
+                            const o = (k / j.fx) * 4;
+                            inline for (0..4) |q| acc[o + q] += rgba[k * 4 + q];
+                        }
+                    }
+                    const cnt_y = yb - ya;
+                    for (0..nox) |k| {
+                        const cx = @min(j.fx, x1 - (x0 + k * j.fx));
+                        const n: u32 = @intCast(cx * cnt_y);
+                        const o = j.out[(oy * j.w2 + ox0 + k) * 4 ..][0..4];
+                        inline for (0..4) |q| o[q] = @intCast((acc[k * 4 + q] + n / 2) / n);
+                    }
+                }
+            }
+        };
+        const job = Job{ .conv = &conv, .full = src.full, .row_bytes = src.row_bytes, .w = w, .h = h, .fx = fx, .fy = fy, .w2 = w2, .out = out };
+        parallel.forEach(h2, &job, Job.run);
+        return .{ .w = w2, .h = h2, .px = out };
+    }
+    const acc = try gpa.alloc(u32, w2 * 4);
+    defer gpa.free(acc);
+    @memset(acc, 0);
+    const rgba = try gpa.alloc(u8, w * 4);
+    defer gpa.free(rgba);
+    var conv = try Converter.init(gpa, info);
+    defer conv.deinit(gpa);
+    var rows_in: usize = 0;
+    var oy: usize = 0;
+    var y: usize = 0;
+    while (y < h) : (y += 1) {
+        const row = src.next() orelse break;
+        conv.convert(row, rgba);
+        if (fx == 1) {
+            for (0..w * 4) |i| acc[i] += rgba[i];
+        } else {
+            var x: usize = 0;
+            var ox: usize = 0;
+            while (x < w) : (ox += 1) {
+                const e = @min(w, x + fx);
+                var s0: u32 = 0;
+                var s1: u32 = 0;
+                var s2: u32 = 0;
+                var s3: u32 = 0;
+                for (x..e) |xx| {
+                    const p = rgba[xx * 4 ..][0..4];
+                    s0 += p[0];
+                    s1 += p[1];
+                    s2 += p[2];
+                    s3 += p[3];
+                }
+                acc[ox * 4 + 0] += s0;
+                acc[ox * 4 + 1] += s1;
+                acc[ox * 4 + 2] += s2;
+                acc[ox * 4 + 3] += s3;
+                x = e;
+            }
+        }
+        rows_in += 1;
+        if (rows_in == fy or y + 1 == h) {
+            flushRow(acc, out[oy * w2 * 4 ..][0 .. w2 * 4], w, fx, rows_in);
+            @memset(acc, 0);
+            rows_in = 0;
+            oy += 1;
+        }
+    }
+    if (rows_in > 0 and oy < h2) flushRow(acc, out[oy * w2 * 4 ..][0 .. w2 * 4], w, fx, rows_in);
+    return .{ .w = w2, .h = h2, .px = out };
+}
+
+/// Flate grande sin predictor: inflate paralelo y reducción en paralelo por bandas de filas.
+fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: usize, fy_in: usize) !?Reduced {
+    const r = c.r;
+    const doc = r.doc;
+    const gpa = r.gpa;
+    if (doc.crypt != null or s.raw.len < (16 << 20) or parallel.threadCount() < 2) return null;
+    if (info.kind == .stencil or info.bpc > 8) return null;
+    const fo = doc.resolve(d.get("Filter") orelse .null);
+    const fname = fo.getName() orelse blk: {
+        const a = fo.getArray() orelse return null;
+        if (a.len != 1) return null;
+        break :blk doc.resolve(a[0]).getName() orelse return null;
+    };
+    if (!std.mem.eql(u8, fname, "FlateDecode") and !std.mem.eql(u8, fname, "Fl")) return null;
+    const pa = doc.resolve(d.get("DecodeParms") orelse .null);
+    const parms = if (pa.getArray()) |pp| (if (pp.len > 0) doc.resolve(pp[0]).getDict() else null) else pa.getDict();
+    if (parms) |p| {
+        if (doc.getInt(p, "Predictor", 1) > 1) return null;
+    }
+    const w = info.w;
+    const h = info.h;
+    const fx = @max(1, @min(fx_in, w));
+    const fy = @max(1, @min(fy_in, h));
+    const w2 = (w + fx - 1) / fx;
+    const h2 = (h + fy - 1) / fy;
+    const row_bytes = (w * info.nc * info.bpc + 7) / 8;
+    var conv = try Converter.init(gpa, info);
+    defer conv.deinit(gpa);
+    const acc = try gpa.alloc(u32, w2 * h2 * 4);
+    defer gpa.free(acc);
+    @memset(acc, 0);
+    // El inflate paralelo entrega trozos desordenados y desde varios hilos. Cada hilo suma lo
+    // suyo en su propio estado y lo vuelca con un cerrojo al cambiar de fila reducida. En RGB8 se
+    // suma byte a byte en columnas u16 (sirve cualquier trozo de fila, también los partidos entre
+    // dos trozos) y el alfa sale al final de los bytes recibidos; en el resto, las filas partidas
+    // se recomponen aparte para convertirlas enteras. Las sumas son enteras: el orden no cambia
+    // el resultado.
+    const Worker = struct {
+        col: []u16 = &.{}, // RGB8: sumas por byte de lo pendiente
+        local: []u32 = &.{}, // acumulador de una fila reducida
+        oy: usize = 0,
+        nr: usize = 0, // tramos sumados en col (en u16 caben 257)
+        nbytes: usize = 0, // bytes RGB8 sumados en esta fila reducida
+        any: bool = false, // hay algo en local/col
+    };
+    const Sink = struct {
+        gpa: Allocator,
+        conv: *const Converter,
+        acc: []u32,
+        oy_bytes: []usize, // RGB8: bytes recibidos por fila reducida
+        w: usize,
+        h: usize,
+        fx: usize,
+        fy: usize,
+        w2: usize,
+        row_bytes: usize,
+        workers: []Worker,
+        mu: std.Thread.Mutex = .{},
+        partials: std.ArrayList(Partial) = .empty,
+        failed: bool = false,
+
+        const Partial = struct { y: usize, buf: []u8, filled: usize };
+
+        pub fn consumeAt(sk: *@This(), wi: usize, offset: usize, bytes_in: []const u8) void {
+            const rb = sk.row_bytes;
+            const total = sk.h * rb;
+            if (offset >= total) return;
+            var b = bytes_in[0..@min(bytes_in.len, total - offset)];
+            var off = offset;
+            if (sk.conv.fast == .rgb8) {
+                const st = sk.state(wi) orelse return;
+                while (b.len > 0) {
+                    const at = off % rb;
+                    const n = @min(rb - at, b.len);
+                    sk.addSeg(st, off / rb, at, b[0..n]);
+                    off += n;
+                    b = b[n..];
+                }
+                return;
+            }
+            const r0 = off % rb;
+            if (r0 != 0) {
+                const n = @min(rb - r0, b.len);
+                sk.partial(wi, off / rb, r0, b[0..n]);
+                off += n;
+                b = b[n..];
+            }
+            const nfull = b.len / rb;
+            if (nfull > 0) sk.rows(wi, off / rb, b[0 .. nfull * rb], nfull);
+            const rest = b[nfull * rb ..];
+            if (rest.len > 0) sk.partial(wi, off / rb + nfull, 0, rest);
+        }
+
+        fn state(sk: *@This(), wi: usize) ?*Worker {
+            const st = &sk.workers[wi];
+            if (st.local.len == 0) {
+                st.local = sk.gpa.alloc(u32, sk.w2 * 4) catch {
+                    sk.failed = true;
+                    return null;
+                };
+                @memset(st.local, 0);
+                if (sk.conv.fast == .rgb8) {
+                    st.col = sk.gpa.alloc(u16, sk.row_bytes) catch {
+                        sk.failed = true;
+                        return null;
+                    };
+                    @memset(st.col, 0);
+                }
+            }
+            return st;
+        }
+
+        /// RGB8: bytes [at, at+seg.len) de la fila y.
+        fn addSeg(sk: *@This(), st: *Worker, y: usize, at: usize, seg: []const u8) void {
+            const oy = y / sk.fy;
+            if (st.any and oy != st.oy) sk.flushWorker(st);
+            st.oy = oy;
+            st.any = true;
+            if (st.nr == 257) {
+                colsRgb8(st.local, st.col, sk.w, sk.fx);
+                @memset(st.col, 0);
+                st.nr = 0;
+            }
+            addRow(st.col[at .. at + seg.len], seg);
+            st.nr += 1;
+            st.nbytes += seg.len;
+        }
+
+        /// Parte de una fila: se guarda hasta tenerla entera.
+        fn partial(sk: *@This(), wi: usize, y: usize, at: usize, bytes: []const u8) void {
+            var done: ?[]u8 = null;
+            {
+                sk.mu.lock();
+                defer sk.mu.unlock();
+                var idx: ?usize = null;
+                for (sk.partials.items, 0..) |pp, i| {
+                    if (pp.y == y) idx = i;
+                }
+                if (idx == null) {
+                    const buf = sk.gpa.alloc(u8, sk.row_bytes) catch {
+                        sk.failed = true;
+                        return;
+                    };
+                    sk.partials.append(sk.gpa, .{ .y = y, .buf = buf, .filled = 0 }) catch {
+                        sk.gpa.free(buf);
+                        sk.failed = true;
+                        return;
+                    };
+                    idx = sk.partials.items.len - 1;
+                }
+                const pp = &sk.partials.items[idx.?];
+                @memcpy(pp.buf[at .. at + bytes.len], bytes);
+                pp.filled += bytes.len;
+                if (pp.filled == sk.row_bytes) {
+                    done = pp.buf;
+                    _ = sk.partials.swapRemove(idx.?);
+                }
+            }
+            if (done) |buf| {
+                sk.rows(wi, y, buf, 1);
+                sk.gpa.free(buf);
+            }
+        }
+
+        /// Vuelca lo pendiente del hilo en el acumulador global.
+        fn flushWorker(sk: *@This(), st: *Worker) void {
+            if (!st.any) return;
+            if (st.nr > 0) {
+                colsRgb8(st.local, st.col, sk.w, sk.fx);
+                @memset(st.col, 0);
+                st.nr = 0;
+            }
+            {
+                sk.mu.lock();
+                defer sk.mu.unlock();
+                const dst = sk.acc[st.oy * sk.w2 * 4 ..][0 .. sk.w2 * 4];
+                for (dst, st.local) |*dv, l| dv.* += l;
+                sk.oy_bytes[st.oy] += st.nbytes;
+            }
+            @memset(st.local, 0);
+            st.nbytes = 0;
+            st.any = false;
+        }
+
+        /// n filas completas a partir de y0 (salvo RGB8).
+        fn rows(sk: *@This(), wi: usize, y0: usize, data: []const u8, n: usize) void {
+            const st = sk.state(wi) orelse return;
+            var rgba: [4096 * 4]u8 = undefined;
+            for (0..n) |i| {
+                const y = y0 + i;
+                if (st.any and y / sk.fy != st.oy) sk.flushWorker(st);
+                st.oy = y / sk.fy;
+                st.any = true;
+                const row = data[i * sk.row_bytes ..][0..sk.row_bytes];
+                // conversión por tramos de 4096 píxeles
+                var x: usize = 0;
+                while (x < sk.w) {
+                    const xe = @min(sk.w, x + 4096 - (4096 % sk.fx));
+                    sk.conv.convertRange(row, x, xe, rgba[0 .. (xe - x) * 4]);
+                    accRgba(st.local, rgba[0 .. (xe - x) * 4], x, sk.fx);
+                    x = xe;
+                }
+            }
+        }
+    };
+    const workers = try gpa.alloc(Worker, parallel.threadCount());
+    for (workers) |*wk| wk.* = .{};
+    defer {
+        for (workers) |wk| {
+            gpa.free(wk.col);
+            gpa.free(wk.local);
+        }
+        gpa.free(workers);
+    }
+    const oy_bytes = try gpa.alloc(usize, h2);
+    defer gpa.free(oy_bytes);
+    @memset(oy_bytes, 0);
+    var sink = Sink{ .gpa = gpa, .conv = &conv, .acc = acc, .oy_bytes = oy_bytes, .w = w, .h = h, .fx = fx, .fy = fy, .w2 = w2, .row_bytes = row_bytes, .workers = workers };
+    defer {
+        for (sink.partials.items) |pp| gpa.free(pp.buf);
+        sink.partials.deinit(gpa);
+    }
+    const start = inflate.skipZlibHeader(s.raw);
+    _ = try pinflate.runUnorderedHint(gpa, s.raw[start..], &sink, row_bytes, h * row_bytes);
+    for (workers) |*wk| sink.flushWorker(wk);
+    if (sink.failed) return error.OutOfMemory;
+    if (conv.fast == .rgb8) {
+        // alfa: 255 por píxel de las filas recibidas
+        for (0..h2) |oy| {
+            const nrows = oy_bytes[oy] / row_bytes;
+            for (0..w2) |ox| {
+                const cols = @min(fx, w - ox * fx);
+                acc[(oy * w2 + ox) * 4 + 3] = @intCast(255 * cols * nrows);
+            }
+        }
+    }
+    // medias
+    const out = try gpa.alloc(u8, w2 * h2 * 4);
+    errdefer gpa.free(out);
+    for (0..h2) |oy| {
+        const rows_n = @min(fy, h - oy * fy);
+        for (0..w2) |ox| {
+            const cols = @min(fx, w - ox * fx);
+            const nn: u32 = @intCast(cols * rows_n);
+            const a = acc[(oy * w2 + ox) * 4 ..][0..4];
+            const o = out[(oy * w2 + ox) * 4 ..][0..4];
+            inline for (0..4) |k| o[k] = @intCast(@min(255, (a[k] + nn / 2) / nn));
+        }
+    }
+    return .{ .w = w2, .h = h2, .px = out };
+}
+
+/// col[i] += row[i] (bytes a u16).
+fn addRow(col: []u16, row: []const u8) void {
+    const L = 32;
+    var i: usize = 0;
+    while (i + L <= row.len) : (i += L) {
+        const r: @Vector(L, u8) = row[i..][0..L].*;
+        const c: @Vector(L, u16) = col[i..][0..L].*;
+        col[i..][0..L].* = c + @as(@Vector(L, u16), r);
+    }
+    while (i < row.len) : (i += 1) col[i] += row[i];
+}
+
+/// Agrupa las sumas por columna de filas RGB8 en el acumulador (RGB, sin alfa), de fx en fx.
+fn colsRgb8(acc: []u32, col: []const u16, w: usize, fx: usize) void {
+    var x: usize = 0;
+    var ox: usize = 0;
+    while (x < w) : (ox += 1) {
+        const e = @min(w, x + fx);
+        var s0: u32 = 0;
+        var s1: u32 = 0;
+        var s2: u32 = 0;
+        const p = col[x * 3 .. e * 3];
+        var i: usize = 0;
+        while (i < p.len) : (i += 3) {
+            s0 += p[i];
+            s1 += p[i + 1];
+            s2 += p[i + 2];
+        }
+        acc[ox * 4 + 0] += s0;
+        acc[ox * 4 + 1] += s1;
+        acc[ox * 4 + 2] += s2;
+        x = e;
+    }
+}
+
+/// Suma píxeles RGBA (de la columna x0 en adelante; x0 múltiplo de fx) en el acumulador.
+fn accRgba(acc: []u32, rgba: []const u8, x0: usize, fx: usize) void {
+    const n = rgba.len / 4;
+    var i: usize = 0;
+    while (i < n) {
+        const x = x0 + i;
+        const ox = x / fx;
+        const e = @min(n, (ox + 1) * fx - x0);
+        var sm = [4]u32{ 0, 0, 0, 0 };
+        for (i..e) |k| {
+            inline for (0..4) |q| sm[q] += rgba[k * 4 + q];
+        }
+        inline for (0..4) |q| acc[ox * 4 + q] += sm[q];
+        i = e;
+    }
+}
+
+fn flushRow(acc: []const u32, out: []u8, w: usize, fx: usize, rows: usize) void {
+    const w2 = out.len / 4;
+    for (0..w2) |ox| {
+        const cols = @min(fx, w - ox * fx);
+        const n: u32 = @intCast(cols * rows);
+        const half = n / 2;
+        inline for (0..4) |k| out[ox * 4 + k] = @intCast((acc[ox * 4 + k] + half) / n);
+    }
+}
+
+/// Convierte filas de muestras a RGBA8 premultiplicado.
+const Converter = struct {
+    info: *const Info,
+    lut: ?[]u8 = null, // 1 componente de <= 8 bits: valor de muestra -> rgb
+    fast: enum { none, gray8, rgb8, cmyk8 } = .none,
+    maxv: f64,
+
+    fn init(gpa: Allocator, info: *const Info) !Converter {
+        var cv = Converter{ .info = info, .maxv = @floatFromInt((@as(u64, 1) << @intCast(info.bpc)) - 1) };
+        const dflt = blk: {
+            for (0..info.nc) |k| {
+                if (info.decode[2 * k] != 0 or info.decode[2 * k + 1] != 1) break :blk false;
+            }
+            break :blk true;
+        };
+        if (info.kind == .color and info.bpc == 8 and dflt and info.key == null) {
+            switch (info.cs.?.*) {
+                .gray => cv.fast = .gray8,
+                .rgb => cv.fast = .rgb8,
+                .cmyk => cv.fast = .cmyk8,
+                else => {},
+            }
+        }
+        if (cv.fast == .none and info.kind != .stencil and info.nc == 1 and info.bpc <= 8) {
+            const n = @as(usize, 1) << @intCast(info.bpc);
+            const lut = try gpa.alloc(u8, n * 3);
+            for (0..n) |v| {
+                const val = info.decode[0] + @as(f64, @floatFromInt(v)) * (info.decode[1] - info.decode[0]) / cv.maxv;
+                const rgb = if (info.kind == .alpha) [3]f32{ @floatCast(val), @floatCast(val), @floatCast(val) } else info.cs.?.toRGB(&.{val});
+                for (0..3) |k| lut[v * 3 + k] = @intFromFloat(std.math.clamp(rgb[k] * 255 + 0.5, 0, 255));
+            }
+            cv.lut = lut;
+        }
+        return cv;
+    }
+
+    fn deinit(cv: *Converter, gpa: Allocator) void {
+        if (cv.lut) |l| gpa.free(l);
+    }
+
+    inline fn sample(row: []const u8, idx: usize, bpc: u32) u32 {
+        switch (bpc) {
+            8 => return row[idx],
+            16 => return (@as(u32, row[idx * 2]) << 8) | row[idx * 2 + 1],
+            else => {
+                const bit = idx * bpc;
+                if (bpc == 1) return (row[bit >> 3] >> @intCast(7 - (bit & 7))) & 1;
+                if (bpc == 2) return (row[bit >> 3] >> @intCast(6 - (bit & 7))) & 3;
+                if (bpc == 4) return (row[bit >> 3] >> @intCast(4 - (bit & 7))) & 15;
+                var v: u32 = 0;
+                var k: u32 = 0;
+                while (k < bpc) : (k += 1) {
+                    const b = bit + k;
+                    v = (v << 1) | ((row[b >> 3] >> @intCast(7 - (b & 7))) & 1);
+                }
+                return v;
+            },
+        }
+    }
+
+    fn convert(cv: *const Converter, row: []const u8, out: []u8) void {
+        cv.convertRange(row, 0, cv.info.w, out);
+    }
+
+    /// Convierte las columnas [xa, xb) de la fila; out[0] es la columna xa.
+    fn convertRange(cv: *const Converter, row: []const u8, xa: usize, xb: usize, out: []u8) void {
+        const info = cv.info;
+        switch (cv.fast) {
+            .rgb8 => {
+                for (xa..xb) |x| {
+                    out[(x - xa) * 4 ..][0..4].* = .{ row[x * 3], row[x * 3 + 1], row[x * 3 + 2], 255 };
+                }
+                return;
+            },
+            .gray8 => {
+                for (xa..xb) |x| out[(x - xa) * 4 ..][0..4].* = .{ row[x], row[x], row[x], 255 };
+                return;
+            },
+            .cmyk8 => {
+                // los píxeles seguidos iguales (zonas lisas) reutilizan la conversión anterior
+                var last: [4]u8 = .{ 0, 0, 0, 0 };
+                const v0: @Vector(4, u8) = @intFromFloat(color.cmykPoly(0, 0, 0, 0) * @as(@Vector(4, f32), @splat(255)) + @as(@Vector(4, f32), @splat(0.5)));
+                var last_rgb: [4]u8 = .{ v0[0], v0[1], v0[2], 255 };
+                for (xa..xb) |x| {
+                    const px = row[x * 4 ..][0..4].*;
+                    if (!std.mem.eql(u8, &px, &last)) {
+                        last = px;
+                        const s = 1.0 / 255.0;
+                        const v = color.cmykPoly(@as(f32, @floatFromInt(px[0])) * s, @as(f32, @floatFromInt(px[1])) * s, @as(f32, @floatFromInt(px[2])) * s, @as(f32, @floatFromInt(px[3])) * s);
+                        const o: @Vector(4, u8) = @intFromFloat(v * @as(@Vector(4, f32), @splat(255)) + @as(@Vector(4, f32), @splat(0.5)));
+                        last_rgb = .{ o[0], o[1], o[2], 255 };
+                    }
+                    out[(x - xa) * 4 ..][0..4].* = last_rgb;
+                }
+                return;
+            },
+            .none => {},
+        }
+        switch (info.kind) {
+            .stencil => {
+                const paint_on: u32 = if (info.decode[0] < info.decode[1]) 0 else 1;
+                for (xa..xb) |x| {
+                    const v = sample(row, x, info.bpc);
+                    const a: u8 = if (info.bpc == 1) (if (v == paint_on) 255 else 0) else if (v == 0) 255 else 0;
+                    out[(x - xa) * 4 ..][0..4].* = .{ a, a, a, a };
+                }
+            },
+            .alpha => {
+                for (xa..xb) |x| {
+                    const v = sample(row, x, info.bpc);
+                    var a: u8 = undefined;
+                    if (cv.lut) |l| {
+                        a = l[v * 3];
+                    } else {
+                        const val = info.decode[0] + @as(f64, @floatFromInt(v)) * (info.decode[1] - info.decode[0]) / cv.maxv;
+                        a = @intFromFloat(std.math.clamp(val * 255 + 0.5, 0, 255));
+                    }
+                    out[(x - xa) * 4 ..][0..4].* = .{ a, a, a, a };
+                }
+            },
+            .color => {
+                const nc = info.nc;
+                var comps: [color.MAX_COMPS]f64 = undefined;
+                for (xa..xb) |x| {
+                    var masked = info.key != null;
+                    var rgb8: [3]u8 = undefined;
+                    if (cv.lut) |l| {
+                        const v = sample(row, x, info.bpc);
+                        if (info.key) |k| masked = @as(i64, v) >= k[0] and @as(i64, v) <= k[1];
+                        rgb8 = .{ l[v * 3], l[v * 3 + 1], l[v * 3 + 2] };
+                    } else {
+                        for (0..nc) |k| {
+                            const v = sample(row, x * nc + k, info.bpc);
+                            if (info.key) |kk| {
+                                if (!(@as(i64, v) >= kk[2 * k] and @as(i64, v) <= kk[2 * k + 1])) masked = false;
+                            }
+                            comps[k] = info.decode[2 * k] + @as(f64, @floatFromInt(v)) * (info.decode[2 * k + 1] - info.decode[2 * k]) / cv.maxv;
+                        }
+                        const rgb = info.cs.?.toRGB(comps[0..nc]);
+                        for (0..3) |k| rgb8[k] = @intFromFloat(std.math.clamp(rgb[k] * 255 + 0.5, 0, 255));
+                    }
+                    out[(x - xa) * 4 ..][0..4].* = if (masked) .{ 0, 0, 0, 0 } else .{ rgb8[0], rgb8[1], rgb8[2], 255 };
+                }
+            },
+        }
+    }
+};
+
+// ------------------------------------------------------------------ muestreo
+
+const ImgShader = struct {
+    img: *const Reduced,
+    alpha: ?*const Reduced,
+    inv: Matrix,
+    smooth: bool,
+    stencil: ?[3]f32,
+
+    fn shader(s: *const ImgShader) canvas.Shader {
+        return .{ .ctx = s, .rowFn = rowThunk };
+    }
+
+    fn rowThunk(ctx: *const anyopaque, y: i32, x0: i32, out: [][4]f32) void {
+        const s: *const ImgShader = @ptrCast(@alignCast(ctx));
+        const py = @as(f64, @floatFromInt(y)) + 0.5;
+        for (out, 0..) |*o, i| {
+            const px = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
+            const uv = s.inv.apply(px, py);
+            const u = std.math.clamp(uv[0], 0, 1);
+            const v = std.math.clamp(1 - uv[1], 0, 1);
+            var p = sampleImg(s.img, u, v, s.smooth);
+            if (s.alpha) |a| {
+                const m = sampleImg(a, u, v, true)[3];
+                p = .{ p[0] * m, p[1] * m, p[2] * m, p[3] * m };
+            }
+            if (s.stencil) |col| {
+                o.* = .{ col[0], col[1], col[2], p[3] };
+            } else if (p[3] > 0) {
+                const k = 1 / p[3];
+                o.* = .{ p[0] * k, p[1] * k, p[2] * k, p[3] };
+            } else o.* = .{ 0, 0, 0, 0 };
+        }
+    }
+};
+
+/// Muestra (premultiplicada, 0..1) en coordenadas normalizadas (u, v) con v = 0 arriba.
+fn sampleImg(img: *const Reduced, u: f64, v: f64, smooth: bool) [4]f32 {
+    const wf: f64 = @floatFromInt(img.w);
+    const hf: f64 = @floatFromInt(img.h);
+    if (!smooth) {
+        const x: usize = @intFromFloat(@min(wf - 1, @floor(u * wf)));
+        const y: usize = @intFromFloat(@min(hf - 1, @floor(v * hf)));
+        const p = img.px[(y * img.w + x) * 4 ..][0..4];
+        return .{ @as(f32, @floatFromInt(p[0])) / 255, @as(f32, @floatFromInt(p[1])) / 255, @as(f32, @floatFromInt(p[2])) / 255, @as(f32, @floatFromInt(p[3])) / 255 };
+    }
+    const fx = std.math.clamp(u * wf - 0.5, 0, wf - 1);
+    const fy = std.math.clamp(v * hf - 0.5, 0, hf - 1);
+    const x0: usize = @intFromFloat(@floor(fx));
+    const y0: usize = @intFromFloat(@floor(fy));
+    const x1 = @min(x0 + 1, img.w - 1);
+    const y1 = @min(y0 + 1, img.h - 1);
+    const tx: f32 = @floatCast(fx - @floor(fx));
+    const ty: f32 = @floatCast(fy - @floor(fy));
+    var acc = [4]f32{ 0, 0, 0, 0 };
+    const idx = [4]usize{ y0 * img.w + x0, y0 * img.w + x1, y1 * img.w + x0, y1 * img.w + x1 };
+    const wts = [4]f32{ (1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty };
+    for (idx, wts) |ii, wt| {
+        const p = img.px[ii * 4 ..][0..4];
+        inline for (0..4) |k| acc[k] += @as(f32, @floatFromInt(p[k])) * wt;
+    }
+    return .{ acc[0] / 255, acc[1] / 255, acc[2] / 255, acc[3] / 255 };
+}

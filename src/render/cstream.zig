@@ -1,0 +1,466 @@
+//! Contenido de página por bloques, en tres etapas que trabajan a la vez: un hilo descomprime
+//! (Flate), uno o varios lectores leen los tokens de bloques enteros (números ya convertidos;
+//! cada bloque desde su primer salto de línea) y el intérprete ejecuta, en orden. Si la lectura
+//! de un bloque no empieza donde de verdad empieza un token (una cadena que cruza la línea), el
+//! intérprete vuelve a leer ese bloque él mismo.
+//!
+//! El productor solo hace inflate sobre bytes ya en memoria (el fichero proyectado): no toca el
+//! documento, que no es seguro entre hilos. Los bloques llevan delante un hueco donde el
+//! consumidor copia lo que quedó sin ejecutar del bloque anterior (desde el último operador), así
+//! que cada ventana es contigua sin copiar el bloque entero.
+const std = @import("std");
+const inflate = @import("../inflate.zig");
+const pinflate = @import("../pinflate.zig");
+const platform = @import("../platform.zig");
+const syn = @import("../syntax.zig");
+const interp = @import("interp.zig");
+const ppar = @import("ppar.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Piece = union(enum) {
+    /// Deflate sin cabecera zlib
+    flate: []const u8,
+    /// ya descodificado
+    plain: []const u8,
+};
+
+const PREFIX: usize = 1 << 20;
+/// Bloques pequeños: los tokens de cada uno (unas 2,5 veces sus bytes) viven hasta que se
+/// ejecutan, así que la memoria en vuelo es NBUF veces eso. (El hueco PREFIX solo se toca en lo
+/// que ocupa el resto copiado.)
+const BLOCK: usize = 512 << 10;
+const WIN = 32768;
+/// Inflate paralelo (pinflate, por trozos y en orden) solo para flujos Flate muy grandes.
+const PAR_MIN: usize = 16 << 20;
+const PAR_CHUNK: usize = 256 << 10; // comprimido por tarea
+const PAR_INFLIGHT: usize = 24 << 20; // salida lista sin consumir
+
+const Block = struct {
+    mem: []u8, // PREFIX + BLOCK + 1
+    len: usize = 0, // bytes de datos (a partir de PREFIX)
+    // lo que deja el lector de tokens (posiciones absolutas en mem)
+    lexed: bool = false,
+    /// inicio de la lectura especulativa (tras el primer salto de línea o blanco del bloque);
+    /// null: no se leyó (lo hace el intérprete desde el resto anterior)
+    cut: ?usize = null,
+    err: bool = false,
+    res: interp.LexRes = undefined,
+    /// tokens desde `cut` hasta el último operador
+    body: std.ArrayList(interp.Tok) = .empty,
+};
+
+/// Bloques en vuelo: el productor, los lectores y el intérprete trabajan sobre bloques distintos.
+const NBUF = 12;
+/// Lectores de tokens como mucho (cada uno lee bloques enteros, en el orden en que llegan).
+const MAX_LEXERS = 4;
+
+const Shared = struct {
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    blocks: [NBUF]Block,
+    // bloques llenos, en orden: para los lectores (lexq) y para el intérprete (order)
+    lexq: [NBUF]u8 = undefined,
+    lexq_head: usize = 0,
+    lexq_n: usize = 0,
+    order: [NBUF]u8 = undefined,
+    order_head: usize = 0,
+    order_n: usize = 0,
+    free_mask: u16 = (1 << NBUF) - 1,
+    done: bool = false,
+    stop: bool = false,
+    pieces: []const Piece,
+
+    fn takeFree(sh: *Shared) ?usize {
+        sh.mutex.lock();
+        defer sh.mutex.unlock();
+        while (sh.free_mask == 0 and !sh.stop) sh.cond.wait(&sh.mutex);
+        if (sh.stop) return null;
+        const i: usize = @ctz(sh.free_mask);
+        sh.free_mask &= ~(@as(u16, 1) << @intCast(i));
+        sh.blocks[i].len = 0;
+        sh.blocks[i].lexed = false;
+        return i;
+    }
+    fn pushFull(sh: *Shared, i: usize) void {
+        sh.mutex.lock();
+        defer sh.mutex.unlock();
+        sh.lexq[(sh.lexq_head + sh.lexq_n) % NBUF] = @intCast(i);
+        sh.lexq_n += 1;
+        sh.order[(sh.order_head + sh.order_n) % NBUF] = @intCast(i);
+        sh.order_n += 1;
+        sh.cond.broadcast();
+    }
+    /// Para un lector: el siguiente bloque lleno sin leer.
+    fn popFull(sh: *Shared) ?usize {
+        sh.mutex.lock();
+        defer sh.mutex.unlock();
+        while (sh.lexq_n == 0 and !sh.done and !sh.stop) sh.cond.wait(&sh.mutex);
+        if (sh.lexq_n == 0 or sh.stop) return null;
+        const i = sh.lexq[sh.lexq_head];
+        sh.lexq_head = (sh.lexq_head + 1) % NBUF;
+        sh.lexq_n -= 1;
+        return i;
+    }
+    fn markLexed(sh: *Shared, i: usize) void {
+        sh.mutex.lock();
+        defer sh.mutex.unlock();
+        sh.blocks[i].lexed = true;
+        sh.cond.broadcast();
+    }
+    /// Para el intérprete: el siguiente bloque en orden, ya leído.
+    fn popOrder(sh: *Shared) ?usize {
+        sh.mutex.lock();
+        defer sh.mutex.unlock();
+        while (sh.order_n == 0 and !sh.done) sh.cond.wait(&sh.mutex);
+        if (sh.order_n == 0) return null;
+        const i = sh.order[sh.order_head];
+        while (!sh.blocks[i].lexed) sh.cond.wait(&sh.mutex);
+        sh.order_head = (sh.order_head + 1) % NBUF;
+        sh.order_n -= 1;
+        return i;
+    }
+    fn release(sh: *Shared, i: usize) void {
+        sh.mutex.lock();
+        defer sh.mutex.unlock();
+        sh.free_mask |= @as(u16, 1) << @intCast(i);
+        sh.cond.broadcast();
+    }
+    fn finish(sh: *Shared) void {
+        sh.mutex.lock();
+        defer sh.mutex.unlock();
+        sh.done = true;
+        sh.cond.broadcast();
+    }
+};
+
+/// Productor: llena bloques con los trozos, en orden, con un salto de línea entre trozos.
+fn produce(sh: *Shared, gpa: Allocator) void {
+    defer sh.finish();
+    // últimos 32 KiB de salida del trozo en curso: historial del inflate al empezar otro bloque
+    const tail = gpa.alloc(u8, WIN) catch return;
+    defer gpa.free(tail);
+    var cur: ?usize = null;
+    // los primeros bloques, pequeños: el intérprete empieza antes
+    var target: usize = 128 << 10;
+    for (sh.pieces) |pc| {
+        // bloque ya lleno (el final del trozo anterior puede pasar un poco del objetivo)
+        if (cur) |bi| {
+            if (sh.blocks[bi].len >= target) {
+                sh.pushFull(bi);
+                cur = null;
+                target = @min(BLOCK, target * 2);
+            }
+        }
+        switch (pc) {
+            .plain => |d| {
+                if (!appendBytes(sh, &cur, &target, d)) return;
+            },
+            .flate => |z| if (z.len >= PAR_MIN) {
+                // grande: en paralelo (por trozos, en orden) y copiado a los bloques
+                const Sink = struct {
+                    sh: *Shared,
+                    cur: *?usize,
+                    target: *usize,
+                    out_bytes: usize = 0,
+                    z_len: usize,
+                    pub fn consume(k: *@This(), b: []const u8) !void {
+                        k.out_bytes += b.len;
+                        if (k.out_bytes > (64 << 20) and k.out_bytes > k.z_len * 200) return error.Stopped;
+                        if (!appendBytes(k.sh, k.cur, k.target, b)) return error.Stopped;
+                    }
+                };
+                var sink = Sink{ .sh = sh, .cur = &cur, .target = &target, .z_len = z.len };
+                const nt_par = @import("../parallel.zig").threadCount();
+                const par_workers = @min(4, @max(2, nt_par / 2));
+                const par_slots = par_workers + 2;
+                _ = pinflate.runOpts(gpa, z, &sink, .{ .chunk = PAR_CHUNK, .inflight_max = PAR_INFLIGHT, .release_input = true, .slots = par_slots, .workers = par_workers, .prefetch = false }) catch |e| {
+                    if (e == error.Stopped) return;
+                    // sin memoria: lo que haya salido se queda (como un flujo dañado)
+                };
+                platform.releasePages(z);
+            } else {
+                // se descomprime directamente en los bloques, con el historial delante (en el
+                // hueco PREFIX, que el lector solo usa después)
+                var inf = inflate.Inflater(u8).init(z);
+                // lo ya leído del fichero proyectado deja de contar en la memoria del proceso
+                var released: usize = 0;
+                defer platform.releasePages(z[released..]);
+                var hl: usize = 0; // salida de este trozo justo antes de la posición de escritura
+                var out_bytes: usize = 0;
+                while (true) {
+                    if (cur == null) {
+                        const nbi = sh.takeFree() orelse return;
+                        const t = @min(hl, WIN);
+                        @memcpy(sh.blocks[nbi].mem[PREFIX - t .. PREFIX], tail[WIN - t ..]);
+                        hl = t;
+                        cur = nbi;
+                    }
+                    const bi = cur.?;
+                    const b = &sh.blocks[bi];
+                    const base = PREFIX + b.len - hl;
+                    // hasta un poco más allá del objetivo (el inflate no llena justo hasta el final)
+                    const end = PREFIX + @min(BLOCK, target + 512);
+                    const r = inf.run(b.mem[base..end], hl, null, false) catch break;
+                    b.len += r.o - hl;
+                    out_bytes += r.o - hl;
+                    if (out_bytes > (32 << 20) and out_bytes > (inf.pos + 1) * 200) break;
+                    hl = r.o;
+                    // a menudo: con 16 MB, en un flujo de 100 MB, hasta 17 MB del fichero contaban
+                    if (inf.pos > released + (1 << 20)) {
+                        const upto = @min(z.len, inf.pos) - (256 << 10);
+                        platform.releasePages(z[released..upto]);
+                        released = upto;
+                    }
+                    if (r.status == .done) break;
+                    if (b.len >= target or r.status == .out_full) {
+                        const t = @min(hl, WIN);
+                        @memcpy(tail[WIN - t ..], b.mem[PREFIX + b.len - t .. PREFIX + b.len]);
+                        sh.pushFull(bi);
+                        cur = null;
+                        target = @min(BLOCK, target * 2);
+                    }
+                }
+            },
+        }
+        // separador entre trozos
+        const bi = cur orelse (sh.takeFree() orelse return);
+        cur = bi;
+        const b = &sh.blocks[bi];
+        b.mem[PREFIX + b.len] = '\n';
+        b.len += 1;
+    }
+    if (cur) |bi| sh.pushFull(bi);
+}
+
+/// Copia `d` a los bloques (llenando hasta `target` cada uno). false: parada.
+fn appendBytes(sh: *Shared, cur: *?usize, target: *usize, d: []const u8) bool {
+    var off: usize = 0;
+    while (off < d.len) {
+        const bi = cur.* orelse (sh.takeFree() orelse return false);
+        cur.* = bi;
+        const b = &sh.blocks[bi];
+        if (b.len < target.*) {
+            const n = @min(target.* - b.len, d.len - off);
+            @memcpy(b.mem[PREFIX + b.len ..][0..n], d[off..][0..n]);
+            b.len += n;
+            off += n;
+        }
+        if (b.len >= target.*) {
+            sh.pushFull(bi);
+            cur.* = null;
+            target.* = @min(BLOCK, target.* * 2);
+        }
+    }
+    return true;
+}
+
+/// Lector de tokens: lee cada bloque desde su primer salto de línea (o blanco), sin saber cómo
+/// acabó el anterior. El léxico no tiene estado entre tokens: el intérprete lee luego el resto del
+/// bloque anterior hasta ahí y comprueba que el siguiente token empieza justo donde empezó esta
+/// lectura; si no (una cadena o un comentario que cruzan el corte), lo lee él desde donde de
+/// verdad sigue. Varios lectores leen bloques distintos a la vez.
+fn lexer(sh: *Shared, gpa: Allocator) void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    while (sh.popFull()) |bi| {
+        const b = &sh.blocks[bi];
+        b.cut = null;
+        b.err = false;
+        b.body.clearRetainingCapacity();
+        const data = b.mem[PREFIX..][0..b.len];
+        if (findCut(data)) |q| {
+            _ = arena.reset(.retain_capacity);
+            b.cut = PREFIX + q;
+            b.res = interp.lexFrom(gpa, b.mem[0 .. PREFIX + b.len], PREFIX + q, null, false, &b.body, arena.allocator()) catch blk: {
+                b.err = true;
+                break :blk undefined;
+            };
+        }
+        sh.markLexed(bi);
+    }
+}
+
+/// Dónde empezar a leer un bloque sin saber lo anterior: tras el primer salto de línea o, si no
+/// lo hay pronto, tras el primer blanco (en los primeros CUT_MAX bytes). null: no se lee.
+fn findCut(data: []const u8) ?usize {
+    const CUT_MAX = 64 << 10;
+    const d = data[0..@min(data.len, CUT_MAX)];
+    const q = std.mem.indexOfAny(u8, d, "\n\r") orelse std.mem.indexOfAny(u8, d, " \t\x00\x0c") orelse return null;
+    if (q + 1 >= data.len) return null;
+    return q + 1;
+}
+
+/// Intérprete en modo bruto (lee él mismo), con el resto pendiente entre ventanas.
+const RawState = struct {
+    big: std.ArrayList(u8) = .empty,
+    carry: std.ArrayList(u8) = .empty,
+
+    fn feed(st: *RawState, c: *interp.Ctx, gpa: Allocator, data: []const u8) !void {
+        // ventana = resto + datos (se copia: es el camino poco frecuente)
+        try st.big.appendSlice(gpa, st.carry.items);
+        st.carry.clearRetainingCapacity();
+        try st.big.appendSlice(gpa, data);
+        const used = try c.runWindow(st.big.items, false);
+        const rest = st.big.items.len - used;
+        std.mem.copyForwards(u8, st.big.items[0..rest], st.big.items[used..]);
+        st.big.items.len = rest;
+        try st.carry.appendSlice(gpa, st.big.items);
+        st.big.clearRetainingCapacity();
+    }
+    fn finish(st: *RawState, c: *interp.Ctx, gpa: Allocator) !void {
+        if (st.carry.items.len == 0) return;
+        try st.carry.append(gpa, '\n');
+        _ = try c.runWindow(st.carry.items, true);
+    }
+    fn deinit(st: *RawState, gpa: Allocator) void {
+        st.big.deinit(gpa);
+        st.carry.deinit(gpa);
+    }
+};
+
+/// Ejecuta el contenido formado por `pieces` (en orden).
+pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
+    const gpa = c.r.gpa;
+    const hgpa = @import("../heap.zig").gpa;
+    var sh = Shared{ .blocks = undefined, .pieces = pieces };
+    var nalloc: usize = 0;
+    defer for (sh.blocks[0..nalloc]) |*b| {
+        gpa.free(b.mem);
+        b.body.deinit(hgpa);
+    };
+    for (&sh.blocks) |*b| {
+        b.* = .{ .mem = try gpa.alloc(u8, PREFIX + BLOCK + 1) };
+        nalloc += 1;
+    }
+    const th = try std.Thread.spawn(.{ .stack_size = @import("../parallel.zig").STACK }, produce, .{ &sh, hgpa });
+    var lx: [MAX_LEXERS]std.Thread = undefined;
+    var nlx: usize = 0;
+    defer {
+        sh.mutex.lock();
+        sh.stop = true;
+        sh.cond.broadcast();
+        sh.mutex.unlock();
+        th.join();
+        for (lx[0..nlx]) |t| t.join();
+    }
+    // lectores: uno con pocos núcleos; con más, hasta min(nt - 1, MAX_LEXERS)
+    const nt = @import("../parallel.zig").threadCount();
+    const want: usize = if (nt >= 4) @min(nt - 1, MAX_LEXERS) else 1;
+    while (nlx < want) {
+        lx[nlx] = std.Thread.spawn(.{ .stack_size = @import("../parallel.zig").STACK }, lexer, .{ &sh, hgpa }) catch break;
+        nlx += 1;
+    }
+    if (nlx == 0) return error.OutOfMemory;
+    var par = ppar.Par{ .gpa = gpa };
+    defer par.deinit();
+    var raw = RawState{};
+    defer raw.deinit(gpa);
+    var raw_mode = false;
+    var carry: std.ArrayList(u8) = .empty;
+    defer carry.deinit(hgpa);
+    var head: std.ArrayList(interp.Tok) = .empty;
+    defer head.deinit(hgpa);
+    var arena = std.heap.ArenaAllocator.init(hgpa);
+    defer arena.deinit();
+    var t_wait: i128 = 0;
+    var t_exec: i128 = 0;
+    var n_resync: usize = 0;
+    defer if (std.process.hasEnvVarConstant("ZPDF_PROF")) std.debug.print("cstream: espera {d} ms, ejecuta {d} ms, lectores {d}, relecturas {d}\n", .{ @divTrunc(t_wait, 1000000), @divTrunc(t_exec, 1000000), nlx, n_resync });
+    while (true) {
+        const tw = std.time.nanoTimestamp();
+        const bi = sh.popOrder() orelse break;
+        t_wait += std.time.nanoTimestamp() - tw;
+        const b = &sh.blocks[bi];
+        defer sh.release(bi);
+        const te = std.time.nanoTimestamp();
+        defer t_exec += std.time.nanoTimestamp() - te;
+        if (!raw_mode and carry.items.len > PREFIX) {
+            // resto enorme sin operador: desde aquí lee el intérprete
+            raw_mode = true;
+            try raw.carry.appendSlice(gpa, carry.items);
+            carry.clearRetainingCapacity();
+        }
+        if (raw_mode) {
+            try raw.feed(c, gpa, b.mem[PREFIX..][0..b.len]);
+            continue;
+        }
+        const start = PREFIX - carry.items.len;
+        @memcpy(b.mem[start..PREFIX], carry.items);
+        carry.clearRetainingCapacity();
+        const win = b.mem[0 .. PREFIX + b.len];
+        // el resto anterior y el principio del bloque, hasta donde empezó el lector
+        head.clearRetainingCapacity();
+        _ = arena.reset(.retain_capacity);
+        const soft: ?usize = if (b.cut != null and !b.err) b.cut else null;
+        const h = try interp.lexFrom(hgpa, win, start, soft, false, &head, arena.allocator());
+        var body: []const interp.Tok = &.{};
+        // tras ejecutar: posición desde la que sigue (bruto si `to_raw`) o resto
+        var safe: usize = start;
+        var to_raw = false;
+        if (h.stop) {
+            // imagen en línea en la cabeza (los tokens ya acaban en su último operador)
+            safe = h.safe;
+            to_raw = true;
+        } else if (soft != null and h.next != null and h.next.? == b.res.first) {
+            // en sincronía: la cabeza entera y la lectura del lector
+            body = b.body.items;
+            if (b.res.stop) {
+                safe = b.res.safe;
+                to_raw = true;
+            } else if (b.res.has_op) {
+                safe = b.res.safe;
+            } else if (h.has_op) {
+                head.items.len = h.safe_n;
+                body = &.{};
+                safe = h.safe;
+            } else {
+                head.clearRetainingCapacity();
+                body = &.{};
+            }
+        } else if (h.next) |q| {
+            // desincronizado (o sin lectura): el resto del bloque, aquí
+            n_resync += 1;
+            const r2 = try interp.lexFrom(hgpa, win, q, null, false, &head, arena.allocator());
+            if (r2.has_op or r2.stop) {
+                safe = r2.safe;
+                to_raw = r2.stop;
+            } else if (h.has_op) {
+                head.items.len = h.safe_n;
+                safe = h.safe;
+            } else head.clearRetainingCapacity();
+        } else {
+            // la cabeza llegó al final del bloque (ya recortada a su último operador)
+            if (h.has_op) safe = h.safe;
+        }
+        const slices = [_][]const interp.Tok{ head.items, body };
+        try ppar.execSlices(c, &par, win, &slices);
+        if (!to_raw and head.items.len == 0 and body.len == 0 and safe == start) {
+            var all_ws = true;
+            for (win[start..]) |ch| {
+                if (!syn.isWs(ch)) {
+                    all_ws = false;
+                    break;
+                }
+            }
+            if (all_ws) safe = win.len;
+        }
+        if (to_raw) {
+            raw_mode = true;
+            try raw.feed(c, gpa, win[safe..]);
+        } else try carry.appendSlice(hgpa, win[safe..]);
+    }
+    if (raw_mode) {
+        try raw.finish(c, gpa);
+    } else if (carry.items.len > 0) {
+        // final: el resto, leído entero
+        try carry.append(hgpa, '\n');
+        head.clearRetainingCapacity();
+        _ = arena.reset(.retain_capacity);
+        const r = try interp.lexWindow(hgpa, carry.items, true, &head, arena.allocator());
+        if (r.stop) {
+            _ = try c.runWindow(carry.items, true);
+        } else {
+            try c.execTokens(carry.items, head.items);
+        }
+    }
+}

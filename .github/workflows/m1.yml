@@ -1,0 +1,53 @@
+name: M1
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      semilla:
+        description: Semilla de generar.py
+        default: '860008013'
+      pdfs:
+        description: PDFs de la arena (vacío = todos)
+        default: ''
+      lectores:
+        description: Lectores
+        default: 'zigzagpdf zigzagpdf-jit kret-pdf-engine'
+jobs:
+  pruebas:
+    runs-on: macos-15  # Apple Silicon (arm64)
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zig 0.15.2
+        run: |
+          curl -sSLo zig.tar.xz https://ziglang.org/download/0.15.2/zig-aarch64-macos-0.15.2.tar.xz
+          echo "3cc2bab367e185cdfb27501c4b30b1b0653c28d9f73df8dc91488e66ece5fa6b  zig.tar.xz" | shasum -a 256 -c
+          tar xf zig.tar.xz && rm zig.tar.xz
+          echo "$PWD/zig-aarch64-macos-0.15.2" >> "$GITHUB_PATH"
+      - run: sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+      - name: Memoria ejecutable (MAP_JIT)
+        run: zig run -O ReleaseSafe ci/jitprobe.zig -lc
+      - name: Pruebas
+        # si fallan, otra vez en ReleaseSafe para ver dónde (traza de pánico)
+        run: zig build test -Doptimize=ReleaseFast --summary all || { zig build test -Doptimize=ReleaseSafe --summary all; exit 1; }
+      - name: Pruebas con el JIT AArch64
+        run: zig build test -Doptimize=ReleaseFast -Da64jit=true --summary all
+  arena:
+    # la arena solo a mano (workflow_dispatch): los minutos de macOS cuentan x10 en privado
+    if: github.event_name == 'workflow_dispatch'
+    needs: pruebas
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy pillow
+      - name: Arena (ZigZagPdf con y sin JIT, kret-pdf-engine, BoquitaPDF)
+        run: sh ci/m1.sh "${{ inputs.semilla }}" "${{ inputs.pdfs }}" "${{ inputs.lectores }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arena
+          path: salida/

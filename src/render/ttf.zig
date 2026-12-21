@@ -1,0 +1,490 @@
+//! TrueType: tablas cmap, hmtx, loca/glyf (con glifos compuestos) y post.
+const std = @import("std");
+const geom = @import("geom.zig");
+const Path = geom.Path;
+const Allocator = std.mem.Allocator;
+
+pub const Font = struct {
+    data: []const u8,
+    units: f64 = 1000,
+    num_glyphs: u32 = 0,
+    loca_long: bool = false,
+    loca: []const u8 = &.{},
+    glyf: []const u8 = &.{},
+    hmtx: []const u8 = &.{},
+    num_hmetrics: u32 = 0,
+    cmap: []const u8 = &.{},
+    post: []const u8 = &.{},
+    // subtablas de cmap elegidas (desplazamientos dentro de cmap)
+    cmap_31: ?usize = null, // Unicode BMP (3,1) o (0,x)
+    cmap_310: ?usize = null, // Unicode completo (3,10)
+    cmap_30: ?usize = null, // símbolo (3,0)
+    cmap_10: ?usize = null, // Mac Roman (1,0)
+
+    pub fn parse(data: []const u8) !Font {
+        var f = Font{ .data = data };
+        if (data.len < 12) return error.Bad;
+        var base: usize = 0;
+        // colección: primera fuente
+        if (std.mem.eql(u8, data[0..4], "ttcf")) {
+            if (data.len < 16) return error.Bad;
+            base = rd32(data, 12);
+        }
+        const ntables = rd16(data, base + 4);
+        var i: usize = 0;
+        while (i < ntables) : (i += 1) {
+            const rec = base + 12 + i * 16;
+            if (rec + 16 > data.len) break;
+            const tag = data[rec .. rec + 4];
+            const off = rd32(data, rec + 8);
+            const len = rd32(data, rec + 12);
+            if (off > data.len) continue;
+            const t = data[off..@min(data.len, off + len)];
+            if (std.mem.eql(u8, tag, "head")) {
+                if (t.len >= 54) {
+                    f.units = @floatFromInt(@max(16, rd16(t, 18)));
+                    f.loca_long = rd16(t, 50) != 0;
+                }
+            } else if (std.mem.eql(u8, tag, "maxp")) {
+                if (t.len >= 6) f.num_glyphs = rd16(t, 4);
+            } else if (std.mem.eql(u8, tag, "loca")) {
+                f.loca = t;
+            } else if (std.mem.eql(u8, tag, "glyf")) {
+                f.glyf = t;
+            } else if (std.mem.eql(u8, tag, "hmtx")) {
+                f.hmtx = t;
+            } else if (std.mem.eql(u8, tag, "hhea")) {
+                if (t.len >= 36) f.num_hmetrics = rd16(t, 34);
+            } else if (std.mem.eql(u8, tag, "cmap")) {
+                f.cmap = t;
+            } else if (std.mem.eql(u8, tag, "post")) {
+                f.post = t;
+            }
+        }
+        f.pickCmaps();
+        return f;
+    }
+
+    fn pickCmaps(f: *Font) void {
+        const c = f.cmap;
+        if (c.len < 4) return;
+        const n = rd16(c, 2);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const rec = 4 + i * 8;
+            if (rec + 8 > c.len) break;
+            const pid = rd16(c, rec);
+            const eid = rd16(c, rec + 2);
+            const off = rd32(c, rec + 4);
+            if (off + 4 > c.len) continue;
+            const fmt = rd16(c, off);
+            if (fmt != 0 and fmt != 4 and fmt != 6 and fmt != 12) continue;
+            if (pid == 3 and eid == 10) f.cmap_310 = off;
+            if ((pid == 3 and eid == 1) or (pid == 0 and f.cmap_31 == null)) f.cmap_31 = off;
+            if (pid == 3 and eid == 0) f.cmap_30 = off;
+            if (pid == 1 and eid == 0) f.cmap_10 = off;
+        }
+    }
+
+    /// Glifo para un código en la subtabla de cmap que empieza en `off`.
+    pub fn lookup(f: *const Font, off_opt: ?usize, code: u32) u32 {
+        const off = off_opt orelse return 0;
+        const c = f.cmap;
+        const fmt = rd16(c, off);
+        switch (fmt) {
+            0 => {
+                if (code < 256 and off + 6 + code < c.len) return c[off + 6 + code];
+                return 0;
+            },
+            4 => {
+                if (code > 0xFFFF) return 0;
+                const segx2 = rd16(c, off + 6);
+                const ends = off + 14;
+                const starts = ends + segx2 + 2;
+                const deltas = starts + segx2;
+                const ranges = deltas + segx2;
+                if (ranges + segx2 > c.len) return 0;
+                // búsqueda binaria del primer segmento con end >= code
+                var lo: usize = 0;
+                var hi: usize = segx2 / 2;
+                while (lo < hi) {
+                    const mid = (lo + hi) / 2;
+                    if (rd16(c, ends + mid * 2) < code) lo = mid + 1 else hi = mid;
+                }
+                if (lo >= segx2 / 2) return 0;
+                const seg = lo;
+                const start = rd16(c, starts + seg * 2);
+                if (code < start) return 0;
+                const delta = rd16(c, deltas + seg * 2);
+                const ro = rd16(c, ranges + seg * 2);
+                if (ro == 0) return (code + delta) & 0xFFFF;
+                const gaddr = ranges + seg * 2 + ro + (code - start) * 2;
+                if (gaddr + 2 > c.len) return 0;
+                const g = rd16(c, gaddr);
+                if (g == 0) return 0;
+                return (g + delta) & 0xFFFF;
+            },
+            6 => {
+                const first = rd16(c, off + 6);
+                const cnt = rd16(c, off + 8);
+                if (code < first or code >= first + cnt) return 0;
+                const a = off + 10 + (code - first) * 2;
+                if (a + 2 > c.len) return 0;
+                return rd16(c, a);
+            },
+            12 => {
+                const ngroups = rd32(c, off + 12);
+                var lo: usize = 0;
+                var hi: usize = ngroups;
+                while (lo < hi) {
+                    const mid = (lo + hi) / 2;
+                    const g = off + 16 + mid * 12;
+                    if (g + 12 > c.len) return 0;
+                    const sc = rd32(c, g);
+                    const ec = rd32(c, g + 4);
+                    if (code < sc) {
+                        hi = mid;
+                    } else if (code > ec) {
+                        lo = mid + 1;
+                    } else return @intCast(rd32(c, g + 8) + (code - sc));
+                }
+                return 0;
+            },
+            else => return 0,
+        }
+    }
+
+    pub fn glyphForUnicode(f: *const Font, u: u32) u32 {
+        if (f.cmap_310) |o| {
+            const g = f.lookup(o, u);
+            if (g != 0) return g;
+        }
+        return f.lookup(f.cmap_31, u);
+    }
+
+    /// Avance horizontal en milésimas de em.
+    pub fn advance(f: *const Font, gid: u32) f64 {
+        if (f.num_hmetrics == 0 or f.hmtx.len < 4) return 0;
+        const i = @min(gid, f.num_hmetrics - 1);
+        if (i * 4 + 2 > f.hmtx.len) return 0;
+        return @as(f64, @floatFromInt(rd16(f.hmtx, i * 4))) * 1000 / f.units;
+    }
+
+    fn glyphRange(f: *const Font, gid: u32) ?[]const u8 {
+        if (gid >= f.num_glyphs and f.num_glyphs != 0) return null;
+        var a: usize = undefined;
+        var b: usize = undefined;
+        if (f.loca_long) {
+            if ((gid + 2) * 4 > f.loca.len) return null;
+            a = rd32(f.loca, gid * 4);
+            b = rd32(f.loca, gid * 4 + 4);
+        } else {
+            if ((gid + 2) * 2 > f.loca.len) return null;
+            a = @as(usize, rd16(f.loca, gid * 2)) * 2;
+            b = @as(usize, rd16(f.loca, gid * 2 + 2)) * 2;
+        }
+        if (b <= a or b > f.glyf.len) return null;
+        return f.glyf[a..b];
+    }
+
+    /// Añade el contorno del glifo a `p`, escalado a 1/1000 de em (espacio de glifo PDF) y
+    /// transformado por m (en esas unidades).
+    pub fn outline(f: *const Font, gpa: Allocator, gid: u32, p: *Path, m: [6]f64, depth: u32) Allocator.Error!void {
+        if (depth > 8) return;
+        const g = f.glyphRange(gid) orelse return;
+        if (g.len < 10) return;
+        const nc: i16 = @bitCast(rd16(g, 0));
+        const s = 1000 / f.units;
+        if (nc >= 0) {
+            const ncont: usize = @intCast(nc);
+            if (10 + ncont * 2 + 2 > g.len) return;
+            const npts: usize = @as(usize, rd16(g, 10 + (ncont - 1) * 2)) + 1;
+            if (ncont == 0) return;
+            const ilen = rd16(g, 10 + ncont * 2);
+            var pos: usize = 12 + ncont * 2 + ilen;
+            if (npts > 65536) return;
+            const flags = try gpa.alloc(u8, npts);
+            defer gpa.free(flags);
+            const xs = try gpa.alloc(f64, npts);
+            defer gpa.free(xs);
+            const ys = try gpa.alloc(f64, npts);
+            defer gpa.free(ys);
+            var i: usize = 0;
+            while (i < npts) {
+                if (pos >= g.len) return;
+                const fl = g[pos];
+                pos += 1;
+                flags[i] = fl;
+                i += 1;
+                if (fl & 8 != 0) {
+                    if (pos >= g.len) return;
+                    var rep = g[pos];
+                    pos += 1;
+                    while (rep > 0 and i < npts) : (rep -= 1) {
+                        flags[i] = fl;
+                        i += 1;
+                    }
+                }
+            }
+            var v: i32 = 0;
+            for (0..npts) |k| {
+                const fl = flags[k];
+                if (fl & 2 != 0) {
+                    if (pos >= g.len) return;
+                    const d: i32 = g[pos];
+                    pos += 1;
+                    v += if (fl & 16 != 0) d else -d;
+                } else if (fl & 16 == 0) {
+                    if (pos + 2 > g.len) return;
+                    v += @as(i16, @bitCast(rd16(g, pos)));
+                    pos += 2;
+                }
+                xs[k] = @floatFromInt(v);
+            }
+            v = 0;
+            for (0..npts) |k| {
+                const fl = flags[k];
+                if (fl & 4 != 0) {
+                    if (pos >= g.len) return;
+                    const d: i32 = g[pos];
+                    pos += 1;
+                    v += if (fl & 32 != 0) d else -d;
+                } else if (fl & 32 == 0) {
+                    if (pos + 2 > g.len) return;
+                    v += @as(i16, @bitCast(rd16(g, pos)));
+                    pos += 2;
+                }
+                ys[k] = @floatFromInt(v);
+            }
+            var start: usize = 0;
+            for (0..ncont) |ci| {
+                const end: usize = @as(usize, rd16(g, 10 + ci * 2)) + 1;
+                if (end > npts or end <= start) {
+                    start = end;
+                    continue;
+                }
+                try emitContour(gpa, p, flags[start..end], xs[start..end], ys[start..end], m, s);
+                start = end;
+            }
+            return;
+        }
+        // compuesto
+        var pos: usize = 10;
+        while (pos + 4 <= g.len) {
+            const fl = rd16(g, pos);
+            const sub = rd16(g, pos + 2);
+            pos += 4;
+            var dx: f64 = 0;
+            var dy: f64 = 0;
+            if (fl & 1 != 0) {
+                if (pos + 4 > g.len) return;
+                dx = @floatFromInt(@as(i16, @bitCast(rd16(g, pos))));
+                dy = @floatFromInt(@as(i16, @bitCast(rd16(g, pos + 2))));
+                pos += 4;
+            } else {
+                if (pos + 2 > g.len) return;
+                dx = @floatFromInt(@as(i8, @bitCast(g[pos])));
+                dy = @floatFromInt(@as(i8, @bitCast(g[pos + 1])));
+                pos += 2;
+            }
+            var a: f64 = 1;
+            var b: f64 = 0;
+            var c: f64 = 0;
+            var d: f64 = 1;
+            if (fl & 8 != 0) {
+                if (pos + 2 > g.len) return;
+                a = f2dot14(rd16(g, pos));
+                d = a;
+                pos += 2;
+            } else if (fl & 0x40 != 0) {
+                if (pos + 4 > g.len) return;
+                a = f2dot14(rd16(g, pos));
+                d = f2dot14(rd16(g, pos + 2));
+                pos += 4;
+            } else if (fl & 0x80 != 0) {
+                if (pos + 8 > g.len) return;
+                a = f2dot14(rd16(g, pos));
+                b = f2dot14(rd16(g, pos + 2));
+                c = f2dot14(rd16(g, pos + 4));
+                d = f2dot14(rd16(g, pos + 6));
+                pos += 8;
+            }
+            // (los argumentos como índices de puntos, flag 2 = 0, no se admiten: se ignora el desplazamiento)
+            if (fl & 2 == 0) {
+                dx = 0;
+                dy = 0;
+            }
+            const sc = s;
+            // componente en unidades de la fuente -> 1/1000 em, luego m
+            const cm = [6]f64{ a, b, c, d, dx * sc, dy * sc };
+            const mm = mulM(cm, m);
+            try f.outlineScaled(gpa, sub, p, mm, depth + 1);
+            if (fl & 0x20 == 0) break;
+        }
+    }
+
+    fn outlineScaled(f: *const Font, gpa: Allocator, gid: u32, p: *Path, m: [6]f64, depth: u32) Allocator.Error!void {
+        // las coordenadas de la subcomponente ya se escalan a 1/1000 en outline(); m incluye
+        // solo la transformación del componente
+        try f.outline(gpa, gid, p, m, depth);
+    }
+
+    /// Nombre de glifo (tabla post formato 2), para fuentes con /Differences.
+    pub fn glyphByName(f: *const Font, name: []const u8) u32 {
+        const t = f.post;
+        if (t.len < 34) return 0;
+        if (rd32(t, 0) != 0x00020000) return 0;
+        const n = rd16(t, 32);
+        if (34 + n * 2 > t.len) return 0;
+        // nombres Pascal a partir del índice 258
+        var names = std.ArrayList([]const u8).empty;
+        _ = &names;
+        var pos: usize = 34 + n * 2;
+        var extra: [1024][]const u8 = undefined;
+        var ne: usize = 0;
+        while (pos < t.len and ne < extra.len) {
+            const l = t[pos];
+            if (pos + 1 + l > t.len) break;
+            extra[ne] = t[pos + 1 .. pos + 1 + l];
+            ne += 1;
+            pos += 1 + l;
+        }
+        for (0..n) |gi| {
+            const idx = rd16(t, 34 + gi * 2);
+            const nm: []const u8 = if (idx < 258) mac_names[idx] else if (idx - 258 < ne) extra[idx - 258] else "";
+            if (std.mem.eql(u8, nm, name)) return @intCast(gi);
+        }
+        return 0;
+    }
+};
+
+fn emitContour(gpa: Allocator, p: *Path, fl: []const u8, xs: []const f64, ys: []const f64, m: [6]f64, s: f64) !void {
+    const n = fl.len;
+    const T = struct {
+        fn ap(mm: [6]f64, x: f64, y: f64) [2]f64 {
+            return .{ mm[0] * x + mm[2] * y + mm[4], mm[1] * x + mm[3] * y + mm[5] };
+        }
+    };
+    // punto inicial: el primero "on"; si no hay, el medio entre los dos primeros
+    var first: usize = n;
+    for (0..n) |i| {
+        if (fl[i] & 1 != 0) {
+            first = i;
+            break;
+        }
+    }
+    var sx: f64 = undefined;
+    var sy: f64 = undefined;
+    if (first == n) {
+        sx = (xs[0] + xs[1 % n]) / 2;
+        sy = (ys[0] + ys[1 % n]) / 2;
+        first = 0;
+    } else {
+        sx = xs[first];
+        sy = ys[first];
+    }
+    const st = T.ap(m, sx * s, sy * s);
+    try p.moveTo(gpa, st[0], st[1]);
+    var cx = sx;
+    var cy = sy;
+    var have_ctrl = false;
+    var qx: f64 = 0;
+    var qy: f64 = 0;
+    var k: usize = 1;
+    while (k <= n) : (k += 1) {
+        const i = (first + k) % n;
+        const on = fl[i] & 1 != 0;
+        const x = if (k == n) sx else xs[i];
+        const y = if (k == n) sy else ys[i];
+        const is_on = if (k == n) true else on;
+        if (is_on) {
+            if (have_ctrl) {
+                try quad(gpa, p, m, s, cx, cy, qx, qy, x, y);
+                have_ctrl = false;
+            } else {
+                const q = T.ap(m, x * s, y * s);
+                try p.lineTo(gpa, q[0], q[1]);
+            }
+            cx = x;
+            cy = y;
+        } else {
+            if (have_ctrl) {
+                const mx = (qx + x) / 2;
+                const my = (qy + y) / 2;
+                try quad(gpa, p, m, s, cx, cy, qx, qy, mx, my);
+                cx = mx;
+                cy = my;
+            }
+            qx = x;
+            qy = y;
+            have_ctrl = true;
+        }
+    }
+    if (have_ctrl) try quad(gpa, p, m, s, cx, cy, qx, qy, sx, sy);
+    try p.close(gpa);
+}
+
+fn quad(gpa: Allocator, p: *Path, m: [6]f64, s: f64, x0: f64, y0: f64, qx: f64, qy: f64, x1: f64, y1: f64) !void {
+    const c1x = x0 + 2.0 / 3.0 * (qx - x0);
+    const c1y = y0 + 2.0 / 3.0 * (qy - y0);
+    const c2x = x1 + 2.0 / 3.0 * (qx - x1);
+    const c2y = y1 + 2.0 / 3.0 * (qy - y1);
+    const a = [2]f64{ m[0] * c1x * s + m[2] * c1y * s + m[4], m[1] * c1x * s + m[3] * c1y * s + m[5] };
+    const b = [2]f64{ m[0] * c2x * s + m[2] * c2y * s + m[4], m[1] * c2x * s + m[3] * c2y * s + m[5] };
+    const e = [2]f64{ m[0] * x1 * s + m[2] * y1 * s + m[4], m[1] * x1 * s + m[3] * y1 * s + m[5] };
+    try p.curveTo(gpa, a[0], a[1], b[0], b[1], e[0], e[1]);
+}
+
+pub fn mulM(a: [6]f64, b: [6]f64) [6]f64 {
+    return .{
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    };
+}
+
+fn f2dot14(v: u16) f64 {
+    return @as(f64, @floatFromInt(@as(i16, @bitCast(v)))) / 16384.0;
+}
+
+pub inline fn rd16(d: []const u8, o: usize) u16 {
+    if (o + 2 > d.len) return 0;
+    return (@as(u16, d[o]) << 8) | d[o + 1];
+}
+pub inline fn rd32(d: []const u8, o: usize) u32 {
+    if (o + 4 > d.len) return 0;
+    return std.mem.readInt(u32, d[o..][0..4], .big);
+}
+
+/// Los 258 nombres estándar de Macintosh (tabla post).
+pub const mac_names = [258][]const u8{
+    ".notdef",        ".null",          "nonmarkingreturn", "space",          "exclam",        "quotedbl",       "numbersign",    "dollar",        "percent",        "ampersand",
+    "quotesingle",    "parenleft",      "parenright",       "asterisk",       "plus",          "comma",          "hyphen",        "period",        "slash",          "zero",
+    "one",            "two",            "three",            "four",           "five",          "six",            "seven",         "eight",         "nine",           "colon",
+    "semicolon",      "less",           "equal",            "greater",        "question",      "at",             "A",             "B",             "C",              "D",
+    "E",              "F",              "G",                "H",              "I",             "J",              "K",             "L",             "M",              "N",
+    "O",              "P",              "Q",                "R",              "S",             "T",              "U",             "V",             "W",              "X",
+    "Y",              "Z",              "bracketleft",      "backslash",      "bracketright",  "asciicircum",    "underscore",    "grave",         "a",              "b",
+    "c",              "d",              "e",                "f",              "g",             "h",              "i",             "j",             "k",              "l",
+    "m",              "n",              "o",                "p",              "q",             "r",              "s",             "t",             "u",              "v",
+    "w",              "x",              "y",                "z",              "braceleft",     "bar",            "braceright",    "asciitilde",    "Adieresis",      "Aring",
+    "Ccedilla",       "Eacute",         "Ntilde",           "Odieresis",      "Udieresis",     "aacute",         "agrave",        "acircumflex",   "adieresis",      "atilde",
+    "aring",          "ccedilla",       "eacute",           "egrave",         "ecircumflex",   "edieresis",      "iacute",        "igrave",        "icircumflex",    "idieresis",
+    "ntilde",         "oacute",         "ograve",           "ocircumflex",    "odieresis",     "otilde",         "uacute",        "ugrave",        "ucircumflex",    "udieresis",
+    "dagger",         "degree",         "cent",             "sterling",       "section",       "bullet",         "paragraph",     "germandbls",    "registered",     "copyright",
+    "trademark",      "acute",          "dieresis",         "notequal",       "AE",            "Oslash",         "infinity",      "plusminus",     "lessequal",      "greaterequal",
+    "yen",            "mu",             "partialdiff",      "summation",      "product",       "pi",             "integral",      "ordfeminine",   "ordmasculine",   "Omega",
+    "ae",             "oslash",         "questiondown",     "exclamdown",     "logicalnot",    "radical",        "florin",        "approxequal",   "Delta",          "guillemotleft",
+    "guillemotright", "ellipsis",       "nonbreakingspace", "Agrave",         "Atilde",        "Otilde",         "OE",            "oe",            "endash",         "emdash",
+    "quotedblleft",   "quotedblright",  "quoteleft",        "quoteright",     "divide",        "lozenge",        "ydieresis",     "Ydieresis",     "fraction",       "currency",
+    "guilsinglleft",  "guilsinglright", "fi",               "fl",             "daggerdbl",     "periodcentered", "quotesinglbase", "quotedblbase", "perthousand",    "Acircumflex",
+    "Ecircumflex",    "Aacute",         "Edieresis",        "Egrave",         "Iacute",        "Icircumflex",    "Idieresis",     "Igrave",        "Oacute",         "Ocircumflex",
+    "apple",          "Ograve",         "Uacute",           "Ucircumflex",    "Ugrave",        "dotlessi",       "circumflex",    "tilde",         "macron",         "breve",
+    "dotaccent",      "ring",           "cedilla",          "hungarumlaut",   "ogonek",        "caron",          "Lslash",        "lslash",        "Scaron",         "scaron",
+    "Zcaron",         "zcaron",         "brokenbar",        "Eth",            "eth",           "Yacute",         "yacute",        "Thorn",         "thorn",          "minus",
+    "multiply",       "onesuperior",    "twosuperior",      "threesuperior",  "onehalf",       "onequarter",     "threequarters", "franc",         "Gbreve",         "gbreve",
+    "Idotaccent",     "Scedilla",       "scedilla",         "Cacute",         "cacute",        "Ccaron",         "ccaron",        "dcroat",
+};

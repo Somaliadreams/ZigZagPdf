@@ -1,0 +1,313 @@
+//! Filtros de stream PDF (salvo los de imagen, que decodifica image.zig).
+const std = @import("std");
+const inflate = @import("inflate.zig");
+const pinflate = @import("pinflate.zig");
+
+pub const Error = error{ OutOfMemory, BadData, Unsupported };
+
+pub fn ascii85(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, in.len * 4 / 5 + 8);
+    var tuple: u32 = 0;
+    var n: u32 = 0;
+    var i: usize = 0;
+    if (in.len >= 2 and in[0] == '<' and in[1] == '~') i = 2;
+    while (i < in.len) : (i += 1) {
+        const c = in[i];
+        if (c == '~') break;
+        if (c == 'z' and n == 0) {
+            try out.appendSlice(gpa, &[_]u8{ 0, 0, 0, 0 });
+            continue;
+        }
+        if (c < '!' or c > 'u') continue; // espacios y basura
+        tuple = tuple *% 85 +% (c - '!');
+        n += 1;
+        if (n == 5) {
+            try out.appendSlice(gpa, &[_]u8{ @truncate(tuple >> 24), @truncate(tuple >> 16), @truncate(tuple >> 8), @truncate(tuple) });
+            tuple = 0;
+            n = 0;
+        }
+    }
+    if (n > 1) {
+        var k = n;
+        while (k < 5) : (k += 1) tuple = tuple *% 85 +% 84;
+        const bytes = [4]u8{ @truncate(tuple >> 24), @truncate(tuple >> 16), @truncate(tuple >> 8), @truncate(tuple) };
+        try out.appendSlice(gpa, bytes[0 .. n - 1]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn asciiHex(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
+    var out = try gpa.alloc(u8, in.len / 2 + 1);
+    var o: usize = 0;
+    var hi: ?u8 = null;
+    for (in) |c| {
+        if (c == '>') break;
+        const v: u8 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => continue,
+        };
+        if (hi) |h| {
+            out[o] = h * 16 + v;
+            o += 1;
+            hi = null;
+        } else hi = v;
+    }
+    if (hi) |h| {
+        out[o] = h * 16;
+        o += 1;
+    }
+    return shrink(gpa, out, o);
+}
+
+pub fn runLength(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < in.len) {
+        const l = in[i];
+        i += 1;
+        if (l == 128) break;
+        if (l < 128) {
+            const n = @min(@as(usize, l) + 1, in.len - i);
+            try out.appendSlice(gpa, in[i .. i + n]);
+            i += n;
+        } else {
+            if (i >= in.len) break;
+            try out.appendNTimes(gpa, in[i], 257 - @as(usize, l));
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn lzw(gpa: std.mem.Allocator, in: []const u8, early_change: bool) Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, in.len * 3);
+    // Tabla: prefijo (índice) + último byte + longitud, para reconstruir sin recursión.
+    var prefix: [4096]u16 = undefined;
+    var suffix: [4096]u8 = undefined;
+    var length: [4096]u16 = undefined;
+    var first: [4096]u8 = undefined;
+    for (0..256) |k| {
+        prefix[k] = 0xFFFF;
+        suffix[k] = @intCast(k);
+        length[k] = 1;
+        first[k] = @intCast(k);
+    }
+    var next_code: u32 = 258;
+    var code_len: u5 = 9;
+    var bitbuf: u32 = 0;
+    var bitcnt: u5 = 0;
+    var i: usize = 0;
+    var prev: ?u16 = null;
+    var tmp: [4096]u8 = undefined;
+    const early: u32 = if (early_change) 1 else 0;
+    while (true) {
+        while (bitcnt < code_len) {
+            if (i >= in.len) return out.toOwnedSlice(gpa);
+            bitbuf = (bitbuf << 8) | in[i];
+            i += 1;
+            bitcnt += 8;
+        }
+        const code: u16 = @intCast((bitbuf >> (bitcnt - code_len)) & ((@as(u32, 1) << code_len) - 1));
+        bitcnt -= code_len;
+        if (code == 256) {
+            next_code = 258;
+            code_len = 9;
+            prev = null;
+            continue;
+        }
+        if (code == 257) break;
+        var cur: u16 = code;
+        if (prev) |p| {
+            if (code > next_code or next_code >= 4096) {
+                if (code > next_code) return out.toOwnedSlice(gpa); // dañado
+            }
+            if (next_code < 4096) {
+                const fbyte = if (code < next_code) first[code] else first[p];
+                prefix[next_code] = p;
+                suffix[next_code] = fbyte;
+                length[next_code] = length[p] + 1;
+                first[next_code] = first[p];
+                next_code += 1;
+            }
+        } else if (code >= 258) {
+            return out.toOwnedSlice(gpa);
+        }
+        // emitir cur
+        const n = length[cur];
+        var k: usize = n;
+        while (k > 0) {
+            k -= 1;
+            tmp[k] = suffix[cur];
+            cur = prefix[cur];
+            if (cur == 0xFFFF) break;
+        }
+        try out.appendSlice(gpa, tmp[0..n]);
+        prev = code;
+        if (next_code + early >= 512 and code_len == 9) code_len = 10 else if (next_code + early >= 1024 and code_len == 10) code_len = 11 else if (next_code + early >= 2048 and code_len == 11) code_len = 12;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Predictores TIFF (2) y PNG (10..15). Devuelve los datos sin predictor (nuevo buffer).
+pub fn unpredict(gpa: std.mem.Allocator, data: []const u8, predictor: i64, colors_in: i64, bpc_in: i64, columns_in: i64) Error![]u8 {
+    if (predictor <= 1) return error.Unsupported;
+    const colors: usize = @intCast(std.math.clamp(colors_in, 1, 32));
+    const bpc: usize = @intCast(std.math.clamp(bpc_in, 1, 16));
+    const columns: usize = @intCast(std.math.clamp(columns_in, 1, 1 << 24));
+    const bpp = @max(1, (colors * bpc + 7) / 8);
+    const row = (colors * bpc * columns + 7) / 8;
+    if (predictor == 2) {
+        var out = try gpa.dupe(u8, data);
+        if (bpc == 8) {
+            var r: usize = 0;
+            while (r + row <= out.len) : (r += row) {
+                var k: usize = bpp;
+                while (k < row) : (k += 1) out[r + k] +%= out[r + k - bpp];
+            }
+        } else if (bpc == 16) {
+            var r: usize = 0;
+            while (r + row <= out.len) : (r += row) {
+                var k: usize = colors * 2;
+                while (k + 1 < row) : (k += 2) {
+                    const a = (@as(u16, out[r + k]) << 8) | out[r + k + 1];
+                    const b = (@as(u16, out[r + k - colors * 2]) << 8) | out[r + k - colors * 2 + 1];
+                    const s = a +% b;
+                    out[r + k] = @truncate(s >> 8);
+                    out[r + k + 1] = @truncate(s);
+                }
+            }
+        } else {
+            // bpc < 8: por componente en bits
+            var r: usize = 0;
+            while (r + row <= out.len) : (r += row) {
+                const line = out[r .. r + row];
+                const mask: u32 = (@as(u32, 1) << @intCast(bpc)) - 1;
+                var prev = [_]u32{0} ** 32;
+                var x: usize = 0;
+                while (x < columns) : (x += 1) {
+                    for (0..colors) |c| {
+                        const bit = (x * colors + c) * bpc;
+                        const v = getBits(line, bit, bpc);
+                        const nv = (v + prev[c]) & mask;
+                        prev[c] = nv;
+                        setBits(line, bit, bpc, nv);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    // PNG: cada fila lleva un byte de tipo de filtro.
+    const nrows = data.len / (row + 1);
+    var out = try gpa.alloc(u8, nrows * row);
+    const zero = try gpa.alloc(u8, row);
+    defer gpa.free(zero);
+    @memset(zero, 0);
+    var r: usize = 0;
+    while (r < nrows) : (r += 1) {
+        const src = data[r * (row + 1) ..][0 .. row + 1];
+        const ft = src[0];
+        const cur = out[r * row ..][0..row];
+        const up = if (r > 0) out[(r - 1) * row ..][0..row] else zero;
+        const s = src[1..];
+        switch (ft) {
+            0 => @memcpy(cur, s),
+            1 => {
+                for (0..row) |k| cur[k] = s[k] +% (if (k >= bpp) cur[k - bpp] else 0);
+            },
+            2 => {
+                for (0..row) |k| cur[k] = s[k] +% up[k];
+            },
+            3 => {
+                for (0..row) |k| {
+                    const a: u16 = if (k >= bpp) cur[k - bpp] else 0;
+                    cur[k] = s[k] +% @as(u8, @intCast((a + up[k]) / 2));
+                }
+            },
+            4 => {
+                for (0..row) |k| {
+                    const a: i16 = if (k >= bpp) cur[k - bpp] else 0;
+                    const b: i16 = up[k];
+                    const c: i16 = if (k >= bpp) up[k - bpp] else 0;
+                    const p = a + b - c;
+                    const pa = @abs(p - a);
+                    const pb = @abs(p - b);
+                    const pc = @abs(p - c);
+                    const pred: i16 = if (pa <= pb and pa <= pc) a else if (pb <= pc) b else c;
+                    cur[k] = s[k] +% @as(u8, @intCast(pred));
+                }
+            },
+            else => @memcpy(cur, s),
+        }
+    }
+    return out;
+}
+
+fn getBits(line: []const u8, bit: usize, n: usize) u32 {
+    var v: u32 = 0;
+    for (0..n) |k| {
+        const b = bit + k;
+        v = (v << 1) | ((line[b >> 3] >> @intCast(7 - (b & 7))) & 1);
+    }
+    return v;
+}
+fn setBits(line: []u8, bit: usize, n: usize, v: u32) void {
+    for (0..n) |k| {
+        const b = bit + k;
+        const bitv: u8 = @intCast((v >> @intCast(n - 1 - k)) & 1);
+        const sh: u3 = @intCast(7 - (b & 7));
+        line[b >> 3] = (line[b >> 3] & ~(@as(u8, 1) << sh)) | (bitv << sh);
+    }
+}
+
+pub fn shrink(gpa: std.mem.Allocator, buf: []u8, n: usize) Error![]u8 {
+    if (n == buf.len) return buf;
+    if (gpa.resize(buf, n)) return buf[0..n];
+    const e = try gpa.alloc(u8, n);
+    @memcpy(e, buf[0..n]);
+    gpa.free(buf);
+    return e;
+}
+
+pub fn flate(gpa: std.mem.Allocator, in: []const u8, hint: usize, max_out: usize) Error![]u8 {
+    // flujos grandes: en paralelo (si algo falla, el camino secuencial, más tolerante)
+    if (in.len >= (4 << 20)) {
+        if (flateParallel(gpa, in, hint, max_out)) |out| return out else |e| if (e == error.OutOfMemory) return Error.OutOfMemory;
+    }
+    return inflate.inflateAlloc(gpa, in, hint, max_out) catch |e| switch (e) {
+        error.OutOfMemory => Error.OutOfMemory,
+        else => Error.BadData,
+    };
+}
+
+fn flateParallel(gpa: std.mem.Allocator, in: []const u8, hint: usize, max_out: usize) ![]u8 {
+    const Sink = struct {
+        gpa: std.mem.Allocator,
+        out: std.ArrayList(u8) = .empty,
+        max: usize,
+        pub fn consume(sk: *@This(), bytes: []const u8) !void {
+            if (sk.out.items.len + bytes.len > sk.max) return error.TooBig;
+            try sk.out.appendSlice(sk.gpa, bytes);
+        }
+    };
+    var sk = Sink{ .gpa = gpa, .max = max_out };
+    errdefer sk.out.deinit(gpa);
+    try sk.out.ensureTotalCapacity(gpa, @min(if (hint > 0) hint else in.len * 4, max_out));
+    const start = inflate.skipZlibHeader(in);
+    _ = try pinflate.runHint(gpa, in[start..], &sk, hint);
+    return sk.out.toOwnedSlice(gpa);
+}
+
+test "a85" {
+    const gpa = std.testing.allocator;
+    const r = try ascii85(gpa, "87cURD]i,\"Ebo80~>");
+    defer gpa.free(r);
+    try std.testing.expectEqualStrings("Hello World!", r);
+}

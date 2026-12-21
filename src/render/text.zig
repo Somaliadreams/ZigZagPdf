@@ -1,0 +1,909 @@
+//! Fuentes PDF y dibujo de texto.
+//!
+//! - Simples (Type1, TrueType, MMType1) con codificación base y /Differences.
+//! - Compuestas (Type0) con CMap Identity o incrustado, /W, /DW y CIDToGIDMap.
+//! - Type3: cada glifo es un contenido que se ejecuta.
+//! Contornos: TrueType incrustado (FontFile2) o, si no hay nada utilizable, una fuente del
+//! sistema equivalente (Arial para Helvetica, Times New Roman, Courier New...).
+//! Los glifos que miden pocos píxeles se "salpican": su tinta exacta (área del contorno) se
+//! reparte en los píxeles vecinos, sin rasterizar el contorno.
+const std = @import("std");
+const syn = @import("../syntax.zig");
+const platform = @import("../platform.zig");
+const geom = @import("geom.zig");
+const raster = @import("raster.zig");
+const canvas = @import("canvas.zig");
+const interp = @import("interp.zig");
+const ttf = @import("ttf.zig");
+const type1 = @import("type1.zig");
+const cff = @import("cff.zig");
+const enc = @import("encodings.zig");
+
+const Obj = syn.Obj;
+const Dict = syn.Dict;
+const Matrix = geom.Matrix;
+const Rect = geom.Rect;
+const Path = geom.Path;
+const Allocator = std.mem.Allocator;
+
+pub const GlyphInfo = struct {
+    path: Path = .{},
+    bbox: Rect = Rect.empty,
+    ink: f64 = 0, // área de tinta en (1/1000 em)²
+    cx: f64 = 0, // centroide de la tinta
+    cy: f64 = 0,
+};
+
+const Kind = enum { simple, type0, type3 };
+
+const CodeRange = struct { lo: u32, hi: u32, len: u8 };
+const CidRange = struct { lo: u32, hi: u32, cid: u32 };
+
+pub const Font = struct {
+    gpa: Allocator,
+    kind: Kind,
+    vertical: bool = false,
+    // métricas (en milésimas de em; en Type3 ya convertidas)
+    widths: [256]f64 = [_]f64{0} ** 256,
+    has_width: [256]bool = [_]bool{false} ** 256,
+    missing_width: f64 = 0,
+    // compuestas
+    dw: f64 = 1000,
+    wmap: std.AutoHashMapUnmanaged(u32, f64) = .empty,
+    code_ranges: []CodeRange = &.{},
+    cid_ranges: []CidRange = &.{},
+    identity: bool = true,
+    cid_to_gid: ?[]const u8 = null,
+    // contornos
+    tt: ?ttf.Font = null,
+    t1: ?type1.Font = null, // Type 1 incrustada (FontFile)
+    cf: ?cff.Font = null, // CFF incrustada (FontFile3: Type1C, CIDFontType0C u OpenType con CFF)
+    substitute: bool = false,
+    code_gid: [256]u32 = [_]u32{0} ** 256,
+    glyphs: std.AutoHashMapUnmanaged(u32, *GlyphInfo) = .empty,
+    // Type3
+    t3_procs: Dict = .{},
+    t3_matrix: Matrix = .{ .a = 0.001, .d = 0.001 },
+    t3_res: ?Dict = null,
+    t3_names: [256]?[]const u8 = [_]?[]const u8{null} ** 256,
+    t3_cache: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    /// fuentes simples: por código, {avance, tinta, cx, cy} (texto diminuto)
+    tiny: ?*[256][4]f64 = null,
+
+    pub fn deinit(f: *Font) void {
+        if (f.tiny) |t| f.gpa.destroy(t);
+        var it = f.glyphs.valueIterator();
+        while (it.next()) |g| {
+            g.*.path.deinit(f.gpa);
+            f.gpa.destroy(g.*);
+        }
+        f.glyphs.deinit(f.gpa);
+        f.wmap.deinit(f.gpa);
+        f.t3_cache.deinit(f.gpa);
+    }
+
+    pub fn load(r: *interp.Renderer, o: Obj) !*Font {
+        const doc = r.doc;
+        const d = o.getDict() orelse return error.Bad;
+        const st = doc.getDictKey(d, "Subtype").getName() orelse "Type1";
+        const f = try r.arena().create(Font);
+        f.* = .{ .gpa = r.gpa, .kind = .simple };
+        if (std.mem.eql(u8, st, "Type0")) {
+            f.kind = .type0;
+            try f.loadType0(r, d);
+        } else if (std.mem.eql(u8, st, "Type3")) {
+            f.kind = .type3;
+            try f.loadType3(r, d);
+        } else {
+            try f.loadSimple(r, d, st);
+        }
+        return f;
+    }
+
+    fn loadWidths(f: *Font, r: *interp.Renderer, d: Dict, scale: f64) void {
+        const doc = r.doc;
+        const first = doc.getInt(d, "FirstChar", 0);
+        if (doc.getDictKey(d, "Widths").getArray()) |a| {
+            for (a, 0..) |w, i| {
+                const code = first + @as(i64, @intCast(i));
+                if (code < 0 or code > 255) continue;
+                f.widths[@intCast(code)] = (doc.resolve(w).asNum() orelse 0) * scale;
+                f.has_width[@intCast(code)] = true;
+            }
+        }
+        if (doc.getDictKey(d, "FontDescriptor").getDict()) |fd| f.missing_width = doc.getNum(fd, "MissingWidth", 0) * scale;
+    }
+
+    /// Nombres de glifo por código: codificación base + /Differences.
+    fn encodingNames(r: *interp.Renderer, d: Dict, default: *const [256]?[]const u8) [256]?[]const u8 {
+        const doc = r.doc;
+        var names = default.*;
+        const e = doc.getDictKey(d, "Encoding");
+        var base: ?[]const u8 = e.getName();
+        var diffs: ?[]const Obj = null;
+        if (e.getDict()) |ed| {
+            base = doc.getDictKey(ed, "BaseEncoding").getName();
+            diffs = doc.getDictKey(ed, "Differences").getArray();
+        }
+        if (base) |b| {
+            if (enc.byName(b)) |t| names = t.*;
+        }
+        if (diffs) |a| {
+            var code: i64 = 0;
+            for (a) |x| {
+                const v = doc.resolve(x);
+                switch (v) {
+                    .int => |i| code = i,
+                    .real => |rr| code = @intFromFloat(rr),
+                    .name => |n| {
+                        if (code >= 0 and code < 256) names[@intCast(code)] = n;
+                        code += 1;
+                    },
+                    else => {},
+                }
+            }
+        }
+        return names;
+    }
+
+    fn loadSimple(f: *Font, r: *interp.Renderer, d: Dict, subtype: []const u8) !void {
+        const doc = r.doc;
+        f.loadWidths(r, d, 1);
+        const fd = doc.getDictKey(d, "FontDescriptor").getDict();
+        var flags: i64 = 0;
+        if (fd) |x| flags = doc.getInt(x, "Flags", 0);
+        const symbolic = flags & 4 != 0;
+        const base_name = doc.getDictKey(d, "BaseFont").getName() orelse "";
+        // contornos incrustados
+        if (fd) |x| {
+            if (doc.getDictKey(x, "FontFile2") == .stream) {
+                const s = doc.getDictKey(x, "FontFile2").stream;
+                if (doc.decodeStreamRaw(s, r.arena(), 64 << 20)) |data| {
+                    f.tt = ttf.Font.parse(data) catch null;
+                } else |_| {}
+            } else if (doc.getDictKey(x, "FontFile3") == .stream) {
+                const s = doc.getDictKey(x, "FontFile3").stream;
+                if (doc.decodeStreamRaw(s, r.arena(), 64 << 20)) |data| {
+                    if (doc.getDictKey(s.dict, "Subtype").isName("OpenType")) {
+                        const t = ttf.Font.parse(data) catch null;
+                        if (t) |tt| {
+                            if (tt.glyf.len > 0) f.tt = tt;
+                        }
+                    }
+                    // Type1C, u OpenType con contornos CFF
+                    if (f.tt == null) f.cf = cff.Font.parse(r.arena(), data) catch null;
+                } else |_| {}
+            } else if (doc.getDictKey(x, "FontFile") == .stream) {
+                if (doc.decodeStreamRaw(doc.getDictKey(x, "FontFile").stream, r.arena(), 64 << 20)) |data| {
+                    f.t1 = type1.Font.parse(r.arena(), data) catch null;
+                } else |_| {}
+            }
+        }
+        if (f.t1) |*t| return f.mapByNames(r, d, t);
+        if (f.cf) |*t| return f.mapByNames(r, d, t);
+        const is_tt = std.mem.eql(u8, subtype, "TrueType");
+        const default_names: *const [256]?[]const u8 = if (is_tt and !symbolic) &enc.standard else if (std.mem.indexOf(u8, base_name, "Symbol") != null) &enc.standard else &enc.standard;
+        const names = encodingNames(r, d, default_names);
+        const has_enc = d.get("Encoding") != null;
+        if (f.tt == null) {
+            f.tt = systemFont(base_name, flags);
+            f.substitute = f.tt != null;
+        }
+        const tt = if (f.tt) |*t| t else return;
+        for (0..256) |code| {
+            var gid: u32 = 0;
+            const name = names[code];
+            if (!f.substitute and (symbolic or (tt.cmap_31 == null and tt.cmap_310 == null)) and !(has_enc and !symbolic)) {
+                const cc: u32 = @intCast(code);
+                gid = tt.lookup(tt.cmap_30, cc);
+                if (gid == 0) gid = tt.lookup(tt.cmap_30, 0xF000 + cc);
+                if (gid == 0) gid = tt.lookup(tt.cmap_30, 0xF100 + cc);
+                if (gid == 0) gid = tt.lookup(tt.cmap_30, 0xF200 + cc);
+                if (gid == 0) gid = tt.lookup(tt.cmap_10, cc);
+                if (gid == 0 and tt.cmap_30 == null and tt.cmap_10 == null and tt.cmap_31 == null) gid = cc;
+            }
+            if (gid == 0) {
+                if (name) |n| {
+                    const u = enc.nameToUnicode(n);
+                    if (u != 0) gid = tt.glyphForUnicode(u);
+                    if (gid == 0 and !f.substitute) gid = tt.glyphByName(n);
+                    if (gid == 0 and !f.substitute) {
+                        if (enc.macCode(n)) |mc| gid = tt.lookup(tt.cmap_10, mc);
+                    }
+                } else if (f.substitute) {
+                    gid = tt.glyphForUnicode(@intCast(code));
+                }
+            }
+            if (gid == 0 and !f.substitute) {
+                const cc: u32 = @intCast(code);
+                gid = tt.lookup(tt.cmap_30, 0xF000 + cc);
+                if (gid == 0) gid = tt.lookup(tt.cmap_10, cc);
+            }
+            f.code_gid[code] = gid;
+            if (!f.has_width[code] and gid != 0) {
+                f.widths[code] = tt.advance(gid);
+                f.has_width[code] = true;
+            }
+        }
+    }
+
+    /// Fuentes con nombres de glifo (Type 1, CFF): nombres solo donde la PDF los da (base o
+    /// /Differences); el resto, la codificación propia de la fuente.
+    fn mapByNames(f: *Font, r: *interp.Renderer, d: Dict, t: anytype) void {
+        const none = [_]?[]const u8{null} ** 256;
+        const named = encodingNames(r, d, &none);
+        for (0..256) |code| {
+            var gid: u32 = 0;
+            if (named[code]) |n| gid = t.glyphByName(n);
+            if (gid == 0) gid = t.encodingGid(@intCast(code));
+            if (gid == 0) {
+                if (enc.standard[code]) |n| gid = t.glyphByName(n);
+            }
+            f.code_gid[code] = gid;
+            if (!f.has_width[code] and gid != 0) {
+                f.widths[code] = t.advance(gid);
+                f.has_width[code] = true;
+            }
+        }
+    }
+
+    fn loadType0(f: *Font, r: *interp.Renderer, d: Dict) !void {
+        const doc = r.doc;
+        const e = doc.getDictKey(d, "Encoding");
+        if (e.getName()) |n| {
+            f.vertical = std.mem.endsWith(u8, n, "-V");
+            f.identity = true;
+        } else if (e == .stream) {
+            try f.parseCMap(r, e.stream);
+            if (doc.getInt(e.stream.dict, "WMode", 0) == 1) f.vertical = true;
+        }
+        const desc = doc.getDictKey(d, "DescendantFonts").getArray() orelse return;
+        if (desc.len == 0) return;
+        const cd = doc.resolve(desc[0]).getDict() orelse return;
+        f.dw = doc.getNum(cd, "DW", 1000);
+        if (doc.getDictKey(cd, "W").getArray()) |w| {
+            var i: usize = 0;
+            while (i < w.len) {
+                const c0 = doc.resolve(w[i]).asInt() orelse break;
+                if (i + 1 >= w.len) break;
+                const nx = doc.resolve(w[i + 1]);
+                if (nx.getArray()) |ws| {
+                    for (ws, 0..) |x, k| try f.wmap.put(f.gpa, @intCast(@max(0, c0 + @as(i64, @intCast(k)))), doc.resolve(x).asNum() orelse f.dw);
+                    i += 2;
+                } else {
+                    if (i + 2 >= w.len) break;
+                    const c1 = nx.asInt() orelse break;
+                    const wv = doc.resolve(w[i + 2]).asNum() orelse f.dw;
+                    if (c1 - c0 <= 70000 and c1 >= c0) {
+                        var cc = c0;
+                        while (cc <= c1) : (cc += 1) try f.wmap.put(f.gpa, @intCast(@max(0, cc)), wv);
+                    }
+                    i += 3;
+                }
+            }
+        }
+        if (doc.getDictKey(cd, "CIDToGIDMap") == .stream) {
+            f.cid_to_gid = doc.decodeStreamRaw(doc.getDictKey(cd, "CIDToGIDMap").stream, r.arena(), 1 << 20) catch null;
+        }
+        if (doc.getDictKey(cd, "FontDescriptor").getDict()) |fd| {
+            if (doc.getDictKey(fd, "FontFile2") == .stream) {
+                if (doc.decodeStreamRaw(doc.getDictKey(fd, "FontFile2").stream, r.arena(), 64 << 20)) |data| {
+                    f.tt = ttf.Font.parse(data) catch null;
+                } else |_| {}
+            } else if (doc.getDictKey(fd, "FontFile3") == .stream) {
+                const s = doc.getDictKey(fd, "FontFile3").stream;
+                if (doc.decodeStreamRaw(s, r.arena(), 64 << 20)) |data| {
+                    const t = ttf.Font.parse(data) catch null;
+                    if (t) |tt| {
+                        if (tt.glyf.len > 0) f.tt = tt;
+                    }
+                    // CIDFontType0C, u OpenType con CFF
+                    if (f.tt == null) f.cf = cff.Font.parse(r.arena(), data) catch null;
+                } else |_| {}
+            }
+        }
+    }
+
+    /// CMap incrustado: rangos de códigos y cidrange/cidchar.
+    fn parseCMap(f: *Font, r: *interp.Renderer, s: *const syn.Stream) !void {
+        const data = r.doc.decodeStreamRaw(s, r.gpa, 16 << 20) catch return;
+        defer r.gpa.free(data);
+        var codes: std.ArrayList(CodeRange) = .empty;
+        var cids: std.ArrayList(CidRange) = .empty;
+        const alloc = r.arena();
+        var lex = syn.Lexer.init(data);
+        var mode: u8 = 0; // 1 codespace, 2 cidrange, 3 cidchar
+        var vals: [3]syn.Tok = undefined;
+        var nv: usize = 0;
+        while (true) {
+            const t = lex.next();
+            switch (t) {
+                .eof => break,
+                .keyword => |kw| {
+                    if (std.mem.eql(u8, kw, "begincodespacerange")) mode = 1 else if (std.mem.eql(u8, kw, "begincidrange")) mode = 2 else if (std.mem.eql(u8, kw, "begincidchar")) mode = 3 else if (std.mem.startsWith(u8, kw, "end")) mode = 0;
+                    nv = 0;
+                },
+                .hex_string, .int => {
+                    if (mode == 0) continue;
+                    vals[nv] = t;
+                    nv += 1;
+                    const need: usize = if (mode == 1 or mode == 3) 2 else 3;
+                    if (nv == need) {
+                        nv = 0;
+                        switch (mode) {
+                            1 => {
+                                const a = hexVal(vals[0]);
+                                const b = hexVal(vals[1]);
+                                try codes.append(alloc, .{ .lo = a[0], .hi = b[0], .len = @intCast(@min(a[1], 4)) });
+                            },
+                            2 => try cids.append(alloc, .{ .lo = hexVal(vals[0])[0], .hi = hexVal(vals[1])[0], .cid = intVal(vals[2]) }),
+                            3 => {
+                                const a = hexVal(vals[0])[0];
+                                try cids.append(alloc, .{ .lo = a, .hi = a, .cid = intVal(vals[1]) });
+                            },
+                            else => {},
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        f.code_ranges = codes.items;
+        f.cid_ranges = cids.items;
+        f.identity = cids.items.len == 0;
+    }
+
+    fn hexVal(t: syn.Tok) [2]u32 {
+        switch (t) {
+            .hex_string => |raw| {
+                var v: u32 = 0;
+                var n: u8 = 0;
+                for (raw) |ch| {
+                    const d: u32 = switch (ch) {
+                        '0'...'9' => ch - '0',
+                        'a'...'f' => ch - 'a' + 10,
+                        'A'...'F' => ch - 'A' + 10,
+                        else => continue,
+                    };
+                    v = (v << 4) | d;
+                    n += 1;
+                }
+                return .{ v, @max(1, (n + 1) / 2) };
+            },
+            .int => |i| return .{ @intCast(@max(0, i)), 1 },
+            else => return .{ 0, 1 },
+        }
+    }
+    fn intVal(t: syn.Tok) u32 {
+        return switch (t) {
+            .int => |i| @intCast(@max(0, i)),
+            .hex_string => hexVal(t)[0],
+            else => 0,
+        };
+    }
+
+    fn loadType3(f: *Font, r: *interp.Renderer, d: Dict) !void {
+        const doc = r.doc;
+        var m: [6]f64 = .{ 0.001, 0, 0, 0.001, 0, 0 };
+        if (doc.getDictKey(d, "FontMatrix").getArray()) |a| {
+            if (a.len == 6) for (a, 0..) |x, i| {
+                m[i] = doc.resolve(x).asNum() orelse m[i];
+            };
+        }
+        f.t3_matrix = Matrix.fromArray(m);
+        f.loadWidths(r, d, m[0] * 1000);
+        f.t3_procs = doc.getDictKey(d, "CharProcs").getDict() orelse .{};
+        f.t3_res = doc.getDictKey(d, "Resources").getDict();
+        const empty = [_]?[]const u8{null} ** 256;
+        f.t3_names = encodingNames(r, d, &empty);
+    }
+
+    /// Siguiente código de la cadena: {código, longitud en bytes}.
+    pub fn nextCode(f: *const Font, s: []const u8, i: usize) [2]u32 {
+        if (f.kind != .type0) return .{ s[i], 1 };
+        if (f.code_ranges.len > 0) {
+            var len: usize = 1;
+            while (len <= 4 and i + len <= s.len) : (len += 1) {
+                var v: u32 = 0;
+                for (s[i .. i + len]) |b| v = (v << 8) | b;
+                for (f.code_ranges) |cr| {
+                    if (cr.len == len and v >= cr.lo and v <= cr.hi) return .{ v, @intCast(len) };
+                }
+            }
+        }
+        if (i + 2 <= s.len) return .{ (@as(u32, s[i]) << 8) | s[i + 1], 2 };
+        return .{ s[i], 1 };
+    }
+
+    pub fn cidOf(f: *const Font, code: u32) u32 {
+        if (f.identity) return code;
+        for (f.cid_ranges) |cr| {
+            if (code >= cr.lo and code <= cr.hi) return cr.cid + (code - cr.lo);
+        }
+        return 0;
+    }
+
+    /// Avance en milésimas de em.
+    pub fn width(f: *const Font, code: u32, cid: u32) f64 {
+        if (f.kind == .type0) return f.wmap.get(cid) orelse f.dw;
+        if (code < 256 and f.has_width[code]) return f.widths[code];
+        return f.missing_width;
+    }
+
+    pub fn gidOf(f: *const Font, code: u32, cid: u32) u32 {
+        if (f.kind == .type0) {
+            // CFF CID: el charset de la fuente lleva de CID a glifo
+            if (f.cf) |*c| return c.cidToGid(cid);
+            if (f.cid_to_gid) |m| {
+                if (cid * 2 + 2 <= m.len) return (@as(u32, m[cid * 2]) << 8) | m[cid * 2 + 1];
+                return 0;
+            }
+            return cid;
+        }
+        return if (code < 256) f.code_gid[code] else 0;
+    }
+
+    pub fn glyph(f: *Font, gid: u32) ?*GlyphInfo {
+        if (f.glyphs.get(gid)) |g| return g;
+        if (f.tt == null and f.t1 == null and f.cf == null) return null;
+        const g = f.gpa.create(GlyphInfo) catch return null;
+        g.* = .{};
+        const ident = [6]f64{ 1, 0, 0, 1, 0, 0 };
+        if (f.cf) |*t| {
+            t.outline(f.gpa, gid, &g.path, ident) catch {};
+        } else if (f.t1) |*t| {
+            t.outline(f.gpa, gid, &g.path, ident) catch {};
+        } else if (f.tt) |*tt| {
+            tt.outline(f.gpa, gid, &g.path, ident, 0) catch {};
+        }
+        measure(f.gpa, g);
+        f.glyphs.put(f.gpa, gid, g) catch {
+            g.path.deinit(f.gpa);
+            f.gpa.destroy(g);
+            return null;
+        };
+        return g;
+    }
+};
+
+/// Caja, área de tinta (con signo sumado: los huecos restan) y centroide del contorno.
+fn measure(gpa: Allocator, g: *GlyphInfo) void {
+    _ = gpa;
+    var a: f64 = 0;
+    var cx: f64 = 0;
+    var cy: f64 = 0;
+    var bb = Rect.empty;
+    const pts = g.path.pts.items;
+    var pi: usize = 0;
+    var cur = [2]f64{ 0, 0 };
+    var start = [2]f64{ 0, 0 };
+    const S = struct {
+        fn seg(p0: [2]f64, p1: [2]f64, aa: *f64, xx: *f64, yy: *f64, b: *Rect) void {
+            const cr = p0[0] * p1[1] - p1[0] * p0[1];
+            aa.* += cr;
+            xx.* += (p0[0] + p1[0]) * cr;
+            yy.* += (p0[1] + p1[1]) * cr;
+            b.include(p1[0], p1[1]);
+        }
+    };
+    for (g.path.verbs.items) |v| {
+        switch (v) {
+            .move => {
+                if (cur[0] != start[0] or cur[1] != start[1]) S.seg(cur, start, &a, &cx, &cy, &bb);
+                cur = pts[pi];
+                start = cur;
+                bb.include(cur[0], cur[1]);
+                pi += 1;
+            },
+            .line => {
+                S.seg(cur, pts[pi], &a, &cx, &cy, &bb);
+                cur = pts[pi];
+                pi += 1;
+            },
+            .curve => {
+                const p1 = pts[pi];
+                const p2 = pts[pi + 1];
+                const p3 = pts[pi + 2];
+                pi += 3;
+                var prev = cur;
+                const N = 12;
+                for (1..N + 1) |k| {
+                    const t = @as(f64, @floatFromInt(k)) / N;
+                    const mt = 1 - t;
+                    const q = [2]f64{
+                        mt * mt * mt * cur[0] + 3 * mt * mt * t * p1[0] + 3 * mt * t * t * p2[0] + t * t * t * p3[0],
+                        mt * mt * mt * cur[1] + 3 * mt * mt * t * p1[1] + 3 * mt * t * t * p2[1] + t * t * t * p3[1],
+                    };
+                    S.seg(prev, q, &a, &cx, &cy, &bb);
+                    prev = q;
+                }
+                cur = p3;
+            },
+            .close => {
+                S.seg(cur, start, &a, &cx, &cy, &bb);
+                cur = start;
+            },
+        }
+    }
+    if (cur[0] != start[0] or cur[1] != start[1]) S.seg(cur, start, &a, &cx, &cy, &bb);
+    a *= 0.5;
+    g.bbox = bb;
+    g.ink = @abs(a);
+    if (a != 0) {
+        g.cx = cx / (6 * a);
+        g.cy = cy / (6 * a);
+    } else {
+        g.cx = (bb.x0 + bb.x1) / 2;
+        g.cy = (bb.y0 + bb.y1) / 2;
+    }
+}
+
+// ------------------------------------------------------------------ fuentes del sistema
+
+const SysFont = struct { name: []const u8, font: ?ttf.Font };
+var sys_mutex: std.Thread.Mutex = .{};
+var sys_cache: [16]SysFont = undefined;
+var sys_n: usize = 0;
+
+fn systemFont(base: []const u8, flags: i64) ?ttf.Font {
+    var bold = std.mem.indexOf(u8, base, "Bold") != null or std.mem.indexOf(u8, base, "Black") != null or std.mem.indexOf(u8, base, "Heavy") != null;
+    const italic = std.mem.indexOf(u8, base, "Italic") != null or std.mem.indexOf(u8, base, "Oblique") != null or (flags & 64 != 0);
+    if (flags & (1 << 18) != 0) bold = true;
+    const serif = std.mem.indexOf(u8, base, "Times") != null or (flags & 2 != 0 and std.mem.indexOf(u8, base, "Arial") == null and std.mem.indexOf(u8, base, "Helvetica") == null);
+    const mono = std.mem.indexOf(u8, base, "Courier") != null or (flags & 1 != 0);
+    const symbol = std.mem.indexOf(u8, base, "Symbol") != null;
+    const file: []const u8 = if (symbol) "symbol.ttf" else if (mono) (if (bold and italic) "courbi.ttf" else if (bold) "courbd.ttf" else if (italic) "couri.ttf" else "cour.ttf") else if (serif) (if (bold and italic) "timesbi.ttf" else if (bold) "timesbd.ttf" else if (italic) "timesi.ttf" else "times.ttf") else (if (bold and italic) "arialbi.ttf" else if (bold) "arialbd.ttf" else if (italic) "ariali.ttf" else "arial.ttf");
+    return loadSys(file) orelse loadSys("arial.ttf");
+}
+
+/// Nombres de macOS y de Liberation (mismas métricas) de los ficheros de Windows.
+fn sysAltNames(file: []const u8) [2][]const u8 {
+    const T = struct { []const u8, []const u8, []const u8 };
+    const tab = [_]T{
+        .{ "arial.ttf", "Arial.ttf", "LiberationSans-Regular.ttf" },
+        .{ "arialbd.ttf", "Arial Bold.ttf", "LiberationSans-Bold.ttf" },
+        .{ "ariali.ttf", "Arial Italic.ttf", "LiberationSans-Italic.ttf" },
+        .{ "arialbi.ttf", "Arial Bold Italic.ttf", "LiberationSans-BoldItalic.ttf" },
+        .{ "times.ttf", "Times New Roman.ttf", "LiberationSerif-Regular.ttf" },
+        .{ "timesbd.ttf", "Times New Roman Bold.ttf", "LiberationSerif-Bold.ttf" },
+        .{ "timesi.ttf", "Times New Roman Italic.ttf", "LiberationSerif-Italic.ttf" },
+        .{ "timesbi.ttf", "Times New Roman Bold Italic.ttf", "LiberationSerif-BoldItalic.ttf" },
+        .{ "cour.ttf", "Courier New.ttf", "LiberationMono-Regular.ttf" },
+        .{ "courbd.ttf", "Courier New Bold.ttf", "LiberationMono-Bold.ttf" },
+        .{ "couri.ttf", "Courier New Italic.ttf", "LiberationMono-Italic.ttf" },
+        .{ "courbi.ttf", "Courier New Bold Italic.ttf", "LiberationMono-BoldItalic.ttf" },
+        .{ "symbol.ttf", "Symbol.ttf", "" },
+    };
+    for (tab) |t| if (std.mem.eql(u8, t[0], file)) return .{ t[1], t[2] };
+    return .{ "", "" };
+}
+
+fn loadSys(file: []const u8) ?ttf.Font {
+    sys_mutex.lock();
+    defer sys_mutex.unlock();
+    for (sys_cache[0..sys_n]) |e| {
+        if (std.mem.eql(u8, e.name, file)) return e.font;
+    }
+    var font: ?ttf.Font = null;
+    // el mismo tipo de letra con el nombre de cada sistema (macOS) y su equivalente métrico libre (Linux)
+    const alt = sysAltNames(file);
+    const names = [_][]const u8{ file, alt[0], alt[1] };
+    const dirs: []const []const u8 = switch (@import("builtin").os.tag) {
+        .windows => &.{"C:\\Windows\\Fonts\\"},
+        .macos => &.{ "/System/Library/Fonts/Supplemental/", "/Library/Fonts/", "/System/Library/Fonts/" },
+        else => &.{ "/usr/share/fonts/truetype/msttcorefonts/", "/usr/share/fonts/truetype/liberation/", "/usr/share/fonts/truetype/liberation2/", "/usr/share/fonts/liberation-sans/", "/usr/share/fonts/liberation-serif/", "/usr/share/fonts/liberation-mono/", "/usr/share/fonts/TTF/" },
+    };
+    search: for (names) |name| {
+        if (name.len == 0) continue;
+        for (dirs) |dir| {
+            var buf: [512]u8 = undefined;
+            const path = std.fmt.bufPrint(&buf, "{s}{s}", .{ dir, name }) catch continue;
+            const mf = platform.MappedFile.open(@import("../heap.zig").page, path) catch continue;
+            font = ttf.Font.parse(mf.data) catch null;
+            if (font != null) break :search;
+        }
+    }
+    if (sys_n < sys_cache.len) {
+        sys_cache[sys_n] = .{ .name = file, .font = font };
+        sys_n += 1;
+    }
+    return font;
+}
+
+// ------------------------------------------------------------------ dibujo
+
+pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
+    const prof = interp.prof_on;
+    const tp = if (prof) std.time.nanoTimestamp() else 0;
+    defer if (prof) {
+        interp.prof_ns[3] += std.time.nanoTimestamp() - tp;
+    };
+    if (showTiny(c, f, s)) return;
+    const gs = &c.gs;
+    var i: usize = 0;
+    while (i < s.len) {
+        const cl = f.nextCode(s, i);
+        const code = cl[0];
+        i += cl[1];
+        const cid = if (f.kind == .type0) f.cidOf(code) else code;
+        const w = f.width(code, cid);
+        if (gs.tr != 3 and gs.tr != 7) {
+            const trm = (Matrix{ .a = gs.fsize * gs.th, .d = gs.fsize, .f = gs.rise }).mul(c.t.tm).mul(gs.ctm);
+            if (f.kind == .type3) {
+                c.flushSplats();
+                try drawType3(c, f, code, trm);
+            } else {
+                try drawGlyph(c, f, f.gidOf(code, cid), trm);
+            }
+        }
+        // avance
+        const single_space = cl[1] == 1 and code == 32;
+        if (f.vertical) {
+            const ty = -w / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0);
+            c.t.tm = Matrix.translate(0, ty).mul(c.t.tm);
+        } else {
+            const tx = (w / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0)) * gs.th;
+            c.t.tm = Matrix.translate(tx, 0).mul(c.t.tm);
+        }
+    }
+}
+
+/// Texto entero por debajo del píxel: toda su tinta en su centroide (lo mismo que repartir la
+/// de cada glifo, que caerían en los mismos píxeles). false: no aplica, nada cambiado.
+fn showTiny(c: *interp.Ctx, f: *Font, s: []const u8) bool {
+    const gs = &c.gs;
+    switch (tinyText(f, gs, c.t.tm, s, true)) {
+        .ok => |t| {
+            if (t.ink > 0) splat(c, t.px, t.py, t.area, gs.fill.cs.toRGB(gs.fill.c[0..]), gs.ca);
+            c.t.tm = Matrix.translate(t.x, 0).mul(c.t.tm);
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// Lo que calcula showTiny, sin tocar nada fuera de la fuente.
+pub const TinyText = struct {
+    ink: f64,
+    px: f64 = 0,
+    py: f64 = 0,
+    area: f64 = 0,
+    x: f64,
+};
+/// .no: no aplica; .main: haría falta preparar la fuente (solo con `may_init`, en el hilo principal).
+pub const Tiny = union(enum) { no, main, ok: TinyText };
+
+pub fn tinyText(f: *Font, gs: *const interp.GState, tm: Matrix, s: []const u8, may_init: bool) Tiny {
+    if (f.vertical or f.kind == .type3 or gs.tr != 0 or gs.fill.cs.* == .pattern) return .no;
+    const tmc = tm.mul(gs.ctm);
+    const trm0 = (Matrix{ .a = gs.fsize * gs.th, .d = gs.fsize, .f = gs.rise }).mul(tmc);
+    const em = @sqrt(@abs(trm0.det()));
+    if (!(em < 0.5)) return .no;
+    var x: f64 = 0;
+    var ink: f64 = 0;
+    var sx: f64 = 0;
+    var sy: f64 = 0;
+    const kx = 0.001 * gs.fsize * gs.th;
+    const ky = 0.001 * gs.fsize;
+    var i: usize = 0;
+    if (f.kind == .simple) {
+        const tab = f.tiny orelse blk: {
+            if (!may_init) return .main;
+            const t = f.gpa.create([256][4]f64) catch break :blk null;
+            for (0..256) |k| {
+                const code: u32 = @intCast(k);
+                const w = f.width(code, code);
+                // el ancho ya dividido entre 1000 (la misma cuenta que abajo, hecha una vez)
+                t[k] = .{ w / 1000, 0, 0, 0 };
+                if (f.glyph(f.gidOf(code, code))) |g| {
+                    if (g.ink > 0) t[k] = .{ w / 1000, g.ink, g.cx, g.cy };
+                }
+            }
+            f.tiny = t;
+            break :blk t;
+        };
+        if (tab) |t| {
+            for (s) |ch| {
+                const e = t[ch];
+                if (e[1] > 0) {
+                    ink += e[1];
+                    sx += e[1] * (x + e[2] * kx);
+                    sy += e[1] * (e[3] * ky + gs.rise);
+                }
+                x += (e[0] * gs.fsize + gs.tc + (if (ch == 32) gs.tw else 0)) * gs.th;
+            }
+            i = s.len;
+        }
+    }
+    if (i < s.len and !may_init) return .main;
+    while (i < s.len) {
+        const cl = f.nextCode(s, i);
+        const code = cl[0];
+        i += cl[1];
+        const cid = if (f.kind == .type0) f.cidOf(code) else code;
+        const w = f.width(code, cid);
+        if (f.glyph(f.gidOf(code, cid))) |g| {
+            if (g.ink > 0) {
+                ink += g.ink;
+                sx += g.ink * (x + g.cx * kx);
+                sy += g.ink * (g.cy * ky + gs.rise);
+            }
+        }
+        const single_space = cl[1] == 1 and code == 32;
+        x += (w / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0)) * gs.th;
+    }
+    const v = tmc.applyVec(x, 0);
+    if (!(@sqrt(v[0] * v[0] + v[1] * v[1]) <= 1.0)) return .no;
+    var res = TinyText{ .ink = ink, .x = x };
+    if (ink > 0) {
+        const p = tmc.apply(sx / ink, sy / ink);
+        res.px = p[0];
+        res.py = p[1];
+        res.area = ink * @abs(trm0.det()) * 1e-6;
+    }
+    return .{ .ok = res };
+}
+
+/// Prepara (hilo principal) lo que tinyText necesita de la fuente sin `may_init`.
+pub fn prepTiny(f: *Font) bool {
+    if (f.kind != .simple) return false;
+    if (f.tiny == null) {
+        const t = f.gpa.create([256][4]f64) catch return false;
+        for (0..256) |k| {
+            const code: u32 = @intCast(k);
+            const w = f.width(code, code);
+            t[k] = .{ w / 1000, 0, 0, 0 };
+            if (f.glyph(f.gidOf(code, code))) |g| {
+                if (g.ink > 0) t[k] = .{ w / 1000, g.ink, g.cx, g.cy };
+            }
+        }
+        f.tiny = t;
+    }
+    return true;
+}
+
+fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) !void {
+    const g = f.glyph(gid) orelse return;
+    if (g.path.isEmpty()) return;
+    const m = (Matrix{ .a = 0.001, .d = 0.001 }).mul(trm);
+    const det = @abs(m.det());
+    if (!(det > 0) or !std.math.isFinite(det)) return;
+    const em = @sqrt(@abs(trm.det()));
+    // glifo diminuto: se reparte su tinta
+    const fill_mode = c.gs.tr == 0 or c.gs.tr == 2 or c.gs.tr == 4 or c.gs.tr == 6;
+    if (em < 3.0 and fill_mode and c.gs.fill.cs.* != .pattern) {
+        const p = m.apply(g.cx, g.cy);
+        const area = g.ink * det;
+        splat(c, p[0], p[1], area, c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
+        return;
+    }
+    c.flushSplats();
+    const r = c.r;
+    var e = raster.Edges{};
+    defer e.deinit(r.gpa);
+    if (fill_mode) {
+        try raster.flattenPath(r.gpa, &g.path, m, &e);
+        try c.fillEdges(&e, .nonzero, &c.gs.fill, c.gs.ca);
+    }
+    if (c.gs.tr == 1 or c.gs.tr == 2 or c.gs.tr == 5 or c.gs.tr == 6) {
+        e.reset();
+        // el grosor de línea está en espacio de usuario: contorno en espacio de usuario
+        const to_user = (Matrix{ .a = 0.001, .d = 0.001 }).mul((Matrix{ .a = c.gs.fsize * c.gs.th, .d = c.gs.fsize, .f = c.gs.rise }).mul(c.t.tm));
+        var up = Path{};
+        defer up.deinit(r.gpa);
+        try transformPath(r.gpa, &g.path, to_user, &up);
+        const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = c.gs.dash, .dash_phase = c.gs.dash_phase };
+        const ink = try raster.strokePath(r.gpa, &up, c.gs.ctm, style, &e);
+        try c.fillEdges(&e, .nonzero, &c.gs.stroke, c.gs.CA * ink);
+    }
+}
+
+fn transformPath(gpa: Allocator, src: *const Path, m: Matrix, dst: *Path) !void {
+    var pi: usize = 0;
+    const pts = src.pts.items;
+    for (src.verbs.items) |v| {
+        switch (v) {
+            .move => {
+                const p = m.apply(pts[pi][0], pts[pi][1]);
+                pi += 1;
+                try dst.moveTo(gpa, p[0], p[1]);
+            },
+            .line => {
+                const p = m.apply(pts[pi][0], pts[pi][1]);
+                pi += 1;
+                try dst.lineTo(gpa, p[0], p[1]);
+            },
+            .curve => {
+                const a = m.apply(pts[pi][0], pts[pi][1]);
+                const b = m.apply(pts[pi + 1][0], pts[pi + 1][1]);
+                const e = m.apply(pts[pi + 2][0], pts[pi + 2][1]);
+                pi += 3;
+                try dst.curveTo(gpa, a[0], a[1], b[0], b[1], e[0], e[1]);
+            },
+            .close => try dst.close(gpa),
+        }
+    }
+}
+
+/// Reparte `area` píxeles² de tinta alrededor de (x, y) con pesos bilineales.
+pub fn splat(c: *interp.Ctx, x: f64, y: f64, area: f64, rgb: [3]f32, alpha: f64) void {
+    const g = splatGeom(x, y, area) orelse return;
+    const x0 = g.x0;
+    const y0 = g.y0;
+    const ws = g.ws;
+    const box = c.gs.clip_box.intersect(c.dst.r);
+    c.recBad();
+    if (c.canQueueSplat()) {
+        // a la cola: las mismas alfas que abajo (sin recorte ni máscara), 0 fuera de la zona
+        const aq = splatAlphas(g, area, alpha, box) orelse return;
+        if (c.r.queueSplat(x0, y0, aq, rgb)) return;
+    }
+    c.flushSplats();
+    for (0..4) |k| {
+        const px = x0 + @as(i32, @intCast(k % 2));
+        const py = y0 + @as(i32, @intCast(k / 2));
+        if (px < box.x0 or px >= box.x1 or py < box.y0 or py >= box.y1) continue;
+        var a: [1]f32 = .{@floatCast(@min(1.0, area * ws[k]) * alpha)};
+        if (!(a[0] > 0)) continue;
+        if (c.gs.clip) |cl| cl.mask.apply(py, px, &a);
+        if (c.smaskFor(.{ .x0 = px, .y0 = py, .x1 = px + 1, .y1 = py + 1 })) |sm| sm.apply(py, px, &a);
+        const off: usize = @intCast((px - c.dst.r.x0) * 4);
+        canvas.compositeSolid(c.dst.row(py)[off .. off + 4], rgb, &a, c.gs.blend);
+    }
+}
+
+pub const SplatGeom = struct { x0: i32, y0: i32, ws: [4]f64 };
+
+/// Píxel de arriba a la izquierda y pesos bilineales de un splat; null: no pinta nada.
+pub inline fn splatGeom(x: f64, y: f64, area: f64) ?SplatGeom {
+    if (!(area > 0) or !std.math.isFinite(x) or !std.math.isFinite(y)) return null;
+    const fx = x - 0.5;
+    const fy = y - 0.5;
+    if (fx < -2 or fy < -2 or fx > 1e7 or fy > 1e7) return null;
+    const x0f = @floor(fx);
+    const y0f = @floor(fy);
+    const tx = fx - x0f;
+    const ty = fy - y0f;
+    return .{
+        .x0 = @intFromFloat(x0f),
+        .y0 = @intFromFloat(y0f),
+        .ws = .{ (1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty },
+    };
+}
+
+/// Alfas de la cola de tinta (0 fuera de `box`); null: ninguna.
+pub inline fn splatAlphas(g: SplatGeom, area: f64, alpha: f64, box: geom.IRect) ?[4]f32 {
+    var aq: [4]f32 = undefined;
+    var any = false;
+    for (0..4) |k| {
+        const px = g.x0 + @as(i32, @intCast(k % 2));
+        const py = g.y0 + @as(i32, @intCast(k / 2));
+        aq[k] = 0;
+        if (px < box.x0 or px >= box.x1 or py < box.y0 or py >= box.y1) continue;
+        const v: f32 = @floatCast(@min(1.0, area * g.ws[k]) * alpha);
+        if (v > 0) {
+            aq[k] = v;
+            any = true;
+        }
+    }
+    return if (any) aq else null;
+}
+
+fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
+    if (code >= 256 or c.t3_depth > 4) return;
+    const name = f.t3_names[code] orelse return;
+    const r = c.r;
+    const po = r.doc.resolve(f.t3_procs.get(name) orelse return);
+    const s = switch (po) {
+        .stream => |s| s,
+        else => return,
+    };
+    const content = r.getContent(s);
+    const m = f.t3_matrix.mul(trm);
+    var sub = interp.Ctx.init(r, c.dst, f.t3_res orelse c.res, m);
+    defer sub.finish();
+    sub.gs = c.childState();
+    sub.gs.ctm = m;
+    sub.t3_depth = c.t3_depth + 1;
+    try sub.runCached(content);
+}
