@@ -4461,20 +4461,36 @@ pub const Ctx = struct {
         return c.opPlain(k);
     }
 
+    /// ¿Puede seguir en curso el recorte incremental (c.onion, r.first_clip) tras el operador `k`?
+    /// Sí con los que no escriben en el lienzo ni cambian de recorte: estado gráfico y de texto,
+    /// contenido marcado y trazados (de los rellenos y los recortes se ocupan paint y clipPath).
+    fn keepsClip(c: *const Ctx, k: u32) bool {
+        return switch (k) {
+            K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("gs"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*") => true,
+            K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k") => true,
+            K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX") => true,
+            K("BT"), K("ET"), K("Tc"), K("Tw"), K("Tz"), K("TL"), K("Ts"), K("Tr"), K("Tf"), K("Td"), K("TD"), K("Tm"), K("T*") => true,
+            // q no cambia nada; lo que se pinte dentro sigue valiendo, y un recorte de dentro
+            // necesita máscara propia (onionOk)
+            K("q") => true,
+            // Q, solo si deja el recorte que ya hay
+            K("Q") => blk: {
+                const st = c.stack.items;
+                break :blk st.len == 0 or (st[st.len - 1].clip == c.gs.clip and st[st.len - 1].clip_box.eql(c.gs.clip_box));
+            },
+            else => false,
+        };
+    }
+
     pub fn opPlain(c: *Ctx, k: u32) !void {
         if (k == 0xFF) return;
         const r = c.r;
         const gpa = r.gpa;
         const n = c.nargs;
-        if (c.onion != null) switch (k) {
-            // no tocan el lienzo ni el recorte, o se ocupa paint
-            K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*"), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k") => {},
-            else => try c.onionEnd(),
-        };
-        if (r.first_clip.valid) switch (k) {
-            K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*"), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k") => {},
-            else => r.first_clip.valid = false,
-        };
+        if ((c.onion != null or r.first_clip.valid) and !c.keepsClip(k)) {
+            try c.onionEnd();
+            r.first_clip.valid = false;
+        }
         if (r.splatPending()) switch (k) {
             // no escriben, o vacían la cola ellos mismos antes de escribir sin text.splat
             K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("q"), K("Q"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*"), K("S"), K("s"), K("B"), K("B*"), K("b"), K("b*"), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k"), K("BT"), K("ET"), K("Tc"), K("Tw"), K("Tz"), K("TL"), K("Ts"), K("Tr"), K("Tf"), K("Td"), K("TD"), K("Tm"), K("T*"), K("Tj"), K("TJ"), K("'"), K("\""), K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX") => {},
@@ -4830,7 +4846,7 @@ pub const Ctx = struct {
         if (!r.path.isEmpty()) {
             if (fill) |rule| fill_blk: {
                 if (c.onion != null) {
-                    if (try c.onionFill()) break :fill_blk;
+                    if (try c.onionFill(rule)) break :fill_blk;
                     try c.onionEnd();
                 }
                 var rec_fc_fill = false;
@@ -4840,12 +4856,9 @@ pub const Ctx = struct {
                     if (!fc.filled and !stroke and c.gs.clip != null and c.gs.clip.?.mask == fc.mask and c.dst == fc.dst and
                         c.gs.fill.cs.* != .pattern and @as(f32, @floatCast(c.gs.ca)) == 1 and c.gs.blend == .normal and !c.hasSmask())
                     {
-                        if (r.path.asRect()) |ur| {
-                            const reg = c.gs.clip_box.intersect(c.dst.r);
-                            if (rectCoverage(ur, c.gs.ctm, reg) == .full) {
-                                rec_fc_fill = true;
-                                rec_fc_rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
-                            } else fc.valid = false;
+                        if (try c.pathCoverage(rule, c.gs.clip_box.intersect(c.dst.r)) == .full) {
+                            rec_fc_fill = true;
+                            rec_fc_rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
                         } else fc.valid = false;
                     } else fc.valid = false;
                 }
@@ -6432,9 +6445,16 @@ pub const Ctx = struct {
 
     /// ¿Se puede llevar el recorte (y los rellenos) con recorte.Onion?
     fn onionOk(c: *const Ctx) bool {
+        // (con la máscara compartida con un estado guardado no se puede recortar en su sitio)
+        const k = c.gs.clip orelse return false;
+        return k.rc == 1 and c.onionPaintOk();
+    }
+
+    /// Lo mismo, solo para pintar: vale también dentro de q ... Q.
+    fn onionPaintOk(c: *const Ctx) bool {
         const r = c.r;
         const k = c.gs.clip orelse return false;
-        return k.rc == 1 and k.mask.outside == 0 and k.mask.r.area() <= (16 << 20) and r.page_pix == c.dst and r.ss == 1 and !r.avg_all and !c.clip_center and
+        return k.mask.outside == 0 and k.mask.r.area() <= (16 << 20) and r.page_pix == c.dst and r.ss == 1 and !r.avg_all and !c.clip_center and
             !c.center_mode and c.gs.cvx == null and r.rec == null and r.defer_dst == null and c.dst.fdata == null and !c.dst.dither;
     }
 
@@ -6455,7 +6475,12 @@ pub const Ctx = struct {
     /// ¿Sigue valiendo el recorte incremental en curso para el estado de ahora?
     fn onionSame(c: *const Ctx, o: *const recorte.Onion) bool {
         const k = c.gs.clip orelse return false;
-        return k.mask == o.mask and c.gs.clip_box.eql(o.box) and c.dst == o.dst and c.onionOk();
+        return k.rc == 1 and c.onionSamePaint(o);
+    }
+
+    fn onionSamePaint(c: *const Ctx, o: *const recorte.Onion) bool {
+        const k = c.gs.clip orelse return false;
+        return k.mask == o.mask and c.gs.clip_box.eql(o.box) and c.dst == o.dst and c.onionPaintOk();
     }
 
     noinline fn onionEndSlow(c: *Ctx, o: *recorte.Onion) error{OutOfMemory}!void {
@@ -6492,15 +6517,28 @@ pub const Ctx = struct {
         return true;
     }
 
-    /// Relleno liso opaco de un rectángulo que cubre todo el recorte incremental en curso.
-    fn onionFill(c: *Ctx) !bool {
-        const o = c.onion orelse return false;
+    /// ¿El trazado en curso, relleno con `rule`, cubre entera la zona `reg`, nada o una parte?
+    fn pathCoverage(c: *Ctx, rule: raster.FillRule, reg: IRect) !raster.Coverage {
         const r = c.r;
-        if (!c.onionSame(o)) return false;
+        if (r.path.asRect()) |ur| return rectCoverage(ur, c.gs.ctm, reg);
+        // otra forma cualquiera: por sus aristas, si son pocas
+        if (r.path.verbs.items.len > 32) return .partial;
+        r.edges.reset();
+        defer r.edges.reset();
+        try raster.flattenPath(r.gpa, &r.path, c.gs.ctm, &r.edges);
+        return raster.regionCoverage(&r.edges, rule, reg);
+    }
+
+    /// Relleno liso opaco que cubre todo el recorte incremental en curso (o que no lo toca).
+    fn onionFill(c: *Ctx, rule: raster.FillRule) !bool {
+        const o = c.onion orelse return false;
+        if (!c.onionSamePaint(o)) return false;
         if (c.gs.fill.cs.* == .pattern or @as(f32, @floatCast(c.gs.ca)) != 1 or c.gs.blend != .normal or c.hasSmask()) return false;
-        const ur = r.path.asRect() orelse return false;
-        const reg = c.gs.clip_box.intersect(c.dst.r);
-        if (rectCoverage(ur, c.gs.ctm, reg) != .full) return false;
+        switch (try c.pathCoverage(rule, c.gs.clip_box.intersect(c.dst.r))) {
+            .full => {},
+            .none => return true,
+            .partial => return false,
+        }
         c.flushSplats();
         try o.fill(c.gs.fill.cs.toRGB(c.gs.fill.c[0..]));
         return true;
