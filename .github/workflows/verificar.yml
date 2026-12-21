@@ -32,7 +32,7 @@ jobs:
           python-version: '3.12'
       - run: pip install numpy
       - name: Imágenes de la arena, base contra nuevo
-        run: sh ci/verificar.sh "${{ inputs.base }}" 860008013 "${{ inputs.pdfs }}"
+        run: sh ci/verificar.sh "${{ inputs.base }}" 836952754 "${{ inputs.pdfs }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

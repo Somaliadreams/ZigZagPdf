@@ -4,7 +4,7 @@
 # sin JIT). Sale con 1 si alguna imagen cambia. Uso: ci/verificar.sh BASE [SEMILLA] [PDFS]
 set -eu
 BASE=$1
-SEMILLA=${2:-860008013}
+SEMILLA=${2:-836952754}
 PDFS=${3:-}
 [ -n "$PDFS" ] || PDFS="fractal gigapixel abismo malla infinito babel oraculo firmamento guiones ovillo"  # cebolla y enigma, solo si se piden (tardan minutos)
 ZZ=$(cd "$(dirname "$0")/.." && pwd)

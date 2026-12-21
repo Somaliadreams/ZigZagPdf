@@ -11,8 +11,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(arena_zigzagpdf C)
 
-# Marcadores: el repositorio aún no está publicado.
-set(ZPDF_GIT https://example.invalid/zpdf.git CACHE STRING "Repositorio de zpdf")
+set(ZPDF_GIT https://github.com/Somaliadreams/ZigZagPdf.git CACHE STRING "Repositorio de zpdf")
 set(ZPDF_REF v0.1.0 CACHE STRING "Etiqueta o commit de zpdf")
 set(ZPDF_FUENTE "" CACHE PATH "Código local de zpdf (en lugar de descargarlo)")
 set(ZIG "" CACHE FILEPATH "Ejecutable de Zig 0.15.2")

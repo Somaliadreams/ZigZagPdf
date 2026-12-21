@@ -35,4 +35,33 @@ for f in sorted(glob.glob(os.path.join(ppm, 'zigzagpdf_*.ppm'))):
         distintas += 1
         print('DISTINTA con JIT:', os.path.basename(f))
 print(f'imágenes con y sin JIT: {iguales} idénticas, {distintas} distintas')
+# dif como la arena: media del |error| por canal frente a medir/referencia.py (solo donde hay referencia)
+try:
+    import numpy as np
+
+    def leer(ruta):
+        d = open(ruta, 'rb').read()
+        partes, pos = [], 0
+        while len(partes) < 4:
+            while d[pos:pos + 1].isspace(): pos += 1
+            ini = pos
+            while not d[pos:pos + 1].isspace(): pos += 1
+            partes.append(d[ini:pos])
+        w, h = int(partes[1]), int(partes[2])
+        return np.frombuffer(d[pos + 1:pos + 1 + w * h * 3], np.uint8).reshape(h, w, 3).astype(np.int16)
+
+    for ref in sorted(glob.glob(os.path.join(ppm, 'referencia_*.ppm'))):
+        nombre = os.path.basename(ref)[len('referencia_'):-4]
+        b = leer(ref)
+        celdas = []
+        for l in lectores:
+            img = os.path.join(ppm, f'{l}_{nombre}.ppm')
+            if os.path.exists(img):
+                a = leer(img)
+                celdas.append(f'{np.abs(a - b).mean():.4f}' if a.shape == b.shape else 'tamaño')
+            else:
+                celdas.append('-')
+        print(f'{"dif " + nombre:28}' + ''.join(f'{c:>18}' for c in celdas))
+except ImportError:
+    print('sin numpy: no hay columna dif')
 sys.exit(1 if distintas else 0)

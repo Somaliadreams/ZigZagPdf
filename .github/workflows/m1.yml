@@ -3,15 +3,15 @@ on:
   push:
   workflow_dispatch:
     inputs:
-      semilla:
-        description: Semilla de generar.py
-        default: '860008013'
+      semillas:
+        description: Semillas de generar.py, separadas por espacios (aleatoria = una al azar)
+        default: '836952754 aleatoria aleatoria'
       pdfs:
         description: PDFs de la arena (vacío = todos)
         default: ''
       lectores:
         description: Lectores
-        default: 'zigzagpdf zigzagpdf-jit kret-pdf-engine'
+        default: 'zigzagpdf zigzagpdf-jit kret-pdf-engine boquitapdf'
 jobs:
   pruebas:
     runs-on: macos-15  # Apple Silicon (arm64)
@@ -32,10 +32,24 @@ jobs:
         run: zig build test -Doptimize=ReleaseFast --summary all || { zig build test -Doptimize=ReleaseSafe --summary all; exit 1; }
       - name: Pruebas con el JIT AArch64
         run: zig build test -Doptimize=ReleaseFast -Da64jit=true --summary all
-  arena:
-    # la arena solo a mano (workflow_dispatch): los minutos de macOS cuentan x10 en privado
+  semillas:
     if: github.event_name == 'workflow_dispatch'
-    needs: pruebas
+    runs-on: ubuntu-latest
+    outputs:
+      lista: ${{ steps.l.outputs.lista }}
+    steps:
+      - id: l
+        env:
+          S: ${{ inputs.semillas }}
+        run: echo "lista=$(python3 -c 'import json,os; print(json.dumps(os.environ["S"].split()))')" >> "$GITHUB_OUTPUT"
+  arena:
+    # la arena solo a mano (workflow_dispatch), una tarea por semilla
+    if: github.event_name == 'workflow_dispatch'
+    needs: [pruebas, semillas]
+    strategy:
+      fail-fast: false
+      matrix:
+        semilla: ${{ fromJSON(needs.semillas.outputs.lista) }}
     runs-on: macos-15
     timeout-minutes: 150
     steps:
@@ -45,9 +59,9 @@ jobs:
           python-version: '3.12'
       - run: pip install numpy pillow
       - name: Arena (ZigZagPdf con y sin JIT, kret-pdf-engine, BoquitaPDF)
-        run: sh ci/m1.sh "${{ inputs.semilla }}" "${{ inputs.pdfs }}" "${{ inputs.lectores }}"
+        run: sh ci/m1.sh "${{ matrix.semilla }}" "${{ inputs.pdfs }}" "${{ inputs.lectores }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: arena
+          name: arena-${{ strategy.job-index }}
           path: salida/
