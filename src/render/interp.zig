@@ -7278,6 +7278,18 @@ pub const Ctx = struct {
             defer pix.deinit(r.gpa);
             if (lum) pix.fill(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]), 255 });
             {
+                // La máscara se dibuja en mitad de un relleno (smaskFor): el trazado y las aristas
+                // de ese relleno siguen en `r` y no pueden mezclarse con los de la máscara.
+                const own_path = r.path;
+                const own_edges = r.edges;
+                r.path = .{};
+                r.edges = .{};
+                defer {
+                    r.path.deinit(r.gpa);
+                    r.edges.deinit(r.gpa);
+                    r.path = own_path;
+                    r.edges = own_edges;
+                }
                 var sub = Ctx.init(r, &pix, res, m);
                 defer sub.finish();
                 sub.gs.ctm = m;
