@@ -3491,7 +3491,7 @@ pub const Renderer = struct {
             r.flushSplats();
             r.splat_dst = null;
         }
-        const c = r.doc.resolve(page.dict.get("Contents") orelse return pix);
+        const c = r.doc.resolve(page.dict.get("Contents") orelse Obj.null);
         r.page_pix = &pix;
         r.first_clip.valid = false;
         defer {
@@ -3511,6 +3511,7 @@ pub const Renderer = struct {
         }
         if (try r.runStreamed(&ctx, c)) {
             try ctx.preDirect();
+            r.drawAnnots(&pix, page, m);
             return pix;
         }
         switch (c) {
@@ -3565,7 +3566,57 @@ pub const Renderer = struct {
             else => {},
         }
         try ctx.preDirect();
+        r.drawAnnots(&pix, page, m);
         return pix;
+    }
+
+    /// Apariencias (/AP /N) de las anotaciones de la página, encima del contenido y en su orden
+    /// (ISO 32000-1, 12.5.5). Un fallo en una no impide las demás. Las que no traen apariencia no
+    /// se dibujan.
+    pub fn drawAnnots(r: *Renderer, pix: *Pixmap, page: docm.PageInfo, m: Matrix) void {
+        const list = r.doc.getDictKey(page.dict, "Annots").getArray() orelse return;
+        for (list) |ao| {
+            const a = r.doc.resolve(ao).getDict() orelse continue;
+            r.drawAnnot(pix, page, m, a) catch |e| dbg("anotación: {s}", .{@errorName(e)});
+        }
+    }
+
+    fn drawAnnot(r: *Renderer, pix: *Pixmap, page: docm.PageInfo, m: Matrix, a: Dict) !void {
+        const doc = r.doc;
+        // Hidden (2) y NoView (32); las ventanas emergentes no son parte de la página
+        if (doc.getInt(a, "F", 0) & (2 | 32) != 0) return;
+        if (doc.getDictKey(a, "Subtype").isName("Popup")) return;
+        if (a.get("OC")) |oc| if (!r.ocVisible(oc)) return;
+        const ap = doc.getDictKey(a, "AP").getDict() orelse return;
+        var n = doc.getDictKey(ap, "N");
+        if (n == .dict) {
+            // una apariencia por estado: la de /AS
+            const st = doc.getDictKey(a, "AS").getName() orelse return;
+            n = doc.getDictKey(n.dict, st);
+        }
+        const s = switch (n) {
+            .stream => |x| x,
+            else => return,
+        };
+        if (s.dict.get("OC")) |oc| if (!r.ocVisible(oc)) return;
+        const rect = Ctx.readRect(doc, a.get("Rect") orelse return) orelse return;
+        const bbox = Ctx.readRect(doc, s.dict.get("BBox") orelse return) orelse return;
+        var ctx = Ctx.init(r, pix, page.resources, m);
+        defer ctx.finish();
+        ctx.gs.clip_box = pix.r;
+        // la caja que envuelve a la BBox ya transformada por la matriz de la forma se lleva a
+        // /Rect; drawForm aplica después esa misma matriz
+        const q = ctx.formMatrix(s.dict).transformRect(bbox);
+        const w = q.x1 - q.x0;
+        const h = q.y1 - q.y0;
+        if (!(w > 0) or !(h > 0)) return;
+        const fit = Matrix.translate(-q.x0, -q.y0)
+            .mul(Matrix.scaling((rect.x1 - rect.x0) / w, (rect.y1 - rect.y0) / h))
+            .mul(Matrix.translate(rect.x0, rect.y0));
+        ctx.gs.ctm = fit.mul(m);
+        if (!ctx.gs.ctm.isFinite()) return;
+        try ctx.drawForm(s);
+        try ctx.preDirect();
     }
 };
 

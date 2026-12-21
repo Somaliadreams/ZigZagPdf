@@ -469,7 +469,7 @@ fn renderRegion(r: *Renderer, page: zpdf.doc.PageInfo, j: Job) !Pixmap {
     var ctx = Ctx.init(r, &pix, page.resources, m);
     defer ctx.finish();
     ctx.gs.clip_box = pix.r;
-    const c = r.doc.resolve(page.dict.get("Contents") orelse return pix);
+    const c = r.doc.resolve(page.dict.get("Contents") orelse .null);
     switch (c) {
         .stream => |s| ctx.run(r.getContent(s)) catch {},
         .array => |a| {
@@ -488,6 +488,8 @@ fn renderRegion(r: *Renderer, page: zpdf.doc.PageInfo, j: Job) !Pixmap {
         },
         else => {},
     }
+    ctx.preDirect() catch {};
+    r.drawAnnots(&pix, page, m);
     return pix;
 }
 
