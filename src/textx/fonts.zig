@@ -11,6 +11,7 @@ const docm = @import("../doc.zig");
 const syn = @import("../syntax.zig");
 const enc = @import("../render/encodings.zig");
 const ttf = @import("../render/ttf.zig");
+const vmetrics = @import("../render/vmetrics.zig");
 const names = @import("names.zig");
 
 const Doc = docm.Doc;
@@ -77,6 +78,7 @@ pub const UniMap = struct {
 pub const Font = struct {
     kind: Kind,
     vertical: bool = false,
+    vm: vmetrics.VMetrics = .{},
     // --- métricas en milésimas de em (Type3 ya convertidas)
     widths: [256]f32 = [_]f32{0} ** 256,
     has_w: [256]bool = [_]bool{false} ** 256,
@@ -535,6 +537,7 @@ fn loadType0(f: *Font, alloc: Allocator, scratch: Allocator, doc: *Doc, d: Dict)
     }
     if (cd) |c| {
         f.dw = @floatCast(doc.getNum(c, "DW", 1000));
+        if (f.vertical) f.vm = vmetrics.VMetrics.load(alloc, doc, c);
         if (doc.getDictKey(c, "W").getArray()) |w| try parseW(f, alloc, doc, w);
         if (doc.getDictKey(c, "FontDescriptor").getDict()) |fd| descriptorMetrics(f, doc, fd);
     }
@@ -608,7 +611,7 @@ fn parseW(f: *Font, alloc: Allocator, doc: *Doc, w: []const Obj) !void {
 
 /// CMaps predefinidos: esquema de bytes y si el código ya es Unicode.
 fn predefinedCMap(f: *Font, n: []const u8) void {
-    f.vertical = std.mem.endsWith(u8, n, "-V");
+    f.vertical = vmetrics.verticalName(n);
     f.cid_identity = true;
     if (std.mem.startsWith(u8, n, "Identity")) {
         f.byte_scheme = .two;
@@ -806,6 +809,7 @@ fn parseEncodingCMap(f: *Font, alloc: Allocator, scratch: Allocator, doc: *Doc, 
         parseEncodingCMap(f, alloc, scratch, doc, use.stream, depth + 1) catch {};
     } else if (use.getName()) |n| predefinedCMap(f, n);
     const data = doc.decodeStreamRaw(s, scratch, 16 << 20) catch return;
+    if (vmetrics.wmodeOf(doc, s.dict, data)) f.vertical = true;
     var codes: std.ArrayList(CodeRange) = .empty;
     var cids: std.ArrayList(CidRange) = .empty;
     for (f.code_ranges) |c| try codes.append(alloc, c);

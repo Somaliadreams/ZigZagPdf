@@ -1,7 +1,7 @@
 //! Fuentes PDF y dibujo de texto.
 //!
 //! - Simples (Type1, TrueType, MMType1) con codificación base y /Differences.
-//! - Compuestas (Type0) con CMap Identity o incrustado, /W, /DW y CIDToGIDMap.
+//! - Compuestas (Type0) con CMap Identity o incrustado, /W, /DW, /W2, /DW2 y CIDToGIDMap.
 //! - Type3: cada glifo es un contenido que se ejecuta.
 //! Contornos: TrueType incrustado (FontFile2) o, si no hay nada utilizable, una fuente del
 //! sistema equivalente (Arial para Helvetica, Times New Roman, Courier New...).
@@ -18,6 +18,7 @@ const ttf = @import("ttf.zig");
 const type1 = @import("type1.zig");
 const cff = @import("cff.zig");
 const enc = @import("encodings.zig");
+const vmetrics = @import("vmetrics.zig");
 
 const Obj = syn.Obj;
 const Dict = syn.Dict;
@@ -43,6 +44,7 @@ pub const Font = struct {
     gpa: Allocator,
     kind: Kind,
     vertical: bool = false,
+    vm: vmetrics.VMetrics = .{},
     // métricas (en milésimas de em; en Type3 ya convertidas)
     widths: [256]f64 = [_]f64{0} ** 256,
     has_width: [256]bool = [_]bool{false} ** 256,
@@ -251,16 +253,16 @@ pub const Font = struct {
         const doc = r.doc;
         const e = doc.getDictKey(d, "Encoding");
         if (e.getName()) |n| {
-            f.vertical = std.mem.endsWith(u8, n, "-V");
+            f.vertical = vmetrics.verticalName(n);
             f.identity = true;
         } else if (e == .stream) {
             try f.parseCMap(r, e.stream);
-            if (doc.getInt(e.stream.dict, "WMode", 0) == 1) f.vertical = true;
         }
         const desc = doc.getDictKey(d, "DescendantFonts").getArray() orelse return;
         if (desc.len == 0) return;
         const cd = doc.resolve(desc[0]).getDict() orelse return;
         f.dw = doc.getNum(cd, "DW", 1000);
+        if (f.vertical) f.vm = vmetrics.VMetrics.load(r.arena(), doc, cd);
         if (doc.getDictKey(cd, "W").getArray()) |w| {
             var i: usize = 0;
             while (i < w.len) {
@@ -306,8 +308,10 @@ pub const Font = struct {
 
     /// CMap incrustado: rangos de códigos y cidrange/cidchar.
     fn parseCMap(f: *Font, r: *interp.Renderer, s: *const syn.Stream) !void {
+        f.vertical = vmetrics.wmodeOf(r.doc, s.dict, "");
         const data = r.doc.decodeStreamRaw(s, r.gpa, 16 << 20) catch return;
         defer r.gpa.free(data);
+        f.vertical = vmetrics.wmodeOf(r.doc, s.dict, data);
         var codes: std.ArrayList(CodeRange) = .empty;
         var cids: std.ArrayList(CidRange) = .empty;
         const alloc = r.arena();
@@ -627,6 +631,11 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
         i += cl[1];
         const cid = if (f.kind == .type0) f.cidOf(code) else code;
         const w = f.width(code, cid);
+        // en vertical el origen del contorno se aparta del punto de texto el vector de posición
+        const vg: ?vmetrics.Glyph = if (f.vertical) f.vm.get(cid, w) else null;
+        const tm0 = c.t.tm;
+        errdefer c.t.tm = tm0;
+        if (vg) |g| c.t.tm = Matrix.translate(-g.vx / 1000 * gs.fsize * gs.th, -g.vy / 1000 * gs.fsize).mul(tm0);
         if (gs.tr != 3 and gs.tr != 7) {
             const trm = (Matrix{ .a = gs.fsize * gs.th, .d = gs.fsize, .f = gs.rise }).mul(c.t.tm).mul(gs.ctm);
             if (f.kind == .type3) {
@@ -638,8 +647,9 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
         }
         // avance
         const single_space = cl[1] == 1 and code == 32;
-        if (f.vertical) {
-            const ty = -w / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0);
+        if (vg) |g| {
+            c.t.tm = tm0;
+            const ty = g.w1 / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0);
             c.t.tm = Matrix.translate(0, ty).mul(c.t.tm);
         } else {
             const tx = (w / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0)) * gs.th;

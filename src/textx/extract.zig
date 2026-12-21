@@ -473,7 +473,7 @@ const Interp = struct {
             const trm = (Matrix{ .a = gs.fs * gs.th, .d = gs.fs, .f = gs.rise }).mul(it.tm).mul(gs.ctm);
             const single_space = cl[1] == 1 and code == 32;
             if (f.vertical) {
-                const ty = -gs.fs + gs.tc + (if (single_space) gs.tw else 0);
+                const ty = f.vm.get(cid, w).w1 / 1000 * gs.fs + gs.tc + (if (single_space) gs.tw else 0);
                 it.emit(f, code, cid, w, if (gs.fs != 0) ty / gs.fs else -1, trm, single_space);
                 it.tm.e += ty * it.tm.c;
                 it.tm.f += ty * it.tm.d;
@@ -518,10 +518,14 @@ const Interp = struct {
             dy = trm.b / l;
             size = @sqrt(trm.c * trm.c + trm.d * trm.d);
         } else {
-            const hw = w / 2000;
+            const g = f.vm.get(cid, w);
+            const x0 = -g.vx / 1000;
+            const x1 = x0 + w / 1000;
+            const y0 = -g.vy / 1000;
+            const y1 = y0 + 1;
             p0 = trm.apply(0, 0);
             p1 = trm.apply(0, adv);
-            c = .{ trm.apply(-hw, -0.88), trm.apply(hw, -0.88), trm.apply(hw, 0.12), trm.apply(-hw, 0.12) };
+            c = .{ trm.apply(x0, y0), trm.apply(x1, y0), trm.apply(x1, y1), trm.apply(x0, y1) };
             const l = @sqrt(trm.c * trm.c + trm.d * trm.d);
             if (!(l > 1e-9)) return;
             dx = -trm.c / l;
