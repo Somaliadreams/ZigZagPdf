@@ -5,6 +5,10 @@ on:
       semilla:
         description: Semilla de generar.py
         default: '836952754'
+      sin_velocidad:
+        description: Saltar las 16 pruebas de velocidad
+        type: boolean
+        default: false
 jobs:
   camino:
     runs-on: macos-15  # Apple Silicon (arm64)
@@ -16,7 +20,7 @@ jobs:
           python-version: '3.12'
       - run: pip install numpy pillow
       - name: Compilar como arena.py compilar y medir todo
-        run: sh ci/camino.sh "${{ inputs.semilla }}"
+        run: sh ci/camino.sh "${{ inputs.semilla }}" "${{ inputs.sin_velocidad && 'sin-velocidad' || '' }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

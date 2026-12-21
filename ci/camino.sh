@@ -2,7 +2,7 @@
 # Prueba del camino real de pdf-arena: compila el adaptador como lo haría `arena.py compilar` en una
 # máquina limpia (CMake descarga el motor de GitHub en la etiqueta fijada y Zig 0.15.2 de ziglang.org,
 # sin copia local ni Zig en el PATH) y pasa velocidad, estabilidad, conformidad e interactividad.
-# Uso: ci/camino.sh [SEMILLA]
+# Uso: ci/camino.sh [SEMILLA] [sin-velocidad]
 set -eu
 SEMILLA=${1:-836952754}
 echo "semilla: $SEMILLA"
@@ -23,13 +23,21 @@ cmake -S medir/adaptadores/zigzagpdf -B lectores/zigzagpdf -DCMAKE_BUILD_TYPE=Re
 cmake --build lectores/zigzagpdf --parallel
 git -C lectores/zigzagpdf/_deps/zpdf-src log -1 --format='motor descargado: %h %d %s' || true
 ls -la "$B"
-python3 generar.py todos --semilla "$SEMILLA"
-python3 medir/referencia.py > /dev/null
-cat out/*.pdf > /dev/null
-: > medir/resultados.jsonl
-python3 medir/arena.py medir --lectores zigzagpdf --limite 300
-cp medir/resultados.jsonl "$ZZ/salida/"
-{ echo "semilla: $SEMILLA"; python3 "$ZZ/ci/resumen.py" medir/resultados.jsonl out/medidas; } | tee "$ZZ/salida/resumen.txt"
+if [ "${2:-}" = sin-velocidad ]; then
+  python3 generar.py abismo --semilla "$SEMILLA"
+  python3 generar.py pergamino --semilla "$SEMILLA"
+else
+  python3 generar.py todos --semilla "$SEMILLA"
+  python3 medir/referencia.py > /dev/null
+  cat out/*.pdf > /dev/null
+  : > medir/resultados.jsonl
+  python3 medir/arena.py medir --lectores zigzagpdf --limite 300
+  cp medir/resultados.jsonl "$ZZ/salida/"
+  { echo "semilla: $SEMILLA"; python3 "$ZZ/ci/resumen.py" medir/resultados.jsonl out/medidas; } | tee "$ZZ/salida/resumen.txt"
+fi
+# corpus de estabilidad y conformidad
+python3 hostil.py todos > /dev/null
+python3 conforme.py todos > /dev/null
 for f in estabilidad conformidad interactividad; do
   echo "== $f"
   : > medir/$f.jsonl
