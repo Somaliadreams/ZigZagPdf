@@ -636,13 +636,18 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
         const tm0 = c.t.tm;
         errdefer c.t.tm = tm0;
         if (vg) |g| c.t.tm = Matrix.translate(-g.vx / 1000 * gs.fsize * gs.th, -g.vy / 1000 * gs.fsize).mul(tm0);
-        if (gs.tr != 3 and gs.tr != 7) {
+        if (gs.tr != 3) {
             const trm = (Matrix{ .a = gs.fsize * gs.th, .d = gs.fsize, .f = gs.rise }).mul(c.t.tm).mul(gs.ctm);
             if (f.kind == .type3) {
-                c.flushSplats();
-                try drawType3(c, f, code, trm);
+                // (los glifos Type 3 no aportan al recorte de texto)
+                if (gs.tr != 7) {
+                    c.flushSplats();
+                    try drawType3(c, f, code, trm);
+                }
             } else {
-                try drawGlyph(c, f, f.gidOf(code, cid), trm);
+                const gid = f.gidOf(code, cid);
+                if (gs.tr >= 4) try clipGlyph(c, f, gid, trm);
+                if (gs.tr != 7) try drawGlyph(c, f, gid, trm);
             }
         }
         // avance
@@ -770,6 +775,34 @@ pub fn prepTiny(f: *Font) bool {
         f.tiny = t;
     }
     return true;
+}
+
+/// Añade el contorno del glifo al recorte del objeto de texto (modos 4 a 7), que ET aplica.
+/// Cada glifo entra con área positiva: así la regla nonzero da la unión aunque se solapen
+/// glifos de sentidos contrarios (fuentes distintas, matrices con reflejo).
+fn clipGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) !void {
+    const g = f.glyph(gid) orelse return;
+    if (g.path.isEmpty()) return;
+    const m = (Matrix{ .a = 0.001, .d = 0.001 }).mul(trm);
+    if (!m.isFinite()) return;
+    const gpa = c.r.gpa;
+    if (c.text_clip == null) c.text_clip = .{};
+    const e = &c.text_clip.?;
+    // fuera del lienzo no recorta nada, pero cuenta como glifo con contorno
+    if (geom.IRect.fromRect(m.transformRect(g.path.bounds())).outset(1).intersect(c.dst.r).isEmpty()) return;
+    const n0 = e.lines.items.len;
+    try raster.flattenPath(gpa, &g.path, m, e);
+    const added = e.lines.items[n0..];
+    var area: f64 = 0;
+    if (added.len > 0) {
+        // (respecto a un punto cercano, para no perder precisión)
+        const ox: f64 = added[0].x0;
+        for (added) |l| area += (@as(f64, l.x0) - ox + @as(f64, l.x1) - ox) * (@as(f64, l.y1) - @as(f64, l.y0));
+    }
+    if (area < 0) for (added) |*l| {
+        std.mem.swap(f32, &l.x0, &l.x1);
+        std.mem.swap(f32, &l.y0, &l.y1);
+    };
 }
 
 fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) !void {

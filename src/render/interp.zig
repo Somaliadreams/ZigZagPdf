@@ -3576,6 +3576,8 @@ pub const Ctx = struct {
     stack: std.ArrayList(GState) = .empty,
     base: Matrix,
     t: TextObj = .{},
+    /// contornos de los glifos mostrados con los modos de texto 4 a 7 desde BT (text.clipGlyph)
+    text_clip: ?raster.Edges = null,
     pending_clip: ?raster.FillRule = null,
     scratch: std.heap.ArenaAllocator,
     args: [MAXARGS]Arg = undefined,
@@ -3630,10 +3632,41 @@ pub const Ctx = struct {
     /// Libera todo lo que retiene el contexto.
     pub fn finish(c: *Ctx) void {
         c.onionEnd() catch {};
+        c.dropTextClip();
         while (c.stack.items.len > 0) c.popState();
         c.releaseState(&c.gs);
         c.stack.deinit(c.r.gpa);
         c.scratch.deinit();
+    }
+
+    fn dropTextClip(c: *Ctx) void {
+        if (c.text_clip) |*e| e.deinit(c.r.gpa);
+        c.text_clip = null;
+    }
+
+    inline fn beginText(c: *Ctx) void {
+        c.t = .{};
+        if (c.text_clip != null) {
+            @branchHint(.unlikely);
+            c.dropTextClip();
+        }
+    }
+
+    inline fn endText(c: *Ctx) !void {
+        if (c.text_clip != null) {
+            @branchHint(.unlikely);
+            try c.applyTextClip();
+        }
+    }
+
+    /// ET tras glifos en los modos 4 a 7: el recorte se corta con la unión de sus contornos. Si
+    /// ninguno tenía contorno (espacios) no hay text_clip y, como dice la norma (ISO 32000,
+    /// 9.3.6), no se recorta.
+    noinline fn applyTextClip(c: *Ctx) !void {
+        defer c.dropTextClip();
+        try c.onionEnd();
+        c.r.first_clip.valid = false;
+        try c.clipEdges(&c.text_clip.?, .nonzero);
     }
 
     fn retainState(g: *GState) void {
@@ -4146,8 +4179,8 @@ pub const Ctx = struct {
         switch (ops.len) {
             0 => switch (k) {
                 K("h") => try r.path.close(gpa),
-                K("BT") => c.t = .{},
-                K("ET") => {},
+                K("BT") => c.beginText(),
+                K("ET") => try c.endText(),
                 else => return false,
             },
             2 => switch (k) {
@@ -4478,8 +4511,8 @@ pub const Ctx = struct {
                 try c.doXObject(o);
             },
             // texto
-            K("BT") => c.t = .{},
-            K("ET") => {},
+            K("BT") => c.beginText(),
+            K("ET") => try c.endText(),
             K("Tc") => c.gs.tc = c.numBack(0, 1),
             K("Tw") => c.gs.tw = c.numBack(0, 1),
             K("Tz") => c.gs.th = c.numBack(0, 1) / 100,
@@ -7481,8 +7514,9 @@ pub const Ctx = struct {
     fn showText(c: *Ctx, s: []const u8) !void {
         const f = c.gs.font orelse return;
         if (c.ocHidden()) {
+            // lo oculto no se pinta, pero sus efectos en el estado (avance y recorte) valen
             const old = c.gs.tr;
-            c.gs.tr = 3;
+            c.gs.tr = if (old >= 4) 7 else 3;
             defer c.gs.tr = old;
             try text.show(c, f, s);
             return;
