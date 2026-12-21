@@ -38,6 +38,7 @@ pub const Params = struct {
     region: IRect,
     /// ancho del trazo en dispositivo
     wdev: f64,
+    cap: raster.Cap = .butt,
     /// el trazo iría por raster.thinStroke
     thin_ok: bool,
     /// relleno y recorte reproducibles con el acumulador de área (liso, sin recorte convexo,
@@ -488,7 +489,7 @@ pub const Big = struct {
             @memset(rmm[b.h..], 0);
             const r = p.region;
             b.mode = .eager;
-            b.thin = .{ .acc = acc, .rows = rows, .base = .{ .acc = acc, .rows = rows, .w = b.w, .h = b.h, .x0 = @floatFromInt(r.x0), .y0 = @floatFromInt(r.y0), .wd = p.wdev, .band_lo = 0, .band_hi = @floatFromInt(b.h) } };
+            b.thin = .{ .acc = acc, .rows = rows, .base = .{ .acc = acc, .rows = rows, .w = b.w, .h = b.h, .x0 = @floatFromInt(r.x0), .y0 = @floatFromInt(r.y0), .wd = p.wdev, .cap = p.cap, .band_lo = 0, .band_hi = @floatFromInt(b.h) } };
             b.area = .{ .acc = aacc, .rmin = rmm[0..b.h], .rmax = rmm[b.h..] };
             b.area.?.eb = .{ .e = &b.area.?.edges, .gpa = gpa };
         } else {
@@ -540,7 +541,7 @@ pub const Big = struct {
         const nv = blk.verbs.items.len;
         const nch = (nv + raster.THIN_CHUNK - 1) / raster.THIN_CHUNK;
         try q.chunks.resize(b.gpa, nch);
-        var st = raster.ThinChunk{ .cur = t.st.cur, .start = t.st.start };
+        var st = raster.ThinChunk{ .cur = t.st.cur, .start = t.st.start, .has_seg = t.st.has_seg, .saw_zero = t.st.saw_zero };
         for (0..nch) |k| {
             st.v0 = k * raster.THIN_CHUNK;
             st.ylo = std.math.inf(f64);
@@ -550,7 +551,7 @@ pub const Big = struct {
             const end = @min(nv, st.v0 + raster.THIN_CHUNK);
             st = raster.thinWalk(&tt, blk, b.p.m, st, end, &q.chunks.items[k]);
         }
-        t.st = .{ .cur = st.cur, .start = st.start };
+        t.st = .{ .cur = st.cur, .start = st.start, .has_seg = st.has_seg, .saw_zero = st.saw_zero };
         q.do_thin = nch > 0;
     }
 

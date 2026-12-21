@@ -1126,6 +1126,11 @@ pub const Renderer = struct {
     splat_bg: parallel.Async = .{ .func = splatBgRun },
     splat_bg_on: bool = false,
     splat_bg_dst: ?*Pixmap = null,
+    splat_use_hi: bool = false,
+    splat_hi_on: bool = false,
+    splat_hi_dst: ?*Pixmap = null,
+    splat_hi: []u16 = &.{},
+    splat_bg_hi: ?[]u16 = null,
     /// si se pone a true (desde otro hilo), el dibujo en curso acaba pronto con error.Cancelled
     cancel: ?*const std.atomic.Value(bool) = null,
     ops_count: u32 = 0,
@@ -1164,6 +1169,7 @@ pub const Renderer = struct {
         r.waitSplatBg();
         r.sq.deinit(r.gpa);
         r.sq_bg.deinit(r.gpa);
+        if (r.splat_hi.len > 0) r.gpa.free(r.splat_hi);
         var kit = r.tok_cache.valueIterator();
         while (kit.next()) |e| if (e.toks) |t| r.gpa.free(t);
         r.tok_cache.deinit(r.gpa);
@@ -2596,6 +2602,7 @@ pub const Renderer = struct {
 
     /// Pone en la cola un relleno pequeño de color liso (véase QFill). false: no cabe.
     fn queueFill(r: *Renderer, path: *const Path, f_in: QFill) bool {
+        if (r.splat_use_hi or r.splat_hi_on) r.flushSplats();
         const b = &r.sq;
         var f = f_in;
         f.v0 = @intCast(b.verbs.items.len);
@@ -2621,17 +2628,25 @@ pub const Renderer = struct {
         const dst = r.splat_dst orelse return;
         r.waitSplatBg();
         r.canvasReady(dst);
-        if (parallel.threadCount() <= 2) return r.flushSplats();
+        if (r.splat_use_hi) r.beginSplatHi(dst);
+        if (parallel.threadCount() <= 2) {
+            if (r.splat_n == 0) return;
+            r.splat_n = 0;
+            defer r.sq.clear();
+            compositeBuf(dst, &r.sq, if (r.splat_hi_on) r.splat_hi else null);
+            return;
+        }
         std.mem.swap(SplatBuf, &r.sq, &r.sq_bg);
         r.splat_n = 0;
         r.splat_bg_dst = dst;
+        r.splat_bg_hi = if (r.splat_hi_on) r.splat_hi else null;
         r.splat_bg_on = true;
         r.splat_bg.start();
     }
 
     fn splatBgRun(a: *parallel.Async) void {
         const r: *Renderer = @alignCast(@fieldParentPtr("splat_bg", a));
-        compositeBuf(r.splat_bg_dst.?, &r.sq_bg);
+        compositeBuf(r.splat_bg_dst.?, &r.sq_bg, r.splat_bg_hi);
     }
 
     fn waitSplatBg(r: *Renderer) void {
@@ -2640,12 +2655,61 @@ pub const Renderer = struct {
         r.splat_bg.wait();
         if (prof_on) _ = qstat[4].fetchAdd(@intCast(tnow() - tw), .monotonic);
         r.splat_bg_on = false;
+        r.splat_bg_hi = null;
         r.sq_bg.clear();
     }
 
     /// ¿Hay tinta en la cola o componiéndose?
     pub inline fn splatPending(r: *const Renderer) bool {
-        return r.splat_n != 0 or r.splat_bg_on;
+        return r.splat_n != 0 or r.splat_bg_on or r.splat_hi_on;
+    }
+
+    fn beginSplatHi(r: *Renderer, dst: *Pixmap) void {
+        if (r.splat_hi_on and r.splat_hi_dst == dst) return;
+        if (r.splat_hi_on) r.endSplatHi();
+        const area = dst.r.area();
+        if (area == 0 or area > (4 << 20)) return;
+        const need = area * 4;
+        if (r.splat_hi.len < need) {
+            r.splat_hi = r.gpa.realloc(r.splat_hi, need) catch return;
+        }
+        const CH: usize = 1 << 18;
+        const Job = struct {
+            src: []const u8,
+            hi: []u16,
+            fn run(j: *const @This(), ci: usize) void {
+                const a = ci * CH;
+                const b = @min(j.src.len, a + CH);
+                for (j.src[a..b], j.hi[a..b]) |v, *o| o.* = @as(u16, v) * 257;
+            }
+        };
+        const job = Job{ .src = dst.data[0..need], .hi = r.splat_hi[0..need] };
+        parallel.forEach((need + CH - 1) / CH, &job, Job.run);
+        r.splat_hi_on = true;
+        r.splat_hi_dst = dst;
+    }
+
+    fn endSplatHi(r: *Renderer) void {
+        if (!r.splat_hi_on) return;
+        const dst = r.splat_hi_dst orelse {
+            r.splat_hi_on = false;
+            return;
+        };
+        const need = dst.r.area() * 4;
+        const CH: usize = 1 << 18;
+        const Job = struct {
+            hi: []const u16,
+            dst: []u8,
+            fn run(j: *const @This(), ci: usize) void {
+                const a = ci * CH;
+                const b = @min(j.dst.len, a + CH);
+                for (j.hi[a..b], j.dst[a..b]) |v, *o| o.* = @intCast((@as(u32, v) * 255 + 32768) >> 16);
+            }
+        };
+        const job = Job{ .hi = r.splat_hi[0..need], .dst = dst.data[0..need] };
+        parallel.forEach((need + CH - 1) / CH, &job, Job.run);
+        r.splat_hi_on = false;
+        r.splat_hi_dst = null;
     }
 
     pub fn queueSplats(r: *Renderer, q: []const Splat, cols: []const [3]f32) bool {
@@ -2667,6 +2731,19 @@ pub const Renderer = struct {
         return true;
     }
 
+    pub fn queueSplatDirect(r: *Renderer, x: i32, y: i32, a: [4]f32, rgb: [3]f32) void {
+        if (r.splat_dst == null) return;
+        r.splat_use_hi = true;
+        const b = &r.sq;
+        const n0 = b.cols.items.len;
+        const same_col = n0 > 0 and std.mem.eql(f32, &b.cols.items[n0 - 1], &rgb);
+        if (!same_col) b.cols.append(r.gpa, rgb) catch return;
+        const col: u32 = @intCast(b.cols.items.len - 1);
+        b.q.append(r.gpa, .{ .x = x, .y = y, .a = a, .col = col }) catch return;
+        r.splat_n += 1;
+        if (r.splat_n >= SPLAT_MAX) r.kickSplats();
+    }
+
     /// `dst` se va a leer o escribir: si es el lienzo que se está pintando de blanco, se espera.
     pub inline fn canvasReady(r: *Renderer, dst: *const Pixmap) void {
         if (r.white) |w| {
@@ -2686,18 +2763,23 @@ pub const Renderer = struct {
     /// esté componiendo en el pool).
     pub fn flushSplats(r: *Renderer) void {
         r.waitSplatBg();
-        if (r.splat_n == 0) return;
-        r.splat_n = 0;
-        const dst = r.splat_dst orelse return;
-        r.canvasReady(dst);
-        defer r.sq.clear();
-        const tw = tnow();
-        compositeBuf(dst, &r.sq);
-        if (prof_on) _ = qstat[5].fetchAdd(@intCast(tnow() - tw), .monotonic);
+        if (r.splat_n != 0) {
+            r.splat_n = 0;
+            if (r.splat_dst) |dst| {
+                r.canvasReady(dst);
+                if (r.splat_use_hi) r.beginSplatHi(dst);
+                const tw = tnow();
+                compositeBuf(dst, &r.sq, if (r.splat_hi_on) r.splat_hi else null);
+                if (prof_on) _ = qstat[5].fetchAdd(@intCast(tnow() - tw), .monotonic);
+            }
+            r.sq.clear();
+        }
+        if (r.splat_hi_on) r.endSplatHi();
+        r.splat_use_hi = false;
     }
 
     /// Compone una cola sobre `dst`, por bandas en paralelo (cada banda en el orden de llegada).
-    fn compositeBuf(dst: *Pixmap, b: *SplatBuf) void {
+    fn compositeBuf(dst: *Pixmap, b: *SplatBuf, hi: ?[]u16) void {
         const Q = b.q.items;
         if (Q.len == 0) return;
         const off = b.off;
@@ -2757,7 +2839,16 @@ pub const Renderer = struct {
             // sin memoria para los índices: todo en este hilo, en orden
             var edges = raster.Edges{};
             defer edges.deinit(@import("../heap.zig").gpa);
-            for (Q) |e| compositeEntry(dst, b, e, .{ .x0 = -big, .y0 = -big, .x1 = big, .y1 = big }, &edges, @import("../heap.zig").gpa);
+            const all = IRect{ .x0 = -big, .y0 = -big, .x1 = big, .y1 = big };
+            for (Q) |e| {
+                if (hi) |h| {
+                    if (e.col != SPLAT_FILL) {
+                        compositeSplatHi(dst, h, b.cols.items, e, all);
+                        continue;
+                    }
+                }
+                compositeEntry(dst, b, e, all, &edges, @import("../heap.zig").gpa);
+            }
             return;
         };
         // posiciones de llenado: off[k] avanza y luego se rehace restando
@@ -2776,6 +2867,7 @@ pub const Renderer = struct {
         off[0] = 0;
         const Job = struct {
             dst: *Pixmap,
+            hi: ?[]u16,
             b: *const SplatBuf,
             ntx: usize,
             fn run(j: *const @This(), ti: usize) void {
@@ -2789,10 +2881,21 @@ pub const Renderer = struct {
                 // memoria de paso de cada relleno (pequeña: en la pila)
                 var sfa = std.heap.stackFallback(16 << 10, @import("../heap.zig").gpa);
                 const sgpa = sfa.get();
-                for (seg) |i| compositeEntry(j.dst, j.b, j.b.q.items[i], cell, &edges, sgpa);
+                if (j.hi) |h| {
+                    for (seg) |i| {
+                        const e = j.b.q.items[i];
+                        if (e.col != SPLAT_FILL) {
+                            compositeSplatHi(j.dst, h, j.b.cols.items, e, cell);
+                        } else {
+                            compositeEntry(j.dst, j.b, e, cell, &edges, sgpa);
+                        }
+                    }
+                } else {
+                    for (seg) |i| compositeEntry(j.dst, j.b, j.b.q.items[i], cell, &edges, sgpa);
+                }
             }
         };
-        const job = Job{ .dst = dst, .b = b, .ntx = ntx };
+        const job = Job{ .dst = dst, .hi = hi, .b = b, .ntx = ntx };
         parallel.forEach(nb, &job, Job.run);
     }
 
@@ -2832,6 +2935,37 @@ pub const Renderer = struct {
                 const off: usize = @intCast((px - dst.r.x0) * 4);
                 const a = [1]f32{e.a[k]};
                 canvas.compositeSolid(dst.row(py)[off .. off + 4], cols[e.col], &a, .normal);
+            }
+        }
+    }
+
+    /// Compone un splat en el acumulador de 16 bits por canal (evita el estancamiento de redondeo
+    /// de 8 bits cuando se superponen muchos puntos de baja opacidad).
+    fn compositeSplatHi(dst: *Pixmap, hi: []u16, cols: []const [3]f32, e: Splat, cell: IRect) void {
+        const rgb = cols[e.col];
+        const r16 = rgb[0] * 65535.0;
+        const g16 = rgb[1] * 65535.0;
+        const b16 = rgb[2] * 65535.0;
+        const w = dst.r.w();
+        inline for (0..4) |k| {
+            const a = e.a[k];
+            const py = e.y + @as(i32, k / 2);
+            const px = e.x + @as(i32, k % 2);
+            if (a > 0 and py >= cell.y0 and py < cell.y1 and px >= cell.x0 and px < cell.x1) {
+                const off = (@as(usize, @intCast(py - dst.r.y0)) * w + @as(usize, @intCast(px - dst.r.x0))) * 4;
+                const d = hi[off..][0..4];
+                if (a >= 1) {
+                    d[0] = @intFromFloat(std.math.clamp(r16 + 0.5, 0, 65535));
+                    d[1] = @intFromFloat(std.math.clamp(g16 + 0.5, 0, 65535));
+                    d[2] = @intFromFloat(std.math.clamp(b16 + 0.5, 0, 65535));
+                    d[3] = 65535;
+                } else {
+                    const inv = 1 - a;
+                    d[0] = @intFromFloat(std.math.clamp(r16 * a + @as(f32, @floatFromInt(d[0])) * inv + 0.5, 0, 65535));
+                    d[1] = @intFromFloat(std.math.clamp(g16 * a + @as(f32, @floatFromInt(d[1])) * inv + 0.5, 0, 65535));
+                    d[2] = @intFromFloat(std.math.clamp(b16 * a + @as(f32, @floatFromInt(d[2])) * inv + 0.5, 0, 65535));
+                    d[3] = @intFromFloat(std.math.clamp(65535.0 * a + @as(f32, @floatFromInt(d[3])) * inv + 0.5, 0, 65535));
+                }
             }
         }
     }
@@ -4318,6 +4452,21 @@ pub const Ctx = struct {
                 try c.fillEdges(&r.edges, rule, &c.gs.fill, c.gs.ca);
             }
             if (stroke) stroke_blk: {
+                if (c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.gs.blend == .normal and
+                    c.gs.cvx == null and !c.hasSmask() and c.r.ss == 1 and c.r.rec == null and c.r.splat_dst == c.dst)
+                {
+                    const box = c.gs.clip_box.intersect(c.dst.r);
+                    const mk = if (c.gs.clip) |k| k.mask else null;
+                    switch (dotSplat(&r.path, c.gs.ctm, c.gs.lw, c.gs.cap, c.gs.CA, c.r.os, box, mk)) {
+                        .skip => break :stroke_blk,
+                        .ok => |ds| {
+                            r.canvasReady(c.dst);
+                            r.queueSplatDirect(ds.x, ds.y, ds.a, c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]));
+                            break :stroke_blk;
+                        },
+                        .no => {},
+                    }
+                }
                 c.flushSplats();
                 const lw = c.strokeWidth();
                 // trazo muy fino con color liso: tinta directa, sin polígonos
@@ -4335,7 +4484,7 @@ pub const Ctx = struct {
                     try c.preDirect();
                     c.recBad();
                     const tps = tnow();
-                    try raster.thinStroke(r.gpa, &r.path, c.gs.ctm, wdev, region, &sink);
+                    try raster.thinStroke(r.gpa, &r.path, c.gs.ctm, wdev, c.gs.cap, region, &sink);
                     prof_ns[6] += tnow() - tps;
                     break :stroke_blk;
                 }
@@ -4378,12 +4527,7 @@ pub const Ctx = struct {
 
     /// Grosor efectivo del trazo (la anchura 0 sigue siendo la línea más fina posible).
     fn strokeWidth(c: *const Ctx) f64 {
-        const lw = c.gs.lw;
-        if (!(lw > 0)) return lw;
-        const sc = c.gs.ctm.scale();
-        const k = MIN_STROKE_DEV * c.r.os;
-        if (lw * sc < k and sc > 0) return k / sc;
-        return lw;
+        return strokeWidthRaw(c.gs.lw, c.gs.ctm, c.r.os);
     }
 
     /// Anchura (píxeles del lienzo) por debajo de la cual el trazo va como tinta directa: un
@@ -4407,6 +4551,7 @@ pub const Ctx = struct {
                 .m = c.gs.ctm,
                 .region = region,
                 .wdev = wdev,
+                .cap = c.gs.cap,
                 // las mismas condiciones que en paint
                 .thin_ok = lw > 0 and wdev < c.thinLimit() and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and r.ss == 1,
                 .area_ok = r.ss == 1 and c.gs.cvx == null and !c.center_mode and !c.clip_center and fill_solid and r.rec == null and !r.avg_all,
@@ -5234,13 +5379,11 @@ pub const Ctx = struct {
         const virt = r.defer_dst == null and !r.no_defer;
         var big = Pixmap{ .r = .{ .x1 = @intCast(w * S), .y1 = @intCast(hs * S) }, .data = if (virt) &.{} else try big_alloc.alloc(u8, w * S * hs * S * 4), .dither = true };
         defer big.deinit(big_alloc);
+        const full_cov = raster.regionCoverage(edges, rule, region) == .full;
         // el resultado va directamente al lienzo si componerlo es copiar
-        const direct = c.directOut(alpha);
+        const direct = full_cov and c.directOut(alpha);
         var small = Pixmap{ .r = .{ .x1 = @intCast(w), .y1 = @intCast(hs) }, .data = if (direct) &.{} else try gpa.alloc(u8, w * hs * 4) };
         defer if (!direct) small.deinit(gpa);
-        var e2 = raster.Edges{};
-        defer e2.deinit(gpa);
-        try e2.lines.ensureTotalCapacity(gpa, edges.lines.items.len);
         var y0: usize = 0;
         while (y0 < h_all) : (y0 += hs) {
             const hh = @min(hs, h_all - y0);
@@ -5251,18 +5394,6 @@ pub const Ctx = struct {
             const ox = region.x0;
             const sf: f64 = S;
             const to_big = Matrix.translate(-@as(f64, @floatFromInt(ox)), -@as(f64, @floatFromInt(oy))).mul(Matrix.scaling(sf, sf));
-            // aristas del relleno, en el espacio ampliado
-            e2.reset();
-            for (edges.lines.items) |ln| {
-                const p0 = to_big.apply(ln.x0, ln.y0);
-                const p1 = to_big.apply(ln.x1, ln.y1);
-                const l2 = raster.Line{ .x0 = @floatCast(p0[0]), .y0 = @floatCast(p0[1]), .x1 = @floatCast(p1[0]), .y1 = @floatCast(p1[1]) };
-                e2.lines.appendAssumeCapacity(l2);
-                e2.minx = @min(e2.minx, @min(l2.x0, l2.x1));
-                e2.maxx = @max(e2.maxx, @max(l2.x0, l2.x1));
-                e2.miny = @min(e2.miny, @min(l2.y0, l2.y1));
-                e2.maxy = @max(e2.maxy, @max(l2.y0, l2.y1));
-            }
             // rellenos aplazados y dibujados por bandas en paralelo (si no hay ya otro lienzo así)
             const own_defer = r.defer_dst == null and !r.no_defer;
             if (own_defer) {
@@ -5292,8 +5423,7 @@ pub const Ctx = struct {
                 const old_ss = r.ss;
                 r.ss = S;
                 defer r.ss = old_ss;
-                try sub.clipEdges(&e2, rule);
-                if (!sub.gs.clip_box.isEmpty()) try sub.drawTileCopies(tl, m.mul(to_big));
+                try sub.drawTileCopies(tl, m.mul(to_big));
                 try sub.onionEnd();
             }
             var reduced = false;
@@ -5319,7 +5449,7 @@ pub const Ctx = struct {
             };
             const red = Red{ .big = &big, .out = rout, .w = w };
             if (!reduced) parallel.forEach(hh, &red, Red.run);
-            if (!direct) try c.compositeSmall(&small, ox, oy, w, hh, alpha);
+            if (!direct) try c.compositeSmall(&small, ox, oy, w, hh, alpha, if (full_cov) null else edges, rule);
         }
         return true;
     }
@@ -5334,7 +5464,7 @@ pub const Ctx = struct {
 
     /// Compone el resultado ya reducido (`small`, w×hh píxeles con origen ox, oy) con el estado
     /// actual (recorte, alfa, fusión, máscara suave).
-    fn compositeSmall(c: *Ctx, small: *const Pixmap, ox: i32, oy: i32, w: usize, hh: usize, alpha: f64) !void {
+    fn compositeSmall(c: *Ctx, small: *const Pixmap, ox: i32, oy: i32, w: usize, hh: usize, alpha: f64, mask_edges: ?*raster.Edges, mask_rule: raster.FillRule) !void {
         const gpa = c.r.gpa;
         const Sh = struct {
             pix: *const Pixmap,
@@ -5356,7 +5486,13 @@ pub const Ctx = struct {
                 }
             }
         };
+        const old_cb = c.gs.clip_box;
+        c.gs.clip_box = old_cb.intersect(.{ .x0 = ox, .y0 = oy, .x1 = ox + @as(i32, @intCast(w)), .y1 = oy + @as(i32, @intCast(hh)) });
+        defer c.gs.clip_box = old_cb;
         const shd = Sh{ .pix = small, .ox = ox, .oy = oy };
+        if (mask_edges) |me| {
+            return c.fillWith(me, mask_rule, .{ .shader = .{ .ctx = &shd, .rowFn = Sh.row } }, alpha);
+        }
         var re = raster.Edges{};
         defer re.deinit(gpa);
         var p = Path{};
@@ -5388,7 +5524,7 @@ pub const Ctx = struct {
         const dx = near.int(vx[0]) orelse return false;
         const dy = near.int(vy[1]) orelse return false;
         if (dx == 0 or dy == 0) return false;
-        if (raster.regionCoverage(edges, rule, region) != .full) return false;
+        const full_cov = raster.regionCoverage(edges, rule, region) == .full;
         const cr = tileCopyRange(tl, m, region) orelse return false;
         if (cr.count() > TILE_DIRECT_MAX * 4) return false;
         // la copia (0, 0) en muestras, con bordes en múltiplos de 4 (píxeles enteros)
@@ -5460,7 +5596,7 @@ pub const Ctx = struct {
         const w: usize = @intCast(region.w());
         const h: usize = @intCast(region.h());
         r.canvasReady(c.dst);
-        const direct = c.directOut(alpha);
+        const direct = full_cov and c.directOut(alpha);
         var small = Pixmap{ .r = region, .data = if (direct) &.{} else try gpa.alloc(u8, w * h * 4) };
         defer if (!direct) small.deinit(gpa);
         const tx0 = @divExact(R0.x0, S);
@@ -5590,7 +5726,7 @@ pub const Ctx = struct {
         var job = Job{ .out = rout, .accs = accs, .sums = sums, .tw = tw, .th = th, .tx0 = tx0, .ty0 = ty0, .dx = dx, .dy = dy, .cr = cr, .region = region };
         parallel.forEachWorker((h + BH - 1) / BH, &job, Job.run);
         if (job.failed.load(.monotonic)) return error.OutOfMemory;
-        if (!direct) try c.compositeSmall(&small, region.x0, region.y0, w, h, alpha);
+        if (!direct) try c.compositeSmall(&small, region.x0, region.y0, w, h, alpha, if (full_cov) null else edges, rule);
         return true;
     }
 
@@ -7435,4 +7571,126 @@ pub fn tinyPoly(path: *const Path, m: Matrix) TinyPoly {
     }
     if (!(area > 0)) return .empty;
     return .{ .ok = .{ .x = sx / (3 * area), .y = sy / (3 * area), .area = area * 0.5 } };
+}
+
+pub fn strokeWidthRaw(lw: f64, ctm: Matrix, os: f64) f64 {
+    if (!(lw > 0)) return lw;
+    const sc = ctm.scale();
+    const k = Ctx.MIN_STROKE_DEV * os;
+    if (lw * sc < k and sc > 0) return k / sc;
+    return lw;
+}
+
+pub const DotSplat = union(enum) {
+    no,
+    skip,
+    ok: struct { x: i32, y: i32, a: [4]f32 },
+};
+
+/// Trazo de un único subtrayecto de longitud cero (ISO 32000-1 §8.4.3.3).
+/// Solo .round pinta un punto; .square y .butt no pintan nada.
+pub fn dotSplat(path: *const Path, m: Matrix, lw_in: f64, cap: raster.Cap, alpha: f64, os: f64, box: IRect, clip_mask: ?*const canvas.Mask) DotSplat {
+    const verbs = path.verbs.items;
+    const pts = path.pts.items;
+    const is_dot = switch (verbs.len) {
+        2 => verbs[0] == .move and ((verbs[1] == .line and pts.len >= 2 and pts[0][0] == pts[1][0] and pts[0][1] == pts[1][1]) or (verbs[1] == .close and pts.len >= 1)),
+        3 => verbs[0] == .move and verbs[1] == .line and verbs[2] == .close and pts.len >= 2 and pts[0][0] == pts[1][0] and pts[0][1] == pts[1][1],
+        else => false,
+    };
+    if (!is_dot) return .no;
+    if (cap != .round) return .skip;
+    const lw = strokeWidthRaw(lw_in, m, os);
+    const wdev = lw * m.scale();
+    const max_d = lw * m.maxScale();
+    if (!(wdev > 0) or !(max_d < 1.0) or !std.math.isFinite(max_d)) return .no;
+    const p = m.apply(pts[0][0], pts[0][1]);
+    if (!std.math.isFinite(p[0]) or !std.math.isFinite(p[1])) return .skip;
+    const rad = wdev * 0.5;
+    const area = std.math.pi * rad * rad;
+    const x_min = p[0] - rad;
+    const x_max = p[0] + rad;
+    const y_min = p[1] - rad;
+    const y_max = p[1] + rad;
+    const x0_f = @floor(x_min);
+    const y0_f = @floor(y_min);
+    if (!std.math.isFinite(x0_f) or !std.math.isFinite(y0_f) or x0_f < -1e9 or x0_f > 1e9 or y0_f < -1e9 or y0_f > 1e9) return .skip;
+    const x0: i32 = @intFromFloat(x0_f);
+    const y0: i32 = @intFromFloat(y0_f);
+    const x1: i32 = @intFromFloat(@floor(x_max));
+    const y1: i32 = @intFromFloat(@floor(y_max));
+    const fx0 = if (x1 == x0) 1.0 else std.math.clamp((@as(f64, @floatFromInt(x1)) - x_min) / wdev, 0.0, 1.0);
+    const fx1 = 1.0 - fx0;
+    const fy0 = if (y1 == y0) 1.0 else std.math.clamp((@as(f64, @floatFromInt(y1)) - y_min) / wdev, 0.0, 1.0);
+    const fy1 = 1.0 - fy0;
+    const base_a = area * alpha;
+    var a = [4]f32{
+        @floatCast(std.math.clamp(base_a * fx0 * fy0, 0.0, 1.0)),
+        @floatCast(std.math.clamp(base_a * fx1 * fy0, 0.0, 1.0)),
+        @floatCast(std.math.clamp(base_a * fx0 * fy1, 0.0, 1.0)),
+        @floatCast(std.math.clamp(base_a * fx1 * fy1, 0.0, 1.0)),
+    };
+    inline for (0..4) |q| {
+        const px = x0 + @as(i32, @intCast(q & 1));
+        const py = y0 + @as(i32, @intCast(q >> 1));
+        if (px < box.x0 or px >= box.x1 or py < box.y0 or py >= box.y1) {
+            a[q] = 0;
+        } else if (clip_mask) |mk| {
+            a[q] *= @as(f32, @floatFromInt(mk.at(px, py))) * (1.0 / 255.0);
+        }
+    }
+    if (a[0] == 0 and a[1] == 0 and a[2] == 0 and a[3] == 0) return .skip;
+    return .{ .ok = .{ .x = x0, .y = y0, .a = a } };
+}
+
+test "interp: 16-bit dot splat accumulation avoids 8-bit stall" {
+    const gpa = std.testing.allocator;
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    try stream.appendSlice(gpa, "1 J 0.24 w 0.72 0 0 RG\n");
+    for (0..200) |_| try stream.appendSlice(gpa, "50.5 50.5 m 50.5 50.5 l S\n");
+
+    var pdf: std.ArrayList(u8) = .empty;
+    defer pdf.deinit(gpa);
+    var offsets: [5]usize = undefined;
+    try pdf.appendSlice(gpa, "%PDF-1.4\n");
+    offsets[1] = pdf.items.len;
+    try pdf.appendSlice(gpa, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offsets[2] = pdf.items.len;
+    try pdf.appendSlice(gpa, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    offsets[3] = pdf.items.len;
+    try pdf.appendSlice(gpa, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << >> >>\nendobj\n");
+    offsets[4] = pdf.items.len;
+    var hdr: [64]u8 = undefined;
+    const h = try std.fmt.bufPrint(&hdr, "4 0 obj\n<< /Length {d} >>\nstream\n", .{stream.items.len});
+    try pdf.appendSlice(gpa, h);
+    try pdf.appendSlice(gpa, stream.items);
+    try pdf.appendSlice(gpa, "\nendstream\nendobj\n");
+    const xref_off = pdf.items.len;
+    try pdf.appendSlice(gpa, "xref\n0 5\n0000000000 65535 f \n");
+    for (1..5) |i| {
+        var line: [24]u8 = undefined;
+        const l = try std.fmt.bufPrint(&line, "{d:0>10} 00000 n \n", .{offsets[i]});
+        try pdf.appendSlice(gpa, l);
+    }
+    var trl: [96]u8 = undefined;
+    const t = try std.fmt.bufPrint(&trl, "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{d}\n%%EOF\n", .{xref_off});
+    try pdf.appendSlice(gpa, t);
+
+    const doc = try Doc.openMemory(gpa, pdf.items);
+    defer doc.close();
+    const page = try doc.getPage(0);
+    var r = Renderer.init(gpa, doc);
+    defer r.deinit();
+    var pix = try r.renderPage(page, 100, 100);
+    defer pix.deinit(gpa);
+
+    const c_off = (49 * 100 + 50) * 4;
+    const center = pix.data[c_off..][0..4];
+    try std.testing.expect(@abs(@as(i32, center[0]) - 184) <= 1);
+    try std.testing.expect(center[1] <= 1);
+    try std.testing.expect(center[2] <= 1);
+    try std.testing.expectEqual(@as(u8, 255), center[3]);
+
+    const corner = pix.data[(5 * 100 + 5) * 4 ..][0..4];
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, corner);
 }

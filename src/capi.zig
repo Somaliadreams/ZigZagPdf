@@ -30,6 +30,7 @@ const MAX_SIDE = 1 << 16;
 
 const CDoc = struct {
     doc: *zpdf.Doc,
+    renderer: ?Renderer = null,
 };
 
 export fn zpdf_version() [*:0]const u8 {
@@ -108,6 +109,7 @@ export fn zpdf_open_memory(data: ?*const anyopaque, len: usize, err: ?[*]u8, err
 
 export fn zpdf_close(cd: ?*CDoc) void {
     const d = cd orelse return;
+    if (d.renderer) |*r| r.deinit();
     d.doc.close();
     gpa.destroy(d);
 }
@@ -159,7 +161,7 @@ export fn zpdf_get_page_info(cd: ?*CDoc, index: c_int, out: ?*PageInfo) c_int {
 }
 
 const Job = struct {
-    doc: *zpdf.Doc,
+    cd: *CDoc,
     index: usize,
     w: u32,
     h: u32,
@@ -174,14 +176,15 @@ fn renderJob(job: *Job) void {
 }
 
 fn renderNow(job: *Job) c_int {
-    const page = job.doc.getPage(job.index) catch |e| return if (e == error.OutOfMemory) ERR_MEM else ERR_PAGE;
-    var r = Renderer.init(gpa, job.doc);
-    defer r.deinit();
+    const page = job.cd.doc.getPage(job.index) catch |e| return if (e == error.OutOfMemory) ERR_MEM else ERR_PAGE;
+    if (job.cd.renderer == null) job.cd.renderer = Renderer.init(gpa, job.cd.doc);
+    const r = &job.cd.renderer.?;
     const bpp: usize = @intCast(job.format);
     const row_bytes = @as(usize, job.w) * bpp;
     // RGBA sin relleno entre filas: se dibuja directamente en el búfer de quien llama
     const direct = job.format == FMT_RGBA and job.stride == row_bytes;
-    if (direct) r.target = job.buf[0 .. row_bytes * job.h];
+    r.target = if (direct) job.buf[0 .. row_bytes * job.h] else null;
+    defer r.target = null;
     var pix = r.renderPage(page, job.w, job.h) catch |e| return if (e == error.OutOfMemory) ERR_MEM else ERR_RENDER;
     const in_place = direct and pix.data.ptr == job.buf;
     defer if (!in_place) pix.deinit(gpa);
@@ -253,7 +256,7 @@ export fn zpdf_render_page(cd: ?*CDoc, index: c_int, width: c_int, height: c_int
     if (st < row_bytes) return ERR_ARG;
     if (index < 0 or @as(usize, @intCast(index)) >= d.doc.page_count) return ERR_PAGE;
     var job = Job{
-        .doc = d.doc,
+        .cd = d,
         .index = @intCast(index),
         .w = @intCast(width),
         .h = @intCast(height),

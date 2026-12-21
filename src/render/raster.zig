@@ -1115,8 +1115,7 @@ const Stroker = struct {
     fn dotCap(s: *Stroker, p: [2]f64) !void {
         switch (s.style.cap) {
             .round => try s.circle(p),
-            .square => try s.emitPoly(&.{ .{ p[0] - s.hw, p[1] - s.hw }, .{ p[0] + s.hw, p[1] - s.hw }, .{ p[0] + s.hw, p[1] + s.hw }, .{ p[0] - s.hw, p[1] + s.hw } }),
-            .butt => {},
+            .square, .butt => {},
         }
     }
 
@@ -1226,7 +1225,7 @@ test "fill rect simple" {
 /// 1 y se entrega por filas al `sink`.
 /// Trazados enormes: por bandas de filas en paralelo. Cada banda recorre los tramos en el mismo
 /// orden y solo suma lo que cae en sus filas, así que cada píxel acumula exactamente lo mismo.
-pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f64, region_in: IRect, sink: anytype) !void {
+pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f64, cap: Cap, region_in: IRect, sink: anytype) !void {
     if (path.pts.items.len == 0) return;
     // solo la caja del trazado (con margen): los tramos no salen de ella, y así no se borra ni se
     // recorre el lienzo entero por un trazo pequeño
@@ -1242,11 +1241,12 @@ pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f
     const rows = try gpa.alloc(u8, h);
     defer gpa.free(rows);
     @memset(rows, 0);
-    const base = ThinAcc{ .acc = acc, .rows = rows, .w = w, .h = h, .x0 = @floatFromInt(region.x0), .y0 = @floatFromInt(region.y0), .wd = w_dev, .band_lo = 0, .band_hi = @floatFromInt(h) };
+    const base = ThinAcc{ .acc = acc, .rows = rows, .w = w, .h = h, .x0 = @floatFromInt(region.x0), .y0 = @floatFromInt(region.y0), .wd = w_dev, .cap = cap, .band_lo = 0, .band_hi = @floatFromInt(h) };
     const nverbs = path.verbs.items.len;
     if (nverbs < THIN_PAR_MIN or parallel.threadCount() < 2 or h < 2 * THIN_BH) {
         var t = base;
-        _ = thinWalk(&t, path, m, .{}, nverbs, null);
+        const st_end = thinWalk(&t, path, m, .{}, nverbs, null);
+        if (st_end.saw_zero and !st_end.has_seg) t.dot(st_end.cur[0], st_end.cur[1]);
         thinFinish(gpa, &t, region, sink, 0, h) catch |e| return e;
         return;
     }
@@ -1277,10 +1277,11 @@ pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f
             const hi = @min(t.h, lo + THIN_BH);
             t.band_lo = @floatFromInt(lo);
             t.band_hi = @floatFromInt(hi);
-            for (j.chunks) |ch| {
+            for (j.chunks, 0..) |ch, ci| {
                 // fuera de la banda (con margen de un píxel): nada
                 if (ch.yhi - t.y0 < t.band_lo - 1 or ch.ylo - t.y0 >= t.band_hi + 1) continue;
-                _ = thinWalk(&t, j.path, j.m, ch, @min(j.nverbs, ch.v0 + THIN_CHUNK), null);
+                const st_end = thinWalk(&t, j.path, j.m, ch, @min(j.nverbs, ch.v0 + THIN_CHUNK), null);
+                if (ci + 1 == j.chunks.len and st_end.saw_zero and !st_end.has_seg) t.dot(st_end.cur[0], st_end.cur[1]);
             }
         }
     };
@@ -1314,6 +1315,8 @@ pub const ThinChunk = struct {
     pi: usize = 0,
     cur: [2]f64 = .{ 0, 0 },
     start: [2]f64 = .{ 0, 0 },
+    has_seg: bool = false,
+    saw_zero: bool = false,
     ylo: f64 = std.math.inf(f64),
     yhi: f64 = -std.math.inf(f64),
 };
@@ -1326,9 +1329,45 @@ pub const ThinAcc = struct {
     x0: f64,
     y0: f64,
     wd: f64,
+    cap: Cap = .butt,
     /// filas (locales) que suma este recorrido: [band_lo, band_hi)
     band_lo: f64,
     band_hi: f64,
+    /// Punto de longitud cero con terminación redonda (ISO 32000-1 §8.4.3.3).
+    pub fn dot(t: *ThinAcc, cx: f64, cy: f64) void {
+        if (t.cap != .round or !(t.wd > 0) or !std.math.isFinite(cx) or !std.math.isFinite(cy)) return;
+        const rad = t.wd * 0.5;
+        const lx = cx - t.x0;
+        const ly = cy - t.y0;
+        const x_min = lx - rad;
+        const x_max = lx + rad;
+        const y_min = ly - rad;
+        const y_max = ly + rad;
+        const wf: f64 = @floatFromInt(t.w);
+        const hf: f64 = @floatFromInt(t.h);
+        if (x_max <= 0 or y_max <= 0 or x_min >= wf or y_min >= hf) return;
+        if (y_max <= t.band_lo or y_min >= t.band_hi) return;
+        const ix0: usize = @intFromFloat(@max(0.0, @floor(x_min)));
+        const ix1: usize = @intFromFloat(@min(wf - 1.0, @floor(x_max)));
+        const iy0: usize = @intFromFloat(@max(t.band_lo, @max(0.0, @floor(y_min))));
+        const iy1: usize = @intFromFloat(@min(t.band_hi - 1.0, @min(hf - 1.0, @floor(y_max))));
+        const area = std.math.pi * rad * rad;
+        const inv_d = 1.0 / t.wd;
+        var iy = iy0;
+        while (iy <= iy1) : (iy += 1) {
+            const fy: f64 = @floatFromInt(iy);
+            const oy = (@min(fy + 1.0, y_max) - @max(fy, y_min)) * inv_d;
+            if (!(oy > 0)) continue;
+            var ix = ix0;
+            while (ix <= ix1) : (ix += 1) {
+                const fx: f64 = @floatFromInt(ix);
+                const ox = (@min(fx + 1.0, x_max) - @max(fx, x_min)) * inv_d;
+                if (!(ox > 0)) continue;
+                t.acc[iy * t.w + ix] += @floatCast(area * ox * oy);
+                t.rows[iy] = 1;
+            }
+        }
+    }
     fn seg(t: *ThinAcc, ax: f64, ay: f64, bx: f64, by: f64) void {
         const dx = bx - ax;
         const dy = by - ay;
@@ -1370,22 +1409,32 @@ pub fn thinWalk(t: *ThinAcc, path: *const Path, m: Matrix, st: ThinChunk, end: u
     var pi = st.pi;
     var cur = st.cur;
     var start = st.start;
+    var has_seg = st.has_seg;
+    var saw_zero = st.saw_zero;
     var ylo: f64 = cur[1];
     var yhi: f64 = cur[1];
     const draw = ext == null;
     for (path.verbs.items[st.v0..end]) |v| {
         switch (v) {
             .move => {
+                if (draw and saw_zero and !has_seg) t.dot(cur[0], cur[1]);
                 cur = m.apply(pts[pi][0], pts[pi][1]);
                 start = cur;
                 pi += 1;
+                has_seg = false;
+                saw_zero = false;
                 ylo = @min(ylo, cur[1]);
                 yhi = @max(yhi, cur[1]);
             },
             .line => {
                 const q = m.apply(pts[pi][0], pts[pi][1]);
                 pi += 1;
-                if (draw) t.seg(cur[0], cur[1], q[0], q[1]);
+                if (q[0] == cur[0] and q[1] == cur[1]) {
+                    saw_zero = true;
+                } else {
+                    has_seg = true;
+                    if (draw) t.seg(cur[0], cur[1], q[0], q[1]);
+                }
                 ylo = @min(ylo, q[1]);
                 yhi = @max(yhi, q[1]);
                 cur = q;
@@ -1395,6 +1444,7 @@ pub fn thinWalk(t: *ThinAcc, path: *const Path, m: Matrix, st: ThinChunk, end: u
                 const p2 = m.apply(pts[pi + 1][0], pts[pi + 1][1]);
                 const p3 = m.apply(pts[pi + 2][0], pts[pi + 2][1]);
                 pi += 3;
+                has_seg = true;
                 ylo = @min(ylo, @min(p1[1], @min(p2[1], p3[1])));
                 yhi = @max(yhi, @max(p1[1], @max(p2[1], p3[1])));
                 if (draw) {
@@ -1418,7 +1468,12 @@ pub fn thinWalk(t: *ThinAcc, path: *const Path, m: Matrix, st: ThinChunk, end: u
                 cur = p3;
             },
             .close => {
-                if (draw) t.seg(cur[0], cur[1], start[0], start[1]);
+                if (cur[0] == start[0] and cur[1] == start[1] and !has_seg) {
+                    saw_zero = true;
+                } else {
+                    has_seg = true;
+                    if (draw) t.seg(cur[0], cur[1], start[0], start[1]);
+                }
                 ylo = @min(ylo, start[1]);
                 yhi = @max(yhi, start[1]);
                 cur = start;
@@ -1430,7 +1485,7 @@ pub fn thinWalk(t: *ThinAcc, path: *const Path, m: Matrix, st: ThinChunk, end: u
         x.ylo = @min(ylo, start[1]);
         x.yhi = @max(yhi, start[1]);
     }
-    return .{ .v0 = end, .pi = pi, .cur = cur, .start = start };
+    return .{ .v0 = end, .pi = pi, .cur = cur, .start = start, .has_seg = has_seg, .saw_zero = saw_zero };
 }
 
 /// Filas [y_lo, y_hi) (locales): cobertura 1 - exp(-tinta) y composición.
@@ -1879,4 +1934,38 @@ pub fn fillNeedles(gpa: std.mem.Allocator, path: *const Path, m: Matrix, region:
     if (std.process.hasEnvVarConstant("ZPDF_PROF")) std.debug.print("agujas: paralelo {d} ms, suma {d} ms\n", .{ @divTrunc(std.time.nanoTimestamp() - tp, 1000000), @divTrunc(needle_ns.load(.monotonic), 1000000) });
     if (job.failed.load(.monotonic)) return error.OutOfMemory;
     return true;
+}
+
+test "raster: trazo de longitud cero ISO 8.4.3.3" {
+    const gpa = std.testing.allocator;
+    var p = Path{};
+    defer p.deinit(gpa);
+    try p.moveTo(gpa, 50, 50);
+    try p.lineTo(gpa, 50, 50);
+    var e = Edges{};
+    defer e.deinit(gpa);
+    _ = try strokePath(gpa, &p, .{}, .{ .width = 4, .cap = .round }, &e);
+    try std.testing.expect(e.lines.items.len > 0);
+    e.reset();
+    _ = try strokePath(gpa, &p, .{}, .{ .width = 4, .cap = .square }, &e);
+    try std.testing.expectEqual(@as(usize, 0), e.lines.items.len);
+    e.reset();
+    _ = try strokePath(gpa, &p, .{}, .{ .width = 4, .cap = .butt }, &e);
+    try std.testing.expectEqual(@as(usize, 0), e.lines.items.len);
+
+    const Sink = struct {
+        sum: *f64,
+        pub fn span(s: *const @This(), _: i32, _: i32, cov: []const f32) void {
+            for (cov) |c| s.sum.* += c;
+        }
+    };
+    var sum_r: f64 = 0;
+    var sum_s: f64 = 0;
+    var sum_b: f64 = 0;
+    try thinStroke(gpa, &p, .{}, 0.2, .round, .{ .x1 = 100, .y1 = 100 }, &Sink{ .sum = &sum_r });
+    try thinStroke(gpa, &p, .{}, 0.2, .square, .{ .x1 = 100, .y1 = 100 }, &Sink{ .sum = &sum_s });
+    try thinStroke(gpa, &p, .{}, 0.2, .butt, .{ .x1 = 100, .y1 = 100 }, &Sink{ .sum = &sum_b });
+    try std.testing.expect(sum_r > 0);
+    try std.testing.expectEqual(@as(f64, 0), sum_s);
+    try std.testing.expectEqual(@as(f64, 0), sum_b);
 }

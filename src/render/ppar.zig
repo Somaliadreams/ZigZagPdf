@@ -103,6 +103,7 @@ const Env = struct {
     lists: []const []const Tok,
     dst_r: geom.IRect,
     memo: []const FontMemo,
+    clip_mask: ?*const canvas.Mask = null,
 };
 
 /// Intérprete reducido de un trozo.
@@ -115,6 +116,7 @@ const W = struct {
     cols: std.ArrayList([3]f32) = .empty,
     gpa: Allocator,
     env: *const Env,
+    has_dots: bool = false,
 
     fn num(o: Tok) ?f64 {
         if (o.kind != .num) return null;
@@ -156,6 +158,20 @@ const W = struct {
         const cl = w.cols.items;
         if (cl.len == 0 or !std.mem.eql(f32, &cl[cl.len - 1], &rgb)) try w.cols.append(w.gpa, rgb);
         var e = Ent{ .x = g.x0, .y = yy, .a = aq, .col = @intCast(w.cols.items.len - 1) };
+        if (!top_ok) e.a = .{ 0, 0, aq[2], aq[3] };
+        if (!bot_ok) e.a = .{ aq[0], aq[1], 0, 0 };
+        try w.out.append(w.gpa, e);
+    }
+
+    fn emitRaw(w: *W, x: i32, yy: i32, aq: [4]f32, rgb: [3]f32) !void {
+        w.has_dots = true;
+        const dr = w.env.dst_r;
+        const top_ok = yy >= dr.y0 and yy < dr.y1 and (aq[0] > 0 or aq[1] > 0);
+        const bot_ok = yy + 1 >= dr.y0 and yy + 1 < dr.y1 and (aq[2] > 0 or aq[3] > 0);
+        if (!top_ok and !bot_ok) return;
+        const cl = w.cols.items;
+        if (cl.len == 0 or !std.mem.eql(f32, &cl[cl.len - 1], &rgb)) try w.cols.append(w.gpa, rgb);
+        var e = Ent{ .x = x, .y = yy, .a = aq, .col = @intCast(w.cols.items.len - 1) };
         if (!top_ok) e.a = .{ 0, 0, aq[2], aq[3] };
         if (!bot_ok) e.a = .{ aq[0], aq[1], 0, 0 };
         try w.out.append(w.gpa, e);
@@ -281,7 +297,7 @@ const W = struct {
                 try p.rect(gpa, v[0], v[1], v[2], v[3]);
             },
             K("f"), K("F") => {
-                if (ops.len != 0) return false;
+                if (ops.len != 0 or w.env.clip_mask != null) return false;
                 if (!p.isEmpty()) {
                     const pts = p.pts.items;
                     if (pts.len < 3 or pts.len > 64) return false;
@@ -290,6 +306,19 @@ const W = struct {
                         .no => return false,
                         .empty => {},
                         .ok => |t| try w.emit(t.x, t.y, t.area, w.gs.fill.cs.toRGB(w.gs.fill.c[0..]), w.gs.ca),
+                    }
+                }
+                p.reset();
+            },
+            K("S"), K("s") => {
+                if (ops.len != 0) return false;
+                if (!p.isEmpty()) {
+                    if (w.gs.dash.len != 0 or !isDevice(w.gs.stroke.cs)) return false;
+                    const box = w.gs.clip_box.intersect(w.env.dst_r);
+                    switch (interp.dotSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, 1.0, box, w.env.clip_mask)) {
+                        .no => return false,
+                        .skip => {},
+                        .ok => |ds| try w.emitRaw(ds.x, ds.y, ds.a, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),
                     }
                 }
                 p.reset();
@@ -326,11 +355,11 @@ const W = struct {
                 w.textMove(0, -w.gs.tl);
             },
             K("Tj") => {
-                if (ops.len != 1 or !w.t_known) return false;
+                if (ops.len != 1 or !w.t_known or w.env.clip_mask != null) return false;
                 return w.tj(ops[0]);
             },
             K("TJ") => {
-                if (ops.len != 1 or !w.t_known) return false;
+                if (ops.len != 1 or !w.t_known or w.env.clip_mask != null) return false;
                 return w.tjArray(ops[0]);
             },
             K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX"), K("d0"), K("d1"), K("ri"), K("i") => {},
@@ -715,8 +744,8 @@ pub const Par = struct {
 fn eligible(c: *Ctx) bool {
     const r = c.r;
     return r.cancel == null and !r.lex_only and r.rec == null and r.defer_dst == null and r.splat_dst == c.dst and
-        c.onion == null and r.big == null and r.ss == 1 and !c.center_mode and c.pending_clip == null and c.nargs == 0 and
-        c.gs.cvx == null and c.gs.clip == null and c.gs.smask == null and c.gs.smask_pend == null and c.gs.blend == .normal and
+        c.onion == null and r.big == null and r.ss == 1 and r.os == 1 and !c.center_mode and c.pending_clip == null and c.nargs == 0 and
+        c.gs.cvx == null and c.gs.smask == null and c.gs.smask_pend == null and c.gs.blend == .normal and
         c.t3_depth == 0;
 }
 
@@ -794,7 +823,13 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
     }
     const last_l: u32 = @intCast(slices.len - 1);
     cuts[nc] = .{ .l = last_l, .i = @intCast(slices[last_l].len) };
-    const env = Env{ .data = data, .lists = p.lists[0..slices.len], .dst_r = c.dst.r, .memo = &.{} };
+    const env = Env{
+        .data = data,
+        .lists = p.lists[0..slices.len],
+        .dst_r = c.dst.r,
+        .memo = &.{},
+        .clip_mask = if (c.gs.clip) |k| k.mask else null,
+    };
     // 1. resúmenes (de todos menos el último)
     const SumJob = struct {
         p: *Par,
@@ -873,6 +908,7 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
             continue;
         }
         // tinta en la cola, como la habría puesto splat
+        if (sl.w.has_dots) c.r.splat_use_hi = true;
         if (!c.r.queueSplats(sl.out.items, sl.cols.items)) {
             c.flushSplats();
             const dst = c.dst;
