@@ -1304,6 +1304,7 @@ pub fn genBatchStep(gpa: std.mem.Allocator, code: []const Ins, ins: []const u32,
     const done = a.label();
     {
         const rel: i64 = @as(i64, @intCast(done)) - @as(i64, @intCast(cbz_done));
+        if (rel >= (1 << 18)) return error.Unsupported; // alcance de cbz
         a.buf.items[cbz_done] |= (@as(u32, @bitCast(@as(i32, @intCast(rel)))) & 0x7FFFF) << 5;
     }
     if (save) try a.restoreD8();
