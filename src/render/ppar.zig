@@ -25,6 +25,7 @@ const syn = @import("../syntax.zig");
 const parallel = @import("../parallel.zig");
 const bigpath = @import("bigpath.zig");
 const canvas = @import("canvas.zig");
+const recs = @import("recs.zig");
 
 const Allocator = std.mem.Allocator;
 const Tok = interp.Tok;
@@ -120,6 +121,12 @@ const W = struct {
     gpa: Allocator,
     env: *const Env,
     has_dots: bool = false,
+    // Estado inicial solo supuesto (Spec): qué se ha fijado aquí y qué se ha usado del supuesto.
+    // El color de relleno heredado es siempre cols[0]: si no era el supuesto, basta cambiarlo.
+    fill_set: bool = true,
+    font_set: bool = true,
+    font_read: bool = false,
+    inherits: bool = false,
 
     fn num(o: Tok) ?f64 {
         if (o.kind != .num) return null;
@@ -148,6 +155,27 @@ const W = struct {
         w.t.tm = w.t.tlm;
     }
 
+    /// Color para la entrada siguiente (el de relleno heredado, sin mezclarlo con otros).
+    inline fn color3(w: *W, rgb: [3]f32, inh: bool) !u32 {
+        const n = w.cols.items.len;
+        if (inh and !w.inherits) {
+            // (nada fija el relleno antes; un trazo anterior pudo poner colores)
+            if (n == 0) {
+                w.inherits = true;
+                try w.cols.append(w.gpa, rgb);
+                return 0;
+            }
+            return error.Unsupported;
+        }
+        const last_inh = w.inherits and n == 1;
+        if (n == 0 or (last_inh and !inh) or !std.mem.eql(f32, &w.cols.items[n - 1], &rgb)) {
+            if (inh) return if (last_inh) 0 else error.Unsupported;
+            try w.cols.append(w.gpa, rgb);
+            return @intCast(n);
+        }
+        return @intCast(n - 1);
+    }
+
     fn emit(w: *W, x: f64, y: f64, area: f64, rgb: [3]f32, alpha: f64) !void {
         const g = text.splatGeom(x, y, area) orelse return;
         const box = w.gs.clip_box.intersect(w.env.dst_r);
@@ -158,9 +186,8 @@ const W = struct {
         const top_ok = yy >= dr.y0 and yy < dr.y1 and (aq[0] > 0 or aq[1] > 0);
         const bot_ok = yy + 1 >= dr.y0 and yy + 1 < dr.y1 and (aq[2] > 0 or aq[3] > 0);
         if (!top_ok and !bot_ok) return;
-        const cl = w.cols.items;
-        if (cl.len == 0 or !std.mem.eql(f32, &cl[cl.len - 1], &rgb)) try w.cols.append(w.gpa, rgb);
-        var e = Ent{ .x = g.x0, .y = yy, .a = aq, .col = @intCast(w.cols.items.len - 1) };
+        const ci = try w.color3(rgb, !w.fill_set);
+        var e = Ent{ .x = g.x0, .y = yy, .a = aq, .col = ci };
         if (!top_ok) e.a = .{ 0, 0, aq[2], aq[3] };
         if (!bot_ok) e.a = .{ aq[0], aq[1], 0, 0 };
         try w.out.append(w.gpa, e);
@@ -172,9 +199,8 @@ const W = struct {
         const top_ok = yy >= dr.y0 and yy < dr.y1 and (aq[0] > 0 or aq[1] > 0);
         const bot_ok = yy + 1 >= dr.y0 and yy + 1 < dr.y1 and (aq[2] > 0 or aq[3] > 0);
         if (!top_ok and !bot_ok) return;
-        const cl = w.cols.items;
-        if (cl.len == 0 or !std.mem.eql(f32, &cl[cl.len - 1], &rgb)) try w.cols.append(w.gpa, rgb);
-        var e = Ent{ .x = x, .y = yy, .a = aq, .col = @intCast(w.cols.items.len - 1) };
+        const ci = try w.color3(rgb, false);
+        var e = Ent{ .x = x, .y = yy, .a = aq, .col = ci };
         if (!top_ok) e.a = .{ 0, 0, aq[2], aq[3] };
         if (!bot_ok) e.a = .{ aq[0], aq[1], 0, 0 };
         try w.out.append(w.gpa, e);
@@ -212,23 +238,35 @@ const W = struct {
                 const raw = w.rawName(ops[0]) orelse return false;
                 const sz = num(ops[1]) orelse return false;
                 const m = w.memoFont(raw) orelse return false;
+                if (!m.found and !w.font_set) return false;
                 gs.fsize = sz;
                 if (m.found) gs.font = m.font;
+                w.font_set = true;
             },
             K("rg") => {
                 const v = nums(3, ops) orelse return false;
                 gs.fill.cs = &color.rgb_cs;
                 gs.fill.pat = .null;
                 gs.fill.c[0..3].* = v;
+                w.fill_set = true;
             },
-            K("g") => setDevice(&gs.fill, &color.gray_cs, &(nums(1, ops) orelse return false)),
-            K("k") => setDevice(&gs.fill, &color.cmyk_cs, &(nums(4, ops) orelse return false)),
+            K("g") => {
+                setDevice(&gs.fill, &color.gray_cs, &(nums(1, ops) orelse return false));
+                w.fill_set = true;
+            },
+            K("k") => {
+                setDevice(&gs.fill, &color.cmyk_cs, &(nums(4, ops) orelse return false));
+                w.fill_set = true;
+            },
             K("RG") => setDevice(&gs.stroke, &color.rgb_cs, &(nums(3, ops) orelse return false)),
             K("G") => setDevice(&gs.stroke, &color.gray_cs, &(nums(1, ops) orelse return false)),
             K("K") => setDevice(&gs.stroke, &color.cmyk_cs, &(nums(4, ops) orelse return false)),
-            K("sc"), K("scn") => return setComps(&gs.fill, ops),
+            K("sc"), K("scn") => return w.fill_set and setComps(&gs.fill, ops),
             K("SC"), K("SCN") => return setComps(&gs.stroke, ops),
-            K("cs") => return w.setCS(&gs.fill, ops),
+            K("cs") => {
+                if (!w.setCS(&gs.fill, ops)) return false;
+                w.fill_set = true;
+            },
             K("CS") => return w.setCS(&gs.stroke, ops),
             K("TD") => {
                 // (aquí solo el interlineado; el texto lo mueve exec)
@@ -374,6 +412,7 @@ const W = struct {
     /// Tinta y avance de una cadena (Ctx.showText → text.show → showTiny). false: no es diminuta
     /// (o la fuente no está preparada).
     fn showStr(w: *W, s: []const u8) !bool {
+        if (!w.font_set) w.font_read = true;
         const f = w.gs.font orelse return true;
         if (!isDevice(w.gs.fill.cs)) return false;
         switch (text.tinyText(f, &w.gs, w.t.tm, s, false)) {
@@ -942,45 +981,10 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
             };
             continue;
         }
-        // tinta en la cola, como la habría puesto splat
-        if (sl.w.has_dots) c.r.splat_use_hi = true;
-        if (!c.r.queueSplats(sl.out.items, sl.cols.items)) {
-            c.flushSplats();
-            const dst = c.dst;
-            for (sl.out.items) |e| {
-                const rgb = sl.cols.items[e.col];
-                for (0..4) |q| {
-                    if (!(e.a[q] > 0)) continue;
-                    const px = e.x + @as(i32, @intCast(q % 2));
-                    const py = e.y + @as(i32, @intCast(q / 2));
-                    const poff: usize = @intCast((px - dst.r.x0) * 4);
-                    const a = [1]f32{e.a[q]};
-                    canvas.compositeSolid(dst.row(py)[poff .. poff + 4], rgb, &a, .normal);
-                }
-            }
-        }
-        // estado al acabar (o al pararse)
-        c.gs = sl.w.gs;
-        if (sl.w.t_known) c.t = sl.w.t;
-        if (!sl.w.path.isEmpty()) {
-            const rp = &c.r.path;
-            rp.reset();
-            rp.verbs.appendSlice(c.r.gpa, sl.w.path.verbs.items) catch |e| {
-                err = e;
-                continue;
-            };
-            rp.pts.appendSlice(c.r.gpa, sl.w.path.pts.items) catch |e| {
-                err = e;
-                continue;
-            };
-            rp.cur = sl.w.path.cur;
-            rp.start = sl.w.path.start;
-            rp.has_cur = sl.w.path.has_cur;
-        } else {
-            c.r.path.cur = sl.w.path.cur;
-            c.r.path.start = sl.w.path.start;
-            c.r.path.has_cur = sl.w.path.has_cur;
-        }
+        deliver(c, &sl.w) catch |e| {
+            err = e;
+            continue;
+        };
         if (sl.stop) |st| {
             execSerial(c, &env2, st[1], rng.b) catch |e| {
                 err = e;
@@ -988,4 +992,188 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
         }
     }
     if (err) |e| return e;
+}
+
+/// Pasa a la cola la tinta de un trozo (como la habría puesto splat) y al intérprete, su estado
+/// al acabar o al pararse.
+fn deliver(c: *Ctx, w: *W) !void {
+    if (w.has_dots) c.r.splat_use_hi = true;
+    if (!c.r.queueSplats(w.out.items, w.cols.items)) {
+        c.flushSplats();
+        const dst = c.dst;
+        for (w.out.items) |e| {
+            const rgb = w.cols.items[e.col];
+            for (0..4) |q| {
+                if (!(e.a[q] > 0)) continue;
+                const px = e.x + @as(i32, @intCast(q % 2));
+                const py = e.y + @as(i32, @intCast(q / 2));
+                const poff: usize = @intCast((px - dst.r.x0) * 4);
+                const a = [1]f32{e.a[q]};
+                canvas.compositeSolid(dst.row(py)[poff .. poff + 4], rgb, &a, .normal);
+            }
+        }
+    }
+    c.gs = w.gs;
+    if (w.t_known) c.t = w.t;
+    const rp = &c.r.path;
+    if (!w.path.isEmpty()) {
+        rp.reset();
+        try rp.verbs.appendSlice(c.r.gpa, w.path.verbs.items);
+        try rp.pts.appendSlice(c.r.gpa, w.path.pts.items);
+    }
+    rp.cur = w.path.cur;
+    rp.start = w.path.start;
+    rp.has_cur = w.path.has_cur;
+}
+
+// ---------------------------------------------------------------- ejecución adelantada
+
+/// Estado gráfico que se supone al empezar un bloque que aún no toca: el último conocido. Lo
+/// ponen el intérprete (al acabar cada bloque) y los lectores (al acabar los suyos).
+pub const Pred = struct {
+    mu: std.Thread.Mutex = .{},
+    valid: bool = false,
+    /// bloque tras el que vale `gs`
+    seq: usize = 0,
+    gs: GState = .{},
+    dst_r: geom.IRect = .{},
+    memo: [8]FontMemo = undefined,
+    names: [8][32]u8 = undefined,
+    nmemo: usize = 0,
+
+    /// El intérprete, tras el bloque `seq`: su estado de verdad (si es de los que se saben
+    /// suponer) y las fuentes que resolvió.
+    pub fn publish(p: *Pred, c: *Ctx, par: *const Par, seq: usize, force: bool) void {
+        const gs = &c.gs;
+        // (sin recorte ni nada que otro hilo tuviera que mirar mientras el intérprete lo suelta)
+        const ok = !noppar() and eligible(c) and gs.clip == null and staticCS(gs.fill.cs) and staticCS(gs.stroke.cs) and gs.fill.pat == .null and gs.stroke.pat == .null;
+        p.mu.lock();
+        defer p.mu.unlock();
+        for (par.memo.items) |m| {
+            if (p.nmemo == p.memo.len or m.name.len > p.names[0].len) break;
+            for (p.memo[0..p.nmemo]) |x| {
+                if (std.mem.eql(u8, x.name, m.name)) break;
+            } else {
+                const nm = p.names[p.nmemo][0..m.name.len];
+                @memcpy(nm, m.name);
+                p.memo[p.nmemo] = .{ .name = nm, .found = m.found, .font = m.font };
+                p.nmemo += 1;
+            }
+        }
+        p.valid = ok;
+        if (!ok) return;
+        p.dst_r = c.dst.r;
+        if (force or seq >= p.seq) {
+            p.gs = gs.*;
+            p.seq = seq;
+        }
+    }
+};
+
+fn staticCS(cs: *const color.CS) bool {
+    return cs == &color.rgb_cs or cs == &color.gray_cs or cs == &color.cmyk_cs;
+}
+
+/// Parte de un bloque ejecutada por su lector antes de que le toque, con el estado de `Pred`: los
+/// registros con plantilla que hay desde un punto limpio (tras un operador de pintado o un ET)
+/// hasta el primero que no se sabe hacer. Solo vale si al llegar allí el estado era el supuesto.
+pub const Spec = struct {
+    on: bool = false,
+    /// bytes de la ventana
+    s0: usize = 0,
+    s1: usize = 0,
+    gs0: GState = undefined,
+    env: Env = undefined,
+    memo: [8]FontMemo = undefined,
+    w: W = undefined,
+    out: std.ArrayList(Ent) = .empty,
+    cols: std.ArrayList([3]f32) = .empty,
+    path: Path = .{},
+
+    pub fn deinit(sp: *Spec, gpa: Allocator) void {
+        sp.out.deinit(gpa);
+        sp.cols.deinit(gpa);
+        sp.path.deinit(gpa);
+    }
+
+    /// Ejecuta desde `s0`; deja en `s1` dónde se paró (ante un operador, con sus operandos).
+    pub fn run(sp: *Spec, gpa: Allocator, pred: *Pred, cache: *recs.Cache, data: []const u8, s0: usize, seq: usize) void {
+        sp.on = false;
+        sp.s0 = s0;
+        sp.s1 = s0;
+        {
+            pred.mu.lock();
+            defer pred.mu.unlock();
+            if (!pred.valid) return;
+            sp.gs0 = pred.gs;
+            // (los nombres viven en `pred` y no cambian una vez puestos)
+            const n = pred.nmemo;
+            @memcpy(sp.memo[0..n], pred.memo[0..n]);
+            sp.env = .{ .data = data, .lists = &.{}, .dst_r = pred.dst_r, .memo = sp.memo[0..n] };
+        }
+        sp.out.clearRetainingCapacity();
+        sp.cols.clearRetainingCapacity();
+        sp.path.reset();
+        sp.w = .{ .gs = sp.gs0, .gpa = gpa, .env = &sp.env, .out = sp.out, .cols = sp.cols, .path = sp.path, .fill_set = false, .font_set = false };
+        const at = runRecords(&sp.w, cache, data, s0) catch null;
+        sp.out = sp.w.out;
+        sp.cols = sp.w.cols;
+        sp.path = sp.w.path;
+        const e = at orelse return;
+        if (e == s0) return;
+        sp.s1 = e;
+        sp.on = true;
+        pred.mu.lock();
+        defer pred.mu.unlock();
+        if (pred.valid and seq > pred.seq) {
+            pred.gs = sp.w.gs;
+            pred.seq = seq;
+        }
+    }
+
+    /// En el hilo del intérprete, llegado a `s0`: si el estado era el supuesto, entrega la tinta
+    /// y el estado final. false: no vale (nada cambiado).
+    pub fn adopt(sp: *Spec, c: *Ctx) !bool {
+        const w = &sp.w;
+        if (!eligible(c) or !c.r.path.isEmpty() or c.gs.clip != null) return false;
+        if (!std.meta.eql(sp.env.dst_r, c.dst.r)) return false;
+        var g0 = sp.gs0;
+        g0.fill = c.gs.fill;
+        if (!w.font_read) {
+            g0.font = c.gs.font;
+            g0.fsize = c.gs.fsize;
+        }
+        if (!same(GState, &c.gs, &g0)) return false;
+        if (!staticCS(c.gs.fill.cs)) return false;
+        if (w.inherits) w.cols.items[0] = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
+        if (!w.fill_set) w.gs.fill = c.gs.fill;
+        if (!w.font_set) {
+            w.gs.font = c.gs.font;
+            w.gs.fsize = c.gs.fsize;
+        }
+        c.r.canvasReady(c.dst);
+        try deliver(c, w);
+        return true;
+    }
+};
+
+/// Ejecuta registros seguidos con plantilla desde `s0`. Devuelve dónde se paró.
+fn runRecords(w: *W, cache: *recs.Cache, data: []const u8, s0: usize) !usize {
+    var v: [recs.MAXN]f64 = undefined;
+    var p = s0;
+    const lim = data.len - 1;
+    while (true) {
+        const t = cache.get(data, p, false) orelse return p;
+        if (p + t.len >= lim) return p;
+        t.numbers(data, p, &v);
+        t.fill(p, &v);
+        for (t.ops[0..t.nops]) |o| {
+            const ok = if (o.single) blk: {
+                if (!w.t_known) break :blk false;
+                break :blk try w.tj(.{ .kind = .lit, .len = o.slen, .val = p + o.soff });
+            } else try w.exec(o.k, t.toks[o.a..o.b]);
+            if (!ok) return p + t.toff[o.a];
+        }
+        p += t.len;
+    }
 }

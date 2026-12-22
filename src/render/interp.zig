@@ -4,6 +4,7 @@
 const std = @import("std");
 const filters = @import("../filters.zig");
 const cstream = @import("cstream.zig");
+const recs = @import("recs.zig");
 const inflate = @import("../inflate.zig");
 const syn = @import("../syntax.zig");
 const docm = @import("../doc.zig");
@@ -223,12 +224,20 @@ pub const PathRun = struct {
 };
 
 /// Operador de trazado con `n` operandos numéricos, los suyos justos.
-inline fn isPathOp(k: u32, n: usize) bool {
+pub inline fn isPathOp(k: u32, n: usize) bool {
     return switch (k) {
         Ctx.K("l"), Ctx.K("m") => n == 2,
         Ctx.K("h") => n == 0,
         Ctx.K("re"), Ctx.K("v"), Ctx.K("y") => n == 4,
         Ctx.K("c") => n == 6,
+        else => false,
+    };
+}
+
+/// Operador tras el que el path está vacío y no hay objeto de texto abierto.
+pub inline fn cleanOp(k: u32) bool {
+    return switch (k) {
+        Ctx.K("f"), Ctx.K("F"), Ctx.K("f*"), Ctx.K("n"), Ctx.K("S"), Ctx.K("s"), Ctx.K("B"), Ctx.K("B*"), Ctx.K("b"), Ctx.K("b*"), Ctx.K("ET") => true,
         else => false,
     };
 }
@@ -242,6 +251,10 @@ pub const PathRuns = struct {
     used: usize = 0,
     /// alguna racha guarda memoria
     has_mem: bool = false,
+    /// plantillas de registros (recs.zig) para las rachas; null: sin ellas
+    cache: ?*recs.Cache = null,
+    /// parar tras el primer operador que deja el path vacío y fuera de un BT (LexRes.clean)
+    stop_clean: bool = false,
 
     pub fn reset(ps: *PathRuns) void {
         ps.used = 0;
@@ -300,6 +313,7 @@ pub const LexRes = struct {
     stop: bool, // imagen en línea
     first: usize, // inicio del primer token (maxInt si ninguno)
     next: ?usize, // con soft_end: inicio del primer token >= soft_end (null: llegó al final)
+    clean: bool = false, // parado por PathRuns.stop_clean
 };
 
 /// Empieza una racha de trazado: los tokens desde `tok0` (operadores de trazado con sus números,
@@ -320,7 +334,7 @@ noinline fn startPathRun(gpa: Allocator, ps: *PathRuns, data: []const u8, out: *
         }
     }
     out.items.len = tok0;
-    const end = try lexPathRun(gpa, data, pos, soft_end, final, lim, run);
+    const end = try lexPathRun(gpa, data, pos, soft_end, final, lim, run, ps.cache);
     run.src1 = end;
     try addTok(out, gpa, .{ .kind = .path, .len = 0, .val = @intFromPtr(run) });
     return end;
@@ -412,6 +426,7 @@ fn lexRange(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, fi
                         }
                     } else streak = 0;
                     dirty = false;
+                    if (ps.stop_clean and cleanOp(key)) return .{ .safe = safe, .safe_n = safe_n, .has_op = true, .stop = false, .first = first, .next = null, .clean = true };
                 }
                 continue;
             }
@@ -482,7 +497,7 @@ fn lexRange(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, fi
 /// (números cortos y operadores, separados por blancos), y los aplica a `run`. Devuelve la
 /// posición tras el último operador aplicado: lo que sigue (otra cosa, un token que puede estar
 /// cortado o que empieza en `soft_end` o después) lo lee lexRange desde ahí.
-fn lexPathRun(gpa: Allocator, data: []const u8, pos: usize, soft_end: ?usize, final: bool, lim: usize, run: *PathRun) !usize {
+fn lexPathRun(gpa: Allocator, data: []const u8, pos: usize, soft_end: ?usize, final: bool, lim: usize, run: *PathRun, cache: ?*recs.Cache) !usize {
     const stop = if (soft_end) |se| @min(se, data.len) else data.len;
     const path = &run.path;
     var good = pos;
@@ -491,6 +506,14 @@ fn lexPathRun(gpa: Allocator, data: []const u8, pos: usize, soft_end: ?usize, fi
         // sitio para lo que añade un operador (cinco verbos y cuatro puntos como mucho)
         if (path.verbs.capacity - path.verbs.items.len < 8) try path.verbs.ensureUnusedCapacity(gpa, 4096);
         if (path.pts.capacity - path.pts.items.len < 8) try path.pts.ensureUnusedCapacity(gpa, 4096);
+        // al acabar un subtrayecto: los siguientes, por plantillas
+        if (cache != null and path.verbs.items[path.verbs.items.len - 1] == .close) {
+            const g = try runRecords(gpa, data, good, stop, final, lim, run, cache.?);
+            if (g != good) {
+                good = g;
+                continue;
+            }
+        }
         var p = good;
         var n: usize = 0;
         const key: u32 = while (true) {
@@ -544,6 +567,39 @@ fn lexPathRun(gpa: Allocator, data: []const u8, pos: usize, soft_end: ?usize, fi
     }
 }
 
+/// Subtrayectos seguidos que repiten la forma de uno ya visto (recs.zig), desde `pos` (tras un h
+/// o un re). Devuelve dónde acaba el último añadido a `run`.
+noinline fn runRecords(gpa: Allocator, data: []const u8, pos: usize, stop: usize, final: bool, lim: usize, run: *PathRun, cache: *recs.Cache) !usize {
+    const path = &run.path;
+    var good = pos;
+    var v: [recs.MAXN + 8]f64 = undefined;
+    while (true) {
+        const t = cache.get(data, good, true) orelse return good;
+        const e = good + t.len;
+        if (e > stop or (!final and e >= lim)) return good;
+        t.numbers(data, good, v[0..recs.MAXN]);
+        if (t.shape == .lines and path.verbs.items[path.verbs.items.len - 1] != .move) {
+            const nv = t.nops;
+            const np = t.nn / 2;
+            try path.verbs.ensureUnusedCapacity(gpa, nv + 8);
+            try path.pts.ensureUnusedCapacity(gpa, np + 8);
+            path.verbs.appendSliceAssumeCapacity(t.verbs[0..nv]);
+            const P: *const [recs.MAXN / 2][2]f64 = @ptrCast(&v);
+            path.pts.appendSliceAssumeCapacity(P[0..np]);
+            path.start = P[0];
+            path.cur = if (t.verbs[nv - 1] == .close) P[0] else P[np - 1];
+        } else {
+            var i: usize = 0;
+            for (t.ops[0..t.nops]) |o| {
+                const n = o.b - o.a;
+                try run.apply(gpa, o.k, v[i..][0..6]);
+                i += n;
+            }
+        }
+        good = e;
+    }
+}
+
 /// lexRange para otros módulos (cstream): lee desde `begin` y, con `soft_end`, se para ante el
 /// primer token que empiece ahí o después (sin recortar los operandos pendientes).
 pub fn lexFrom(gpa: Allocator, data: []const u8, begin: usize, soft_end: ?usize, final: bool, out: *std.ArrayList(Tok), scratch: Allocator, paths: ?*PathRuns) !LexRes {
@@ -559,11 +615,11 @@ inline fn addTok(out: *std.ArrayList(Tok), gpa: Allocator, t: Tok) !void {
 }
 
 const pow10_tab = [_]f64{ 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16 };
-const FastNum = struct { v: f64, end: usize };
+pub const FastNum = struct { v: f64, end: usize };
 
 /// Número corto ([signo] dígitos [. dígitos], hasta 15 dígitos) que acaba el token: el mismo
 /// valor que syn.parseNumber. null: otra cosa (que lo lea el camino general).
-inline fn fastNum(data: []const u8, s: usize) ?FastNum {
+pub inline fn fastNum(data: []const u8, s: usize) ?FastNum {
     var p = s;
     var neg = false;
     if (data[p] == '-' or data[p] == '+') {
@@ -653,7 +709,7 @@ inline fn fastNumSlow(data: []const u8, s: usize) ?FastNum {
 }
 
 /// Clave de un operador (como Ctx.K); los de más de 3 letras no existen: 0xFF.
-inline fn opKey(kw: []const u8) u32 {
+pub inline fn opKey(kw: []const u8) u32 {
     if (kw.len > 3) return 0xFF;
     var k: u32 = @intCast(kw.len);
     for (kw, 0..) |ch, i| k |= @as(u32, ch) << @intCast(8 * (i + 1));

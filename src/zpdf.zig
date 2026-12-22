@@ -17,6 +17,7 @@ test {
     _ = syntax;
     _ = inflate;
     _ = pinflate;
+    _ = @import("symflate.zig");
     _ = filters;
 }
 pub const geom = @import("render/geom.zig");

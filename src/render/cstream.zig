@@ -1,5 +1,5 @@
 //! Contenido de página por bloques, en tres etapas que trabajan a la vez: un hilo descomprime
-//! (Flate), uno o varios lectores leen los tokens de bloques enteros (números ya convertidos;
+//! (Flate), tareas del pool leen los tokens de bloques enteros (números ya convertidos;
 //! cada bloque desde su primer salto de línea) y el intérprete ejecuta, en orden. Si la lectura
 //! de un bloque no empieza donde de verdad empieza un token (una cadena que cruza la línea), el
 //! intérprete vuelve a leer ese bloque él mismo.
@@ -10,11 +10,13 @@
 //! que cada ventana es contigua sin copiar el bloque entero.
 const std = @import("std");
 const inflate = @import("../inflate.zig");
-const pinflate = @import("../pinflate.zig");
+const symflate = @import("../symflate.zig");
+const parallel = @import("../parallel.zig");
 const platform = @import("../platform.zig");
 const syn = @import("../syntax.zig");
 const interp = @import("interp.zig");
 const ppar = @import("ppar.zig");
+const recs = @import("recs.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Piece = union(enum) {
@@ -30,16 +32,19 @@ const PREFIX: usize = 1 << 20;
 /// que ocupa el resto copiado.)
 const BLOCK: usize = 512 << 10;
 const WIN = 32768;
-/// Inflate paralelo (pinflate, por trozos y en orden) solo para flujos Flate muy grandes.
+/// Inflate en paralelo (symflate) solo para flujos Flate muy grandes.
 const PAR_MIN: usize = 16 << 20;
-const PAR_CHUNK: usize = 256 << 10; // comprimido por tarea
-const PAR_INFLIGHT: usize = 28 << 20; // salida lista sin consumir
+/// Margen detrás de cada bloque: lo que symflate puede escribir de más.
+const SLACK: usize = inflate.APPLY_SLACK;
 
 const Block = struct {
-    mem: []u8, // PREFIX + BLOCK + 1
+    mem: []u8, // PREFIX + BLOCK + SLACK
     len: usize = 0, // bytes de datos (a partir de PREFIX)
     // lo que deja el lector de tokens (posiciones absolutas en mem)
-    lexed: bool = false,
+    task: parallel.Async = .{ .func = lexTask },
+    sh: *Shared = undefined,
+    arena: std.heap.ArenaAllocator = undefined,
+    cache: recs.Cache = .{},
     /// inicio de la lectura especulativa (tras el primer salto de línea o blanco del bloque);
     /// null: no se leyó (lo hace el intérprete desde el resto anterior)
     cut: ?usize = null,
@@ -47,23 +52,23 @@ const Block = struct {
     res: interp.LexRes = undefined,
     /// tokens desde `cut` hasta el último operador
     body: std.ArrayList(interp.Tok) = .empty,
-    /// rachas de trazado de `body`
+    /// rachas de trazado de `body` y de `tail`
     runs: interp.PathRuns = .{},
+    /// orden del bloque en el contenido
+    seq: usize = 0,
+    /// lo que el lector ya ejecutó, detrás de `body`, y los tokens que siguen
+    spec: ppar.Spec = .{},
+    tail: std.ArrayList(interp.Tok) = .empty,
 };
 
 /// Bloques en vuelo: el productor, los lectores y el intérprete trabajan sobre bloques distintos.
 const NBUF = 12;
-/// Lectores de tokens como mucho (cada uno lee bloques enteros, en el orden en que llegan).
-const MAX_LEXERS = 4;
 
 const Shared = struct {
     mutex: std.Thread.Mutex = .{},
     cond: std.Thread.Condition = .{},
     blocks: [NBUF]Block,
-    // bloques llenos, en orden: para los lectores (lexq) y para el intérprete (order)
-    lexq: [NBUF]u8 = undefined,
-    lexq_head: usize = 0,
-    lexq_n: usize = 0,
+    // bloques llenos, en orden
     order: [NBUF]u8 = undefined,
     order_head: usize = 0,
     order_n: usize = 0,
@@ -71,6 +76,8 @@ const Shared = struct {
     done: bool = false,
     stop: bool = false,
     pieces: []const Piece,
+    nseq: usize = 0,
+    pred: ppar.Pred = .{},
 
     fn takeFree(sh: *Shared) ?usize {
         sh.mutex.lock();
@@ -80,45 +87,33 @@ const Shared = struct {
         const i: usize = @ctz(sh.free_mask);
         sh.free_mask &= ~(@as(u32, 1) << @intCast(i));
         sh.blocks[i].len = 0;
-        sh.blocks[i].lexed = false;
         return i;
     }
+    /// Bloque lleno: a leer (una tarea del pool) y a la cola del intérprete.
     fn pushFull(sh: *Shared, i: usize) void {
+        sh.nseq += 1;
+        sh.blocks[i].seq = sh.nseq;
+        sh.blocks[i].task.start();
         sh.mutex.lock();
         defer sh.mutex.unlock();
-        sh.lexq[(sh.lexq_head + sh.lexq_n) % NBUF] = @intCast(i);
-        sh.lexq_n += 1;
         sh.order[(sh.order_head + sh.order_n) % NBUF] = @intCast(i);
         sh.order_n += 1;
         sh.cond.broadcast();
     }
-    /// Para un lector: el siguiente bloque lleno sin leer.
-    fn popFull(sh: *Shared) ?usize {
-        sh.mutex.lock();
-        defer sh.mutex.unlock();
-        while (sh.lexq_n == 0 and !sh.done and !sh.stop) sh.cond.wait(&sh.mutex);
-        if (sh.lexq_n == 0 or sh.stop) return null;
-        const i = sh.lexq[sh.lexq_head];
-        sh.lexq_head = (sh.lexq_head + 1) % NBUF;
-        sh.lexq_n -= 1;
-        return i;
-    }
-    fn markLexed(sh: *Shared, i: usize) void {
-        sh.mutex.lock();
-        defer sh.mutex.unlock();
-        sh.blocks[i].lexed = true;
-        sh.cond.broadcast();
-    }
-    /// Para el intérprete: el siguiente bloque en orden, ya leído.
+    /// Para el intérprete: el siguiente bloque en orden, ya leído (si nadie ha empezado a
+    /// leerlo, lo lee él).
     fn popOrder(sh: *Shared) ?usize {
-        sh.mutex.lock();
-        defer sh.mutex.unlock();
-        while (sh.order_n == 0 and !sh.done) sh.cond.wait(&sh.mutex);
-        if (sh.order_n == 0) return null;
-        const i = sh.order[sh.order_head];
-        while (!sh.blocks[i].lexed) sh.cond.wait(&sh.mutex);
-        sh.order_head = (sh.order_head + 1) % NBUF;
-        sh.order_n -= 1;
+        const i = blk: {
+            sh.mutex.lock();
+            defer sh.mutex.unlock();
+            while (sh.order_n == 0 and !sh.done) sh.cond.wait(&sh.mutex);
+            if (sh.order_n == 0) return null;
+            const i = sh.order[sh.order_head];
+            sh.order_head = (sh.order_head + 1) % NBUF;
+            sh.order_n -= 1;
+            break :blk i;
+        };
+        sh.blocks[i].task.wait();
         return i;
     }
     fn release(sh: *Shared, i: usize) void {
@@ -158,24 +153,49 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                 if (!appendBytes(sh, &cur, &target, d)) return;
             },
             .flate => |z| if (z.len >= PAR_MIN) {
-                // grande: en paralelo (por trozos, en orden) y copiado a los bloques
+                // grande: los códigos en paralelo y las copias aquí, directas a los bloques
                 const Sink = struct {
                     sh: *Shared,
                     cur: *?usize,
                     target: *usize,
+                    tail: []u8,
+                    /// salida de este trozo justo antes de la posición de escritura (hasta WIN)
+                    hl: usize = 0,
                     out_bytes: usize = 0,
                     z_len: usize,
-                    pub fn consume(k: *@This(), b: []const u8) !void {
-                        k.out_bytes += b.len;
+                    pub fn space(k: *@This()) !symflate.Space {
+                        const bi = k.cur.* orelse blk: {
+                            const n = k.sh.takeFree() orelse return error.Stopped;
+                            const m = k.sh.blocks[n].mem;
+                            @memcpy(m[PREFIX - k.hl .. PREFIX], k.tail[WIN - k.hl ..]);
+                            k.cur.* = n;
+                            break :blk n;
+                        };
+                        const b = &k.sh.blocks[bi];
+                        return .{ .buf = b.mem, .o = PREFIX + b.len, .target = PREFIX + k.target.* };
+                    }
+                    pub fn wrote(k: *@This(), n: usize) !void {
+                        k.out_bytes += n;
                         if (k.out_bytes > (64 << 20) and k.out_bytes > k.z_len * 200) return error.Stopped;
-                        if (!appendBytes(k.sh, k.cur, k.target, b)) return error.Stopped;
+                        const b = &k.sh.blocks[k.cur.*.?];
+                        b.len += n;
+                        k.hl = @min(WIN, k.hl + n);
+                        if (b.len < k.target.*) return;
+                        @memcpy(k.tail[WIN - k.hl ..], b.mem[PREFIX + b.len - k.hl .. PREFIX + b.len]);
+                        k.sh.pushFull(k.cur.*.?);
+                        k.cur.* = null;
+                        k.target.* = @min(BLOCK, k.target.* * 2);
                     }
                 };
-                var sink = Sink{ .sh = sh, .cur = &cur, .target = &target, .z_len = z.len };
-                const nt_par = @import("../parallel.zig").threadCount();
-                const par_workers: usize = @min(@as(usize, 6), @max(@as(usize, 4), nt_par / 2));
-                const par_slots: usize = par_workers + 3;
-                _ = pinflate.runOpts(gpa, z, &sink, .{ .chunk = PAR_CHUNK, .inflight_max = PAR_INFLIGHT, .release_input = true, .slots = par_slots, .workers = par_workers, .prefetch = false }) catch |e| {
+                // (la historia de este trozo empieza de cero: en un bloque nuevo)
+                if (cur) |bi| {
+                    if (sh.blocks[bi].len > 0) {
+                        sh.pushFull(bi);
+                        cur = null;
+                    }
+                }
+                var sink = Sink{ .sh = sh, .cur = &cur, .target = &target, .tail = tail, .z_len = z.len };
+                symflate.run(gpa, z, &sink) catch |e| {
                     if (e == error.Stopped) return;
                     // sin memoria: lo que haya salido se queda (como un flujo dañado)
                 };
@@ -256,38 +276,54 @@ fn appendBytes(sh: *Shared, cur: *?usize, target: *usize, d: []const u8) bool {
     return true;
 }
 
-/// Lector de tokens: lee cada bloque desde su primer salto de línea (o blanco), sin saber cómo
-/// acabó el anterior. El léxico no tiene estado entre tokens: el intérprete lee luego el resto del
-/// bloque anterior hasta ahí y comprueba que el siguiente token empieza justo donde empezó esta
-/// lectura; si no (una cadena o un comentario que cruzan el corte), lo lee él desde donde de
-/// verdad sigue. Varios lectores leen bloques distintos a la vez.
-fn lexer(sh: *Shared, gpa: Allocator) void {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    while (sh.popFull()) |bi| {
-        const b = &sh.blocks[bi];
-        b.cut = null;
-        b.err = false;
-        b.body.clearRetainingCapacity();
-        b.runs.reset();
-        const data = b.mem[PREFIX..][0..b.len];
-        if (findCut(data)) |q| {
-            _ = arena.reset(.retain_capacity);
-            b.cut = PREFIX + q;
-            b.res = interp.lexFrom(gpa, b.mem[0 .. PREFIX + b.len], PREFIX + q, null, false, &b.body, arena.allocator(), &b.runs) catch blk: {
-                b.err = true;
-                break :blk undefined;
-            };
-        }
-        // un bloque guarda o tokens o rachas de trazado, no la memoria de las dos cosas: la
-        // de lo que no toca se suelta al cambiar el contenido de unos a otras
-        if (b.runs.used == 0) {
-            b.runs.trim(gpa);
-        } else if (b.body.capacity > 8 * @max(b.body.items.len, 1024)) {
-            b.body.shrinkAndFree(gpa, b.body.items.len);
-        }
-        sh.markLexed(bi);
+/// Lectura de un bloque: desde su primer salto de línea (o blanco), sin saber cómo acabó el
+/// anterior. El léxico no tiene estado entre tokens: el intérprete lee luego el resto del bloque
+/// anterior hasta ahí y comprueba que el siguiente token empieza justo donde empezó esta lectura;
+/// si no (una cadena o un comentario que cruzan el corte), lo lee él desde donde de verdad sigue.
+fn lexTask(a: *parallel.Async) void {
+    const b: *Block = @alignCast(@fieldParentPtr("task", a));
+    const gpa = @import("../heap.zig").gpa;
+    b.cut = null;
+    b.err = false;
+    b.body.clearRetainingCapacity();
+    b.tail.clearRetainingCapacity();
+    b.spec.on = false;
+    b.runs.reset();
+    const data = b.mem[PREFIX..][0..b.len];
+    if (findCut(data)) |q| {
+        _ = b.arena.reset(.retain_capacity);
+        b.cut = PREFIX + q;
+        lexBlock(b.sh, gpa, b, PREFIX + q, &b.cache, b.arena.allocator()) catch {
+            b.err = true;
+        };
     }
+    // un bloque guarda o tokens o rachas de trazado, no la memoria de las dos cosas: la
+    // de lo que no toca se suelta al cambiar el contenido de unos a otras
+    if (b.runs.used == 0) {
+        b.runs.trim(gpa);
+    } else if (b.body.capacity > 8 * @max(b.body.items.len, 1024)) {
+        b.body.shrinkAndFree(gpa, b.body.items.len);
+    }
+}
+
+/// Lee un bloque desde `q`: hasta el primer punto limpio, tokens (`body`); desde ahí, si se sabe
+/// qué estado suponer, los registros que se repiten se ejecutan ya (`spec`); el resto, tokens
+/// (`tail`).
+fn lexBlock(sh: *Shared, gpa: Allocator, b: *Block, q: usize, cache: *recs.Cache, scratch: Allocator) !void {
+    const win = b.mem[0 .. PREFIX + b.len];
+    cache.reset();
+    b.runs.cache = cache;
+    sh.pred.mu.lock();
+    b.runs.stop_clean = sh.pred.valid;
+    sh.pred.mu.unlock();
+    b.res = try interp.lexFrom(gpa, win, q, null, false, &b.body, scratch, &b.runs);
+    if (!b.res.clean) return;
+    b.runs.stop_clean = false;
+    b.spec.run(gpa, &sh.pred, cache, win, b.res.safe, b.seq);
+    const r = try interp.lexFrom(gpa, win, b.spec.s1, null, false, &b.tail, scratch, &b.runs);
+    // (lo leído hasta el punto limpio acaba en un operador)
+    b.res.safe = r.safe;
+    b.res.stop = r.stop;
 }
 
 /// Dónde empezar a leer un bloque sin saber lo anterior: tras el primer salto de línea o, si no
@@ -336,32 +372,25 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
     var nalloc: usize = 0;
     defer for (sh.blocks[0..nalloc]) |*b| {
         gpa.free(b.mem);
+        b.arena.deinit();
         b.body.deinit(hgpa);
+        b.tail.deinit(hgpa);
+        b.spec.deinit(hgpa);
         b.runs.deinit(hgpa);
     };
     for (&sh.blocks) |*b| {
-        b.* = .{ .mem = try gpa.alloc(u8, PREFIX + BLOCK + 1) };
+        b.* = .{ .mem = try gpa.alloc(u8, PREFIX + BLOCK + SLACK), .sh = &sh, .arena = std.heap.ArenaAllocator.init(hgpa) };
         nalloc += 1;
     }
-    const th = try std.Thread.spawn(.{ .stack_size = @import("../parallel.zig").STACK }, produce, .{ &sh, hgpa });
-    var lx: [MAX_LEXERS]std.Thread = undefined;
-    var nlx: usize = 0;
+    const th = try std.Thread.spawn(.{ .stack_size = parallel.STACK }, produce, .{ &sh, hgpa });
     defer {
         sh.mutex.lock();
         sh.stop = true;
         sh.cond.broadcast();
         sh.mutex.unlock();
         th.join();
-        for (lx[0..nlx]) |t| t.join();
+        for (&sh.blocks) |*b| b.task.wait();
     }
-    // lectores: uno con pocos núcleos; con más, hasta min(nt - 1, MAX_LEXERS)
-    const nt = @import("../parallel.zig").threadCount();
-    const want: usize = if (nt >= 4) @min(nt - 1, MAX_LEXERS) else 1;
-    while (nlx < want) {
-        lx[nlx] = std.Thread.spawn(.{ .stack_size = @import("../parallel.zig").STACK }, lexer, .{ &sh, hgpa }) catch break;
-        nlx += 1;
-    }
-    if (nlx == 0) return error.OutOfMemory;
     var par = ppar.Par{ .gpa = gpa };
     defer par.deinit();
     var raw = RawState{};
@@ -378,7 +407,8 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
     var t_wait: i128 = 0;
     var t_exec: i128 = 0;
     var n_resync: usize = 0;
-    defer if (std.process.hasEnvVarConstant("ZPDF_PROF")) std.debug.print("cstream: espera {d} ms, ejecuta {d} ms, lectores {d}, relecturas {d}\n", .{ @divTrunc(t_wait, 1000000), @divTrunc(t_exec, 1000000), nlx, n_resync });
+    var n_miss: usize = 0;
+    defer if (std.process.hasEnvVarConstant("ZPDF_PROF")) std.debug.print("cstream: espera {d} ms, ejecuta {d} ms, relecturas {d}, adelantos fallidos {d}\n", .{ @divTrunc(t_wait, 1000000), @divTrunc(t_exec, 1000000), n_resync, n_miss });
     while (true) {
         const tw = std.time.nanoTimestamp();
         const bi = sh.popOrder() orelse break;
@@ -408,6 +438,7 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
         const soft: ?usize = if (b.cut != null and !b.err) b.cut else null;
         const h = try interp.lexFrom(hgpa, win, start, soft, false, &head, arena.allocator(), &head_runs);
         var body: []const interp.Tok = &.{};
+        var ahead = false;
         // tras ejecutar: posición desde la que sigue (bruto si `to_raw`) o resto
         var safe: usize = start;
         var to_raw = false;
@@ -418,6 +449,7 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
         } else if (soft != null and h.next != null and h.next.? == b.res.first) {
             // en sincronía: la cabeza entera y la lectura del lector
             body = b.body.items;
+            ahead = b.res.clean;
             if (b.res.stop) {
                 safe = b.res.safe;
                 to_raw = true;
@@ -448,7 +480,22 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
         }
         const slices = [_][]const interp.Tok{ head.items, body };
         try ppar.execSlices(c, &par, win, &slices);
-        if (!to_raw and head.items.len == 0 and body.len == 0 and safe == start) {
+        var forced = false;
+        if (ahead) {
+            const sp = &b.spec;
+            if (sp.on and !try sp.adopt(c)) {
+                // el estado no era el supuesto: esa parte, leída otra vez
+                n_miss += 1;
+                forced = true;
+                head.clearRetainingCapacity();
+                head_runs.reset();
+                _ = try interp.lexFrom(hgpa, win[0..sp.s1], sp.s0, null, true, &head, arena.allocator(), &head_runs);
+                try ppar.execSlices(c, &par, win, &.{head.items});
+            }
+            try ppar.execSlices(c, &par, win, &.{b.tail.items});
+        }
+        sh.pred.publish(c, &par, b.seq, forced);
+        if (!to_raw and !ahead and head.items.len == 0 and body.len == 0 and safe == start) {
             var all_ws = true;
             for (win[start..]) |ch| {
                 if (!syn.isWs(ch)) {

@@ -779,6 +779,300 @@ pub fn Inflater(comptime T: type) type {
     };
 }
 
+
+// ---------------------------------------------------------------- símbolos sin aplicar
+
+/// Símbolos descodificados sin aplicar: los literales, seguidos, y las secuencias (tantos
+/// literales y luego una copia). Descodificar los códigos de Huffman no necesita la salida
+/// anterior; aplicarlos (applySyms), sí, pero cuesta mucho menos.
+pub const Syms = struct {
+    lits: []u8 = &.{},
+    seqs: []u32 = &.{},
+    nl: usize = 0,
+    ns: usize = 0,
+    /// literales desde la última secuencia
+    run: usize = 0,
+
+    /// Sitio libre que hace falta al final de cada lista.
+    pub const SLACK = 64;
+
+    pub fn clear(s: *Syms) void {
+        s.nl = 0;
+        s.ns = 0;
+        s.run = 0;
+    }
+};
+
+/// Secuencia: literales (9 bits), longitud - 3 (8) y distancia - 1 (15). Con RUN_MAX literales
+/// no hay copia.
+const RUN_MAX: usize = 511;
+
+inline fn packSeq(run: usize, len: usize, dist: usize) u32 {
+    return @as(u32, @intCast(run)) | (@as(u32, @intCast(len - 3)) << 9) | (@as(u32, @intCast(dist - 1)) << 17);
+}
+
+pub const SymStatus = enum {
+    /// acabó un bloque en `limit` o después
+    limit,
+    /// no cabe más: se sigue llamando otra vez (con sitio)
+    full,
+    /// acabó el flujo
+    done,
+};
+
+/// Descodifica símbolos desde donde está `inf` hasta el primer final de bloque en el bit `limit`
+/// o después. Con error, `sy` tiene los símbolos anteriores a él.
+pub fn decodeSyms(inf: *Inflater(u8), sy: *Syms, limit: u64) Error!SymStatus {
+    while (true) {
+        switch (inf.state) {
+            .done => return .done,
+            .header => {
+                if (inf.bitPos() >= limit) return .limit;
+                try inf.readHeader();
+            },
+            .stored => {
+                while (inf.stored_left > 0) {
+                    if (sy.nl + Syms.SLACK > sy.lits.len or sy.ns + Syms.SLACK > sy.seqs.len) return .full;
+                    var n: usize = 1;
+                    if (inf.bitcnt >= 8) {
+                        sy.lits[sy.nl] = @intCast(inf.take(8));
+                    } else {
+                        std.debug.assert(inf.bitcnt == 0);
+                        inf.bitbuf = 0;
+                        const avail = inf.in.len -| inf.pos;
+                        if (avail == 0) return Error.Truncated;
+                        n = @min(avail, inf.stored_left, sy.lits.len - Syms.SLACK - sy.nl + 1, RUN_MAX);
+                        @memcpy(sy.lits[sy.nl..][0..n], inf.in[inf.pos..][0..n]);
+                        inf.pos += n;
+                    }
+                    inf.stored_left -= @intCast(n);
+                    sy.nl += n;
+                    sy.run += n;
+                    flushRun(sy);
+                }
+                inf.endBlock();
+            },
+            .huffman => {
+                if (!try huffSyms(inf, sy)) return .full;
+                inf.endBlock();
+            },
+        }
+    }
+}
+
+/// Deja `run` por debajo de RUN_MAX con secuencias sin copia.
+inline fn flushRun(sy: *Syms) void {
+    while (sy.run >= RUN_MAX) {
+        @branchHint(.unlikely);
+        sy.seqs[sy.ns] = RUN_MAX;
+        sy.ns += 1;
+        sy.run -= RUN_MAX;
+    }
+}
+
+/// Símbolos del bloque en curso. false: falta sitio en `sy`.
+fn huffSyms(inf: *Inflater(u8), sy: *Syms) Error!bool {
+    const lit: *const [LIT_TABLE_SIZE]u32 = if (inf.use_fixed) &fixed_tables.lit else &inf.tables.lit;
+    const dst: *const [DIST_TABLE_SIZE]u32 = if (inf.use_fixed) &fixed_tables.dist else &inf.tables.dist;
+    const lmask: u64 = (1 << LIT_ROOT) - 1;
+    const dmask: u64 = (1 << DIST_ROOT) - 1;
+    while (true) {
+        flushRun(sy);
+        // Vueltas que caben seguro: cada una lee 8 bytes como mucho, y deja hasta 8 literales y
+        // una secuencia (o dos, si la racha de literales pasa de RUN_MAX).
+        const sl = (sy.lits.len -| (sy.nl + 16)) / 8;
+        const sq = (sy.seqs.len -| (sy.ns + 16)) / 2;
+        if (sl == 0 or sq == 0) return false;
+        const room = @min(sl, sq, (inf.in.len -| (inf.pos + 16)) / 8);
+        if (room > 0) fast: {
+            const in = inf.in;
+            const L = sy.lits;
+            const S = sy.seqs;
+            var bb = inf.bitbuf;
+            var bc: u64 = inf.bitcnt;
+            var ip = inf.pos;
+            var nl = sy.nl;
+            var l0 = sy.nl - sy.run;
+            var ns = sy.ns;
+            defer {
+                inf.bitbuf = bb;
+                inf.bitcnt = @intCast(bc & 63);
+                inf.pos = ip;
+                sy.nl = nl;
+                sy.ns = ns;
+                sy.run = nl - l0;
+            }
+            fastRefill(in, &ip, &bb, &bc);
+            var e = lit[bb & lmask];
+            for (0..room) |_| {
+                if (e & LITF != 0) {
+                    inline for (0..4) |k| {
+                        const v = eVal(e);
+                        const adv = 1 + ((e >> 13) & 1);
+                        consume(&bb, &bc, e);
+                        e = lit[bb & lmask];
+                        std.mem.writeInt(u16, L[nl..][0..2], @truncate(v), .little);
+                        nl += adv;
+                        if (k < 3 and e & LITF == 0) break;
+                    }
+                    fastRefill(in, &ip, &bb, &bc);
+                    continue;
+                }
+                if (e & EXCF != 0) {
+                    const v = eVal(e);
+                    if (v < (1 << LIT_ROOT)) {
+                        if (v != V_EOB) return Error.BadSymbol;
+                        consume(&bb, &bc, e);
+                        return true;
+                    }
+                    bb >>= LIT_ROOT;
+                    bc -%= LIT_ROOT;
+                    e = lit[v + (bb & lowMask(eCode(e)))];
+                    if (e & LITF != 0) {
+                        consume(&bb, &bc, e);
+                        L[nl] = @truncate(eVal(e));
+                        nl += 1;
+                        fastRefill(in, &ip, &bb, &bc);
+                        e = lit[bb & lmask];
+                        continue;
+                    }
+                    if (e & EXCF != 0) {
+                        if (eVal(e) != V_EOB) return Error.BadSymbol;
+                        consume(&bb, &bc, e);
+                        return true;
+                    }
+                }
+                const len: usize = extraVal(e, bb);
+                consume(&bb, &bc, e);
+                var d = dst[bb & dmask];
+                if (d & EXCF != 0) {
+                    if (eVal(d) < (1 << DIST_ROOT)) return Error.BadSymbol;
+                    bb >>= DIST_ROOT;
+                    bc -%= DIST_ROOT;
+                    d = dst[eVal(d) + (bb & lowMask(eCode(d)))];
+                    if (d & EXCF != 0) return Error.BadSymbol;
+                }
+                const dist: usize = extraVal(d, bb);
+                consume(&bb, &bc, d);
+                fastRefill(in, &ip, &bb, &bc);
+                e = lit[bb & lmask];
+                const run = nl - l0;
+                if (run >= RUN_MAX) {
+                    @branchHint(.unlikely);
+                    // racha larga: se parte fuera (y esta copia, detrás)
+                    sy.nl = nl;
+                    sy.ns = ns;
+                    sy.run = run;
+                    flushRunIn(S, &ns, &l0, nl);
+                }
+                S[ns] = packSeq(nl - l0, len, dist);
+                ns += 1;
+                l0 = nl;
+            }
+            break :fast;
+        }
+        if (room > 0) continue;
+        // final de la entrada: símbolo a símbolo, con comprobaciones
+        inf.refill();
+        var e = lit[@intCast(inf.bitbuf & lmask)];
+        if (e & EXCF != 0 and eVal(e) >= (1 << LIT_ROOT)) {
+            inf.drop(LIT_ROOT);
+            e = lit[eVal(e) + @as(usize, @intCast(inf.peek(eCode(e))))];
+        }
+        if (e & LITF != 0) {
+            inf.drop(eCode(e));
+            try inf.checkOverrun();
+            sy.lits[sy.nl] = @truncate(eVal(e) & 0xFF);
+            sy.nl += 1;
+            sy.run += 1;
+        } else if (e & EXCF != 0) {
+            if (eVal(e) != V_EOB) return Error.BadSymbol;
+            inf.drop(eBits(e));
+            try inf.checkOverrun();
+            return true;
+        } else {
+            const len: usize = extraVal(e, inf.bitbuf);
+            inf.drop(eBits(e));
+            inf.refill();
+            var d = dst[@intCast(inf.bitbuf & dmask)];
+            if (d & EXCF != 0) {
+                if (eVal(d) < (1 << DIST_ROOT)) return Error.BadSymbol;
+                inf.drop(DIST_ROOT);
+                d = dst[eVal(d) + @as(usize, @intCast(inf.peek(eCode(d))))];
+                if (d & EXCF != 0) return Error.BadSymbol;
+            }
+            const dist: usize = extraVal(d, inf.bitbuf);
+            inf.drop(eBits(d));
+            try inf.checkOverrun();
+            sy.seqs[sy.ns] = packSeq(sy.run, len, dist);
+            sy.ns += 1;
+            sy.run = 0;
+        }
+    }
+}
+
+fn flushRunIn(S: []u32, ns: *usize, l0: *usize, nl: usize) void {
+    while (nl - l0.* >= RUN_MAX) {
+        S[ns.*] = RUN_MAX;
+        ns.* += 1;
+        l0.* += RUN_MAX;
+    }
+}
+
+/// Símbolos a medio aplicar: lo ya usado de cada lista.
+pub const SymPos = struct { l: usize = 0, s: usize = 0 };
+
+/// Lo que applySyms escribe como mucho a partir de `target`.
+pub const APPLY_SLACK = RUN_MAX + 258 + 64;
+
+/// Aplica símbolos a `out` desde `o`, con su historia delante, hasta pasar de `target` o acabar
+/// (entonces at.l == sy.nl). `first`: salida anterior del flujo si es menos de 32 KiB (las
+/// distancias se comprueban); null: no hace falta.
+pub fn applySyms(out: []u8, o0: usize, target: usize, sy: *const Syms, at: *SymPos, first: ?usize) Error!usize {
+    if (first) |have| return applyIn(true, out, o0, target, sy, at, have);
+    return applyIn(false, out, o0, target, sy, at, 0);
+}
+
+fn applyIn(comptime check: bool, out: []u8, o0: usize, target: usize, sy: *const Syms, at: *SymPos, have: usize) Error!usize {
+    std.debug.assert(target + APPLY_SLACK <= out.len);
+    var o = o0;
+    var l = at.l;
+    var i = at.s;
+    defer at.* = .{ .l = l, .s = i };
+    const L = sy.lits;
+    const S = sy.seqs[0..sy.ns];
+    while (i < S.len and o < target) {
+        const s = S[i];
+        const run: usize = s & RUN_MAX;
+        // pocos literales casi siempre: 16 de golpe (sy.lits tiene margen)
+        out[o..][0..16].* = L[l..][0..16].*;
+        if (run > 16) {
+            @branchHint(.unlikely);
+            @memcpy(out[o..][0..run], L[l..][0..run]);
+        }
+        i += 1;
+        o += run;
+        l += run;
+        if (run == RUN_MAX) {
+            @branchHint(.unlikely);
+            continue;
+        }
+        const len: usize = ((s >> 9) & 255) + 3;
+        const dist: usize = (s >> 17) + 1;
+        if (check and dist > have + (o - o0)) return Error.BadDistance;
+        Inflater(u8).copyMatch(out, o, dist, len);
+        o += len;
+    }
+    if (i == S.len and o < target) {
+        // literales del final
+        const n = @min(sy.nl - l, target - o);
+        @memcpy(out[o..][0..n], L[l..][0..n]);
+        o += n;
+        l += n;
+    }
+    return o;
+}
+
 // Entrada de la tabla de longitudes de código (u32; 0 = código inválido):
 //   bits 0..2 bits del código, 3..5 bits extra, 8..15 repeticiones base, 16..23 valor,
 //   bit 24 repetir el valor anterior (símbolo 16)

@@ -86,7 +86,7 @@ inline fn bits56At(data: []const u8, bit: u64) u64 {
 /// Salida de las pruebas de findStart, una por hilo (se reutiliza: no se libera).
 threadlocal var find_buf: ?[]u16 = null;
 
-fn findStart(gpa: Allocator, data: []const u8, from: u64, to: u64) ?u64 {
+pub fn findStart(gpa: Allocator, data: []const u8, from: u64, to: u64) ?u64 {
     _ = gpa;
     // prueba corta: la cabecera entera y 512 símbolos sin error. Lo que de verdad filtra es que
     // las tres tablas de Huffman salgan completas: con ellas, la basura casi nunca da error al
