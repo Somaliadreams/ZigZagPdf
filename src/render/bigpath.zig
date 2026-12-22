@@ -155,6 +155,31 @@ const AreaPart = struct {
     }
 };
 
+/// Un bloque ya sumado en acumuladores propios, del tamaño de las filas que ocupa: se suman a los
+/// del path en el orden de los bloques. Así un bloque es una sola tarea, sin recorrerlo una vez
+/// por banda ni guardar sus aristas.
+const Tile = struct {
+    ok: bool = false,
+    /// filas (locales a la región) y memoria: trazo (w por fila) y área (w + 2 por fila)
+    r0: usize = 0,
+    rows: usize = 0,
+    mem: std.ArrayList(f32) = .empty,
+    mm: std.ArrayList(u32) = .empty,
+    dev: std.ArrayList([2]f64) = .empty,
+    /// caja de los puntos y aristas no horizontales
+    minx: f64 = 0,
+    miny: f64 = 0,
+    maxx: f64 = 0,
+    maxy: f64 = 0,
+    nlines: usize = 0,
+
+    fn deinit(t: *Tile, gpa: Allocator) void {
+        t.mem.deinit(gpa);
+        t.mm.deinit(gpa);
+        t.dev.deinit(gpa);
+    }
+};
+
 /// Un bloque preparado: sus trozos del trazo fino, aristas y agujas, y para cada banda los
 /// índices (en orden) de las agujas que pueden tocarla.
 const Prep = struct {
@@ -172,8 +197,12 @@ const Prep = struct {
     /// estado final del trazo fino de este bloque (y si empezó independiente por empezar en .move)
     thin_end: raster.ThinChunk = .{},
     thin_indep: bool = false,
+    /// lo que sigue a este bloque empieza en un moveto
+    cut: bool = false,
+    tile: Tile = .{},
 
     fn deinitData(q: *Prep, gpa: Allocator) void {
+        q.tile.deinit(gpa);
         q.chunks.deinit(gpa);
         for (&q.ap) |*ap| ap.deinit(gpa);
         q.needles.deinit(gpa);
@@ -197,6 +226,12 @@ pub const Big = struct {
     ndl_b: nube.Builder,
     /// algún bloque ya preparado no es una nube de agujas (se suelta en un punto seguro)
     ndl_broken: bool = false,
+    /// los bloques se suman en acumuladores propios (hasta el primero en el que no conviene)
+    tiled: bool = false,
+    /// al rehacer la preparación de unos bloques: sus agujas ya están
+    ndl_skip: bool = false,
+    /// en esta ronda hay una tarea sacando las agujas de los bloques
+    ndl_busy: bool = false,
     /// bloques guardados (modo almacén)
     store: std.ArrayList(Path) = .empty,
     nverbs: usize = 0,
@@ -336,6 +371,7 @@ pub const Big = struct {
         b.mu.lock();
         const s = (b.head + b.n) % QCAP;
         b.slots[s].blk = blk;
+        b.slots[s].cut = at_move and k > 0;
         b.n += 1;
         b.cv.broadcast();
         b.mu.unlock();
@@ -508,6 +544,7 @@ pub const Big = struct {
             b.thin = .{ .acc = acc, .rows = rows, .mark = mark, .base = .{ .acc = acc, .rows = rows, .w = b.w, .h = b.h, .x0 = @floatFromInt(r.x0), .y0 = @floatFromInt(r.y0), .wd = p.wdev, .cap = p.cap, .band_lo = 0, .band_hi = @floatFromInt(b.h) } };
             b.area = .{ .acc = aacc, .rmin = rmm[0..b.h], .rmax = rmm[b.h..] };
             b.area.?.eb = .{ .e = &b.area.?.edges, .gpa = gpa };
+            b.tiled = blk.verbs.items[0] == .move;
         } else {
             b.mode = .store;
         }
@@ -520,12 +557,114 @@ pub const Big = struct {
         }
     }
 
+    /// Suma un bloque entero (subtrayectos completos de rectas) en acumuladores propios. Deja
+    /// `tile.ok` a false si no conviene o no se puede: va por bandas, como los demás.
+    fn tileBlock(b: *Big, q: *Prep) !void {
+        const t = &q.tile;
+        t.ok = false;
+        const V = q.blk.verbs.items;
+        const P = q.blk.pts.items;
+        if (!q.cut or V.len == 0 or V[0] != .move) return;
+        for (V) |v| if (v == .curve) return;
+        const gpa = b.gpa;
+        const m = b.p.m;
+        var lo: @Vector(2, f64) = @splat(std.math.inf(f64));
+        var hi: @Vector(2, f64) = @splat(-std.math.inf(f64));
+        // (con algún NaN, min y max pueden no verlo: la suma sí)
+        var chk: @Vector(2, f64) = @splat(0);
+        for (P) |u| {
+            const v: @Vector(2, f64) = m.apply(u[0], u[1]);
+            lo = @min(lo, v);
+            hi = @max(hi, v);
+            chk += v - v;
+        }
+        t.minx = lo[0];
+        t.miny = lo[1];
+        t.maxx = hi[0];
+        t.maxy = hi[1];
+        t.nlines = 0;
+        const lim = 1e7;
+        if (!(lo[0] > -lim and lo[1] > -lim and hi[0] < lim and hi[1] < lim) or chk[0] + chk[1] != 0) return;
+        const reg = b.p.region;
+        const ox: f64 = @floatFromInt(reg.x0);
+        const oy: f64 = @floatFromInt(reg.y0);
+        const hf: f64 = @floatFromInt(b.h);
+        const wf: f64 = @floatFromInt(b.w);
+        const mg = 1 + @max(b.p.wdev, 0);
+        const ya = std.math.clamp(@floor(lo[1] - oy - mg), 0, hf);
+        const yb = std.math.clamp(@floor(hi[1] - oy + mg) + 1, 0, hf);
+        t.r0 = @intFromFloat(ya);
+        t.rows = @as(usize, @intFromFloat(yb)) - t.r0;
+        const w = b.w;
+        const n1 = t.rows * w;
+        const n2 = t.rows * (w + 2);
+        // muchas filas para pocos puntos: borrar y sumar costaría más que dibujar
+        if (n1 > 8 * @max(P.len, 1024)) return;
+        try t.mem.resize(gpa, n1 + n2);
+        @memset(t.mem.items, 0);
+        try t.mm.resize(gpa, 2 * t.rows);
+        const rmin = t.mm.items[0..t.rows];
+        const rmax = t.mm.items[t.rows..];
+        @memset(rmin, std.math.maxInt(u32));
+        @memset(rmax, 0);
+        const y0 = oy + ya;
+        // los puntos, a dispositivo en su sitio: del bloque ya no hace falta nada más
+        // (salvo que otra tarea esté sacando de él las agujas)
+        var D = P;
+        if (b.ndl_busy) {
+            try t.dev.resize(gpa, P.len);
+            D = t.dev.items;
+        }
+        for (P, D) |u, *d| d.* = m.apply(u[0], u[1]);
+        var k = TileKernel{
+            .thin = t.mem.items[0..n1],
+            .area = t.mem.items[n1..],
+            .rmin = rmin,
+            .rmax = rmax,
+            .w = w,
+            .h = t.rows,
+            .wf = wf,
+            .hf = @floatFromInt(t.rows),
+            .ox = ox,
+            .oy = y0,
+            .wd = b.p.wdev,
+        };
+        // (sin recortar: todo dentro, con un píxel de margen)
+        if (lo[0] - ox >= 1 and hi[0] - ox < wf - 1 and lo[1] - y0 >= 0 and hi[1] - y0 < k.hf) {
+            k.walk(true, V, D, b);
+        } else k.walk(false, V, D, b);
+        t.nlines = k.nlines;
+        t.ok = true;
+    }
+
+    /// Suma al path los acumuladores de un bloque.
+    fn addTile(b: *Big, t: *const Tile) void {
+        const w = b.w;
+        const n1 = t.rows * w;
+        const th = &b.thin.?;
+        const a = &b.area.?;
+        addTo(th.acc[t.r0 * w ..][0..n1], t.mem.items[0..n1]);
+        @memset(th.rows[t.r0..][0..t.rows], 1);
+        addTo(a.acc[t.r0 * (w + 2) ..][0 .. t.rows * (w + 2)], t.mem.items[n1..]);
+        for (t.mm.items[0..t.rows], t.mm.items[t.rows..], t.r0..) |mn, mx, r| {
+            a.rmin[r] = @min(a.rmin[r], mn);
+            a.rmax[r] = @max(a.rmax[r], mx);
+        }
+        const e = &a.edges;
+        e.minx = @min(e.minx, @as(f32, @floatCast(t.minx)));
+        e.maxx = @max(e.maxx, @as(f32, @floatCast(t.maxx)));
+        e.miny = @min(e.miny, @as(f32, @floatCast(t.miny)));
+        e.maxy = @max(e.maxy, @as(f32, @floatCast(t.maxy)));
+        a.nlines += t.nlines;
+    }
+
     /// Nada que sumar hasta que lo diga cada parte.
     fn prepReset(b: *Big, q: *Prep) void {
         q.do_thin = false;
         q.do_ndl = false;
         q.nparts = 0;
-        if (b.area == null) return;
+        q.tile.ok = false;
+        if (b.area == null or b.tiled) return;
         // partes de tamaño parecido, cada una (salvo la primera) desde un moveto
         const v = q.blk.verbs.items;
         var pi: usize = 0;
@@ -701,6 +840,7 @@ pub const Big = struct {
             n_truns: usize,
             ndl_prep: usize,
             n_prep: usize,
+            n_tile: usize,
             n_thin: usize,
             n_area: usize,
             failed: std.atomic.Value(bool) = .init(false),
@@ -786,6 +926,10 @@ pub const Big = struct {
             /// tandas de partes de las aristas. Cada tarea toca solo su estado.
             fn prepTask(j: *@This(), idx: usize) void {
                 const bb = j.b;
+                if (idx >= j.n_prep - j.n_tile) {
+                    bb.tileBlock(j.prep[idx - (j.n_prep - j.n_tile)]) catch j.failed.store(true, .monotonic);
+                    return;
+                }
                 const tp = std.time.nanoTimestamp();
                 defer _ = prof_prep.fetchAdd(@intCast(std.time.nanoTimestamp() - tp), .monotonic);
                 if (idx < j.n_truns) {
@@ -843,7 +987,7 @@ pub const Big = struct {
         // trozos en paralelo y al acabar la ronda se enlaza el estado inicial de su trozo 0.
         var truns: [KMAX + 1]u32 = undefined;
         var n_truns: usize = 0;
-        if (prep.len > 0 and b.thin != null) {
+        if (prep.len > 0 and b.thin != null and !b.tiled) {
             for (prep, 0..) |q, pi| {
                 const indep = pi > 0 and q.blk.verbs.items.len > 0 and q.blk.verbs.items[0] == .move;
                 q.thin_indep = indep;
@@ -856,11 +1000,18 @@ pub const Big = struct {
         }
         var n_prep: usize = n_truns;
         var ndl_prep: usize = std.math.maxInt(usize);
-        if (prep.len > 0 and b.ndl != null and !b.ndl_broken) {
+        if (prep.len > 0 and b.ndl != null and !b.ndl_broken and !b.ndl_skip) {
             ndl_prep = n_prep;
             n_prep += 1;
         }
         n_prep += nruns;
+        b.ndl_busy = ndl_prep != std.math.maxInt(usize);
+        const n_tile: usize = if (b.tiled) prep.len else 0;
+        n_prep += n_tile;
+        // los bloques con acumuladores propios van siempre antes que los demás
+        for (sum) |q| {
+            if (q.tile.ok) b.addTile(&q.tile);
+        }
         // lo que se suma: solo las bandas a las que les toca algo
         b.tbands.clearRetainingCapacity();
         b.abands.clearRetainingCapacity();
@@ -916,7 +1067,7 @@ pub const Big = struct {
         const n_ndl: usize = if (b.ndl != null) try b.needleTasks(sum) else 0;
         const total = n_prep + n_thin + n_area + n_ndl;
         if (total > 0) {
-            var job = Job{ .b = b, .sum = sum, .prep = prep, .items = items[0..nitems], .runs = runs[0 .. nruns + 1], .truns = truns[0 .. n_truns + 1], .n_truns = n_truns, .ndl_prep = ndl_prep, .n_prep = n_prep, .n_thin = n_thin, .n_area = n_area };
+            var job = Job{ .b = b, .sum = sum, .prep = prep, .items = items[0..nitems], .runs = runs[0 .. nruns + 1], .truns = truns[0 .. n_truns + 1], .n_truns = n_truns, .ndl_prep = ndl_prep, .n_prep = n_prep, .n_tile = n_tile, .n_thin = n_thin, .n_area = n_area };
             const tb = std.time.nanoTimestamp();
             parallel.forEach(total, &job, Job.run);
             prof_bands += std.time.nanoTimestamp() - tb;
@@ -924,7 +1075,7 @@ pub const Big = struct {
         }
         // lo preparado: trazo fino (enlazado del estado inicial de los bloques independientes) y
         // contadores del área (en orden)
-        if (b.thin) |*t| if (prep.len > 0) {
+        if (b.thin) |*t| if (prep.len > 0 and !b.tiled) {
             var prev = t.st;
             for (prep) |q| {
                 if (q.thin_indep and q.chunks.items.len > 0) {
@@ -949,6 +1100,18 @@ pub const Big = struct {
             }
         }
         if (b.ndl_broken) b.dropNeedles();
+        if (n_tile > 0) {
+            for (prep, 0..) |q, i| {
+                if (q.tile.ok) continue;
+                // desde este bloque, por bandas
+                b.tiled = false;
+                for (prep[i..]) |x| x.tile.ok = false;
+                b.ndl_skip = true;
+                defer b.ndl_skip = false;
+                try b.runRound(&.{}, prep[i..]);
+                break;
+            }
+        }
     }
 
     /// Tareas de agujas de los bloques de una ronda en b.ntasks (las más largas primero). Una
@@ -1127,6 +1290,147 @@ pub const Big = struct {
         path.pts.deinit(gpa);
         path.verbs = verbs;
         path.pts = pts;
+    }
+};
+
+fn addTo(dst: []f32, src: []const f32) void {
+    for (dst, src) |*d, x| d.* += x;
+}
+
+/// Suma de los segmentos de un bloque: tinta del trazo fino (como raster.ThinAcc.seg) y área con
+/// signo (como raster.accLine), a la vez.
+const TileKernel = struct {
+    thin: []f32,
+    area: []f32,
+    rmin: []u32,
+    rmax: []u32,
+    w: usize,
+    h: usize,
+    wf: f64,
+    hf: f64,
+    ox: f64,
+    oy: f64,
+    wd: f64,
+    nlines: usize = 0,
+
+    fn walk(k: *TileKernel, comptime inside: bool, V: []const Verb, D: []const [2]f64, b: *const Big) void {
+        var pi: usize = 0;
+        var cur = [2]f64{ 0, 0 };
+        var start = cur;
+        var has_seg = false;
+        var saw_zero = false;
+        for (V) |v| switch (v) {
+            .move => {
+                k.endSub(inside, cur, start, has_seg, saw_zero, b);
+                cur = D[pi];
+                start = cur;
+                pi += 1;
+                has_seg = false;
+                saw_zero = false;
+            },
+            .line => {
+                const q = D[pi];
+                pi += 1;
+                if (q[0] == cur[0] and q[1] == cur[1]) {
+                    saw_zero = true;
+                } else {
+                    has_seg = true;
+                    k.ink(inside, cur, q);
+                    k.edge(inside, cur, q);
+                }
+                cur = q;
+            },
+            .close => {
+                if (cur[0] == start[0] and cur[1] == start[1]) {
+                    if (!has_seg) saw_zero = true;
+                } else {
+                    has_seg = true;
+                    k.ink(inside, cur, start);
+                    k.edge(inside, cur, start);
+                }
+                cur = start;
+            },
+            .curve => unreachable,
+        };
+        k.endSub(inside, cur, start, has_seg, saw_zero, b);
+    }
+
+    /// Fin de un subtrayecto: su punto, si no tiene longitud, y el cierre de su relleno.
+    inline fn endSub(k: *TileKernel, comptime inside: bool, cur: [2]f64, start: [2]f64, has_seg: bool, saw_zero: bool, b: *const Big) void {
+        if (saw_zero and !has_seg) {
+            @branchHint(.unlikely);
+            var t = b.thin.?.base;
+            t.acc = k.thin;
+            t.h = k.h;
+            t.y0 = k.oy;
+            t.band_lo = 0;
+            t.band_hi = k.hf;
+            // (las filas se marcan al sumar el bloque)
+            t.dotIn(false, cur[0], cur[1]);
+        }
+        if (cur[0] != start[0] or cur[1] != start[1]) k.edge(inside, cur, start);
+    }
+
+    inline fn ink(k: *TileKernel, comptime inside: bool, a: [2]f64, e: [2]f64) void {
+        const dx = e[0] - a[0];
+        const dy = e[1] - a[1];
+        const len = @sqrt(dx * dx + dy * dy);
+        if (!inside) {
+            const lx = @min(a[0], e[0]) - k.ox;
+            const hx = @max(a[0], e[0]) - k.ox;
+            const ly = @min(a[1], e[1]) - k.oy;
+            const hy = @max(a[1], e[1]) - k.oy;
+            if (hx < 0 or hy < 0 or lx >= k.wf or ly >= k.hf) return;
+        }
+        const nf = @max(@ceil(len * 2), 1);
+        const inv = 1.0 / nf;
+        const v: f32 = @floatCast(k.wd * len / nf);
+        const n: usize = @intFromFloat(@min(nf, 1e6));
+        for (0..n) |i| {
+            const tt = (@as(f64, @floatFromInt(@as(u32, @intCast(i)))) + 0.5) * inv;
+            const px = a[0] + dx * tt - k.ox;
+            const py = a[1] + dy * tt - k.oy;
+            if (!inside and (px < 0 or py < 0 or px >= k.wf or py >= k.hf)) continue;
+            const ix: usize = @intCast(@as(i32, @intFromFloat(px)));
+            const iy: usize = @intCast(@as(i32, @intFromFloat(py)));
+            k.thin[iy * k.w + ix] += v;
+        }
+    }
+
+    inline fn edge(k: *TileKernel, comptime inside: bool, a: [2]f64, e: [2]f64) void {
+        const y0: f32 = @floatCast(a[1]);
+        const y1: f32 = @floatCast(e[1]);
+        if (y0 == y1) return;
+        k.nlines += 1;
+        const x0: f32 = @floatCast(a[0]);
+        const x1: f32 = @floatCast(e[0]);
+        const ox: f32 = @floatCast(k.ox);
+        const oy: f32 = @floatCast(k.oy);
+        const w2 = k.w + 2;
+        if (inside and x0 == x1) {
+            // vertical: la misma columna en todas sus filas
+            const x = x0 - ox;
+            const c: usize = @intCast(@as(i32, @intFromFloat(x)));
+            const f = x - @floor(x);
+            const up = y0 < y1;
+            const dir: f32 = if (up) 1 else -1;
+            const ya = (if (up) y0 else y1) - oy;
+            const yb = (if (up) y1 else y0) - oy;
+            var row: usize = @intCast(@as(i32, @intFromFloat(ya)));
+            var y = ya;
+            while (y < yb and row < k.h) : (row += 1) {
+                const yn = @min(@as(f32, @floatFromInt(@as(u32, @intCast(row + 1)))), yb);
+                const hh = dir * (yn - y);
+                const r = k.area[row * w2 + c ..][0..2];
+                r[0] += hh * (1 - f);
+                r[1] += hh * f;
+                k.rmin[row] = @min(k.rmin[row], @as(u32, @intCast(c)));
+                k.rmax[row] = @max(k.rmax[row], @as(u32, @intCast(c + 1)));
+                y = yn;
+            }
+            return;
+        }
+        raster.accLine(k.area, w2, k.w, k.h, k.rmin, k.rmax, x0 - ox, y0 - oy, x1 - ox, y1 - oy);
     }
 };
 

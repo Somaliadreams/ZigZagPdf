@@ -149,7 +149,7 @@ const p10 = [_]f64{ 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8 };
 /// Aprende en `t` el registro que empieza en `p0` (justo tras un operador). Con `path`, un
 /// subtrayecto suelto: de un m o un re hasta el siguiente. Devuelve dónde acaba; null: no se
 /// sabe (o está cortado al final de los datos).
-fn learnIn(t: *Templ, data: []const u8, p0: usize, path: bool) ?usize {
+pub fn learnIn(t: *Templ, data: []const u8, p0: usize, path: bool) ?usize {
     const end = @min(data.len, p0 + MAXB - VL);
     var p = p0;
     t.nv = 0;
@@ -253,15 +253,15 @@ fn learnIn(t: *Templ, data: []const u8, p0: usize, path: bool) ?usize {
                 K("l") => t.verbs[t.nops] = .line,
                 // (h tras h no hace nada)
                 K("h") => {
-                    if (t.ops[t.nops - 1].k == K("h")) return null;
+                    if ((&t.ops)[t.nops - 1].k == K("h")) return null;
                     t.verbs[t.nops] = .close;
                 },
                 else => lines = false,
             }
         } else if (key == K("BI")) return null;
         t.ops[t.nops] = .{ .k = key, .a = @intCast(last_t), .b = @intCast(t.nt) };
-        if (key == K("TJ") and nops_n == 1 and t.toks[t.nt - 1].kind == .complex) {
-            const x = t.toks[t.nt - 1];
+        if (key == K("TJ") and nops_n == 1 and (&t.toks)[t.nt - 1].kind == .complex) {
+            const x = (&t.toks)[t.nt - 1];
             const s = data[p0 + @as(usize, @intCast(x.val)) ..][0..x.len];
             // [(...)]: lo mismo que Tj con esa cadena
             if (s[1] == '(' and s[s.len - 2] == ')' and std.mem.indexOfScalar(u8, s[2..], '(') == null) {
@@ -324,7 +324,9 @@ fn learnIn(t: *Templ, data: []const u8, p0: usize, path: bool) ?usize {
 }
 
 inline fn freeDigit(t: *Templ, i: usize) void {
-    if (t.txt[i] >= '0' and t.txt[i] <= '9') {
+    // (por rebanada: indexar el arreglo de `t.*` lo copiaba entero)
+    const txt: []const u8 = &t.txt;
+    if (txt[i] >= '0' and txt[i] <= '9') {
         t.eq[i] = 0;
         t.dg[i] = 0xFF;
     }
@@ -359,7 +361,7 @@ pub const Cache = struct {
     /// Plantilla del registro que empieza en `p` (aprendida ahora si hace falta). null: por el
     /// lector de siempre.
     pub inline fn get(c: *Cache, data: []const u8, p: usize, path: bool) ?*Templ {
-        const t = &c.t[c.ord[0]];
+        const t = &c.t[(&c.ord)[0]];
         if (t.match(data, p) and (t.shape != .none) == path) {
             c.hits += 1;
             return t;

@@ -1464,6 +1464,10 @@ pub const ThinAcc = struct {
     seg_mg: f64 = 1,
     /// Punto de longitud cero con terminación redonda (ISO 32000-1 §8.4.3.3).
     pub fn dot(t: *ThinAcc, cx: f64, cy: f64) void {
+        t.dotIn(true, cx, cy);
+    }
+    /// `mark`: anotar las filas tocadas.
+    pub fn dotIn(t: *ThinAcc, comptime mark: bool, cx: f64, cy: f64) void {
         if (t.cap != .round or !(t.wd > 0) or !std.math.isFinite(cx) or !std.math.isFinite(cy)) return;
         const rad = t.wd * 0.5;
         const lx = cx - t.x0;
@@ -1493,7 +1497,7 @@ pub const ThinAcc = struct {
                 const ox = (@min(fx + 1.0, x_max) - @max(fx, x_min)) * inv_d;
                 if (!(ox > 0)) continue;
                 t.acc[iy * t.w + ix] += @floatCast(area * ox * oy);
-                t.rows[iy] = 1;
+                if (mark) t.rows[iy] = 1;
             }
         }
     }
