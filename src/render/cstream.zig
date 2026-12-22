@@ -62,7 +62,7 @@ const Block = struct {
 };
 
 /// Bloques en vuelo: el productor, los lectores y el intérprete trabajan sobre bloques distintos.
-const NBUF = 12;
+const NBUF = 18;
 
 const Shared = struct {
     mutex: std.Thread.Mutex = .{},

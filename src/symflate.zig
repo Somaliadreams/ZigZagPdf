@@ -25,8 +25,50 @@ const CHUNK: usize = 256 << 10;
 const MAX_SEQS: usize = 2 << 20;
 const MAX_LITS: usize = 4 << 20;
 
+/// Trozos que descodifica cada tarea a la vez (inflate.decodeSyms2). En AArch64 dos cuestan un
+/// 30 % menos que uno tras otro; en x86-64, con la mitad de registros, nada.
+const LANES = if (@import("builtin").cpu.arch == .aarch64) 2 else 1;
+
+fn Group(comptime lanes: usize) type {
+    return struct {
+        const Self = @This();
+        task: parallel.Async = .{ .func = runGroup },
+        c: [lanes]Chunk = undefined,
+        n: usize = 0,
+
+        fn runGroup(a: *parallel.Async) void {
+            const g: *Self = @alignCast(@fieldParentPtr("task", a));
+            for (g.c[0..g.n]) |*c| c.begin();
+            if (lanes == 2 and g.n == 2 and g.c[0].start != null and g.c[1].start != null) {
+                decode2(&g.c[0], &g.c[1]);
+            } else for (g.c[0..g.n]) |*c| {
+                if (c.start != null) c.decode();
+            }
+        }
+    };
+}
+
+/// Los dos trozos a la vez hasta que uno acaba; el otro, solo.
+fn decode2(a: *Chunk, b: *Chunk) void {
+    const cs = [2]*Chunk{ a, b };
+    for (cs) |c| {
+        c.failed = false;
+        c.sy.clear();
+    }
+    while (true) {
+        const r = inflate.decodeSyms2(.{ &a.inf, &b.inf }, .{ &a.sy, &b.sy }, .{ a.limit, b.limit });
+        const c = cs[r.k];
+        c.failed = false;
+        c.status = r.r catch blk: {
+            c.failed = true;
+            break :blk .limit;
+        };
+        if (!c.failed and c.status == .full and c.grow()) continue;
+        return cs[1 - r.k].decodeMore();
+    }
+}
+
 const Chunk = struct {
-    task: parallel.Async = .{ .func = runChunk },
     data: []const u8 = &.{},
     gpa: Allocator = undefined,
     from: u64 = 0,
@@ -38,19 +80,21 @@ const Chunk = struct {
     failed: bool = false,
     oom: bool = false,
 
-    fn runChunk(a: *parallel.Async) void {
-        const c: *Chunk = @alignCast(@fieldParentPtr("task", a));
+    fn begin(c: *Chunk) void {
         c.start = if (c.from == 0) 0 else pinflate.findStart(c.gpa, c.data, c.from, c.limit);
         const st = c.start orelse return;
         c.inf = inflate.Inflater(u8).init(c.data);
         c.inf.seekBit(st);
-        c.decode();
     }
 
     /// Descodifica (o sigue) hasta el límite; crece mientras quepa.
     fn decode(c: *Chunk) void {
-        c.failed = false;
         c.sy.clear();
+        c.decodeMore();
+    }
+
+    fn decodeMore(c: *Chunk) void {
+        c.failed = false;
         while (true) {
             c.status = inflate.decodeSyms(&c.inf, &c.sy, c.limit) catch {
                 c.failed = true;
@@ -94,24 +138,27 @@ pub const Space = struct { buf: []u8, o: usize, target: usize };
 /// `sink.wrote(n)` dice cuánto se escribió ahí; cualquiera de los dos puede parar con un error.
 /// Un flujo dañado o cortado acaba donde deja de tener sentido, sin error.
 pub fn run(gpa: Allocator, data: []const u8, sink: anytype) !void {
-    return runChunked(gpa, data, sink, CHUNK, true);
+    return runChunked(LANES, gpa, data, sink, CHUNK, true);
 }
 
-pub fn runChunked(gpa: Allocator, data: []const u8, sink: anytype, chunk: usize, release: bool) !void {
+pub fn runChunked(comptime lanes: usize, gpa: Allocator, data: []const u8, sink: anytype, chunk: usize, release: bool) !void {
     const nchunks = @max(1, (data.len + chunk - 1) / chunk);
-    const nt = parallel.threadCount();
-    // en vuelo: los que caben a la vez en los hilos y alguno más esperando
-    const nslots = @min(nchunks, nt + 3);
-    const slots = try gpa.alloc(Chunk, nslots);
-    for (slots) |*c| c.* = .{ .gpa = gpa, .data = data };
-    var next: usize = 0; // siguiente trozo que lanzar
-    var cur: usize = 0;
+    const ngroups = (nchunks + lanes - 1) / lanes;
+    // en vuelo: una tarea por hilo y alguna más esperando
+    const nslots = @min(ngroups, parallel.threadCount() + 3);
+    const slots = try gpa.alloc(Group(lanes), nslots);
+    for (slots) |*g| {
+        g.* = .{};
+        for (&g.c) |*c| c.* = .{ .gpa = gpa, .data = data };
+    }
+    var next: usize = 0; // siguiente tarea que lanzar
+    var cur: usize = 0; // trozo que toca aplicar
     defer {
-        for (cur..next) |k| slots[k % nslots].task.wait();
-        for (slots) |*c| {
+        for (cur / lanes..next) |k| slots[k % nslots].task.wait();
+        for (slots) |*g| for (&g.c) |*c| {
             gpa.free(c.sy.lits);
             gpa.free(c.sy.seqs);
-        }
+        };
         gpa.free(slots);
     }
     const cbits = @as(u64, chunk) * 8;
@@ -119,15 +166,19 @@ pub fn runChunked(gpa: Allocator, data: []const u8, sink: anytype, chunk: usize,
     var total: usize = 0;
     var released: usize = 0;
     while (cur < nchunks) {
-        while (next < nchunks and next < cur + nslots) : (next += 1) {
-            const c = &slots[next % nslots];
-            c.from = next * cbits;
-            c.limit = if (next + 1 == nchunks) std.math.maxInt(u64) else (next + 1) * cbits;
-            c.oom = false;
-            c.task.start();
+        while (next < ngroups and next < cur / lanes + nslots) : (next += 1) {
+            const g = &slots[next % nslots];
+            g.n = @min(lanes, nchunks - next * lanes);
+            for (g.c[0..g.n], next * lanes..) |*c, k| {
+                c.from = k * cbits;
+                c.limit = if (k + 1 == nchunks) std.math.maxInt(u64) else (k + 1) * cbits;
+                c.oom = false;
+            }
+            g.task.start();
         }
-        const c = &slots[cur % nslots];
-        c.task.wait();
+        const g = &slots[(cur / lanes) % nslots];
+        if (cur % lanes == 0) g.task.wait();
+        const c = &g.c[cur % lanes];
         cur += 1;
         // (el flujo ya pasó de este trozo entero)
         if (pos >= c.limit) continue;
@@ -176,13 +227,13 @@ test "symflate igual al secuencial" {
             s.n += n;
         }
     };
-    for ([_]usize{ 1000, 3000, 16384, 1 << 20 }) |chunk| {
+    inline for (.{ 1, 2 }) |lanes| for ([_]usize{ 1000, 3000, 16384, 1 << 20 }) |chunk| {
         for ([_]usize{ 1, 700, 1 << 20 }) |step| {
             const got = try gpa.alloc(u8, want.len + 2 * inflate.APPLY_SLACK);
             defer gpa.free(got);
             var sink = Sink{ .got = got, .step = step };
-            try runChunked(gpa, z[inflate.skipZlibHeader(z)..], &sink, chunk, false);
+            try runChunked(lanes, gpa, z[inflate.skipZlibHeader(z)..], &sink, chunk, false);
             try std.testing.expectEqualSlices(u8, want, got[0..sink.n]);
         }
-    }
+    };
 }
