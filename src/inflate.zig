@@ -29,9 +29,9 @@ pub const Error = error{
 };
 
 pub const LIT_ROOT = 11;
-pub const DIST_ROOT = 8;
+pub const DIST_ROOT = 9;
 const LIT_TABLE_SIZE = 2400; // ENOUGH(286 símbolos, raíz 11, máx 15) = 2342
-const DIST_TABLE_SIZE = 410; // ENOUGH(30, raíz 8, máx 15) = 402
+const DIST_TABLE_SIZE = 600; // ENOUGH(30, raíz 9, máx 15) = 592
 
 // Entrada de tabla (u32):
 //   bits 0..7   bits a consumir en total, exactos: código + extra (longitud/distancia), los dos
@@ -699,7 +699,7 @@ pub fn Inflater(comptime T: type) type {
                         }
                     }
                     // Longitud: código + bits extra de una vez (<= 20 bits con la subtabla). Con
-                    // >= 56 bits recargados quedan >= 36, y la distancia gasta <= 8 + 7 + 13.
+                    // >= 56 bits recargados quedan >= 36, y la distancia gasta <= 15 + 13.
                     const len: usize = extraVal(e, bb);
                     consume(&bb, &bc, e);
                     var d = dst[bb & dmask];
@@ -973,42 +973,175 @@ fn huffSyms(inf: *Inflater(u8), sy: *Syms) Error!bool {
         }
         if (room > 0) continue;
         // final de la entrada: símbolo a símbolo, con comprobaciones
-        inf.refill();
-        var e = lit[@intCast(inf.bitbuf & lmask)];
-        if (e & EXCF != 0 and eVal(e) >= (1 << LIT_ROOT)) {
-            inf.drop(LIT_ROOT);
-            e = lit[eVal(e) + @as(usize, @intCast(inf.peek(eCode(e))))];
-        }
-        if (e & LITF != 0) {
-            inf.drop(eCode(e));
-            try inf.checkOverrun();
-            sy.lits[sy.nl] = @truncate(eVal(e) & 0xFF);
-            sy.nl += 1;
-            sy.run += 1;
-        } else if (e & EXCF != 0) {
-            if (eVal(e) != V_EOB) return Error.BadSymbol;
-            inf.drop(eBits(e));
-            try inf.checkOverrun();
-            return true;
-        } else {
-            const len: usize = extraVal(e, inf.bitbuf);
-            inf.drop(eBits(e));
-            inf.refill();
-            var d = dst[@intCast(inf.bitbuf & dmask)];
-            if (d & EXCF != 0) {
-                if (eVal(d) < (1 << DIST_ROOT)) return Error.BadSymbol;
-                inf.drop(DIST_ROOT);
-                d = dst[eVal(d) + @as(usize, @intCast(inf.peek(eCode(d))))];
-                if (d & EXCF != 0) return Error.BadSymbol;
-            }
-            const dist: usize = extraVal(d, inf.bitbuf);
-            inf.drop(eBits(d));
-            try inf.checkOverrun();
-            sy.seqs[sy.ns] = packSeq(sy.run, len, dist);
-            sy.ns += 1;
-            sy.run = 0;
+        switch (try oneSym(inf, sy)) {
+            .more => {},
+            .end => return true,
+            .full => return false,
         }
     }
+}
+
+/// Lector y salida de un flujo dentro de huffLanes.
+const Lane = struct {
+    bb: u64,
+    bc: u64,
+    ip: usize,
+    nl: usize,
+    ns: usize,
+    run: u32,
+};
+
+/// Símbolos de varios flujos independientes a la vez, todos a mitad de un bloque de Huffman. Cada
+/// paso de un flujo es (literales o copia) sin saltos que dependan de los datos, y su
+/// tiempo es casi todo espera de unas consultas a las tablas: mientras, avanzan los demás.
+/// Se para cuando a alguno le falta entrada o sitio, o ante algo poco frecuente (fin de bloque,
+/// códigos largos, rachas largas): devuelve cuál, sin tocar ese símbolo.
+fn huffLanes(comptime NL: usize, infs: [NL]*Inflater(u8), sys: [NL]*Syms) usize {
+    const lmask: u64 = (1 << LIT_ROOT) - 1;
+    const dmask: u64 = (1 << DIST_ROOT) - 1;
+    var room: usize = std.math.maxInt(usize);
+    var who: usize = 0;
+    var st: [NL]Lane = undefined;
+    var lits: [NL]*const [LIT_TABLE_SIZE]u32 = undefined;
+    var dists: [NL]*const [DIST_TABLE_SIZE]u32 = undefined;
+    var ins: [NL][*]const u8 = undefined;
+    var Ls: [NL][*]u8 = undefined;
+    var Ss: [NL][*]u32 = undefined;
+    inline for (0..NL) |k| {
+        const inf = infs[k];
+        const sy = sys[k];
+        // cada paso lee 8 bytes como mucho (avanza 7), y deja hasta 2 literales o una secuencia
+        const r = @min((sy.lits.len -| (sy.nl + 16)) / 2, sy.seqs.len -| (sy.ns + 16), (inf.in.len -| (inf.pos + 16)) / 8);
+        if (r < room) {
+            room = r;
+            who = k;
+        }
+        lits[k] = if (inf.use_fixed) &fixed_tables.lit else &inf.tables.lit;
+        dists[k] = if (inf.use_fixed) &fixed_tables.dist else &inf.tables.dist;
+        ins[k] = inf.in.ptr;
+        Ls[k] = sy.lits.ptr;
+        Ss[k] = sy.seqs.ptr;
+        st[k] = .{ .bb = inf.bitbuf, .bc = inf.bitcnt, .ip = inf.pos, .nl = sy.nl, .ns = sy.ns, .run = @intCast(sy.run) };
+    }
+    const stop: usize = loop: for (0..room) |_| {
+        inline for (0..NL) |k| {
+            const c = &st[k];
+            // 56 bits: (11 + 5) + (DIST_ROOT + 13) como mucho por paso
+            const bb = c.bb | (std.mem.readInt(u64, ins[k][c.ip..][0..8], .little) << @as(u6, @truncate(c.bc)));
+            const e = lits[k][bb & lmask];
+            const b2 = bb >> eBits(e);
+            const d = dists[k][b2 & dmask];
+            // todo unos: literal (la distancia no cuenta)
+            const lm = @as(u32, 0) -% ((e >> 15) & 1);
+            const bad = (e & EXCF) | (d & EXCF & ~lm) | ((c.run + 1) & 512);
+            if (bad != 0) {
+                @branchHint(.unlikely);
+                break :loop k;
+            }
+            std.mem.writeInt(u16, Ls[k][c.nl..][0..2], @truncate(e >> 16), .little);
+            const len = extraVal(e, bb);
+            const dist = extraVal(d, b2);
+            Ss[k][c.ns] = c.run +% (len << 9) +% (dist << 17) -% ((3 << 9) + (1 << 17));
+            const adv = (e >> 13) & 5;
+            const nlit = (adv >> 2) + (adv & 1);
+            const db = d & 63 & ~lm;
+            // (campo a campo: un literal de estructura leería los ya escritos)
+            c.ip += 7 - ((c.bc >> 3) & 7);
+            c.bc = (c.bc | 56) -% (e & 63) -% db;
+            c.bb = b2 >> @truncate(db);
+            c.nl += nlit;
+            c.run = (c.run + nlit) & lm;
+            c.ns += 1 - (lm & 1);
+        }
+    } else who;
+    inline for (0..NL) |k| {
+        const c = &st[k];
+        infs[k].bitbuf = c.bb;
+        infs[k].bitcnt = @intCast(c.bc & 63);
+        infs[k].pos = c.ip;
+        sys[k].nl = c.nl;
+        sys[k].ns = c.ns;
+        sys[k].run = c.run;
+    }
+    return stop;
+}
+
+/// decodeSyms de dos flujos a la vez, hasta que uno acaba. Devuelve cuál (el otro se sigue con
+/// decodeSyms) y cómo.
+pub fn decodeSyms2(infs: [2]*Inflater(u8), sys: [2]*Syms, limits: [2]u64) struct { k: usize, r: Error!SymStatus } {
+    while (true) {
+        for (0..2) |k| {
+            const inf = infs[k];
+            // cabeceras y bloques sin comprimir, cada uno por su cuenta
+            while (inf.state != .huffman) {
+                switch (inf.state) {
+                    .done => return .{ .k = k, .r = .done },
+                    .header => {
+                        if (inf.bitPos() >= limits[k]) return .{ .k = k, .r = .limit };
+                        inf.readHeader() catch |e| return .{ .k = k, .r = e };
+                    },
+                    // (hasta el final de su trozo por el camino de uno)
+                    .stored => return .{ .k = k, .r = decodeSyms(inf, sys[k], limits[k]) },
+                    .huffman => unreachable,
+                }
+            }
+        }
+        const k = huffLanes(2, infs, sys);
+        flushRun(sys[k]);
+        const r = oneSym(infs[k], sys[k]) catch |e| return .{ .k = k, .r = e };
+        switch (r) {
+            .full => return .{ .k = k, .r = .full },
+            .end => infs[k].endBlock(),
+            .more => {},
+        }
+    }
+}
+
+/// Un símbolo, con todas las comprobaciones.
+fn oneSym(inf: *Inflater(u8), sy: *Syms) Error!enum { more, end, full } {
+    if (sy.nl + 20 > sy.lits.len or sy.ns + 20 > sy.seqs.len) return .full;
+    const lit: *const [LIT_TABLE_SIZE]u32 = if (inf.use_fixed) &fixed_tables.lit else &inf.tables.lit;
+    const dst: *const [DIST_TABLE_SIZE]u32 = if (inf.use_fixed) &fixed_tables.dist else &inf.tables.dist;
+    const lmask: u64 = (1 << LIT_ROOT) - 1;
+    const dmask: u64 = (1 << DIST_ROOT) - 1;
+    inf.refill();
+    var e = lit[@intCast(inf.bitbuf & lmask)];
+    if (e & EXCF != 0 and eVal(e) >= (1 << LIT_ROOT)) {
+        inf.drop(LIT_ROOT);
+        e = lit[eVal(e) + @as(usize, @intCast(inf.peek(eCode(e))))];
+    }
+    if (e & LITF != 0) {
+        inf.drop(eCode(e));
+        try inf.checkOverrun();
+        sy.lits[sy.nl] = @truncate(eVal(e) & 0xFF);
+        sy.nl += 1;
+        sy.run += 1;
+        return .more;
+    }
+    if (e & EXCF != 0) {
+        if (eVal(e) != V_EOB) return Error.BadSymbol;
+        inf.drop(eBits(e));
+        try inf.checkOverrun();
+        return .end;
+    }
+    const len: usize = extraVal(e, inf.bitbuf);
+    inf.drop(eBits(e));
+    inf.refill();
+    var d = dst[@intCast(inf.bitbuf & dmask)];
+    if (d & EXCF != 0) {
+        if (eVal(d) < (1 << DIST_ROOT)) return Error.BadSymbol;
+        inf.drop(DIST_ROOT);
+        d = dst[eVal(d) + @as(usize, @intCast(inf.peek(eCode(d))))];
+        if (d & EXCF != 0) return Error.BadSymbol;
+    }
+    const dist: usize = extraVal(d, inf.bitbuf);
+    inf.drop(eBits(d));
+    try inf.checkOverrun();
+    flushRun(sy);
+    sy.seqs[sy.ns] = packSeq(sy.run, len, dist);
+    sy.ns += 1;
+    sy.run = 0;
+    return .more;
 }
 
 fn flushRunIn(S: []u32, ns: *usize, l0: *usize, nl: usize) void {
