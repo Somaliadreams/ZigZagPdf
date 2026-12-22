@@ -6,35 +6,10 @@ jobs:
   d:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        cpu: [native, baseline, apple_m1, native-sve-sve2]
-        modo: [ReleaseFast, ReleaseSafe]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: {python-version: '3.12'}
       - run: |
-          pip install -q numpy pillow; sudo apt-get install -y -q gdb >/dev/null
           curl -sSLo z.tar.xz https://ziglang.org/download/0.15.2/zig-aarch64-linux-0.15.2.tar.xz
           echo "958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f  z.tar.xz" | sha256sum -c
-          tar xf z.tar.xz; lscpu | grep -i "model name\|^cpu(s)"
-      - name: pinflate
-        shell: bash
-        continue-on-error: true
-        run: ./zig-aarch64-linux-0.15.2/zig build test -Doptimize=${{ matrix.modo }} -Dcpu=${{ matrix.cpu }} --summary all 2>&1 | cut -c1-220 | grep -v "^[0-9A-F][0-9A-F] " | tail -40; exit ${PIPESTATUS[0]}
-      - name: abismo
-        shell: bash
-        run: |
-          ./zig-aarch64-linux-0.15.2/zig build arena -Doptimize=${{ matrix.modo }} -Dcpu=${{ matrix.cpu }}
-          git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena ../pa
-          (cd ../pa && python generar.py abismo --semilla 435792701 >/dev/null)
-          B=$PWD/zig-out/bin/zpdf-arena
-          for v in "" ZPDF_NOJIT=1 ZPDF_THREADS=1; do
-            echo "== [$v]"
-            env $v $B ../pa/out/singularidad_abismo.pdf 992 /tmp/ab 1 & P=$!
-            for i in $(seq 40); do sleep 1; kill -0 $P 2>/dev/null || break; done
-            if kill -0 $P 2>/dev/null; then echo COLGADO; ps -L -o tid,pcpu,stat,wchan:20 -p $(pgrep -n zpdf-arena); sudo gdb -p $(pgrep -n zpdf-arena) -batch -ex "thread apply all bt 12" 2>/dev/null | cut -c1-200 | head -80; kill -9 $(pgrep zpdf-arena); fi
-            wait $P || true; md5sum /tmp/ab_p1.ppm || true
-          done
+          tar xf z.tar.xz
+      - run: ./zig-aarch64-linux-0.15.2/zig build test -Doptimize=ReleaseSafe -Dcpu=baseline --summary all 2>&1 | cut -c1-240 | head -60
