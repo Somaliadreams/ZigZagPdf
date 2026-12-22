@@ -5,11 +5,20 @@ on:
 jobs:
   d:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
+    timeout-minutes: 30
+    strategy:
+      matrix: {n: [1, 2]}
     steps:
       - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
       - run: |
+          pip install -q numpy pillow
           curl -sSLo z.tar.xz https://ziglang.org/download/0.15.2/zig-aarch64-linux-0.15.2.tar.xz
           echo "958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f  z.tar.xz" | sha256sum -c
-          tar xf z.tar.xz
-      - run: ./zig-aarch64-linux-0.15.2/zig build test -Doptimize=ReleaseSafe -Dcpu=baseline --summary all 2>&1 | cut -c1-240 | head -60
+          tar xf z.tar.xz; Z=$PWD/zig-aarch64-linux-0.15.2/zig
+          for v in "v010 v0.1.0" "v011 708eaea"; do set -- $v; git worktree add -q ../w$1 $(git rev-parse $2); (cd ../w$1 && $Z build arena -Doptimize=ReleaseFast -Dcpu=apple_m1); cp ../w$1/zig-out/bin/zpdf-arena $1; done
+          git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena ../pa
+          (cd ../pa && for m in abismo pergamino; do python generar.py $m --semilla 435792701 >/dev/null; done)
+          lscpu | grep "Model name"; python ab.py
