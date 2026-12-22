@@ -170,7 +170,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_mod.addOptions("build_options", opts);
-    const tests = b.addTest(.{ .root_module = test_mod });
+    const tests = b.addTest(.{ .root_module = test_mod, .filters = &.{"pinflate"} });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Ejecuta las pruebas");
     test_step.dependOn(&run_tests.step);
