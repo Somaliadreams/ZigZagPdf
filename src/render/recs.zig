@@ -141,8 +141,15 @@ pub const Templ = struct {
         }
     }
 
+    /// Primer byte (relativo) de un operador con sus operandos. Las cadenas y los nombres
+    /// apuntan a su contenido: el paréntesis o la barra van justo antes.
+    pub fn opStart(t: *const Templ, o: Op) usize {
+        const k = (&t.toks)[o.a].kind;
+        return (&t.toff)[o.a] - @as(usize, @intFromBool(k == .lit or k == .name));
+    }
+
     /// Pone en `toks` los valores del registro que empieza en `p`: con ellos son los mismos
-    /// tokens que daría el lector.
+    /// tokens que daría el lector (salvo la posición de los operadores, que nadie mira).
     pub inline fn fill(t: *Templ, p: usize, v: *const [MAXN]f64) void {
         for (t.ntok[0..t.nn], v[0..t.nn]) |k, x| t.toks[k].val = @bitCast(x);
         for (t.ptok[0..t.npos]) |k| t.toks[k].val = p + t.toff[k];
@@ -424,3 +431,54 @@ pub const Cache = struct {
         c.ord[0] = o;
     }
 };
+
+test "recs: los mismos tokens y posiciones que el lector" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const txt =
+        \\BT /F1 12.50 Tf 1 0 0 1 10.25 -7.50 Tm (ab-12) Tj ET
+        \\BT /F1 13.50 Tf 1 0 0 1 20.75 -8.25 Tm (ab-34) Tj ET
+        \\0.5 .25 1 rg 10 20.5 m 11.125 20.5 l 11.125 21 11.125 21 v h f
+        \\0.1 .75 0 rg 12 21.5 m 13.375 21.5 l 13.375 22 13.375 22 v h f
+        \\BT /F1 0.50 Tf 5.0 6.0 Td [(x1) -20 (y2)] TJ ET
+        \\BT /F1 0.75 Tf 7.0 8.0 Td [(x3) -40 (y4)] TJ ET
+        \\BT /F1 0.75 Tf 7.0 8.0 Td [(x3)] TJ ET
+    ++ "\n" ++ " " ** 80;
+    var list: std.ArrayList(Tok) = .empty;
+    defer list.deinit(gpa);
+    _ = try interp.lexWindow(gpa, txt, true, &list, gpa);
+    const c = try gpa.create(Cache);
+    defer gpa.destroy(c);
+    c.* = .{};
+    var v: [MAXN]f64 = undefined;
+    var p: usize = 0;
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < list.items.len) : (n += 1) {
+        const t = c.get(txt, p, false) orelse return error.SinPlantilla;
+        t.numbers(txt, p, &v);
+        t.fill(p, &v);
+        for (t.toks[0..t.nt], 0..) |k, j| {
+            const w = list.items[i + j];
+            try std.testing.expectEqual(w.kind, k.kind);
+            // (la posición de los operadores no se usa: queda relativa)
+            if (k.kind != .op) try std.testing.expectEqual(w.val, k.val);
+            if (k.kind != .complex) try std.testing.expectEqual(w.len, k.len);
+        }
+        // seguir leyendo desde cualquier operador da los tokens que quedan
+        for (t.ops[0..t.nops]) |o| {
+            var rest: std.ArrayList(Tok) = .empty;
+            defer rest.deinit(gpa);
+            const at = p + t.opStart(o);
+            _ = try interp.lexFrom(gpa, txt, at, null, true, &rest, gpa, null);
+            try std.testing.expectEqual(list.items.len - i - o.a, rest.items.len);
+            try std.testing.expectEqual(list.items[i + o.a].kind, rest.items[0].kind);
+            try std.testing.expectEqual(list.items[i + o.a].val, rest.items[0].val);
+        }
+        i += t.nt;
+        p += t.len;
+    }
+    try std.testing.expectEqual(@as(usize, 7), n);
+    try std.testing.expect(c.hits >= 3);
+}

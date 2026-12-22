@@ -1293,12 +1293,12 @@ fn runRecords(w: *W, cache: *recs.Cache, data: []const u8, s0: usize) !usize {
                 const n = if (o.single) o.slen else t.toks[o.a].len;
                 break :blk try w.showOrUndo(data[q..][0..n]);
             } else try w.exec(o.k, t.toks[o.a..o.b]);
-            if (!ok) return p + t.toff[o.a];
+            if (!ok) return p + t.opStart(o);
         }
         if (nops != t.nops and !try w.poly(t)) {
             // (nada hecho: sus operadores, uno a uno)
             for (t.ops[nops..t.nops]) |o| {
-                if (!try w.exec(o.k, t.toks[o.a..o.b])) return p + t.toff[o.a];
+                if (!try w.exec(o.k, t.toks[o.a..o.b])) return p + t.opStart(o);
             }
         }
         p += t.len;

@@ -1297,6 +1297,15 @@ fn addTo(dst: []f32, src: []const f32) void {
     for (dst, src) |*d, x| d.* += x;
 }
 
+/// Inversos de los números pequeños (casi todos los segmentos de un bloque son cortos).
+const INV: [17]f64 = blk: {
+    var t: [17]f64 = undefined;
+    t[0] = 1;
+    for (1..17) |i| t[i] = 1.0 / @as(f64, i);
+    break :blk t;
+};
+const INV_P: *const [17]f64 = &INV;
+
 /// Suma de los segmentos de un bloque: tinta del trazo fino (como raster.ThinAcc.seg) y área con
 /// signo (como raster.accLine), a la vez.
 const TileKernel = struct {
@@ -1374,7 +1383,7 @@ const TileKernel = struct {
     inline fn ink(k: *TileKernel, comptime inside: bool, a: [2]f64, e: [2]f64) void {
         const dx = e[0] - a[0];
         const dy = e[1] - a[1];
-        const len = @sqrt(dx * dx + dy * dy);
+        const len = if (dx == 0 or dy == 0) @abs(dx) + @abs(dy) else @sqrt(dx * dx + dy * dy);
         if (!inside) {
             const lx = @min(a[0], e[0]) - k.ox;
             const hx = @max(a[0], e[0]) - k.ox;
@@ -1383,9 +1392,9 @@ const TileKernel = struct {
             if (hx < 0 or hy < 0 or lx >= k.wf or ly >= k.hf) return;
         }
         const nf = @max(@ceil(len * 2), 1);
-        const inv = 1.0 / nf;
-        const v: f32 = @floatCast(k.wd * len / nf);
-        const n: usize = @intFromFloat(@min(nf, 1e6));
+        const n: usize = @intCast(@as(i32, @intFromFloat(@min(nf, 1e6))));
+        const inv = if (n < INV.len) INV_P[n] else 1.0 / nf;
+        const v: f32 = @floatCast(k.wd * len * inv);
         for (0..n) |i| {
             const tt = (@as(f64, @floatFromInt(@as(u32, @intCast(i)))) + 0.5) * inv;
             const px = a[0] + dx * tt - k.ox;
