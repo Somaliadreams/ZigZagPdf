@@ -1,16 +1,13 @@
-import subprocess,json,statistics as st,sys
-S=435792701
-def run(b,f,l,pp):
-    r=subprocess.run([b,f,str(l),'/tmp/x',*map(str,pp)],capture_output=True,text=True).stdout
-    return [json.loads(x)['s']*1000 for x in r.splitlines() if '"pagina"' in x]
-P='../pa/out/'; import glob
-per=glob.glob(P+'*pergamino*.pdf')[0]; ab=glob.glob(P+'*abismo*.pdf')[0]
-R={k:{'salto':[],'scroll':[],'zoom':[],'gigante':[]} for k in('v010','v011')}
-for i in range(15):
-    for k in (('v010','v011') if i%2 else ('v011','v010')):
-        b='./'+k
-        t=run(b,per,992,[500000//5000*50]+list(range(101,121))) if False else run(b,per,992,[60]+list(range(61,81)))
-        R[k]['salto'].append(t[0]); R[k]['scroll'].append(st.median(t[1:]))
-        R[k]['zoom'].append(run(b,per,3968,[1])[0]); R[k]['gigante'].append(run(b,ab,992,[1])[0])
-for m in ('scroll','salto','zoom','gigante'):
-    print('AB',m,*[f"{k} med {st.median(R[k][m]):.2f} min {min(R[k][m]):.2f}" for k in R],flush=True)
+import subprocess, re, sys, os
+V=sys.argv[1:]
+def one(v,pdf,lado,pags,env=None):
+    o=subprocess.run(['./'+v,pdf,str(lado),'o_'+v]+pags,stdout=subprocess.PIPE,env=dict(os.environ,**(env or {}))).stdout.decode()
+    return [float(x)*1000 for x in re.findall(r'"paso":"pagina","n":\d+,"s":([\d.]+)',o)]
+A='../pa/out/singularidad_abismo.pdf'
+R={}
+for r in range(15):
+    for v in V:
+        R.setdefault(v,[]).append(one(v,A,1008,['1'])[0])
+for v in V: R[v].sort(); print(v,'gigante: min %.0f mediana %.0f'%(R[v][0],R[v][7]),flush=True)
+a=[open('o_%s_p1.ppm'%v,'rb').read() for v in V]
+print('iguales:',all(x==a[0] for x in a), 'dif max', max(max(abs(p-q) for p,q in zip(x[20:],a[0][20:])) for x in a))

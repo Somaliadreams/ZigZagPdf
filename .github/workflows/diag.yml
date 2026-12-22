@@ -4,10 +4,11 @@ on:
     branches: [diag-arm]
 jobs:
   d:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.m }}
     timeout-minutes: 30
     strategy:
-      matrix: {n: [1, 2]}
+      fail-fast: false
+      matrix: {m: [ubuntu-24.04-arm, macos-15]}
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0}
@@ -15,10 +16,20 @@ jobs:
         with: {python-version: '3.12'}
       - run: |
           pip install -q numpy pillow
-          curl -sSLo z.tar.xz https://ziglang.org/download/0.15.2/zig-aarch64-linux-0.15.2.tar.xz
-          echo "958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f  z.tar.xz" | sha256sum -c
-          tar xf z.tar.xz; Z=$PWD/zig-aarch64-linux-0.15.2/zig
-          for v in "v010 v0.1.0" "v011 708eaea"; do set -- $v; git worktree add -q ../w$1 $(git rev-parse $2); (cd ../w$1 && $Z build arena -Doptimize=ReleaseFast -Dcpu=apple_m1); cp ../w$1/zig-out/bin/zpdf-arena $1; done
+          [ $RUNNER_OS = macOS ] && P=aarch64-macos || P=aarch64-linux
+          curl -sSLo z.tar.xz https://ziglang.org/download/0.15.2/zig-$P-0.15.2.tar.xz
+          tar xf z.tar.xz; Z=$PWD/zig-$P-0.15.2/zig
+          for v in "v011 708eaea" "nuevo eddebd3049952502ecf5ca3b8b5bb4f50fd0c7e5"; do set -- $v; git worktree add -q ../w$1 $2; (cd ../w$1 && $Z build arena -Doptimize=ReleaseFast -Dcpu=apple_m1); cp ../w$1/zig-out/bin/zpdf-arena $1; done
           git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena ../pa
-          (cd ../pa && for m in abismo pergamino; do python generar.py $m --semilla 435792701 >/dev/null; done)
-          lscpu | grep "Model name"; python ab.py
+          (cd ../pa && python generar.py abismo --semilla 435792701 >/dev/null)
+          [ $RUNNER_OS = macOS ] && sysctl -n machdep.cpu.brand_string hw.ncpu || lscpu | grep "Model name"
+          python ab.py v011 nuevo
+          python ext.py ../pa/out/singularidad_abismo.pdf
+          cp lab.zig ../wnuevo/src/; printf 'pub const memtrack: bool = false;\npub const a64jit: bool = true;\n' > opts.zig
+          (cd ../wnuevo && $Z build-exe -OReleaseFast -mcpu=apple_m1 -femit-bin=lab --dep build_options -Mroot=src/lab.zig -Mbuild_options=../ZigZagPdf/opts.zig && ./lab ../ZigZagPdf/c.z ../ZigZagPdf/c.txt)
+          if [ $RUNNER_OS = Linux ]; then
+            sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r) >/dev/null 2>&1 || true
+            sudo sysctl -q kernel.perf_event_paranoid=-1
+            perf record -e cpu-clock -F 5000 -o p.data ./nuevo ../pa/out/singularidad_abismo.pdf 1008 o 1 2>&1 | tail -1
+            perf report -i p.data --stdio --no-children 2>/dev/null | grep -v "^#" | head -50
+          fi
