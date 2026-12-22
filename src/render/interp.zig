@@ -8315,6 +8315,34 @@ pub const TinyPoly = union(enum) {
     ok: struct { x: f64, y: f64, area: f64 },
 };
 
+/// tinyPoly de un solo subtrayecto de rectas, con sus puntos ya en dispositivo (tres o más).
+pub fn tinyLoop(dp: []const [2]f64) TinyPoly {
+    const V = @Vector(2, f64);
+    var lo: V = dp[0];
+    var hi: V = dp[0];
+    for (dp[1..]) |q| {
+        lo = @min(lo, @as(V, q));
+        hi = @max(hi, @as(V, q));
+    }
+    if (!(hi[0] - lo[0] < 1 and hi[1] - lo[1] < 1)) return .no;
+    var a: f64 = 0;
+    var s: V = @splat(0);
+    var p0 = dp[0];
+    for (1..dp.len + 1) |i| {
+        const p1 = if (i < dp.len) dp[i] else dp[0];
+        const cr = p0[0] * p1[1] - p1[0] * p0[1];
+        a += cr;
+        s += (@as(V, p0) + @as(V, p1)) * @as(V, @splat(cr));
+        p0 = p1;
+    }
+    if (a < 0) {
+        a = -a;
+        s = -s;
+    }
+    if (!(a > 0)) return .empty;
+    return .{ .ok = .{ .x = s[0] / (3 * a), .y = s[1] / (3 * a), .area = a * 0.5 } };
+}
+
 /// Polígono (solo rectas, de 3 a 64 puntos) que cabe en menos de un píxel con `m`: su tinta
 /// como un splat (lo que hace Ctx.fillTiny). No toca nada.
 pub fn tinyPoly(path: *const Path, m: Matrix) TinyPoly {

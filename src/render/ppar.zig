@@ -421,8 +421,100 @@ const W = struct {
                 w.t.tm = Matrix.translate(t.x, 0).mul(w.t.tm);
                 return true;
             },
-            else => return false,
+            else => return w.showGlyphs(f, s),
         }
+    }
+
+    /// Texto cuyos glifos son diminutos aunque la cadena no lo sea: la tinta de cada uno, como
+    /// text.show y drawGlyph.
+    fn showGlyphs(w: *W, f: *const text.Font, s: []const u8) !bool {
+        const gs = &w.gs;
+        if (f.kind != .simple or f.vertical or gs.tr != 0) return false;
+        const tab = f.tiny orelse return false;
+        const trm0 = (Matrix{ .a = gs.fsize * gs.th, .d = gs.fsize, .f = gs.rise }).mul(w.t.tm).mul(gs.ctm);
+        if (!(@sqrt(@abs(trm0.det())) < 3.0)) return false;
+        const rgb = gs.fill.cs.toRGB(gs.fill.c[0..]);
+        for (s) |ch| {
+            const e = &tab[ch];
+            const trm = (Matrix{ .a = gs.fsize * gs.th, .d = gs.fsize, .f = gs.rise }).mul(w.t.tm).mul(gs.ctm);
+            if (e[1] > 0) {
+                const m = (Matrix{ .a = 0.001, .d = 0.001 }).mul(trm);
+                const det = @abs(m.det());
+                if (det > 0 and std.math.isFinite(det)) {
+                    const p = m.apply(e[2], e[3]);
+                    try w.emit(p[0], p[1], e[1] * det, rgb, gs.ca);
+                }
+            }
+            const tx = (e[0] * gs.fsize + gs.tc + (if (ch == 32) gs.tw else 0)) * gs.th;
+            w.t.tm = Matrix.translate(tx, 0).mul(w.t.tm);
+        }
+        return true;
+    }
+
+    /// showStr; si no se puede, nada cambia.
+    fn showOrUndo(w: *W, s: []const u8) !bool {
+        const n0 = w.out.items.len;
+        const c0 = w.cols.items.len;
+        const t0 = w.t;
+        const inh = w.inherits;
+        if (try w.showStr(s)) return true;
+        w.out.items.len = n0;
+        w.cols.items.len = c0;
+        w.t = t0;
+        w.inherits = inh;
+        return false;
+    }
+
+    /// Relleno diminuto de un registro con forma de polígono (recs.Templ.poly): lo mismo que
+    /// construir su path y f. false: no aplica, nada hecho.
+    fn poly(w: *W, t: *const recs.Templ) !bool {
+        if (!w.path.isEmpty() or w.env.clip_mask != null or !isDevice(w.gs.fill.cs)) return false;
+        const m = w.gs.ctm;
+        var dp: [48][2]f64 = undefined;
+        var n: usize = 0;
+        var cur: [2]f64 = undefined;
+        const T: [*]const Tok = &t.toks;
+        for (t.ops[t.poly .. t.nops - 1]) |o| {
+            const a: usize = o.a;
+            const at = struct {
+                inline fn pt(toks: [*]const Tok, i: usize) [2]f64 {
+                    return .{ @bitCast(toks[i].val), @bitCast(toks[i + 1].val) };
+                }
+            }.pt;
+            const q = switch (o.k) {
+                K("m"), K("l") => at(T, a),
+                K("h") => break,
+                // curvas rectas (controles en los extremos), como Path.cubicOrLine
+                K("c") => blk: {
+                    const c1 = at(T, a);
+                    const c2 = at(T, a + 2);
+                    const e = at(T, a + 4);
+                    if (!eq2(c1, cur) or !eq2(c2, e)) return false;
+                    break :blk e;
+                },
+                K("v") => blk: {
+                    const e = at(T, a + 2);
+                    if (!eq2(at(T, a), e)) return false;
+                    break :blk e;
+                },
+                K("y") => blk: {
+                    const e = at(T, a + 2);
+                    if (!eq2(at(T, a), cur)) return false;
+                    break :blk e;
+                },
+                else => return false,
+            };
+            cur = q;
+            dp[n] = m.apply(q[0], q[1]);
+            n += 1;
+        }
+        switch (interp.tinyLoop(dp[0..n])) {
+            .no => return false,
+            .empty => {},
+            .ok => |x| try w.emit(x.x, x.y, x.area, w.gs.fill.cs.toRGB(w.gs.fill.c[0..]), w.gs.ca),
+        }
+        w.path.reset();
+        return true;
     }
 
     fn tj(w: *W, o: Tok) !bool {
@@ -504,6 +596,10 @@ const W = struct {
         return true;
     }
 };
+
+inline fn eq2(a: [2]f64, b: [2]f64) bool {
+    return a[0] == b[0] and a[1] == b[1];
+}
 
 fn isDevice(cs: *const color.CS) bool {
     return switch (cs.*) {
@@ -786,6 +882,16 @@ pub const Par = struct {
     memo: std.ArrayList(FontMemo) = .empty,
     lists: [MAXC][]const Tok = undefined,
 
+    /// Resuelve un nombre de fuente (sin decodificar) y lo apunta.
+    fn addFont(p: *Par, c: *Ctx, nm: []const u8) !void {
+        const r = c.resolveFontRaw(nm);
+        if (r.font) |f| {
+            // la tabla de tinta, ya hecha (los trozos no la crean)
+            if (f.kind == .simple and !text.prepTiny(f)) return;
+        }
+        try p.memo.append(p.gpa, .{ .name = nm, .found = r.found, .font = r.font });
+    }
+
     pub fn deinit(p: *Par) void {
         for (&p.slots) |*s| {
             s.out.deinit(p.gpa);
@@ -798,9 +904,14 @@ pub const Par = struct {
 
 /// ¿Se puede repartir lo que viene con el estado de ahora?
 fn eligible(c: *Ctx) bool {
+    return c.r.big == null and c.pending_clip == null and c.nargs == 0 and eligibleState(c);
+}
+
+/// eligible, sin lo que puede estar a medias (path, operandos).
+fn eligibleState(c: *Ctx) bool {
     const r = c.r;
     return r.cancel == null and !r.lex_only and r.rec == null and r.defer_dst == null and r.splat_dst == c.dst and
-        c.onion == null and r.big == null and r.ss == 1 and r.os == 1 and !c.center_mode and c.pending_clip == null and c.nargs == 0 and
+        c.onion == null and r.ss == 1 and r.os == 1 and !c.center_mode and
         c.gs.cvx == null and c.gs.smask == null and c.gs.smask_pend == null and c.gs.blend == .normal and
         c.t3_depth == 0 and c.text_clip == null;
 }
@@ -908,12 +1019,7 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
             var dup = false;
             for (p.memo.items) |m| dup = dup or std.mem.eql(u8, m.name, nm);
             if (dup) continue;
-            const r = c.resolveFontRaw(nm);
-            if (r.font) |f| {
-                // la tabla de tinta, ya hecha (los trozos no la crean)
-                if (f.kind == .simple and !text.prepTiny(f)) continue;
-            }
-            try p.memo.append(p.gpa, .{ .name = nm, .found = r.found, .font = r.font });
+            try p.addFont(c, nm);
         }
     }
     var env2 = env;
@@ -1041,12 +1147,23 @@ pub const Pred = struct {
     names: [8][32]u8 = undefined,
     nmemo: usize = 0,
 
+    /// Antes de empezar un contenido grande: el estado inicial y sus fuentes, ya resueltas.
+    pub fn begin(p: *Pred, c: *Ctx, par: *Par) !void {
+        if (c.r.doc.resolve(c.res.get("Font") orelse .null).getDict()) |d| {
+            for (d.entries) |e| {
+                if (par.memo.items.len == p.memo.len) break;
+                try par.addFont(c, e.key);
+            }
+        }
+        p.publish(c, par, 0, true);
+    }
+
     /// El intérprete, tras el bloque `seq`: su estado de verdad (si es de los que se saben
     /// suponer) y las fuentes que resolvió.
     pub fn publish(p: *Pred, c: *Ctx, par: *const Par, seq: usize, force: bool) void {
         const gs = &c.gs;
         // (sin recorte ni nada que otro hilo tuviera que mirar mientras el intérprete lo suelta)
-        const ok = !noppar() and eligible(c) and gs.clip == null and staticCS(gs.fill.cs) and staticCS(gs.stroke.cs) and gs.fill.pat == .null and gs.stroke.pat == .null;
+        const ok = !noppar() and eligibleState(c) and gs.clip == null and staticCS(gs.fill.cs) and staticCS(gs.stroke.cs) and gs.fill.pat == .null and gs.stroke.pat == .null;
         p.mu.lock();
         defer p.mu.unlock();
         for (par.memo.items) |m| {
@@ -1167,12 +1284,22 @@ fn runRecords(w: *W, cache: *recs.Cache, data: []const u8, s0: usize) !usize {
         if (p + t.len >= lim) return p;
         t.numbers(data, p, &v);
         t.fill(p, &v);
-        for (t.ops[0..t.nops]) |o| {
-            const ok = if (o.single) blk: {
-                if (!w.t_known) break :blk false;
-                break :blk try w.tj(.{ .kind = .lit, .len = o.slen, .val = p + o.soff });
+        const nops = if (t.poly != recs.NO_POLY) t.poly else t.nops;
+        for (t.ops[0..nops]) |o| {
+            const ok = if (o.single or (o.k == K("Tj") and o.b - o.a == 1 and t.toks[o.a].kind == .lit)) blk: {
+                if (!w.t_known or w.env.clip_mask != null) break :blk false;
+                // (en las plantillas las cadenas no llevan escapes: son sus bytes)
+                const q = if (o.single) p + o.soff else @as(usize, @intCast(t.toks[o.a].val));
+                const n = if (o.single) o.slen else t.toks[o.a].len;
+                break :blk try w.showOrUndo(data[q..][0..n]);
             } else try w.exec(o.k, t.toks[o.a..o.b]);
             if (!ok) return p + t.toff[o.a];
+        }
+        if (nops != t.nops and !try w.poly(t)) {
+            // (nada hecho: sus operadores, uno a uno)
+            for (t.ops[nops..t.nops]) |o| {
+                if (!try w.exec(o.k, t.toks[o.a..o.b])) return p + t.toff[o.a];
+            }
         }
         p += t.len;
     }

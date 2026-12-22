@@ -36,6 +36,8 @@ pub const Op = struct {
     slen: u16 = 0,
 };
 
+pub const NO_POLY: u16 = 0xFFFF;
+
 /// Forma de un registro de trazado (sin pintar).
 pub const Shape = enum {
     /// hay algo que no es trazado
@@ -75,6 +77,9 @@ pub const Templ = struct {
     nops: usize = 0,
     ops: [MAXT]Op = undefined,
     shape: Shape = .none,
+    /// operadores de estado y luego un solo subtrayecto (m, después l, c, v, y, h) con f: el
+    /// operador del m; 0xFFFF: no es eso
+    poly: u16 = NO_POLY,
     /// con shape == .lines: sus verbos
     verbs: [MAXT]@import("geom.zig").Verb = undefined,
 
@@ -282,6 +287,7 @@ pub fn learnIn(t: *Templ, data: []const u8, p0: usize, path: bool) ?usize {
             else => {},
         };
     };
+    t.poly = if (path) NO_POLY else findPoly(t);
     t.shape = if (!path) .none else if (lines) .lines else .path;
     t.len = e - p0;
     const n = t.len + 1;
@@ -321,6 +327,25 @@ pub fn learnIn(t: *Templ, data: []const u8, p0: usize, path: bool) ?usize {
     }
     t.nv = nb / VL;
     return e;
+}
+
+fn findPoly(t: *const Templ) u16 {
+    const O = t.ops[0..t.nops];
+    if (O.len < 3 or (O[O.len - 1].k != K("f") and O[O.len - 1].k != K("F")) or O[O.len - 1].a != O[O.len - 1].b) return NO_POLY;
+    var i: usize = 0;
+    while (i < O.len and !interp.isPathOp(O[i].k, O[i].b - O[i].a)) : (i += 1) {
+        if (interp.cleanOp(O[i].k)) return NO_POLY;
+    }
+    if (O[i].k != K("m")) return NO_POLY;
+    var npts: usize = 1;
+    for (O[i + 1 .. O.len - 1], i + 1..) |o, j| {
+        if (!interp.isPathOp(o.k, o.b - o.a) or o.k == K("m") or o.k == K("re")) return NO_POLY;
+        // (h, solo al final)
+        if (o.k == K("h") and j + 2 != O.len) return NO_POLY;
+        npts += 1;
+    }
+    for (t.toks[O[i].a..O[O.len - 1].b]) |k| if (k.kind != .num and k.kind != .op) return NO_POLY;
+    return if (npts >= 3 and npts <= 48) @intCast(i) else NO_POLY;
 }
 
 inline fn freeDigit(t: *Templ, i: usize) void {

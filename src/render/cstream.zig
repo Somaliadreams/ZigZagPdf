@@ -382,6 +382,9 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
         b.* = .{ .mem = try gpa.alloc(u8, PREFIX + BLOCK + SLACK), .sh = &sh, .arena = std.heap.ArenaAllocator.init(hgpa) };
         nalloc += 1;
     }
+    var par = ppar.Par{ .gpa = gpa };
+    defer par.deinit();
+    try sh.pred.begin(c, &par);
     const th = try std.Thread.spawn(.{ .stack_size = parallel.STACK }, produce, .{ &sh, hgpa });
     defer {
         sh.mutex.lock();
@@ -391,8 +394,6 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
         th.join();
         for (&sh.blocks) |*b| b.task.wait();
     }
-    var par = ppar.Par{ .gpa = gpa };
-    defer par.deinit();
     var raw = RawState{};
     defer raw.deinit(gpa);
     var raw_mode = false;
