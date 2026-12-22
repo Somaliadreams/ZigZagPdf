@@ -328,7 +328,9 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
         }
         return rs;
     }
-    const dec = doc.decodeStream(s, gpa, 1 << 33) catch return null;
+    // con holgura para el predictor y para los datos de los filtros de imagen
+    const max_out = @min(@max(2 * row_bytes * info.h, 64 << 20), 1 << 33);
+    const dec = doc.decodeStream(s, gpa, max_out) catch return null;
     if (dec.image_filter) |f| {
         defer gpa.free(dec.data);
         if (std.mem.eql(u8, f, "DCTDecode") or std.mem.eql(u8, f, "DCT")) {
@@ -380,7 +382,8 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
                 }
             } else {
                 info.nc = 1;
-                info.cs.?.defaultDecode(8, &info.decode);
+                // (una máscara no tiene espacio de color: se queda con su /Decode)
+                if (info.cs) |cs| cs.defaultDecode(8, &info.decode);
             }
             const tn = info.nc;
             const out = try gpa.alloc(u8, img.w * img.h * tn);
@@ -455,6 +458,14 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
     return rs;
 }
 
+/// Columnas que se convierten de una vez en la pila.
+const SPAN = 4096;
+
+/// Filas por caja de `fx` columnas sin que la suma de sus muestras se salga de 32 bits.
+fn boxRows(fx: usize, fy: usize) usize {
+    return @max(1, @min(fy, (1 << 24) / fx));
+}
+
 /// Decodifica la imagen y la reduce por cajas de fx×fy píxeles.
 fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: usize, fy_in: usize) !?Reduced {
     const gpa = c.r.gpa;
@@ -470,7 +481,7 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     const h = info.h;
     // si el códec cambió el tamaño, los factores se escalan en proporción
     const fx = @max(1, @min(if (w != w_old) fx_in * w / w_old else fx_in, w));
-    const fy = @max(1, @min(if (h != h_old) fy_in * h / h_old else fy_in, h));
+    const fy = boxRows(fx, @max(1, @min(if (h != h_old) fy_in * h / h_old else fy_in, h)));
     const w2 = (w + fx - 1) / fx;
     const h2 = (h + fy - 1) / fy;
     const out = try gpa.alloc(u8, w2 * h2 * 4);
@@ -478,7 +489,8 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     @memset(out, 0);
     // imagen entera en memoria (JPEG, otros filtros) y grande: conversión y reducción en
     // paralelo por filas de salida
-    if (!src.streaming and src.pred < 10 and w * h >= (1 << 18) and parallel.threadCount() > 1 and
+    // (las cajas de más columnas que el búfer de la pila, por el camino de abajo)
+    if (!src.streaming and src.pred < 10 and fx <= SPAN and w * h >= (1 << 18) and parallel.threadCount() > 1 and
         src.full.len >= h * src.row_bytes)
     {
         var conv = try Converter.init(gpa, info);
@@ -494,12 +506,12 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
             w2: usize,
             out: []u8,
             fn run(j: *const @This(), oy: usize) void {
-                var acc_buf: [4096 * 4]u32 = undefined;
-                var rgba_buf: [4096 * 4]u8 = undefined;
+                var acc_buf: [SPAN * 4]u32 = undefined;
+                var rgba_buf: [SPAN * 4]u8 = undefined;
                 const ya = oy * j.fy;
                 const yb = @min(j.h, ya + j.fy);
                 // por tramos de columnas que quepan en la pila
-                const span = 4096 - (4096 % j.fx);
+                const span = SPAN - (SPAN % j.fx);
                 var x0: usize = 0;
                 while (x0 < j.w) : (x0 += span) {
                     const x1 = @min(j.w, x0 + span);
@@ -602,7 +614,7 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
     const w = info.w;
     const h = info.h;
     const fx = @max(1, @min(fx_in, w));
-    const fy = @max(1, @min(fy_in, h));
+    const fy = boxRows(fx, @max(1, @min(fy_in, h)));
     const w2 = (w + fx - 1) / fx;
     const h2 = (h + fy - 1) / fy;
     const row_bytes = (w * info.nc * info.bpc + 7) / 8;

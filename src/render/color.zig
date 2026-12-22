@@ -325,7 +325,7 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, d
                 }
                 if (n == 0) n = 1;
                 const alt = load(doc, alloc, a[2], res_cs, depth + 1) catch &gray_cs;
-                const func = function.load(doc, alloc, a[3], 0) catch null;
+                const func = function.load(doc, alloc, a[3]) catch null;
                 const cs = try alloc.create(CS);
                 cs.* = .{ .sep = .{ .n = n, .alt = alt, .func = func, .none = none } };
                 return cs;

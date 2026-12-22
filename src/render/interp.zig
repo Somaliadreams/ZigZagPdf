@@ -760,6 +760,10 @@ fn tnow() i128 {
     if (dbg_on == null) dbg_on = std.process.hasEnvVarConstant("ZPDF_DEBUG");
     return if (prof_on or dbg_on.?) std.time.nanoTimestamp() else 0;
 }
+/// Forms dibujados como mucho por página. Con cada uno llamando dos veces al siguiente, unos pocos
+/// objetos piden 2^48 dibujos; los grupos repetidos se dibujan una vez y no gastan.
+const MAX_FORMS: usize = 1 << 20;
+
 pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
 pub fn dbg(comptime fmt: []const u8, args: anytype) void {
     if (dbg_on == null) dbg_on = std.process.hasEnvVarConstant("ZPDF_DEBUG");
@@ -1331,6 +1335,8 @@ pub const Renderer = struct {
     big: ?*bigpath.Big = null,
     edges: raster.Edges = .{},
     depth: u32 = 0,
+    /// Forms que se pueden dibujar aún en esta página (véase MAX_FORMS)
+    forms_left: usize = MAX_FORMS,
     /// muestras por píxel y eje del dibujo en curso (>1: muestreo por centro, sin suavizar)
     ss: f64 = 1,
     /// calculando la media de una celda: los mosaicos de dentro usan también su media
@@ -1457,11 +1463,11 @@ pub const Renderer = struct {
             // insertar en el mapa y dejar inválidos sus punteros)
             if (r.fns.get(o.ref.num)) |v| return v;
             r.fns.put(r.gpa, o.ref.num, null) catch return null;
-            const v = function.load(r.doc, r.arena(), o, 0) catch null;
+            const v = function.load(r.doc, r.arena(), o) catch null;
             r.fns.put(r.gpa, o.ref.num, v) catch {};
             return v;
         }
-        return function.load(r.doc, r.arena(), o, 0) catch null;
+        return function.load(r.doc, r.arena(), o) catch null;
     }
 
     pub fn getShading(r: *Renderer, o: Obj) ?*shading.Shading {
@@ -3461,6 +3467,7 @@ pub const Renderer = struct {
     /// mosaicos de zoom grande. El Pixmap tiene `r` = rect.
     pub fn renderRect(r: *Renderer, page: docm.PageInfo, wpx: u32, hpx: u32, rect: geom.IRect) !Pixmap {
         r.ops_count = 0;
+        r.forms_left = MAX_FORMS;
         const in_target = if (r.target) |t| t.len == rect.area() * 4 else false;
         // (sin el borrado a cero de Pixmap.init: se pinta de blanco entero justo después)
         var pix = if (in_target) Pixmap{ .r = rect, .data = r.target.? } else Pixmap{ .r = rect, .data = try r.gpa.alloc(u8, rect.area() * 4) };
@@ -6892,6 +6899,8 @@ pub const Ctx = struct {
     fn drawForm(c: *Ctx, s: *const Stream) !void {
         const r = c.r;
         if (r.depth > 48) return;
+        if (r.forms_left == 0) return;
+        r.forms_left -= 1;
         r.depth += 1;
         defer r.depth -= 1;
         const d = s.dict;

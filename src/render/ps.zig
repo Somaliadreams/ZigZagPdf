@@ -7,11 +7,48 @@ const std = @import("std");
 
 pub const Op = enum(u8) {
     // aritmética
-    abs, add, atan, ceiling, cos, cvi, cvr, div, exp, floor, idiv, ln, log, mod, mul, neg, round, sin, sqrt, sub, truncate,
+    abs,
+    add,
+    atan,
+    ceiling,
+    cos,
+    cvi,
+    cvr,
+    div,
+    exp,
+    floor,
+    idiv,
+    ln,
+    log,
+    mod,
+    mul,
+    neg,
+    round,
+    sin,
+    sqrt,
+    sub,
+    truncate,
     // relacionales, booleanos y de bits
-    @"and", bitshift, eq, false, ge, gt, le, lt, ne, not, @"or", true, xor,
+    @"and",
+    bitshift,
+    eq,
+    false,
+    ge,
+    gt,
+    le,
+    lt,
+    ne,
+    not,
+    @"or",
+    true,
+    xor,
     // pila
-    copy, dup, exch, index, pop, roll,
+    copy,
+    dup,
+    exch,
+    index,
+    pop,
+    roll,
     // control (internos)
     push, // inmediato
     @"if", // bloque a, salta si falso
@@ -58,7 +95,7 @@ pub fn parse(gpa: std.mem.Allocator, src: []const u8) ParseError!Program {
     skipWs(src, &pos);
     if (pos >= src.len or src[pos] != '{') return error.Syntax;
     pos += 1;
-    try parseBlock(gpa, src, &pos, &code, &memo);
+    try parseBlock(gpa, src, &pos, &code, &memo, 0);
     const segs = try memo.segs.toOwnedSlice(gpa);
     errdefer gpa.free(segs);
     return .{ .code = try code.toOwnedSlice(gpa), .segs = segs };
@@ -117,10 +154,15 @@ fn skipWs(s: []const u8, pos: *usize) void {
 /// delante de su código (será el jz o el jmp).
 const Pend = struct { ph: usize };
 
+/// Bloques {} anidados como mucho. psc.zig recorre el código con la misma recursión, así que
+/// también es su tope.
+const MAX_DEPTH = 256;
+
 /// Analiza hasta la '}' de cierre y emite el código del bloque en `out`. Los bloques se
 /// escriben directamente en su sitio (con los destinos de salto absolutos); los que no acaban
 /// en if/ifelse se quitan.
-fn parseBlock(gpa: std.mem.Allocator, s: []const u8, pos: *usize, out: *std.ArrayList(Ins), memo: ?*Memo) ParseError!void {
+fn parseBlock(gpa: std.mem.Allocator, s: []const u8, pos: *usize, out: *std.ArrayList(Ins), memo: ?*Memo, depth: u32) ParseError!void {
+    if (depth > MAX_DEPTH) return error.Syntax;
     var pending: std.ArrayList(Pend) = .empty;
     defer pending.deinit(gpa);
     // nivel superior: comienzo del tramo actual en el texto y en el código
@@ -172,7 +214,7 @@ fn parseBlock(gpa: std.mem.Allocator, s: []const u8, pos: *usize, out: *std.Arra
             pos.* += 1;
             const ph = out.items.len;
             try out.append(gpa, .{ .op = .jz, .val = 0 });
-            try parseBlock(gpa, s, pos, out, null);
+            try parseBlock(gpa, s, pos, out, null, depth + 1);
             try pending.append(gpa, .{ .ph = ph });
             continue;
         }
@@ -558,4 +600,13 @@ test "ps tramos repetidos" {
         }
         try std.testing.expectEqual(v, st[0]);
     }
+}
+
+test "bloques anidados sin fin: error, sin agotar la pila" {
+    const gpa = std.testing.allocator;
+    const src = try gpa.alloc(u8, 2_000_000);
+    defer gpa.free(src);
+    @memset(src[0 .. src.len / 2], '{');
+    @memset(src[src.len / 2 ..], '}');
+    try std.testing.expectError(error.Syntax, parse(gpa, src));
 }

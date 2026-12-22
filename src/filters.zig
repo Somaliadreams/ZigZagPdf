@@ -63,11 +63,12 @@ pub fn asciiHex(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
     return shrink(gpa, out, o);
 }
 
-pub fn runLength(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
+/// Como `flate`, la salida se corta al llegar a `max_out`.
+pub fn runLength(gpa: std.mem.Allocator, in: []const u8, max_out: usize) Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var i: usize = 0;
-    while (i < in.len) {
+    while (i < in.len and out.items.len < max_out) {
         const l = in[i];
         i += 1;
         if (l == 128) break;
@@ -84,10 +85,11 @@ pub fn runLength(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-pub fn lzw(gpa: std.mem.Allocator, in: []const u8, early_change: bool) Error![]u8 {
+/// Como `flate`, la salida se corta al llegar a `max_out`.
+pub fn lzw(gpa: std.mem.Allocator, in: []const u8, early_change: bool, max_out: usize) Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, in.len * 3);
+    try out.ensureTotalCapacity(gpa, @min(in.len * 3, max_out));
     // Tabla: prefijo (índice) + último byte + longitud, para reconstruir sin recursión.
     var prefix: [4096]u16 = undefined;
     var suffix: [4096]u8 = undefined;
@@ -107,7 +109,7 @@ pub fn lzw(gpa: std.mem.Allocator, in: []const u8, early_change: bool) Error![]u
     var prev: ?u16 = null;
     var tmp: [4096]u8 = undefined;
     const early: u32 = if (early_change) 1 else 0;
-    while (true) {
+    while (out.items.len < max_out) {
         while (bitcnt < code_len) {
             if (i >= in.len) return out.toOwnedSlice(gpa);
             bitbuf = (bitbuf << 8) | in[i];
@@ -310,4 +312,15 @@ test "a85" {
     const r = try ascii85(gpa, "87cURD]i,\"Ebo80~>");
     defer gpa.free(r);
     try std.testing.expectEqualStrings("Hello World!", r);
+}
+
+test "RunLength y LZW paran al llegar al tope" {
+    const gpa = std.testing.allocator;
+    const rl = try runLength(gpa, &([_]u8{ 129, 7 } ** 1000), 1000);
+    defer gpa.free(rl);
+    try std.testing.expect(rl.len >= 1000 and rl.len < 1000 + 128);
+    // (códigos de 9 bits a cero: un byte cada uno)
+    const lz = try lzw(gpa, &([_]u8{0} ** 9000), true, 100);
+    defer gpa.free(lz);
+    try std.testing.expect(lz.len >= 100 and lz.len < 100 + 4096);
 }

@@ -107,7 +107,7 @@ pub const Font = struct {
         const first = doc.getInt(d, "FirstChar", 0);
         if (doc.getDictKey(d, "Widths").getArray()) |a| {
             for (a, 0..) |w, i| {
-                const code = first + @as(i64, @intCast(i));
+                const code = first +| @as(i64, @intCast(i));
                 if (code < 0 or code > 255) continue;
                 f.widths[@intCast(code)] = (doc.resolve(w).asNum() orelse 0) * scale;
                 f.has_width[@intCast(code)] = true;
@@ -136,10 +136,10 @@ pub const Font = struct {
                 const v = doc.resolve(x);
                 switch (v) {
                     .int => |i| code = i,
-                    .real => |rr| code = @intFromFloat(rr),
+                    .real => code = v.asInt() orelse 0,
                     .name => |n| {
                         if (code >= 0 and code < 256) names[@intCast(code)] = n;
-                        code += 1;
+                        code +|= 1;
                     },
                     else => {},
                 }
@@ -265,21 +265,25 @@ pub const Font = struct {
         if (f.vertical) f.vm = vmetrics.VMetrics.load(r.arena(), doc, cd);
         if (doc.getDictKey(cd, "W").getArray()) |w| {
             var i: usize = 0;
+            var left: usize = 1 << 22;
             while (i < w.len) {
                 const c0 = doc.resolve(w[i]).asInt() orelse break;
                 if (i + 1 >= w.len) break;
                 const nx = doc.resolve(w[i + 1]);
                 if (nx.getArray()) |ws| {
-                    for (ws, 0..) |x, k| try f.wmap.put(f.gpa, @intCast(@max(0, c0 + @as(i64, @intCast(k)))), doc.resolve(x).asNum() orelse f.dw);
+                    for (ws, 0..) |x, k| try f.wmap.put(f.gpa, vmetrics.cidArg(c0 +| @as(i64, @intCast(k))), doc.resolve(x).asNum() orelse f.dw);
                     i += 2;
                 } else {
                     if (i + 2 >= w.len) break;
                     const c1 = nx.asInt() orelse break;
                     const wv = doc.resolve(w[i + 2]).asNum() orelse f.dw;
-                    if (c1 - c0 <= 70000 and c1 >= c0) {
-                        var cc = c0;
-                        while (cc <= c1) : (cc += 1) try f.wmap.put(f.gpa, @intCast(@max(0, cc)), wv);
-                    }
+                    // (no hay CID mayores de 65535; y muchos rangos enteros no caben en `left`)
+                    const lo = std.math.clamp(c0, 0, 65536);
+                    const hi = std.math.clamp(c1 +| 1, lo, 65536);
+                    const n: usize = @intCast(hi - lo);
+                    if (n > left) break;
+                    left -= n;
+                    for (0..n) |k| try f.wmap.put(f.gpa, @intCast(lo + @as(i64, @intCast(k))), wv);
                     i += 3;
                 }
             }
@@ -361,7 +365,7 @@ pub const Font = struct {
         switch (t) {
             .hex_string => |raw| {
                 var v: u32 = 0;
-                var n: u8 = 0;
+                var n: u32 = 0;
                 for (raw) |ch| {
                     const d: u32 = switch (ch) {
                         '0'...'9' => ch - '0',
@@ -370,17 +374,17 @@ pub const Font = struct {
                         else => continue,
                     };
                     v = (v << 4) | d;
-                    n += 1;
+                    n +|= 1;
                 }
-                return .{ v, @max(1, (n + 1) / 2) };
+                return .{ v, @max(1, n / 2 + n % 2) };
             },
-            .int => |i| return .{ @intCast(@max(0, i)), 1 },
+            .int => |i| return .{ vmetrics.cidArg(i), 1 },
             else => return .{ 0, 1 },
         }
     }
     fn intVal(t: syn.Tok) u32 {
         return switch (t) {
-            .int => |i| @intCast(@max(0, i)),
+            .int => |i| vmetrics.cidArg(i),
             .hex_string => hexVal(t)[0],
             else => 0,
         };
@@ -422,7 +426,7 @@ pub const Font = struct {
     pub fn cidOf(f: *const Font, code: u32) u32 {
         if (f.identity) return code;
         for (f.cid_ranges) |cr| {
-            if (code >= cr.lo and code <= cr.hi) return cr.cid + (code - cr.lo);
+            if (code >= cr.lo and code <= cr.hi) return cr.cid +| (code - cr.lo);
         }
         return 0;
     }
@@ -439,7 +443,8 @@ pub const Font = struct {
             // CFF CID: el charset de la fuente lleva de CID a glifo
             if (f.cf) |*c| return c.cidToGid(cid);
             if (f.cid_to_gid) |m| {
-                if (cid * 2 + 2 <= m.len) return (@as(u32, m[cid * 2]) << 8) | m[cid * 2 + 1];
+                const o = @as(usize, cid) * 2;
+                if (o + 2 <= m.len) return (@as(u32, m[o]) << 8) | m[o + 1];
                 return 0;
             }
             return cid;

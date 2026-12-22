@@ -845,14 +845,14 @@ pub const Doc = struct {
                 if (parms) |p| {
                     if (p.get("EarlyChange")) |ec| early = (ec.asInt() orelse 1) != 0;
                 }
-                next = try filters.lzw(alloc, cur, early);
+                next = try filters.lzw(alloc, cur, early, max_out);
                 if (parms) |p| next = try self.applyPredictor(alloc, next, p);
             } else if (eq(fname, "ASCII85Decode") or eq(fname, "A85")) {
                 next = try filters.ascii85(alloc, cur);
             } else if (eq(fname, "ASCIIHexDecode") or eq(fname, "AHx")) {
                 next = try filters.asciiHex(alloc, cur);
             } else if (eq(fname, "RunLengthDecode") or eq(fname, "RL")) {
-                next = try filters.runLength(alloc, cur);
+                next = try filters.runLength(alloc, cur, max_out);
             } else if (eq(fname, "Crypt")) {
                 continue; // /Identity
             } else {
@@ -1568,7 +1568,6 @@ var scan_bytes = std.atomic.Value(usize).init(0);
 var scan_inflate_ns = std.atomic.Value(u64).init(0);
 var scan_rest_ns = std.atomic.Value(u64).init(0);
 
-
 const NodeIndex = struct {
     const Rec = struct { kind: u8, flags: u8, kids_off: u32, kids_len: u32, worker: u8 };
     const Local = struct {
@@ -1972,7 +1971,7 @@ const NodeIndex = struct {
                 '<' => {
                     if (i + 1 < t.len and t[i + 1] == '<') {
                         depth += 1;
-                            i += 2;
+                        i += 2;
                     } else {
                         // cadena hexadecimal
                         const e = std.mem.indexOfScalarPos(u8, t, i + 1, '>') orelse {

@@ -26,7 +26,16 @@ pub const Function = struct {
         postscript: struct { prog: ps.Program, compiled: ?*psc.Compiled },
     },
 
+    /// Escribe las `n` salidas en `out`; si `out` es más corto, solo las que caben (el número de
+    /// salidas lo dice el fichero y puede no ser el que espera quien llama).
     pub fn eval(f: *const Function, in: []const f64, out: []f64) void {
+        if (out.len >= f.n) return f.evalFull(in, out);
+        var tmp: [MAX_IO]f64 = undefined;
+        f.evalFull(in, tmp[0..f.n]);
+        @memcpy(out, tmp[0..out.len]);
+    }
+
+    fn evalFull(f: *const Function, in: []const f64, out: []f64) void {
         var x: [MAX_IO]f64 = undefined;
         for (0..f.m) |i| {
             const v = if (i < in.len) in[i] else 0;
@@ -49,7 +58,8 @@ pub const Function = struct {
                 const e0 = s.encode[2 * i];
                 const e1 = s.encode[2 * i + 1];
                 const tt = if (hi > lo) e0 + (t - lo) * (e1 - e0) / (hi - lo) else e0;
-                s.fns[i].eval(&.{tt}, out);
+                if (s.fns[i].n < f.n) @memset(out[s.fns[i].n..f.n], 0);
+                s.fns[i].eval(&.{tt}, out[0..f.n]);
             },
             .sampled => |s| evalSampled(f, &s, x[0..f.m], out),
             .postscript => |p| {
@@ -100,7 +110,7 @@ fn evalSampled(f: *const Function, s: anytype, x: []const f64, out: []f64) void 
         const d1 = f.domain[2 * i + 1];
         const sz: f64 = @floatFromInt(s.size[i]);
         var v = if (d1 != d0) s.encode[2 * i] + (x[i] - d0) * (s.encode[2 * i + 1] - s.encode[2 * i]) / (d1 - d0) else s.encode[2 * i];
-        v = std.math.clamp(v, 0, sz - 1);
+        v = if (std.math.isNan(v)) 0 else std.math.clamp(v, 0, sz - 1);
         e[i] = v;
         const fl = @floor(v);
         ib[i] = @intFromFloat(fl);
@@ -133,11 +143,31 @@ fn evalSampled(f: *const Function, s: anytype, x: []const f64, out: []f64) void 
     for (0..f.n) |j| out[j] = s.decode[2 * j] + acc[j] * (s.decode[2 * j + 1] - s.decode[2 * j]);
 }
 
+/// Intervalos [mín, máx] en su orden (std.math.clamp lo exige).
+fn sortPairs(p: []f64) void {
+    var i: usize = 0;
+    while (i + 1 < p.len) : (i += 2) {
+        if (std.math.isNan(p[i])) p[i] = 0;
+        if (std.math.isNan(p[i + 1])) p[i + 1] = p[i];
+        if (p[i] > p[i + 1]) std.mem.swap(f64, &p[i], &p[i + 1]);
+    }
+}
+
 pub const LoadError = error{ Bad, OutOfMemory };
 
 /// Carga una función. `alloc` debe vivir tanto como la función (caché del documento).
-pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32) LoadError!*Function {
-    if (depth > 8) return error.Bad;
+pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj) LoadError!*Function {
+    var left: usize = MAX_FNS;
+    return loadN(doc, alloc, o_in, 0, &left);
+}
+
+/// Funciones que se cargan como mucho para una: las de tipo 3 pueden repetir la misma en cada
+/// nivel, y sin tope el trabajo crece como una potencia.
+const MAX_FNS = 1 << 16;
+
+fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usize) LoadError!*Function {
+    if (depth > 8 or left.* == 0) return error.Bad;
+    left.* -= 1;
     const o = doc.resolve(o_in);
     const d = o.getDict() orelse return error.Bad;
     const ft = doc.getInt(d, "FunctionType", -1);
@@ -146,12 +176,14 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32) LoadErro
     if (dom.len < 2 or dom.len > 2 * MAX_IO) return error.Bad;
     f.* = .{ .m = dom.len / 2, .n = 0, .kind = undefined };
     for (dom, 0..) |v, i| f.domain[i] = doc.resolve(v).asNum() orelse 0;
+    sortPairs(f.domain[0 .. 2 * f.m]);
     if (doc.getDictKey(d, "Range").getArray()) |r| {
         if (r.len >= 2 and r.len <= 2 * MAX_IO) {
             var rr: [2 * MAX_IO]f64 = undefined;
             for (r, 0..) |v, i| rr[i] = doc.resolve(v).asNum() orelse 0;
-            f.range = rr;
             f.n = r.len / 2;
+            sortPairs(rr[0 .. 2 * f.n]);
+            f.range = rr;
         }
     }
     switch (ft) {
@@ -174,7 +206,7 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32) LoadErro
             const fa = doc.getDictKey(d, "Functions").getArray() orelse return error.Bad;
             if (fa.len == 0) return error.Bad;
             const fns = try alloc.alloc(*Function, fa.len);
-            for (fa, 0..) |fo, i| fns[i] = try load(doc, alloc, fo, depth + 1);
+            for (fa, 0..) |fo, i| fns[i] = try loadN(doc, alloc, fo, depth + 1, left);
             const bounds = try alloc.alloc(f64, fa.len - 1);
             const ba = doc.getDictKey(d, "Bounds").getArray() orelse &.{};
             for (bounds, 0..) |*b, i| b.* = if (i < ba.len) (doc.resolve(ba[i]).asNum() orelse 0) else f.domain[1];
@@ -246,4 +278,13 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32) LoadErro
     }
     if (f.n == 0) f.n = 1;
     return f;
+}
+
+test "eval con menos sitio que salidas no escribe de más" {
+    var f = Function{ .m = 1, .n = 32, .kind = .{ .exponential = .{ .c0 = [_]f64{0.25} ** MAX_IO, .c1 = [_]f64{1} ** MAX_IO, .e = 1 } } };
+    f.domain[0] = 0;
+    f.domain[1] = 1;
+    var out = [_]f64{ -7, -7, -7 };
+    f.eval(&.{0}, out[0..1]);
+    try std.testing.expectEqualSlices(f64, &.{ 0.25, -7, -7 }, &out);
 }

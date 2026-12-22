@@ -90,7 +90,7 @@ pub const Crypt = struct {
             } else return error.BadPassword;
             return c;
         }
-        c.key_len = @intCast(@min(16, @divTrunc(length, 8)));
+        c.key_len = @intCast(std.math.clamp(@divTrunc(length, 8), 5, 16));
         if (c.r == 2) c.key_len = 5;
         // Contraseña de usuario
         if (c.computeKey(pw, O, P, id0) and c.checkUser(U, id0)) return c;
@@ -128,7 +128,7 @@ pub const Crypt = struct {
         const f = doc.resolve(d.get(name) orelse return .rc4).getDict() orelse return .rc4;
         const cfm = doc.resolve(f.get("CFM") orelse syn.Obj.null).getName() orelse "None";
         if (f.get("Length")) |l| {
-            if (doc.resolve(l).asInt()) |lv| length.* = if (lv <= 32) lv * 8 else lv;
+            if (doc.resolve(l).asInt()) |lv| length.* = if (lv <= 32) @max(lv, 0) * 8 else lv;
         }
         if (std.mem.eql(u8, cfm, "AESV2")) return .aesv2;
         if (std.mem.eql(u8, cfm, "AESV3")) return .aesv3;

@@ -301,10 +301,10 @@ fn encodingNames(doc: *Doc, d: Dict, base_default: ?*const [256]?[]const u8, bui
             const v = doc.resolve(x);
             switch (v) {
                 .int => |i| code = i,
-                .real => |rr| code = if (std.math.isFinite(rr)) @intFromFloat(rr) else 0,
+                .real => code = v.asInt() orelse 0,
                 .name => |n| {
                     if (code >= 0 and code < 256) out[@intCast(code)] = n;
-                    code += 1;
+                    code +|= 1;
                 },
                 else => {},
             }
@@ -317,7 +317,7 @@ fn loadWidths(f: *Font, doc: *Doc, d: Dict, scale: f64) void {
     const first = doc.getInt(d, "FirstChar", 0);
     if (doc.getDictKey(d, "Widths").getArray()) |a| {
         for (a, 0..) |w, i| {
-            const code = first + @as(i64, @intCast(i));
+            const code = first +| @as(i64, @intCast(i));
             if (code < 0 or code > 255) continue;
             const wv = (doc.resolve(w).asNum() orelse 0) * scale;
             f.widths[@intCast(code)] = @floatCast(wv);
@@ -589,7 +589,7 @@ fn parseW(f: *Font, alloc: Allocator, doc: *Doc, w: []const Obj) !void {
         const nx = doc.resolve(w[i + 1]);
         if (nx.getArray()) |ws| {
             for (ws, 0..) |x, k| {
-                const c: u32 = @intCast(@min(c0 + @as(i64, @intCast(k)), std.math.maxInt(u32)));
+                const c: u32 = @intCast(@min(c0 +| @as(i64, @intCast(k)), std.math.maxInt(u32)));
                 try list.append(alloc, .{ .lo = c, .hi = c, .w = @floatCast(doc.resolve(x).asNum() orelse f.dw) });
             }
             i += 2;

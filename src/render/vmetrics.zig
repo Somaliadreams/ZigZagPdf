@@ -49,7 +49,8 @@ fn num(doc: *Doc, o: Obj) ?f64 {
     return if (std.math.isFinite(v)) v else null;
 }
 
-fn cidArg(v: i64) u32 {
+/// Un número del fichero como CID o código.
+pub fn cidArg(v: i64) u32 {
     return @intCast(std.math.clamp(v, 0, std.math.maxInt(u32)));
 }
 
