@@ -51,6 +51,8 @@ pub const Params = struct {
     area_ok: bool,
     /// el relleno probaría nube.fill
     needle_ok: bool,
+    /// sin acumuladores por bloque (para comparar en las pruebas)
+    no_tiles: bool = false,
 };
 
 pub const Mode = enum { undecided, eager, store };
@@ -274,7 +276,8 @@ pub const Big = struct {
         }
         if (b.area) |*a| {
             gpa.free(a.acc);
-            gpa.free(a.rmin);
+            // (rmin y rmax son una sola reserva)
+            gpa.free(a.rmin.ptr[0 .. 2 * b.h]);
             a.edges.deinit(gpa);
         }
         b.dropNeedles();
@@ -544,7 +547,7 @@ pub const Big = struct {
             b.thin = .{ .acc = acc, .rows = rows, .mark = mark, .base = .{ .acc = acc, .rows = rows, .w = b.w, .h = b.h, .x0 = @floatFromInt(r.x0), .y0 = @floatFromInt(r.y0), .wd = p.wdev, .cap = p.cap, .band_lo = 0, .band_hi = @floatFromInt(b.h) } };
             b.area = .{ .acc = aacc, .rmin = rmm[0..b.h], .rmax = rmm[b.h..] };
             b.area.?.eb = .{ .e = &b.area.?.edges, .gpa = gpa };
-            b.tiled = blk.verbs.items[0] == .move;
+            b.tiled = blk.verbs.items[0] == .move and !p.no_tiles;
         } else {
             b.mode = .store;
         }
@@ -661,7 +664,8 @@ pub const Big = struct {
     /// Nada que sumar hasta que lo diga cada parte.
     fn prepReset(b: *Big, q: *Prep) void {
         q.do_thin = false;
-        q.do_ndl = false;
+        // (al rehacer una preparación, las agujas ya están sacadas)
+        if (!b.ndl_skip) q.do_ndl = false;
         q.nparts = 0;
         q.tile.ok = false;
         if (b.area == null or b.tiled) return;
@@ -1580,4 +1584,58 @@ inline fn needleLoad(nd: nube.Span, k: usize) f32 {
     const lo = @max(nd.t0, @as(i32, @intCast(k * BH * nube.SUB)));
     const hi = @min(nd.t1, @as(i32, @intCast((k + 1) * BH * nube.SUB)));
     return @as(f32, @floatFromInt(@max(hi - lo, 0))) / nube.SUB + 4;
+}
+
+test "bigpath: por bloques propios y por bandas, lo mismo" {
+    const gpa = std.testing.allocator;
+    const N = 160;
+    const Sink = struct {
+        px: []f32,
+        pub fn canFull(_: *const @This()) bool {
+            return false;
+        }
+        pub fn spanFull(_: *const @This(), _: i32, _: i32, _: usize) bool {
+            return false;
+        }
+        pub fn span(s: *const @This(), y: i32, x: i32, cov: []const f32) void {
+            const o = @as(usize, @intCast(y)) * N + @as(usize, @intCast(x));
+            @memcpy(s.px[o..][0..cov.len], cov);
+        }
+    };
+    var img: [2][3][]f32 = undefined;
+    for (&img) |*a| for (a) |*p| {
+        p.* = try gpa.alloc(f32, N * N);
+        @memset(p.*, 0);
+    };
+    defer for (&img) |*a| for (a) |p| gpa.free(p);
+    // triángulos menores que un píxel (cerrados: nube de agujas) por toda la página y un poco fuera
+    for (0..2) |k| {
+        const b = try Big.create(gpa, .{ .m = .{ .a = 0.5, .d = -0.5, .f = N }, .region = .{ .x0 = 0, .y0 = 0, .x1 = N, .y1 = N }, .wdev = 0.1, .thin_ok = true, .area_ok = true, .needle_ok = true, .no_tiles = k == 1 });
+        defer b.destroy();
+        var path = Path{};
+        defer path.deinit(gpa);
+        for (0..30000) |i| {
+            const x = @as(f64, @floatFromInt(i % 170)) * 1.93 - 3;
+            const y = @as(f64, @floatFromInt(i / 170)) * 1.87 - 3;
+            try path.moveTo(gpa, x, y);
+            try path.lineTo(gpa, x + 0.9, y);
+            try path.lineTo(gpa, x + 0.9, y + 0.8);
+            try path.close(gpa);
+            if (path.pts.items.len >= SPILL_PTS) try b.spill(&path);
+        }
+        try b.finishBuild(&path);
+        try std.testing.expect(b.mode == .eager and b.hasNeedles());
+        var sk = [3]Sink{ .{ .px = img[k][0] }, .{ .px = img[k][1] }, .{ .px = img[k][2] } };
+        b.emitNeedles(&sk[0]);
+        try b.emitThin(&sk[1]);
+        try b.emitArea(.nonzero, b.p.region, &sk[2]);
+    }
+    for (img[0], img[1], 0..) |a, c, j| {
+        var sum: f64 = 0;
+        for (a, c) |u, v| {
+            try std.testing.expectApproxEqAbs(v, u, @as(f32, if (j == 0) 0 else 1e-4));
+            sum += u;
+        }
+        try std.testing.expect(sum > 100);
+    }
 }
