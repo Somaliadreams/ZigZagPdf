@@ -762,7 +762,7 @@ fn tnow() i128 {
 }
 /// Forms dibujados como mucho por página. Con cada uno llamando dos veces al siguiente, unos pocos
 /// objetos piden 2^48 dibujos; los grupos repetidos se dibujan una vez y no gastan.
-const MAX_FORMS: usize = 1 << 20;
+pub const MAX_FORMS: usize = 1 << 20;
 
 pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
 pub fn dbg(comptime fmt: []const u8, args: anytype) void {

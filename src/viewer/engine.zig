@@ -466,6 +466,7 @@ fn renderRegion(r: *Renderer, page: zpdf.doc.PageInfo, j: Job) !Pixmap {
     errdefer pix.deinit(r.gpa);
     pix.fill(.{ 255, 255, 255, 255 });
     const m = Renderer.pageMatrix(page, j.wpx, j.hpx);
+    r.forms_left = zpdf.render.interp.MAX_FORMS;
     var ctx = Ctx.init(r, &pix, page.resources, m);
     defer ctx.finish();
     ctx.gs.clip_box = pix.r;

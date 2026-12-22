@@ -229,6 +229,8 @@ const Interp = struct {
     args: [MAXARGS]Arg = undefined,
     nargs: usize = 0,
     depth: u32 = 0,
+    /// Forms que se pueden leer aún: si cada uno llama dos veces al siguiente, crecen como 2^n
+    forms_left: usize = 1 << 20,
     active: [16]u32 = undefined,
     crop: Rect,
 
@@ -423,7 +425,8 @@ const Interp = struct {
     }
 
     fn doForm(it: *Interp, o: Obj, parent_res: Dict) void {
-        if (it.depth >= it.active.len) return;
+        if (it.depth >= it.active.len or it.forms_left == 0) return;
+        it.forms_left -= 1;
         const num_ref: u32 = if (o == .ref) o.ref.num else 0;
         if (num_ref != 0) {
             for (it.active[0..it.depth]) |a| if (a == num_ref) return;
