@@ -119,7 +119,7 @@ pub fn run(c: *Cpu, code: []const u32, limit: u64) EmuError!void {
         if (w == 0xD65F03C0) return; // ret
         // .8H enteras (recursiones modulares)
         switch (w & 0xFFE0FC00) {
-            0x4E608400, 0x4E609C00, 0x4E609400, 0x6E609400, 0x6E60B400 => {
+            0x4E608400, 0x4E609C00, 0x4E609400, 0x6E609400, 0x6E60B400, 0x4E60B400, 0x4E602400 => {
                 const op = w & 0xFFE0FC00;
                 inline for (0..2) |q| {
                     const a8: [8]i16 = @bitCast(c.v[rn]);
@@ -132,6 +132,8 @@ pub fn run(c: *Cpu, code: []const u32, limit: u64) EmuError!void {
                             0x4E609C00 => a8[l] *% b8[l], // mul.8h
                             0x4E609400 => d8[l] +% (a8[l] *% b8[l]), // mla.8h
                             0x6E609400 => d8[l] -% (a8[l] *% b8[l]), // mls.8h
+                            0x4E602400 => @intCast((@as(i32, a8[l]) - b8[l]) >> 1), // shsub.8h
+                            0x4E60B400 => @intCast(std.math.clamp((2 * @as(i64, a8[l]) * b8[l]) >> 16, -32768, 32767)), // sqdmulh.8h
                             0x6E60B400 => blk: { // sqrdmulh.8h
                                 const p: i32 = 2 * @as(i32, a8[l]) * @as(i32, b8[l]) + 0x8000;
                                 break :blk @intCast(std.math.clamp(p >> 16, -32768, 32767));
@@ -177,6 +179,10 @@ pub fn run(c: *Cpu, code: []const u32, limit: u64) EmuError!void {
             continue;
         }
         // lsr xd, xn, #3 (UBFM) / and xd, xn, #7 / cbz / b
+        if ((w & 0xFFFFFC00) == 0xD342FC00) {
+            c.x[rd] = c.x[rn] >> 2;
+            continue;
+        }
         if ((w & 0xFFFFFC00) == 0xD343FC00) {
             c.x[rd] = c.x[rn] >> 3;
             continue;
@@ -365,6 +371,8 @@ pub fn dis(w: u32, pc: usize, prefix: []const u8, out: []u8) []const u8 {
         0x4E609400 => "mla",
         0x6E609400 => "mls",
         0x6E60B400 => "sqrdmulh",
+        0x4E60B400 => "sqdmulh",
+        0x4E602400 => "shsub",
         else => null,
     };
     if (i3n) |n| return std.fmt.bufPrint(out, "{s} {s}, {s}, {s}", .{ n, vreg(&b1, rd, "8h"), vreg(&b2, rn, "8h"), vreg(&b3, rm, "8h") }) catch unreachable;
@@ -381,6 +389,7 @@ pub fn dis(w: u32, pc: usize, prefix: []const u8, out: []u8) []const u8 {
         return std.fmt.bufPrint(out, "dup {s}, v{d}.h[{d}]", .{ vreg(&b1, rd, "8h"), rn, idx }) catch unreachable;
     }
     if ((w & 0xFFFFFC00) == 0x3CC10400) return std.fmt.bufPrint(out, "ldr q{d}, [x{d}], #16", .{ rd, rn }) catch unreachable;
+    if ((w & 0xFFFFFC00) == 0xD342FC00) return std.fmt.bufPrint(out, "lsr x{d}, x{d}, #2", .{ rd, rn }) catch unreachable;
     if ((w & 0xFFFFFC00) == 0xD343FC00) return std.fmt.bufPrint(out, "lsr x{d}, x{d}, #3", .{ rd, rn }) catch unreachable;
     if ((w & 0xFFFFFC00) == 0x92400800) return std.fmt.bufPrint(out, "and x{d}, x{d}, #7", .{ rd, rn }) catch unreachable;
     if ((w & 0xFF000000) == 0xB4000000) {

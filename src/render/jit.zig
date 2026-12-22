@@ -284,6 +284,94 @@ pub fn compileModQR(gpa: std.mem.Allocator, pow2: bool, shift_s: u5, shift_r: u5
     return .{ .mem = mem, .f = @ptrCast(mem.ptr) };
 }
 
+/// Recurrencia (x, y) -> (y, x + k_i + y·(a_i·y + c_i)) módulo un d impar en forma de Montgomery
+/// (ver psc.ModChain.montRounds): misma firma que compileModQR, con cuatro i16 por ronda en las
+/// claves (k, máscara de y, c, nada), las constantes d, d^-1 mod 2^16 y round(2^15 / d), y un
+/// número de rondas múltiplo de 4 (mayor que 0).
+pub fn compileModMont(gpa: std.mem.Allocator) ?ModCode {
+    if (!enabled) return null;
+    if (a64.exec_ok) {
+        var gen = a64.genModMont(gpa) catch return null;
+        defer gen.deinit(gpa);
+        const mem = a64.finish(gen.words) orelse return null;
+        return .{ .mem = mem, .f = @ptrCast(@alignCast(mem.ptr)) };
+    }
+    if (!has_avx2) return null;
+    var a = Asm{ .gpa = gpa };
+    defer a.buf.deinit(gpa);
+    emitModMont(&a) catch return null;
+    const mem = platform.codeAlloc(a.buf.items.len) orelse return null;
+    @memcpy(mem[0..a.buf.items.len], a.buf.items);
+    if (!platform.codeSeal(mem)) {
+        platform.codeFree(mem);
+        return null;
+    }
+    return .{ .mem = mem, .f = @ptrCast(mem.ptr) };
+}
+
+fn emitModMont(a: *Asm) !void {
+    // rcx = xy (4*16 x, 4*16 y), rdx = claves (4 i16 por ronda), r8 = rondas, r9 = constantes
+    const VPADDW = 0xFD;
+    const VPSUBW = 0xF9;
+    const VPMULLW = 0xD5;
+    const VPMULHW = 0xE5;
+    const VPAND = 0xDB;
+    const VPMULHRSW = 0x0B; // map 2
+    const VPBROADCASTW = 0x79; // map 2
+    const vd: u4 = 8;
+    const vq: u4 = 9;
+    const vk: u4 = 10;
+    const vm: u4 = 11;
+    const vc: u4 = 12;
+    const t0: u4 = 13;
+    const t1: u4 = 14;
+    const vr: u4 = 15;
+
+    try a.bytes(&.{ 0x48, 0x81, 0xEC }); // sub rsp, 168
+    try a.d32(168);
+    for (0..10) |idx| try a.xmmStack(true, @intCast(6 + idx), @intCast(idx * 16));
+    for (0..8) |v| try a.vex(1, MOVUPD_LOAD, @intCast(v), 0, .{ .mem = .{ .base = 1, .disp = @intCast(v * 32) } }, null);
+    try a.bytes(&.{ 0xC4, 0x41, 0x7E, 0x6F, 0x01 }); // vmovdqu ymm8, [r9]
+    try a.bytes(&.{ 0xC4, 0x41, 0x7E, 0x6F, 0x49, 0x20 }); // vmovdqu ymm9, [r9 + 32]
+    try a.bytes(&.{ 0xC4, 0x41, 0x7E, 0x6F, 0x79, 0x40 }); // vmovdqu ymm15, [r9 + 64]
+    try a.bytes(&.{ 0x49, 0xC1, 0xE8, 0x02 }); // shr r8, 2
+    const top = a.buf.items.len;
+    for (0..4) |q| {
+        const X: u4 = if (q % 2 == 0) 0 else 4;
+        const Y: u4 = 4 - X;
+        for ([3]u4{ vk, vm, vc }, 0..) |rg, i| try a.vex(2, VPBROADCASTW, rg, 0, .{ .mem = .{ .base = 2, .disp = @intCast(q * 8 + i * 2) } }, null);
+        for (0..4) |vi| {
+            const x = X + @as(u4, @intCast(vi));
+            const y = Y + @as(u4, @intCast(vi));
+            try a.vex(1, VPAND, t0, vm, .{ .reg = y }, null);
+            try a.vex(1, VPADDW, t0, t0, .{ .reg = vc }, null); // a·Y + C
+            try a.vex(1, VPMULLW, t1, t0, .{ .reg = y }, null);
+            try a.vex(1, VPMULHW, t0, t0, .{ .reg = y }, null);
+            try a.vex(1, VPMULLW, t1, t1, .{ .reg = vq }, null);
+            try a.vex(1, VPADDW, x, x, .{ .reg = vk }, null);
+            try a.vex(1, VPMULHW, t1, t1, .{ .reg = vd }, null);
+            try a.vex(1, VPADDW, x, x, .{ .reg = t0 }, null);
+            try a.vex(1, VPSUBW, x, x, .{ .reg = t1 }, null);
+            if (q >= 2) {
+                try a.vex(2, VPMULHRSW, t0, x, .{ .reg = vr }, null);
+                try a.vex(1, VPMULLW, t0, t0, .{ .reg = vd }, null);
+                try a.vex(1, VPSUBW, x, x, .{ .reg = t0 }, null);
+            }
+        }
+    }
+    try a.bytes(&.{ 0x48, 0x83, 0xC2, 0x20 }); // add rdx, 32
+    try a.bytes(&.{ 0x49, 0xFF, 0xC8 }); // dec r8
+    try a.bytes(&.{ 0x0F, 0x85 }); // jnz top
+    const after: i64 = @intCast(a.buf.items.len + 4);
+    try a.d32(@bitCast(@as(i32, @intCast(@as(i64, @intCast(top)) - after))));
+    for (0..8) |v| try a.vex(1, MOVUPD_STORE, @intCast(v), 0, .{ .mem = .{ .base = 1, .disp = @intCast(v * 32) } }, null);
+    for (0..10) |idx| try a.xmmStack(false, @intCast(6 + idx), @intCast(idx * 16));
+    try a.bytes(&.{ 0x48, 0x81, 0xC4 }); // add rsp, 168
+    try a.d32(168);
+    try a.bytes(&.{ 0xC5, 0xF8, 0x77 }); // vzeroupper
+    try a.byte(0xC3); // ret
+}
+
 fn emitModQR(a: *Asm, pow2: bool, shift_s: u5, shift_r: u5) !void {
     // rcx = xy (4*16 vx, 4*16 vy), rdx = keys (i16[]), r8 = nrounds, r9 = consts ([16]i16 d, [16]i16 k/half)
     const VPADDW = 0xFD;

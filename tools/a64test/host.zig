@@ -310,6 +310,64 @@ pub fn main() !void {
         std.debug.print("modQR i16: {d} valores comparados, {d} fallos\n", .{ checked, fails });
         if (fails > 0) return error.Fail;
     }
+    // Rondas modulares de Montgomery con a·y^2 + c·y + k, a en {0, 1} (jit.compileModMont)
+    {
+        var fails: usize = 0;
+        var checked: usize = 0;
+        var g = try a64.genModMont(gpa);
+        defer g.deinit(gpa);
+        record(g);
+        for ([_]i32{ 3, 5, 997, 3001, 4021, 4093, 5003 }) |d| {
+            const cen = struct {
+                fn f(v: i64, dd: i32) i16 {
+                    const m = @mod(v, dd);
+                    return @intCast(if (m > @divFloor(dd, 2)) m - dd else m);
+                }
+            }.f;
+            const NR = 64;
+            var keys: [4 * NR]i16 align(16) = undefined;
+            var co: [NR][3]i64 = undefined;
+            for (0..NR) |q| {
+                co[q] = .{ r.uintLessThan(u8, 2), r.intRangeLessThan(i32, 0, d), r.intRangeLessThan(i32, 0, d) };
+                if (q % 3 == 0) co[q][1] = 0;
+                keys[4 * q ..][0..4].* = .{ cen(co[q][2] * 65536, d), if (co[q][0] == 1) -1 else 0, cen(co[q][1] * 65536, d), 0 };
+            }
+            var qinv: i16 = 1;
+            const d16: i16 = @intCast(d);
+            for (0..5) |_| qinv *%= 2 -% d16 *% qinv;
+            var consts: [24]i16 align(16) = undefined;
+            @memset(consts[0..8], d16);
+            @memset(consts[8..16], qinv);
+            @memset(consts[16..24], @intCast(@min(32767, @divFloor(65536 + d, 2 * d))));
+            for ([_]u64{ 4, 8, 12, 64 }) |nr| {
+                var xy: [128]i16 align(16) = undefined;
+                var want: [2][64]i64 = undefined;
+                for (0..64) |q| for (0..2) |h| {
+                    want[h][q] = r.intRangeLessThan(i32, 0, d);
+                    xy[h * 64 + q] = cen(want[h][q] * 65536, d);
+                };
+                var cpu = emu.Cpu{};
+                cpu.x[0] = @intFromPtr(&xy);
+                cpu.x[1] = @intFromPtr(&keys);
+                cpu.x[2] = nr;
+                cpu.x[3] = @intFromPtr(&consts);
+                cpu.x[31] = @intFromPtr(&stack) + stack.len * 8;
+                try emu.run(&cpu, g.words, 1 << 24);
+                for (co[0..nr]) |k| for (0..64) |q| {
+                    const y = want[1][q];
+                    const ny = @mod(want[0][q] + k[0] * y * y + k[1] * y + k[2], d);
+                    want[0][q] = y;
+                    want[1][q] = ny;
+                };
+                for (0..64) |q| for (0..2) |h| {
+                    checked += 1;
+                    if (@mod(@as(i64, xy[h * 64 + q]), d) != @mod(want[h][q] * 65536, d)) fails += 1;
+                };
+            }
+        }
+        std.debug.print("modMont i16: {d} valores comparados, {d} fallos\n", .{ checked, fails });
+        if (fails > 0) return error.Fail;
+    }
     // Prueba de sin/cos en bucle (estilo firmamento: paso + trampa trigonométrica)
     {
         const trig_code = [_]Ins{

@@ -1,10 +1,13 @@
 //! Compilador de funciones PostScript (tipo 4).
 //!
 //! 1. Ejecución simbólica: el programa se convierte en un grafo de expresiones con nodos únicos
-//!    (hash-consing), plegado de constantes y una forma normal sencilla (operandos de las
-//!    operaciones conmutativas ordenados, gt/ge -> lt/le, x - c -> x + (-c), x*1 -> x). Las
-//!    operaciones de pila (dup, exch, copy, index, roll) desaparecen. Un `if` sobre una
-//!    condición no constante se convierte en selecciones.
+//!    (hash-consing), plegado de constantes y una forma normal (operandos de las operaciones
+//!    conmutativas ordenados, gt/ge -> lt/le, x - c -> x + (-c), x + x -> 2x, los signos fuera
+//!    de sumas y productos, condiciones sin negar...), para que dos maneras de escribir la misma
+//!    cuenta den el mismo nodo. Las operaciones de pila (dup, exch, copy, index, roll)
+//!    desaparecen. Un `if` sobre una condición no constante se convierte en selecciones.
+//!    Solo se usan identidades exactas en f64; las que fallarían con un NaN (not (a >= b) es
+//!    a < b) o con el signo del cero (-(a - b) es b - a), solo si se demuestra que no importa.
 //! 2. El programa se parte en tramos que terminan en cada condicional del nivel superior. Cada
 //!    tramo se ejecuta con entradas simbólicas; dos tramos que dan el mismo grafo son la misma
 //!    función. La racha más larga de tramos iguales se ejecuta como un bucle.
@@ -14,11 +17,13 @@
 //!    q * (incremento de un periodo), solo si todo es entero y exacto en f64.
 //! 4. Los grafos se evalúan como código de registros sobre vectores de 8 carriles.
 //!
-//! El resultado es bit a bit el del intérprete (ps.zig): mismas operaciones, mismo orden.
+//! El resultado es bit a bit el del intérprete (ps.zig), salvo el signo de una salida que valga
+//! cero si el programa escribe -(a - b) (ver Zeros).
 const std = @import("std");
 const ps = @import("ps.zig");
 const Op = ps.Op;
 const jit = @import("jit.zig");
+const psc_nan = @import("psc_nan.zig");
 const Ins = ps.Ins;
 
 pub const W = 8;
@@ -30,9 +35,9 @@ const MAX_CORE = 32;
 /// altura máxima de pila para buscar el periodo en vector al terminar carriles
 const PD_MAX = 16;
 
-const Kind = enum(u8) { input, konst, un, bin, sel };
+pub const Kind = enum(u8) { input, konst, un, bin, sel };
 
-const Node = struct {
+pub const Node = struct {
     kind: Kind,
     op: Op = .push,
     a: u32 = 0,
@@ -45,8 +50,28 @@ const Key = struct { kind: Kind, op: Op, a: u32, b: u32, c: u32, bits: u64 };
 
 const Err = error{ Unsupported, OutOfMemory };
 
+/// ¿Puede verse en el resultado el signo de un cero intermedio? Todas las operaciones de ps.op1 y
+/// ps.op2 dan lo mismo con +0 y -0 (como mucho, otro cero de signo distinto; dividir por cero da
+/// 0), menos atan y exp. Si el programa no las usa, -0 y +0 son intercambiables.
+const Zeros = struct {
+    code: []const Ins,
+    same: ?bool = null,
+
+    fn interchangeable(z: *Zeros) bool {
+        if (z.same) |v| return v;
+        const v = for (z.code) |ins| {
+            if (ins.op == .atan or ins.op == .exp) break false;
+        } else true;
+        z.same = v;
+        return v;
+    }
+};
+
 const Builder = struct {
     gpa: std.mem.Allocator,
+    zeros: ?*Zeros = null,
+    /// las comparaciones que se están leyendo no ven nunca un NaN (psc_nan.zig)
+    nonan: bool = false,
     nodes: std.ArrayList(Node) = .empty,
     map: std.AutoHashMapUnmanaged(Key, u32) = .empty,
 
@@ -82,11 +107,68 @@ const Builder = struct {
     fn un(b: *Builder, op: Op, a: u32) Err!u32 {
         if (b.isK(a)) |va| return b.konst(ps.op1(op, va));
         if (op == .cvr) return a;
-        if (op == .neg) {
-            const n = b.nodes.items[a];
-            if (n.kind == .un and n.op == .neg) return n.a;
+        const n = b.nodes.items[a];
+        switch (op) {
+            .neg => {
+                if (n.kind == .un and n.op == .neg) return n.a;
+                if (n.kind == .bin) switch (n.op) {
+                    // -(x·k) = x·(-k)
+                    .mul => {
+                        if (b.isK(n.b)) |k| return b.bin(.mul, n.a, try b.konst(-k));
+                        if (b.isK(n.a)) |k| return b.bin(.mul, n.b, try b.konst(-k));
+                    },
+                    // -(x - y) = y - x, salvo que da -0 en vez de +0 cuando x = y
+                    .sub => if (b.zerosSame()) return b.bin(.sub, n.b, n.a),
+                    .add => if (b.zerosSame()) {
+                        if (b.isK(n.b)) |k| return b.bin(.sub, try b.konst(-k), n.a);
+                        if (b.isK(n.a)) |k| return b.bin(.sub, try b.konst(-k), n.b);
+                    },
+                    else => {},
+                };
+            },
+            // |-x| = |x|, ||x|| = |x|
+            .abs => if (n.kind == .un) {
+                if (n.op == .abs) return a;
+                if (n.op == .neg) return b.un(.abs, n.a);
+            },
+            .not => {
+                if (n.kind == .un and n.op == .not and b.isBool(n.a)) return n.a;
+                if (n.kind == .bin) switch (n.op) {
+                    .eq => return b.bin(.ne, n.a, n.b),
+                    .ne => return b.bin(.eq, n.a, n.b),
+                    .lt => if (b.nonan) return b.bin(.le, n.b, n.a),
+                    .le => if (b.nonan) return b.bin(.lt, n.b, n.a),
+                    else => {},
+                };
+            },
+            else => {},
         }
         return b.intern(.{ .kind = .un, .op = op, .a = a });
+    }
+
+    fn zerosSame(b: *Builder) bool {
+        return if (b.zeros) |z| z.interchangeable() else false;
+    }
+
+    /// ¿Vale siempre 0 o 1?
+    fn isBool(b: *const Builder, id: u32) bool {
+        const n = b.nodes.items[id];
+        return switch (n.kind) {
+            .konst => n.val == 0 or n.val == 1,
+            .un => n.op == .not and b.isBool(n.a),
+            .bin => switch (n.op) {
+                .lt, .le, .eq, .ne => true,
+                .@"and", .@"or", .xor => b.isBool(n.a) and b.isBool(n.b),
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    /// El operando de un cambio de signo.
+    fn negated(b: *const Builder, id: u32) ?u32 {
+        const n = b.nodes.items[id];
+        return if (n.kind == .un and n.op == .neg) n.a else null;
     }
 
     fn bin(b: *Builder, op0: Op, a0: u32, b0: u32) Err!u32 {
@@ -106,12 +188,44 @@ const Builder = struct {
             .sub => if (b.isK(y)) |vy| {
                 op = .add;
                 y = try b.konst(-vy);
+            } else if (b.negated(y)) |q| {
+                op = .add; // x - (-q)
+                y = q;
+            },
+            // dividir por una potencia de dos es multiplicar por su inversa (que es exacta)
+            .div => if (b.isK(y)) |vy| {
+                const inv = 1 / vy;
+                if (std.math.isNormal(vy) and std.math.isNormal(inv) and std.math.frexp(@abs(vy)).significand == 0.5) {
+                    op = .mul;
+                    y = try b.konst(inv);
+                }
             },
             else => {},
         }
         if (op == .mul) {
-            if (b.isK(y)) |v| if (v == 1) return x;
-            if (b.isK(x)) |v| if (v == 1) return y;
+            if (b.isK(x) != null) std.mem.swap(u32, &x, &y);
+            if (b.isK(y)) |v| {
+                if (v == 1) return x;
+                if (v == -1) return b.un(.neg, x);
+                if (b.negated(x)) |q| return b.bin(.mul, q, try b.konst(-v));
+            } else if (b.negated(x)) |p| {
+                if (b.negated(y)) |q| return b.bin(.mul, p, q);
+                return b.un(.neg, try b.bin(.mul, p, y));
+            } else if (b.negated(y)) |q| return b.un(.neg, try b.bin(.mul, x, q));
+        }
+        if (op == .mul and x == y) {
+            const n = b.nodes.items[x];
+            if (n.kind == .un and n.op == .abs) return b.bin(.mul, n.a, n.a); // |x|·|x| = x·x
+        }
+        if (op == .add) {
+            if (b.isK(x) != null) std.mem.swap(u32, &x, &y);
+            if (x == y) return b.bin(.mul, x, try b.konst(2));
+            if (b.isK(y)) |v| {
+                // x + (-0) = x; x + 0 también, salvo con x = -0
+                if (v == 0 and (std.math.signbit(v) or b.zerosSame())) return x;
+            } else if (b.negated(y)) |q| {
+                return b.bin(.sub, x, q);
+            } else if (b.negated(x)) |p| return b.bin(.sub, y, p);
         }
         switch (op) {
             .add, .mul, .eq, .ne, .@"and", .@"or", .xor => if (x > y) std.mem.swap(u32, &x, &y),
@@ -123,6 +237,14 @@ const Builder = struct {
     fn sel(b: *Builder, c: u32, t: u32, e: u32) Err!u32 {
         if (t == e) return t;
         if (b.isK(c)) |v| return if (v != 0) t else e;
+        // condiciones sin negar: con las ramas cambiadas es la misma selección
+        const n = b.nodes.items[c];
+        if (n.kind == .un and n.op == .not and b.isBool(n.a)) return b.sel(n.a, e, t);
+        if (n.kind == .bin) switch (n.op) {
+            .ne => return b.sel(try b.bin(.eq, n.a, n.b), e, t),
+            .le => if (b.nonan) return b.sel(try b.bin(.lt, n.b, n.a), e, t),
+            else => {},
+        };
         return b.intern(.{ .kind = .sel, .a = c, .b = t, .c = e });
     }
 
@@ -220,6 +342,55 @@ const Builder = struct {
     fn inputs(b: *Builder, st: *std.ArrayList(u32), n: usize) Err!void {
         st.clearRetainingCapacity();
         for (0..n) |k| try st.append(b.gpa, try b.input(k));
+    }
+};
+
+/// Grafo de code[lo..hi) con `d` entradas (para psc_nan). La memoria es de `al`.
+pub fn segGraph(al: std.mem.Allocator, code: []const Ins, lo: usize, hi: usize, d: usize, max_nodes: usize) Err!struct { nodes: []Node, outs: []u32 } {
+    if (hi - lo > 2 * max_nodes or d > MAX_STACK) return error.Unsupported;
+    var b = Builder{ .gpa = al };
+    var st: std.ArrayList(u32) = .empty;
+    try b.inputs(&st, d);
+    try b.exec(code, lo, hi, &st);
+    if (b.nodes.items.len > max_nodes) return error.Unsupported;
+    return .{ .nodes = b.nodes.items, .outs = st.items };
+}
+
+/// Los tramos del programa y lo que se sabe de cada uno, para ejecutar trozos de varios.
+const Segs = struct {
+    code: []const Ins,
+    bounds: []const usize,
+    psegs: []const ps.Seg, // los mismos límites, o vacío
+    nonan: []const bool, // por clase
+    zeros: *Zeros,
+
+    fn builder(sg: *const Segs, gpa: std.mem.Allocator) Builder {
+        return .{ .gpa = gpa, .zeros = sg.zeros };
+    }
+
+    fn noNan(sg: *const Segs, si: usize) bool {
+        return sg.nonan.len > 0 and sg.nonan[sg.psegs[si].id];
+    }
+
+    /// Builder.exec de code[lo..hi), que empieza y acaba en límites de tramo (o del programa).
+    fn exec(sg: *const Segs, b: *Builder, lo0: usize, hi: usize, st: *std.ArrayList(u32)) Err!void {
+        var lo = lo0;
+        defer b.nonan = false;
+        if (sg.nonan.len > 0) {
+            const cmp = struct {
+                fn f(x: usize, y: usize) std.math.Order {
+                    return std.math.order(x, y);
+                }
+            }.f;
+            var si = std.sort.upperBound(usize, sg.bounds, lo, cmp);
+            while (si < sg.bounds.len and sg.bounds[si] <= hi) : (si += 1) {
+                b.nonan = sg.noNan(si);
+                try b.exec(sg.code, lo, sg.bounds[si], st);
+                lo = sg.bounds[si];
+            }
+            b.nonan = false;
+        }
+        try b.exec(sg.code, lo, hi, st);
     }
 };
 
@@ -766,7 +937,7 @@ fn buildKernelLine(gpa: std.mem.Allocator, b: *Builder, nin: usize, outs: []cons
 /// Lo que se sabe de un valor en todos los puntos: está en [lo, hi]; int: es entero; nz: puede
 /// ser -0; fin: nunca es infinito ni NaN. Los extremos salen de las mismas operaciones de f64
 /// que el valor (redondear es monótono), así que valen exactamente.
-const Rng = struct {
+pub const Rng = struct {
     lo: f64 = -std.math.inf(f64),
     hi: f64 = std.math.inf(f64),
     int: bool = false,
@@ -798,7 +969,7 @@ fn mk(lo: f64, hi: f64, int: bool, nz: bool) Rng {
 /// Entero con signo de 64 bits (toInt satura): finito, sin -0.
 const RBITS: Rng = .{ .lo = -BIG, .hi = BIG, .int = true, .nz = false, .fin = true };
 
-fn rangeOf(nodes: []const Node, rg: []const Rng, id: usize, dom: ?[]const f64) Rng {
+pub fn rangeOf(nodes: []const Node, rg: []const Rng, id: usize, dom: ?[]const f64) Rng {
     const n = nodes[id];
     switch (n.kind) {
         .input => {
@@ -3363,6 +3534,14 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
         }
     }
 
+    var zeros = Zeros{ .code = code };
+    var nonan: []bool = &.{};
+    defer gpa.free(nonan);
+    if (useg) if (dom) |dm| {
+        nonan = try psc_nan.analyze(gpa, code, psegs, m, dm);
+    };
+    const sgs = Segs{ .code = code, .bounds = bounds.items, .psegs = psegs, .nonan = nonan, .zeros = &zeros };
+
     var st: std.ArrayList(u32) = .empty;
     defer st.deinit(gpa);
 
@@ -3375,7 +3554,7 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
     defer douts.deinit(gpa);
     var ok = true;
     {
-        var sb = Builder{ .gpa = gpa };
+        var sb = sgs.builder(gpa);
         defer sb.deinit();
         var sigs: std.HashMapUnmanaged([]const u32, u32, SigCtx, 80) = .empty;
         defer sigs.deinit(gpa);
@@ -3416,6 +3595,7 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
                 continue;
             }
             try sb.inputs(&st, d);
+            sb.nonan = sgs.noNan(si);
             sb.exec(code, lo, hi, &st) catch |e| switch (e) {
                 error.OutOfMemory => return e,
                 else => {
@@ -3501,7 +3681,7 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
     };
 
     if (spans.items.len == 0) {
-        var b = Builder{ .gpa = gpa };
+        var b = sgs.builder(gpa);
         defer b.deinit();
         if (code.len >= 4096) {
             const est = @min(code.len / 2, MAX_NODES);
@@ -3509,7 +3689,7 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
             b.map.ensureTotalCapacity(gpa, @intCast(est)) catch {};
         }
         try b.inputs(&st, m);
-        try b.exec(code, 0, code.len, &st);
+        try sgs.exec(&b, 0, code.len, &st);
         c.depth = st.items.len;
         if (c.depth > MAX_STACK) return error.Unsupported;
         c.sd = @max(c.depth, 1);
@@ -3541,10 +3721,10 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
     var sd: usize = m;
     {
         const d0 = dins.items[spans.items[0].s0];
-        var b = Builder{ .gpa = gpa };
+        var b = sgs.builder(gpa);
         defer b.deinit();
         try b.inputs(&st, m);
-        try b.exec(code, 0, segLo(bs, spans.items[0].s0), &st);
+        try sgs.exec(&b, 0, segLo(bs, spans.items[0].s0), &st);
         if (st.items.len != d0) return error.Unsupported;
         c.prefix = try buildKernelLine(gpa, &b, m, st.items, dom);
         sd = @max(sd, d0);
@@ -3561,10 +3741,10 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
         const step_lo = segLo(bs, sp.s0);
         const step_hi = bs[sp.s0 + sp.p - 1];
         const run_end = bs[sp.s0 + sp.p * sp.r - 1];
-        var b = Builder{ .gpa = gpa };
+        var b = sgs.builder(gpa);
         defer b.deinit();
         try b.inputs(&st, depth);
-        try b.exec(code, step_lo, step_hi, &st);
+        try sgs.exec(&b, step_lo, step_hi, &st);
         if (st.items.len != depth) return error.Unsupported;
         const k = try buildKernel(gpa, &b, depth, st.items);
         try phases.append(gpa, .{ .depth = depth, .step = k, .count = sp.r });
@@ -3602,10 +3782,10 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
             const nlo = segLo(bs, spans.items[j + 1].s0);
             const nd: usize = dins.items[spans.items[j + 1].s0];
             if (nlo > run_end) {
-                var bg = Builder{ .gpa = gpa };
+                var bg = sgs.builder(gpa);
                 defer bg.deinit();
                 try bg.inputs(&st, depth);
-                try bg.exec(code, run_end, nlo, &st);
+                try sgs.exec(&bg, run_end, nlo, &st);
                 if (st.items.len != nd) return error.Unsupported;
                 ph.glue = try buildKernelLine(gpa, &bg, depth, st.items, null);
                 sd = @max(sd, nd);
@@ -3615,10 +3795,10 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
     const last = spans.items[spans.items.len - 1];
     const dl: usize = dins.items[last.s0];
     {
-        var b = Builder{ .gpa = gpa };
+        var b = sgs.builder(gpa);
         defer b.deinit();
         try b.inputs(&st, dl);
-        try b.exec(code, bs[last.s0 + last.p * last.r - 1], code.len, &st);
+        try sgs.exec(&b, bs[last.s0 + last.p * last.r - 1], code.len, &st);
         c.suffix = try buildKernelLine(gpa, &b, dl, st.items, null);
     }
     c.depth = dl;
@@ -3696,17 +3876,20 @@ pub fn deinit(c: *Compiled, gpa: std.mem.Allocator) void {
 }
 
 // ------------------------------------------------------------------ cadenas modulares con clave
-// Reconoce cadenas de R >= 64 pasos (x, y) -> (y, (x + y^2 + k_i) mod d) con d entero constante
-// en [2, 2^24), sin depender de la forma sintáctica (aplana árboles de sumas/restas/negaciones).
+// Reconoce cadenas de R >= 64 pasos (x, y) -> (y, (x + a_i·y^2 + c_i·y + k_i) mod d) con d entero
+// constante en [2, 2^24), sin depender de la forma sintáctica: el valor que entra en cada mod se
+// desarrolla como polinomio en las dos variables, con coeficientes módulo d.
 // Ejecuta en tres niveles generales certificados exhaustivamente al compilar:
 //   - i16_qr: reducción centrada por cociente redondeado (AVX2 4×16 / NEON 6×8 en JIT nativo),
-//   - i16_mont: Montgomery i16 con reducción periódica (vectorial portátil),
-//   - i32_barrett: entero exacto en i32/i64 para cualquier d < 2^24.
+//   - i16_mont: Montgomery i16 para d impar, con a_i en {0, 1} y cualquier c_i (JIT o portátil),
+//   - i32_barrett: entero exacto en i64 para cualquier d < 2^24, solo con x + y^2 + k_i.
 
 const ModTier = enum { i16_qr, i16_mont, i32_barrett };
 
 const QRCert = struct { k: i16, s: u5, r: u5, pow2: bool, bound: i32 };
-const MontCert = struct { qinv: i16, r_mont: i32, qr: QRCert };
+/// kred: round(2^15 / d), para reducir con un producto alto redondeado.
+const MontCert = struct { qinv: i16, kred: i16, r: i32, rinv: i32 };
+const MONT_VL = 16;
 
 threadlocal var tl_mod_xy: [64][128]i16 align(32) = undefined;
 
@@ -3715,11 +3898,14 @@ const ModChain = struct {
     rounds: usize,
     tier: ModTier,
     qr: QRCert = .{ .k = 0, .s = 0, .r = 0, .pow2 = false, .bound = 0 },
-    qinv: i16 = 0,
-    r_mont: i32 = 1,
+    mont: MontCert = .{ .qinv = 0, .kred = 0, .r = 1, .rinv = 1 },
+    /// a_i y c_i de cada ronda, módulo d (vacío: todas x + y^2 + k_i)
+    coefs: [][2]i32 = &.{},
     keys_i32: []i32 = &.{},
     keys_i16: []align(16) i16 = &.{},
-    consts_16: [32]i16 align(32) = [_]i16{0} ** 32,
+    /// claves de i16_mont, cuatro por ronda: k_i·2^16, máscara de y (a_i), c_i·2^16, nada
+    keys_m: []align(16) i16 = &.{},
+    consts_16: [48]i16 align(32) = [_]i16{0} ** 48,
     dom: []f64 = &.{},
     prefix: Kernel,
     suffix: Kernel,
@@ -3730,16 +3916,71 @@ const ModChain = struct {
         if (mc.native) |*n| n.deinit();
         if (mc.keys_i32.len > 0) gpa.free(mc.keys_i32);
         if (mc.keys_i16.len > 0) gpa.free(mc.keys_i16);
+        if (mc.keys_m.len > 0) gpa.free(mc.keys_m);
+        if (mc.coefs.len > 0) gpa.free(mc.coefs);
         if (mc.dom.len > 0) gpa.free(mc.dom);
         mc.prefix.deinit(gpa);
         mc.suffix.deinit(gpa);
+    }
+
+    /// x (0..d) como lo llevan las rondas en i16: centrado y, en i16_mont, multiplicado por 2^16.
+    inline fn toState(mc: *const ModChain, x0: i32) i16 {
+        var x = x0;
+        if (mc.tier == .i16_mont) x = @intCast(@mod(@as(i64, x) * mc.mont.r, mc.d));
+        if (x > @divFloor(mc.d, 2)) x -= mc.d;
+        return @intCast(x);
+    }
+
+    inline fn fromState(mc: *const ModChain, v: i16) i32 {
+        if (mc.tier == .i16_mont) return @intCast(@mod(@as(i64, v) * mc.mont.rinv, mc.d));
+        var x: i32 = v;
+        while (x < 0) x += mc.d;
+        while (x >= mc.d) x -= mc.d;
+        return x;
+    }
+
+    /// `n` rondas desde la r0 con el código nativo (x: xy[0..step], y: xy[step..2 * step]).
+    fn runNative(mc: *const ModChain, nat: jit.ModCode, xy: [*]align(32) i16, step: usize, r0: usize, n: usize) void {
+        if (mc.tier != .i16_mont) return nat.f(@ptrCast(xy), mc.keys_i16.ptr + r0, n, &mc.consts_16);
+        // el nativo va de cuatro en cuatro
+        const n4 = n & ~@as(usize, 3);
+        if (n4 > 0) nat.f(@ptrCast(xy), mc.keys_m.ptr + 4 * r0, n4, &mc.consts_16);
+        if (n4 < n) mc.montRounds(xy, xy + step, step, r0 + n4, n - n4);
+    }
+
+    /// Rondas de i16_mont en vectores portátiles. Con Y = y·2^16, el producto de Montgomery de Y
+    /// por (Y o 0) + c·2^16 es (a·y^2 + c·y)·2^16.
+    fn montRounds(mc: *const ModChain, x: [*]i16, y: [*]i16, cnt: usize, r0: usize, n: usize) void {
+        const V16 = @Vector(MONT_VL, i16);
+        const V32 = @Vector(MONT_VL, i32);
+        const sh: @Vector(MONT_VL, u5) = @splat(16);
+        const vd: V16 = @splat(@intCast(mc.d));
+        const vq: V16 = @splat(mc.mont.qinv);
+        const vk: V16 = @splat(mc.mont.kred);
+        var i: usize = 0;
+        while (i + MONT_VL <= cnt) : (i += MONT_VL) {
+            var a: V16 = x[i..][0..MONT_VL].*;
+            var b: V16 = y[i..][0..MONT_VL].*;
+            for (r0..r0 + n) |q| {
+                const key = mc.keys_m[4 * q ..][0..4];
+                const m = (b & @as(V16, @splat(key[1]))) +% @as(V16, @splat(key[2]));
+                const hi: V16 = @truncate((@as(V32, b) * @as(V32, m)) >> sh);
+                const u = b *% m *% vq;
+                const lo: V16 = @truncate((@as(V32, u) * @as(V32, vd)) >> sh);
+                const t = a +% @as(V16, @splat(key[0])) +% hi -% lo;
+                const e: V16 = @truncate((@as(V32, t) * @as(V32, vk) * @as(V32, @splat(2)) + @as(V32, @splat(0x8000))) >> sh);
+                a = b;
+                b = t -% e *% vd;
+            }
+            x[i..][0..MONT_VL].* = a;
+            y[i..][0..MONT_VL].* = b;
+        }
     }
 
     fn evalBatch(mc: *const ModChain, in: []const f64, out: []f64, count: usize, dom: ?[]const f64, m: usize, n: usize) void {
         if (count == 0) return;
         const eff_dom: ?[]const f64 = dom orelse if (mc.dom.len > 0) mc.dom else null;
         const d = mc.d;
-        const khalf = @divFloor(d, 2);
         const CH: usize = 64;
         var xs: [CH]i32 = undefined;
         var ys: [CH]i32 = undefined;
@@ -3785,12 +4026,8 @@ const ModChain = struct {
                             if (g + l >= cnt) break;
                             const fx = pregs[mc.prefix.outs[0]][l];
                             const fy = pregs[mc.prefix.outs[1]][l];
-                            var x: i32 = @intCast(@mod(@as(i64, @intFromFloat(@trunc(fx))), d));
-                            var y: i32 = @intCast(@mod(@as(i64, @intFromFloat(@trunc(fy))), d));
-                            if (x > khalf) x -= d;
-                            if (y > khalf) y -= d;
-                            tl_mod_xy[g_idx][g + l] = @intCast(x);
-                            tl_mod_xy[g_idx][step + g + l] = @intCast(y);
+                            tl_mod_xy[g_idx][g + l] = mc.toState(@intCast(@mod(@as(i64, @intFromFloat(@trunc(fx))), d)));
+                            tl_mod_xy[g_idx][step + g + l] = mc.toState(@intCast(@mod(@as(i64, @intFromFloat(@trunc(fy))), d)));
                         }
                     }
                     for (cnt..step) |l| {
@@ -3803,7 +4040,7 @@ const ModChain = struct {
                 while (r0 < mc.rounds) : (r0 += RBLK) {
                     const rn = @min(RBLK, mc.rounds - r0);
                     for (0..nblocks) |bi| {
-                        nat.f(@ptrCast(&tl_mod_xy[bi]), mc.keys_i16.ptr + r0, rn, &mc.consts_16);
+                        mc.runNative(nat, &tl_mod_xy[bi], step, r0, rn);
                     }
                 }
                 // 3. Sufijo -> salidas
@@ -3817,14 +4054,8 @@ const ModChain = struct {
                         var vy: V = @splat(0);
                         for (0..W) |l| {
                             if (g + l < cnt) {
-                                var x: i32 = tl_mod_xy[g_idx][g + l];
-                                var y: i32 = tl_mod_xy[g_idx][step + g + l];
-                                while (x < 0) x += d;
-                                while (x >= d) x -= d;
-                                while (y < 0) y += d;
-                                while (y >= d) y -= d;
-                                vx[l] = @floatFromInt(x);
-                                vy[l] = @floatFromInt(y);
+                                vx[l] = @floatFromInt(mc.fromState(tl_mod_xy[g_idx][g + l]));
+                                vy[l] = @floatFromInt(mc.fromState(tl_mod_xy[g_idx][step + g + l]));
                             }
                         }
                         xregs[0] = vx;
@@ -3874,23 +4105,13 @@ const ModChain = struct {
             if (mc.native) |nat| {
                 var xy: [128]i16 align(32) = [_]i16{0} ** 128;
                 for (0..step) |l| {
-                    var x = xs[l];
-                    var y = ys[l];
-                    if (x > khalf) x -= d;
-                    if (y > khalf) y -= d;
-                    xy[l] = @intCast(x);
-                    xy[step + l] = @intCast(y);
+                    xy[l] = mc.toState(xs[l]);
+                    xy[step + l] = mc.toState(ys[l]);
                 }
-                nat.f(@ptrCast(&xy), mc.keys_i16.ptr, mc.rounds, &mc.consts_16);
+                mc.runNative(nat, &xy, step, 0, mc.rounds);
                 for (0..cnt) |l| {
-                    var x: i32 = xy[l];
-                    var y: i32 = xy[step + l];
-                    while (x < 0) x += d;
-                    while (x >= d) x -= d;
-                    while (y < 0) y += d;
-                    while (y >= d) y -= d;
-                    xs[l] = x;
-                    ys[l] = y;
+                    xs[l] = mc.fromState(xy[l]);
+                    ys[l] = mc.fromState(xy[step + l]);
                 }
             } else switch (mc.tier) {
                 .i16_qr => mc.runQRPortable(xs[0..step], ys[0..step]),
@@ -4003,18 +4224,15 @@ const ModChain = struct {
     }
 
     fn runMontPortable(mc: *const ModChain, xs: []i32, ys: []i32) void {
-        // Fallback general para d impar cuando QR no certifica
-        const d: i64 = mc.d;
+        var xy: [2][64]i16 = undefined;
         for (0..xs.len) |l| {
-            var x: i64 = xs[l];
-            var y: i64 = ys[l];
-            for (mc.keys_i32) |k| {
-                const ny = @rem(x + y * y + k, d);
-                x = y;
-                y = ny;
-            }
-            xs[l] = @intCast(x);
-            ys[l] = @intCast(y);
+            xy[0][l] = mc.toState(xs[l]);
+            xy[1][l] = mc.toState(ys[l]);
+        }
+        mc.montRounds(&xy[0], &xy[1], xs.len, 0, mc.rounds);
+        for (0..xs.len) |l| {
+            xs[l] = mc.fromState(xy[0][l]);
+            ys[l] = mc.fromState(xy[1][l]);
         }
     }
 
@@ -4091,47 +4309,122 @@ fn certifyQR(d: i32) ?QRCert {
     return null;
 }
 
-/// Aplana un árbol de add/sub/neg en términos no constantes (signo, id) y una constante entera.
-const SumTerm = struct { neg: bool, id: u32 };
-fn flattenSum(nodes: []const Node, root_id: u32, terms: *[8]SumTerm, nterms: *usize, ksum: *f64) bool {
-    const Entry = struct { id: u32, neg: bool };
-    var stk: [64]Entry = undefined;
-    var sp: usize = 1;
-    stk[0] = .{ .id = root_id, .neg = false };
-    var steps: usize = 0;
-    while (sp > 0) {
-        if (steps >= 64) return false;
-        steps += 1;
-        sp -= 1;
-        const e = stk[sp];
-        const nd = nodes[e.id];
-        if (nd.kind == .konst) {
-            if (!std.math.isFinite(nd.val) or nd.val != @trunc(nd.val)) return false;
-            ksum.* += if (e.neg) -nd.val else nd.val;
-            if (@abs(ksum.*) >= EXACT) return false;
-            continue;
+/// ¿Caben en i16 las rondas de i16_mont con este d? De cada cuatro rondas, las dos primeras se
+/// quedan sin reducir (así va el código nativo); se acota cada valor y la reducción se comprueba
+/// para todos los que le pueden llegar.
+fn certifyMont(d: i32) ?MontCert {
+    if (d < 3 or d > 16383 or d & 1 == 0) return null;
+    const half = @divFloor(d, 2); // cota de las claves
+    const kred: i32 = @divFloor(65536 + d, 2 * d); // round(2^15 / d)
+    var qinv: i16 = 1;
+    const d16: i16 = @intCast(d);
+    for (0..5) |_| qinv *%= 2 -% d16 *% qinv;
+    // |producto de Montgomery| de Y (|Y| <= b) por el factor (|m| <= b + half)
+    const T = struct {
+        fn f(b: i32, h: i32) i32 {
+            return @intCast(@divFloor(@as(i64, b) * (b + h), 65536) + h + 2);
         }
-        if (nd.kind == .un and nd.op == .neg) {
-            if (sp >= stk.len) return false;
-            stk[sp] = .{ .id = nd.a, .neg = !e.neg };
-            sp += 1;
-            continue;
+    }.f;
+    var B: i32 = half; // cota tras reducir (y del estado inicial)
+    for (0..16) |_| {
+        const n0 = B + half + T(B, half);
+        const n1 = B + half + T(n0, half);
+        const n2 = n0 + half + T(n1, half);
+        const n3 = n1 + half + T(B, half);
+        const top = @max(@max(n0, n1), @max(n2, n3));
+        if (top + half > 32767) return null;
+        var max_out: i32 = 0;
+        var t: i32 = -top;
+        while (t <= top) : (t += 1) {
+            const q = (2 * t * kred + 0x8000) >> 16;
+            max_out = @max(max_out, @as(i32, @intCast(@abs(t - q * d))));
         }
-        if (nd.kind == .bin and (nd.op == .add or nd.op == .sub)) {
-            if (sp + 2 > stk.len) return false;
-            stk[sp] = .{ .id = nd.a, .neg = e.neg };
-            stk[sp + 1] = .{ .id = nd.b, .neg = if (nd.op == .sub) !e.neg else e.neg };
-            sp += 2;
-            continue;
+        if (max_out <= B) {
+            const rr: i32 = @intCast(@mod(@as(i64, 65536), d));
+            var inv: i32 = 1; // 2^-16 mod d: 16 mitades
+            for (0..16) |_| inv = if (inv & 1 == 0) inv >> 1 else (inv + d) >> 1;
+            return .{ .qinv = qinv, .kred = @intCast(kred), .r = rr, .rinv = inv };
         }
-        if (nterms.* >= terms.len) return false;
-        terms[nterms.*] = .{ .neg = e.neg, .id = e.id };
-        nterms.* += 1;
+        B = max_out + 8;
     }
-    return true;
+    return null;
 }
 
-const StepMatch = struct { x_id: u32, y_id: u32, d: i32, k: i32 };
+/// k + x·X + y·Y + yy·Y^2 con coeficientes módulo d; bad: tiene otros términos.
+const Poly = struct {
+    k: i64 = 0,
+    x: i64 = 0,
+    y: i64 = 0,
+    yy: i64 = 0,
+    bad: bool = false,
+
+    fn add(p: Poly, q: Poly, sg: i64, d: i64) Poly {
+        return .{ .k = @mod(p.k + sg * q.k, d), .x = @mod(p.x + sg * q.x, d), .y = @mod(p.y + sg * q.y, d), .yy = @mod(p.yy + sg * q.yy, d), .bad = p.bad or q.bad };
+    }
+    fn mul(p: Poly, q: Poly, d: i64) Poly {
+        const cross = (p.x != 0 and (q.x != 0 or q.y != 0 or q.yy != 0)) or (q.x != 0 and (p.y != 0 or p.yy != 0)) or
+            (p.yy != 0 and (q.y != 0 or q.yy != 0)) or (q.yy != 0 and p.y != 0);
+        return .{
+            .k = @mod(p.k * q.k, d),
+            .x = @mod(p.k * q.x + p.x * q.k, d),
+            .y = @mod(p.k * q.y + p.y * q.k, d),
+            .yy = @mod(@mod(p.k * q.yy + p.yy * q.k, d) + p.y * q.y, d),
+            .bad = p.bad or q.bad or cross,
+        };
+    }
+};
+
+/// Desarrolla como polinomio en dos hojas un valor entero hecho de sumas y productos exactos
+/// (enteros por debajo de 2^53, según rangeOf). Una hoja es todo lo que no sea eso.
+const Expand = struct {
+    nodes: []const Node,
+    rg: []const Rng,
+    d: i64,
+    leaf: [2]u32 = undefined,
+    nl: usize = 0,
+    budget: usize = 64,
+    y: u32 = 0, // en la segunda pasada, la hoja que es Y (la otra es X)
+
+    fn inner(e: *const Expand, id: u32) bool {
+        const n = e.nodes[id];
+        const g = e.rg[id];
+        if (!g.fin or !g.int or g.lo <= -EXACT or g.hi >= EXACT) return false;
+        return switch (n.kind) {
+            .un => n.op == .neg,
+            .bin => n.op == .add or n.op == .sub or n.op == .mul,
+            else => false,
+        };
+    }
+
+    fn collect(e: *Expand, id: u32) bool {
+        if (e.budget == 0) return false;
+        e.budget -= 1;
+        const n = e.nodes[id];
+        if (n.kind == .konst) return std.math.isFinite(n.val) and n.val == @trunc(n.val) and @abs(n.val) < EXACT;
+        if (e.inner(id)) return e.collect(n.a) and (n.kind == .un or e.collect(n.b));
+        for (e.leaf[0..e.nl]) |l| if (l == id) return true;
+        if (e.nl == 2) return false;
+        e.leaf[e.nl] = id;
+        e.nl += 1;
+        return true;
+    }
+
+    fn poly(e: *const Expand, id: u32) Poly {
+        const n = e.nodes[id];
+        if (n.kind == .konst) return .{ .k = @mod(@as(i64, @intFromFloat(n.val)), e.d) };
+        if (!e.inner(id)) return if (id == e.y) .{ .y = 1 } else .{ .x = 1 };
+        const p = e.poly(n.a);
+        if (n.kind == .un) return Poly.add(.{}, p, -1, e.d);
+        const q = e.poly(n.b);
+        return switch (n.op) {
+            .add => p.add(q, 1, e.d),
+            .sub => p.add(q, -1, e.d),
+            else => p.mul(q, e.d),
+        };
+    }
+};
+
+const StepMatch = struct { x_id: u32, y_id: u32, d: i32, k: i32, a: i32, c: i32 };
 fn matchModStep(nodes: []const Node, rg: []const Rng, id: u32) ?StepMatch {
     const n = nodes[id];
     if (n.kind != .bin or n.op != .mod) return null;
@@ -4141,24 +4434,18 @@ fn matchModStep(nodes: []const Node, rg: []const Rng, id: u32) ?StepMatch {
     const d: i32 = @intFromFloat(dn.val);
     const sr = rg[n.a];
     if (!sr.fin or !sr.int or sr.lo < 0 or sr.hi >= EXACT) return null;
-    var terms: [8]SumTerm = undefined;
-    var nt: usize = 0;
-    var ksum: f64 = 0;
-    if (!flattenSum(nodes, n.a, &terms, &nt, &ksum)) return null;
-    if (nt != 2 or terms[0].neg or terms[1].neg) return null;
-    var x_id: u32 = 0;
-    var y_id: u32 = 0;
-    const n0 = nodes[terms[0].id];
-    const n1 = nodes[terms[1].id];
-    if (n0.kind == .bin and n0.op == .mul and n0.a == n0.b) {
-        y_id = n0.a;
-        x_id = terms[1].id;
-    } else if (n1.kind == .bin and n1.op == .mul and n1.a == n1.b) {
-        y_id = n1.a;
-        x_id = terms[0].id;
-    } else return null;
-    const kmod: i64 = @mod(@as(i64, @intFromFloat(ksum)), d);
-    return .{ .x_id = x_id, .y_id = y_id, .d = d, .k = @intCast(kmod) };
+    var e = Expand{ .nodes = nodes, .rg = rg, .d = d };
+    if (!e.collect(n.a) or e.nl != 2) return null;
+    // Y suele ser la más nueva (el paso anterior); si no cuadra, la otra
+    const hi = @max(e.leaf[0], e.leaf[1]);
+    const lo = @min(e.leaf[0], e.leaf[1]);
+    for ([2]u32{ hi, lo }) |y| {
+        e.y = y;
+        const p = e.poly(n.a);
+        if (p.bad or p.x != 1 or (p.y == 0 and p.yy == 0)) continue;
+        return .{ .x_id = if (y == hi) lo else hi, .y_id = y, .d = d, .k = @intCast(p.k), .a = @intCast(p.yy), .c = @intCast(p.y) };
+    }
+    return null;
 }
 
 fn buildSuffixKernel(gpa: std.mem.Allocator, b: *const Builder, final_x: u32, final_y: u32, outs: []const u32, chain_mark: []const bool) Err!Kernel {
@@ -4246,7 +4533,7 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
     defer gpa.free(rg);
     for (0..nn) |id| rg[id] = if (reach[id]) rangeOf(nodes, rg, id, dom) else .{};
 
-    // Busca la cadena más larga de pasos (x, y) -> (y, (x + y^2 + k_i) mod d)
+    // Busca la cadena más larga de pasos (x, y) -> (y, (x + a_i·y^2 + c_i·y + k_i) mod d)
     var best_end: u32 = 0;
     var best_len: usize = 0;
     var best_d: i32 = 0;
@@ -4282,6 +4569,10 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
     // Recolecta claves y marca nodos internos de la cadena
     const keys_i32 = try gpa.alloc(i32, best_len);
     errdefer gpa.free(keys_i32);
+    var coefs = try gpa.alloc([2]i32, best_len);
+    defer if (coefs.len > 0) gpa.free(coefs);
+    var pure = true; // todas x + y^2 + k_i
+    var small = true; // a_i en {0, 1}
     const chain_mark = try gpa.alloc(bool, nn);
     defer gpa.free(chain_mark);
     @memset(chain_mark, false);
@@ -4292,7 +4583,13 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
     var kpos = best_len;
     while (kpos > 0) {
         kpos -= 1;
-        const sm = matchModStep(nodes, rg, cur) orelse return null;
+        const sm = matchModStep(nodes, rg, cur) orelse {
+            gpa.free(keys_i32);
+            return null;
+        };
+        coefs[kpos] = .{ sm.a, sm.c };
+        if (sm.a != 1 or sm.c != 0) pure = false;
+        if (sm.a > 1) small = false;
         if (kpos == best_len - 1) final_x = sm.y_id;
         if (kpos == 0) {
             init_x = sm.x_id;
@@ -4310,8 +4607,17 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
         gpa.free(keys_i32);
         return null;
     }
+    const qr = if (pure) certifyQR(best_d) else null;
+    const mont = if (qr == null and small) certifyMont(best_d) else null;
+    if (mont == null and !pure) {
+        gpa.free(keys_i32);
+        return null;
+    }
     // Verifica que prefijo solo use entradas y no sea enorme
-    var prefix = buildKernel(gpa, b, m, &.{ init_x, init_y }) catch return null;
+    var prefix = buildKernel(gpa, b, m, &.{ init_x, init_y }) catch {
+        gpa.free(keys_i32);
+        return null;
+    };
     errdefer prefix.deinit(gpa);
     if (prefix.code.len > 64 or prefix.nregs > 64) {
         prefix.deinit(gpa);
@@ -4343,7 +4649,31 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
         .prefix = prefix,
         .suffix = suffix,
     };
-    if (certifyQR(best_d)) |qc| {
+    if (mont) |mt| {
+        mc.tier = .i16_mont;
+        mc.mont = mt;
+        mc.coefs = coefs;
+        coefs = &.{};
+        const km = try gpa.alignedAlloc(i16, .@"16", best_len * 4);
+        for (keys_i32, mc.coefs, 0..) |kv, co, q| {
+            km[4 * q ..][0..4].* = .{ mc.toState(kv), if (co[0] != 0) -1 else 0, mc.toState(co[1]), 0 };
+        }
+        mc.keys_m = km;
+        const L: usize = if (jit.a64.exec_ok) 8 else 16;
+        for ([3]i16{ @intCast(best_d), mt.qinv, mt.kred }, 0..) |v, q| @memset(mc.consts_16[q * L ..][0..L], v);
+        if (jit.mod_qr_pix > 0 and !std.process.hasEnvVarConstant("ZPDF_NOJIT")) {
+            if (jit.compileModMont(gpa)) |nat| {
+                if (verifyModNative(&mc, nat, jit.mod_qr_pix)) {
+                    mc.native = nat;
+                    mc.vec_pix = jit.mod_qr_pix;
+                } else {
+                    var bad = nat;
+                    bad.deinit();
+                }
+            }
+        }
+    }
+    if (qr) |qc| {
         mc.tier = .i16_qr;
         mc.qr = qc;
         const pad = (best_len + 7) & ~@as(usize, 7);
@@ -4399,35 +4729,35 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
 
 fn verifyModNative(mc: *const ModChain, nat: jit.ModCode, npix: usize) bool {
     const d = mc.d;
-    const khalf = @divFloor(d, 2);
     const d64: i64 = d;
     const seeds = [_]i32{ 0, 1, d - 1, d - 2, @divFloor(d, 2), @divFloor(d, 2) + 1, @divFloor(d, 3), 17 };
-    const checks = [_]usize{ mc.rounds, 1, 3 };
+    const checks = [_]usize{ mc.rounds, 1, 3, 4, 14 };
     for (checks) |nr| {
         if (nr > mc.rounds) continue;
         var xy: [128]i16 align(32) = [_]i16{0} ** 128;
         var rx: [64]i64 = undefined;
         var ry: [64]i64 = undefined;
         for (0..npix) |p| {
-            const x0 = if (p < seeds.len) seeds[p] else @as(i32, @intCast((p * 97 + 13) % @as(usize, @intCast(d))));
-            const y0 = if (p < seeds.len) seeds[(p + 3) % seeds.len] else @as(i32, @intCast((p * 193 + 7) % @as(usize, @intCast(d))));
-            xy[p] = @intCast(if (x0 > khalf) x0 - d else x0);
-            xy[npix + p] = @intCast(if (y0 > khalf) y0 - d else y0);
+            const x0 = if (p < seeds.len) @mod(seeds[p], d) else @as(i32, @intCast((p * 97 + 13) % @as(usize, @intCast(d))));
+            const y0 = if (p < seeds.len) @mod(seeds[(p + 3) % seeds.len], d) else @as(i32, @intCast((p * 193 + 7) % @as(usize, @intCast(d))));
+            xy[p] = mc.toState(x0);
+            xy[npix + p] = mc.toState(y0);
             rx[p] = x0;
             ry[p] = y0;
         }
-        nat.f(@ptrCast(&xy), mc.keys_i16.ptr, nr, &mc.consts_16);
+        mc.runNative(nat, &xy, npix, 0, nr);
         for (0..npix) |p| {
             if (!(p < 8 or (p & 7) == 0 or p == npix - 1)) continue;
             var x = rx[p];
             var y = ry[p];
-            for (mc.keys_i32[0..nr]) |kv| {
-                const ny = @rem(x + y * y + kv, d64);
+            for (mc.keys_i32[0..nr], 0..) |kv, q| {
+                const co: [2]i32 = if (mc.coefs.len > 0) mc.coefs[q] else .{ 1, 0 };
+                const ny = @rem(x + co[0] * y * y + co[1] * y + kv, d64);
                 x = y;
                 y = ny;
             }
-            const gx = @mod(@as(i64, xy[p]), d64);
-            const gy = @mod(@as(i64, xy[npix + p]), d64);
+            const gx = @as(i64, mc.fromState(xy[p]));
+            const gy = @as(i64, mc.fromState(xy[npix + p]));
             if (gx != x or gy != y) return false;
         }
     }
@@ -4769,5 +5099,107 @@ test "psc: modchain igual al intérprete" {
         try std.testing.expectEqual(cs.pow2, c.mod_chain.?.qr.pow2);
         try std.testing.expectEqual(cs.rounds, c.mod_chain.?.rounds);
         if (jit.mod_qr_pix > 0) try std.testing.expect(c.mod_chain.?.native != null);
+    }
+}
+
+test "psc: formas distintas del mismo paso dan un solo bucle" {
+    const gpa = std.testing.allocator;
+    // cada una dice lo mismo que la primera: 2x = x + x, b - a = -(a - b), lt = ge not, ramas
+    // cambiadas, restas de negados, giros de pila...
+    const pasos = [_][]const u8{
+        "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll} if\n",
+        "2 copy dup mul exch dup mul add 4 ge not {2 copy mul dup add 3 1 roll 1 copy mul exch dup mul sub neg 4 index add exch 3 index add 3 2 roll -1 sub 3 1 roll} if\n",
+        "1 index dup mul 1 index dup mul add 4 exch le {} {2 copy mul .5 div 3 1 roll dup mul neg exch dup mul add 4 index add exch 3 index neg sub 3 -1 roll 1 add 3 1 roll} ifelse\n",
+        "2 copy neg dup mul exch neg dup mul add 4 lt not not {2 copy neg mul -2 mul 3 1 roll dup mul exch dup mul exch neg add 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll} if\n",
+    };
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "{ 0 0 0\n");
+    var rng = std.Random.DefaultPrng.init(11);
+    for (0..300) |_| try src.appendSlice(gpa, pasos[rng.random().uintLessThan(usize, pasos.len)]);
+    try src.appendSlice(gpa, "pop pop 3 1 roll pop pop dup 300 ge {pop 0 0 0} {sqrt 40 mul dup sin 1 add 2 div exch dup 50 add sin 1 add 2 div exch 110 add sin 1 add 2 div} ifelse }");
+    var pts: [2 * 80]f64 = undefined;
+    for (0..80) |i| {
+        pts[2 * i] = -2.1 + 2.8 * rng.random().float(f64);
+        pts[2 * i + 1] = -1.4 + 2.8 * rng.random().float(f64);
+    }
+    pts[0..6].* = .{ 0, 0, 0, -0.0, -0.1, 0.1 };
+    const dom = [_]f64{ -2.1, 0.7, -1.4, 1.4 };
+    try checkSameDom(src.items, 2, 3, &pts, &dom);
+    var p = try ps.parse(gpa, src.items);
+    defer p.deinit(gpa);
+    const c = try compileSegs(gpa, p.code, p.segs, 2, 3, &dom);
+    defer deinit(c, gpa);
+    try std.testing.expectEqual(@as(usize, 1), c.phases.len);
+    try std.testing.expect(c.count >= 299);
+}
+
+test "psc: con NaN posible, ge not no es lt" {
+    const gpa = std.testing.allocator;
+    // x crece hasta infinito, y inf - inf = NaN: la comparación con NaN sale falsa y su
+    // negación, cierta
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "{ 0 exch\n");
+    for (0..40) |i| try src.appendSlice(gpa, if (i % 2 == 0)
+        "dup dup mul dup sub 1 ge not { exch 1 add exch dup mul } if\n"
+    else
+        "dup dup mul dup sub 1 lt { exch 1 add exch dup mul } if\n");
+    try src.appendSlice(gpa, "pop }");
+    try checkSameDom(src.items, 1, 1, &.{ 0.5, 1, 2, 3, 100, -7 }, &.{ -1000, 1000 });
+    // lo mismo sin poder acotar una rama
+    try checkSameDom("{ dup dup mul dup mul dup mul dup mul dup mul dup mul dup mul dup mul dup mul dup mul dup mul dup mul dup sub 0 ge not {1} {2} ifelse exch pop }", 1, 1, &.{ 0.5, 1, 2, 3, -7 }, &.{ -1000, 1000 });
+    // atan y exp ven el signo del cero: -(a - b) no se cambia
+    try checkSameDom("{ dup dup sub neg exch pop -1 atan }", 1, 1, &.{ 0.5, 1 }, &.{ -10, 10 });
+}
+
+test "psc: modchain con rondas lineales y cuadráticas" {
+    const gpa = std.testing.allocator;
+    const formas = [_][]const u8{ // k, c, d (c = 0: cuadrática)
+        "dup dup mul {k} add 3 -1 roll add {d} mod\n",
+        "dup {c} mul {k} add 3 -1 roll add {d} mod\n",
+        "exch 1 index {k} exch {c} mul add add {d} mod\n",
+        "dup dup {c} add mul {k} add 3 -1 roll add {d} mod\n", // y^2 + c·y
+        "dup dup mul 3 -1 roll add {k} neg sub {d} mod\n",
+    };
+    var rng = std.Random.DefaultPrng.init(31);
+    const r = rng.random();
+    for ([_]u32{ 3, 7, 997, 3001, 4021, 4093, 4096, 5003, 6007 }) |d| {
+        for ([_]usize{ 200, 203, 5001 }) |rounds| {
+            if (rounds > 300 and d != 4021) continue;
+            var src: std.ArrayList(u8) = .empty;
+            defer src.deinit(gpa);
+            try src.appendSlice(gpa, "{ cvi 2 -1 roll cvi exch\n");
+            for (0..rounds) |_| {
+                var f = formas[r.uintLessThan(usize, formas.len)];
+                while (std.mem.indexOfScalar(u8, f, '{')) |i| {
+                    try src.appendSlice(gpa, f[0..i]);
+                    var buf: [16]u8 = undefined;
+                    const v = switch (f[i + 1]) {
+                        'k' => r.uintLessThan(u32, d),
+                        'c' => 1 + r.uintLessThan(u32, d - 1),
+                        else => d,
+                    };
+                    try src.appendSlice(gpa, try std.fmt.bufPrint(&buf, "{d}", .{v}));
+                    f = f[i + 3 ..];
+                }
+                try src.appendSlice(gpa, f);
+            }
+            var buf: [96]u8 = undefined;
+            try src.appendSlice(gpa, try std.fmt.bufPrint(&buf, "exch {d} div exch {d} div 1 2 index sub }}", .{ d - 1, d - 1 }));
+            var pts: [2 * 200]f64 = undefined;
+            for (&pts) |*v| v.* = r.float(f64) * 1000;
+            const dom = [_]f64{ 0, 1000, 0, 1000 };
+            try checkSameDom(src.items, 2, 3, &pts, &dom);
+            var p = try ps.parse(gpa, src.items);
+            defer p.deinit(gpa);
+            const c = try compileSegs(gpa, p.code, p.segs, 2, 3, &dom);
+            defer deinit(c, gpa);
+            if (d % 2 == 1) {
+                try std.testing.expect(c.mod_chain != null);
+                try std.testing.expectEqual(ModTier.i16_mont, c.mod_chain.?.tier);
+                if (jit.mod_qr_pix > 0) try std.testing.expect(c.mod_chain.?.native != null);
+            }
+        }
     }
 }

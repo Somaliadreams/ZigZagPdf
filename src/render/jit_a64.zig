@@ -1427,6 +1427,65 @@ pub fn genModQR(gpa: std.mem.Allocator, pow2: bool, shift_s: u5, shift_r: u5) Er
     return .{ .words = try a.buf.toOwnedSlice(gpa), .loop_words = loop_words, .passes = 1, .quads = 8 };
 }
 
+/// Rondas de psc.ModChain.montRounds (ver jit.compileModMont): (x0=xy, x1=claves, x2=rondas,
+/// x3=constantes [d×8, d^-1×8, round(2^15/d)×8]). 64 píxeles en 8 vectores.
+pub fn genModMont(gpa: std.mem.Allocator) Error!Gen {
+    const AND16B: u32 = 0x4E201C00;
+    const SQDMULH8H: u32 = 0x4E60B400;
+    const SHSUB8H: u32 = 0x4E602400;
+    var a = Asm{ .gpa = gpa };
+    errdefer a.buf.deinit(gpa);
+    const vd: VR = 16;
+    const vq: VR = 17;
+    const vr: VR = 18;
+    const vkeys: VR = 19;
+    const vk: VR = 20;
+    const vm: VR = 21;
+    const vc: VR = 22;
+    try a.saveD8();
+    for (0..8) |i| try a.q2(true, @intCast(2 * i), @intCast(2 * i + 1), i * 32);
+    try a.w(LDPQ | (@as(u32, vq) << 10) | (3 << 5) | vd); // ldp q16, q17, [x3]
+    try a.w(LDRQ | (2 << 10) | (3 << 5) | vr); // ldr q18, [x3, #32]
+    try a.w(0xD342FC4A); // lsr x10, x2, #2
+    const top = a.label();
+    for (0..4) |q| {
+        if (q % 2 == 0) try a.w(LDRQ_POST16 | (1 << 5) | vkeys); // dos rondas
+        const X: u32 = if (q % 2 == 0) 0 else 8;
+        const Y: u32 = 8 - X;
+        for ([3]VR{ vk, vm, vc }, 0..) |rg, i| {
+            const lane: u32 = @intCast((q % 2) * 4 + i);
+            try a.w(DUP8H_LANE | (lane << 18) | (@as(u32, vkeys) << 5) | rg);
+        }
+        for (0..8) |vi| {
+            const x: VR = @intCast(X + vi);
+            const y: VR = @intCast(Y + vi);
+            const t0: VR = @intCast(24 + 2 * (vi % 4));
+            const t1: VR = t0 + 1;
+            try a.v3(AND16B, t0, y, vm);
+            try a.v3(ADD8H, t0, t0, vc);
+            try a.v3(MUL8H, t1, y, t0);
+            try a.v3(SQDMULH8H, t0, y, t0);
+            try a.v3(MUL8H, t1, t1, vq);
+            try a.v3(ADD8H, x, x, vk);
+            try a.v3(SQDMULH8H, t1, t1, vd);
+            // los dos productos dobles acaban igual: la mitad de su resta es exacta
+            try a.v3(SHSUB8H, t0, t0, t1);
+            try a.v3(ADD8H, x, x, t0);
+            if (q >= 2) {
+                try a.v3(SQRDMULH8H, t0, x, vr);
+                try a.v3(MLS8H, x, t0, vd);
+            }
+        }
+    }
+    try a.w(SUBS1_X10);
+    try a.bcond(COND_NE, top);
+    const loop_words = a.pos() - top;
+    for (0..8) |i| try a.q2(false, @intCast(2 * i), @intCast(2 * i + 1), i * 32);
+    try a.restoreD8();
+    try a.w(RET);
+    return .{ .words = try a.buf.toOwnedSlice(gpa), .loop_words = loop_words, .passes = 1, .quads = 8 };
+}
+
 // ------------------------------------------------------------------ memoria ejecutable
 
 const native = builtin.cpu.arch == .aarch64;
