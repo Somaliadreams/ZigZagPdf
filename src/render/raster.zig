@@ -5,10 +5,11 @@
 //! FreeType: exacto en el interior y en bordes que no se solapan dentro de un píxel.
 //!
 //! Para paths con miles de subpaths más finos que un píxel (agujas, rejillas de líneas finísimas),
-//! el modo "densidad" estima la unión de piezas que se solapan al azar: 1 - exp(-área).
+//! el modo "solape" mide con muestras de la geometría cuánta área está repetida (solape.zig).
 const std = @import("std");
 const geom = @import("geom.zig");
 const parallel = @import("../parallel.zig");
+const solape = @import("solape.zig");
 const Matrix = geom.Matrix;
 const IRect = geom.IRect;
 const Path = geom.Path;
@@ -112,7 +113,7 @@ pub const Edges = struct {
         if (!(e.maxx >= e.minx) or !(e.maxy >= e.miny)) return .{};
         return IRect.fromRect(.{ .x0 = e.minx, .y0 = e.miny, .x1 = e.maxx, .y1 = e.maxy });
     }
-    /// ¿Conviene el modo densidad? Muchos subpaths y grosor medio por debajo de medio píxel.
+    /// ¿Conviene el modo solape? Muchos subpaths y grosor medio por debajo de medio píxel.
     pub fn isThinCloud(e: *const Edges) bool {
         if (e.subpaths < 1000 or e.perim <= 0) return false;
         const mean_w = 2.0 * e.abs_area / e.perim;
@@ -532,14 +533,11 @@ inline fn accPiece2(comptime Tr: type, tr: Tr, row: usize, r: []f32, wf: f32, w:
     }
 }
 
-/// normal: cobertura de área exacta; density: 1-exp(-área) para nubes de subpaths finísimos;
+/// normal: cobertura de área exacta; solape: unión medida, para nubes de subpaths finísimos;
 /// center: 1 si el centro del píxel está dentro (sin suavizado de bordes).
-pub const CovMode = enum { normal, density, center };
+pub const CovMode = enum { normal, solape, center };
 
-pub inline fn applyRule(a: f32, rule: FillRule, mode: CovMode) f32 {
-    if (mode == .density) {
-        return 1 - @exp(-@abs(a));
-    }
+pub inline fn applyRule(a: f32, rule: FillRule) f32 {
     switch (rule) {
         .nonzero => return @min(1.0, @abs(a)),
         .evenodd => {
@@ -556,11 +554,12 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
     const region = edges.bbox().intersect(clip);
     if (region.isEmpty() or edges.lines.items.len == 0) return;
     if (mode == .center) return fillCenter(gpa, edges, rule, region, sink);
+    if (mode == .solape) return solape.fill(edges, rule, region, sink);
     const w = region.w();
     const h = region.h();
     const big = edges.lines.items.len > 20_000 and h >= 64 and parallel.threadCount() > 1;
     if (!big) {
-        try fillBand(gpa, edges, rule, mode, region, region.y0, region.y1, sink);
+        try fillBand(gpa, edges, rule, region, region.y0, region.y1, sink);
         return;
     }
     // Bandas en paralelo: cada hilo recorre todas las aristas y se queda con las de su banda.
@@ -570,7 +569,6 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
         gpa: std.mem.Allocator,
         edges: *const Edges,
         rule: FillRule,
-        mode: CovMode,
         region: IRect,
         band_h: usize,
         sink: @TypeOf(sink),
@@ -578,11 +576,11 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
         fn run(c: *@This(), i: usize) void {
             const y0 = c.region.y0 + @as(i32, @intCast(i * c.band_h));
             const y1 = @min(c.region.y1, y0 + @as(i32, @intCast(c.band_h)));
-            fillBand(c.gpa, c.edges, c.rule, c.mode, c.region, y0, y1, c.sink) catch c.failed.store(true, .monotonic);
+            fillBand(c.gpa, c.edges, c.rule, c.region, y0, y1, c.sink) catch c.failed.store(true, .monotonic);
         }
     };
     _ = w;
-    var ctx = Ctx{ .gpa = @import("../heap.zig").gpa, .edges = edges, .rule = rule, .mode = mode, .region = region, .band_h = band_h, .sink = sink };
+    var ctx = Ctx{ .gpa = @import("../heap.zig").gpa, .edges = edges, .rule = rule, .region = region, .band_h = band_h, .sink = sink };
     parallel.forEach(nb, &ctx, Ctx.run);
     if (ctx.failed.load(.monotonic)) return error.OutOfMemory;
 }
@@ -591,7 +589,9 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
 /// mismas cuentas y en el mismo orden que en fill (accLineT con las filas de la banda), así que
 /// varias llamadas que se repartan las filas dejan exactamente los mismos píxeles que una sola.
 pub fn fillRows(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: CovMode, clip: IRect, by0_in: i32, by1_in: i32, sink: anytype) !void {
-    std.debug.assert(mode != .center);
+    std.debug.assert(mode == .normal);
+    // el sumidero puede pedir el área con signo, sin la regla
+    const raw = @hasDecl(@typeInfo(@TypeOf(sink)).pointer.child, "raw");
     const region = edges.bbox().intersect(clip);
     if (region.isEmpty() or edges.lines.items.len == 0) return;
     const by0 = @max(by0_in, region.y0);
@@ -657,9 +657,9 @@ pub fn fillRows(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mod
         var any = false;
         while (x < mx) : (x += 1) {
             sum += row[x];
-            const c = applyRule(sum, rule, mode);
+            const c = if (comptime raw) sum else applyRule(sum, rule);
             cov[x - mn] = c;
-            if (c > 0) any = true;
+            if (c != 0) any = true;
         }
         if (any) emitRow(sink, @as(i32, @intCast(y)) + by0, region.x0 + @as(i32, @intCast(mn)), cov[0 .. mx - mn]);
     }
@@ -669,7 +669,7 @@ pub fn fillRows(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mod
 threadlocal var tl_scratch: []f32 = &.{};
 const TL_MAX = 4 << 20;
 
-fn fillBand(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: CovMode, region: IRect, by0: i32, by1: i32, sink: anytype) !void {
+fn fillBand(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, region: IRect, by0: i32, by1: i32, sink: anytype) !void {
     const w = region.w();
     const h: usize = @intCast(by1 - by0);
     const stride = w + 2;
@@ -719,7 +719,7 @@ fn fillBand(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
         // hasta el último píxel con arista: después la suma es 0 (paths cerrados)
         while (x < mx) : (x += 1) {
             s += row[x];
-            const c = applyRule(s, rule, mode);
+            const c = applyRule(s, rule);
             cov[x - mn] = c;
             if (c > 0) any = true;
         }
@@ -1342,9 +1342,8 @@ test "fill rect simple" {
     var sum: f64 = 0;
     const sink = Sink{ .n = &n, .sum = &sum };
     try fill(gpa, &e, .nonzero, .normal, .{ .x1 = 100, .y1 = 100 }, &sink);
-        try std.testing.expect(sum > 6000);
+    try std.testing.expect(sum > 6000);
 }
-
 
 /// Trazo mucho más fino que un píxel: cada tramo deja en los píxeles que cruza tinta igual a
 /// ancho × longitud (en trozos de medio píxel), sin construir polígonos. La cobertura se satura a

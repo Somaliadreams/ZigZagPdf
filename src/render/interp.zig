@@ -760,7 +760,7 @@ fn tnow() i128 {
     if (dbg_on == null) dbg_on = std.process.hasEnvVarConstant("ZPDF_DEBUG");
     return if (prof_on or dbg_on.?) std.time.nanoTimestamp() else 0;
 }
-pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar" , "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
+pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
 pub fn dbg(comptime fmt: []const u8, args: anytype) void {
     if (dbg_on == null) dbg_on = std.process.hasEnvVarConstant("ZPDF_DEBUG");
     if (dbg_on.?) std.debug.print("zpdf: " ++ fmt ++ "\n", args);
@@ -3161,7 +3161,7 @@ pub const Renderer = struct {
         raster.flattenPath(gpa, &path, f.ctm, edges) catch return;
         if (edges.lines.items.len == 0 or !(f.alpha > 0)) return;
         if (f.clip.intersect(edges.bbox()).isEmpty()) return;
-        const mode: raster.CovMode = if (edges.isThinCloud()) .density else .normal;
+        const mode: raster.CovMode = if (edges.isThinCloud()) .solape else .normal;
         const sink = canvas.FillSink{ .dst = dst, .paint = .{ .solid = f.rgb }, .alpha = @floatCast(f.alpha) };
         const rs = RowSink{ .inner = &sink, .y0 = cell.y0, .y1 = cell.y1, .xa = cell.x0, .xb = cell.x1 };
         raster.fill(sgpa, edges, f.rule, mode, f.clip, &rs) catch {};
@@ -5105,7 +5105,6 @@ pub const Ctx = struct {
         if (b.lineCount() == 0 or !(alpha > 0)) return;
         const region = c.gs.clip_box.intersect(c.dst.r).intersect(b.p.region);
         if (region.intersect(st.bbox()).isEmpty()) return;
-        const mode: raster.CovMode = if (st.isThinCloud()) .density else .normal;
         // (sin aristas que grabar: la copia de mosaico en curso no se puede repetir)
         if (r.rec != null) c.recBad();
         if (r.defer_dst) |dd| {
@@ -5121,7 +5120,7 @@ pub const Ctx = struct {
             .blend = c.gs.blend,
         };
         const t0 = tnow();
-        try b.emitArea(rule, mode, region.intersect(st.bbox()), &sink);
+        try b.emitArea(rule, region.intersect(st.bbox()), &sink);
         prof_ns[4] += tnow() - t0;
     }
 
@@ -5139,8 +5138,7 @@ pub const Ctx = struct {
         const m = try Mask.init(r.gpa, region, 0);
         errdefer m.deinit(r.gpa);
         const sink = canvas.MaskSink{ .m = m };
-        const mode: raster.CovMode = if (st.isThinCloud()) .density else .normal;
-        try b.emitArea(rule, mode, region, &sink);
+        try b.emitArea(rule, region, &sink);
         if (c.gs.clip) |old| {
             // intersección con el recorte anterior
             const w = region.w();
@@ -6337,7 +6335,7 @@ pub const Ctx = struct {
             region = region.intersect(clipped.bbox());
             if (region.isEmpty() or clipped.lines.items.len == 0) return;
         }
-        const mode: raster.CovMode = if (c.center_mode or c.r.ss > 1) .center else if (edges.isThinCloud()) .density else .normal;
+        const mode: raster.CovMode = if (c.center_mode or c.r.ss > 1) .center else if (edges.isThinCloud()) .solape else .normal;
         // media de una celda: área exacta de cada relleno (véase raster.toTrapezoids)
         var trap = raster.Edges{};
         defer trap.deinit(sgpa);
@@ -6398,9 +6396,9 @@ pub const Ctx = struct {
         // relleno de muchas aristas sobre una zona grande (las rosetas de una página a 4000 px):
         // también por bandas; cada banda recorre todas las aristas, así que solo si la zona
         // compensa ese recorrido repetido
-        const par_many = mode != .center and edges.lines.items.len > 256 and ereg.area() >= (1 << 16) and
+        const par_many = mode == .normal and edges.lines.items.len > 256 and ereg.area() >= (1 << 16) and
             ereg.area() >= edges.lines.items.len * 64 and parallel.threadCount() > 1;
-        if (!c.r.no_defer and !ereg.isEmpty() and (par_big or par_many)) {
+        if (!c.r.no_defer and !ereg.isEmpty() and mode != .solape and (par_big or par_many)) {
             // relleno grande (composición de grupos, sombreados, fondos, paths densos): por bandas
             // de filas en paralelo (cada fila se calcula sola; los sombreadores son puros)
             const region_p = if (par_big) region else ereg;
@@ -6710,7 +6708,7 @@ pub const Ctx = struct {
         }
         const tp = tnow();
         defer prof_ns[5] += tnow() - tp;
-        const mode: raster.CovMode = if (c.clip_center or c.r.ss > 1) .center else if (edges.isThinCloud()) .density else .normal;
+        const mode: raster.CovMode = if (c.clip_center or c.r.ss > 1) .center else if (edges.isThinCloud()) .solape else .normal;
         if (try c.onionClip(edges, rule, region, mode)) return;
         r.first_clip.valid = false;
         const m = try Mask.init(r.gpa, region, 0);

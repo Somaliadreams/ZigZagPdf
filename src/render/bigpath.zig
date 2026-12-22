@@ -1054,12 +1054,11 @@ pub const Big = struct {
     /// Cobertura del relleno con su regla en la zona `reg` (dentro de la región), como
     /// raster.fill sobre esa zona: cada fila desde su primera arista hasta la última (sin pasar
     /// del borde derecho de `reg`).
-    pub fn emitArea(b: *Big, rule: raster.FillRule, mode: raster.CovMode, reg: IRect, sink: anytype) !void {
+    pub fn emitArea(b: *Big, rule: raster.FillRule, reg: IRect, sink: anytype) !void {
         if (reg.isEmpty()) return;
         const Job = struct {
             b: *Big,
             rule: raster.FillRule,
-            mode: raster.CovMode,
             reg: IRect,
             sink: @TypeOf(sink),
             failed: std.atomic.Value(bool) = .init(false),
@@ -1090,7 +1089,7 @@ pub const Big = struct {
                     var any = false;
                     while (x < mx) : (x += 1) {
                         s += row[x];
-                        const c = raster.applyRule(s, j.rule, j.mode);
+                        const c = raster.applyRule(s, j.rule);
                         cov[x - mn] = c;
                         if (c > 0) any = true;
                     }
@@ -1098,7 +1097,7 @@ pub const Big = struct {
                 }
             }
         };
-        var job = Job{ .b = b, .rule = rule, .mode = mode, .reg = reg, .sink = sink };
+        var job = Job{ .b = b, .rule = rule, .reg = reg, .sink = sink };
         parallel.forEach(b.nb, &job, Job.run);
         if (job.failed.load(.monotonic)) return error.OutOfMemory;
     }
