@@ -19,7 +19,7 @@ jobs:
           [ $RUNNER_OS = macOS ] && P=aarch64-macos || P=aarch64-linux
           curl -sSLo z.tar.xz https://ziglang.org/download/0.15.2/zig-$P-0.15.2.tar.xz
           tar xf z.tar.xz; Z=$PWD/zig-$P-0.15.2/zig
-          for v in "v011 708eaea" "nuevo 49ece00b734030349c0238492b49a72cb709fac2"; do set -- $v; git worktree add -q ../w$1 $2; (cd ../w$1 && $Z build arena -Doptimize=ReleaseFast -Dcpu=apple_m1); cp ../w$1/zig-out/bin/zpdf-arena $1; done
+          for v in "v011 708eaea" "nuevo 36d73ff1adf808f656f0e72ae42b534509be74d5"; do set -- $v; git worktree add -q ../w$1 $2; (cd ../w$1 && $Z build arena -Doptimize=ReleaseFast -Dcpu=apple_m1); cp ../w$1/zig-out/bin/zpdf-arena $1; done
           git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena ../pa
           (cd ../pa && python generar.py abismo --semilla 435792701 >/dev/null)
           [ $RUNNER_OS = macOS ] && sysctl -n machdep.cpu.brand_string hw.ncpu || lscpu | grep "Model name"
