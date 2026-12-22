@@ -11,5 +11,3 @@ open('c.z','wb').write(z)
 o=zlib.decompressobj().decompress(z); print(len(o),len(big))
 open('c.txt','wb').write(o)
 import re
-import sys; sys.exit()
-    p=int(len(o)*frac); print('----',frac); print(o[p:p+500].decode('latin1'))
