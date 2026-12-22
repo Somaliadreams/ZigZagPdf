@@ -480,5 +480,6 @@ test "recs: los mismos tokens y posiciones que el lector" {
         p += t.len;
     }
     try std.testing.expectEqual(@as(usize, 7), n);
-    try std.testing.expect(c.hits >= 3);
+    // (el primero no lleva delante el salto de línea de los demás: es otra forma)
+    try std.testing.expectEqual(@as(usize, 2), c.hits);
 }
