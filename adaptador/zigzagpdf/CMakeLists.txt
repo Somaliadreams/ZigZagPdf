@@ -12,7 +12,7 @@ cmake_minimum_required(VERSION 3.22)
 project(arena_zigzagpdf C)
 
 set(ZPDF_GIT https://github.com/Somaliadreams/ZigZagPdf.git CACHE STRING "Repositorio de zpdf")
-set(ZPDF_REF v0.1.1 CACHE STRING "Etiqueta o commit de zpdf")
+set(ZPDF_REF v0.1.2 CACHE STRING "Etiqueta o commit de zpdf")
 set(ZPDF_FUENTE "" CACHE PATH "Código local de zpdf (en lugar de descargarlo)")
 set(ZIG "" CACHE FILEPATH "Ejecutable de Zig 0.15.2")
 set(ZZ_NOMBRE zigzagpdf CACHE STRING "Nombre del ejecutable del adaptador")

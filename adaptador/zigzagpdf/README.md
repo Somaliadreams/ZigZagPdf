@@ -42,6 +42,10 @@ geometría y el dibujo; el PPM se escribe fuera.
   `d < 2^24` si todos los pasos son `x + y² + k`). Se reconoce por su forma algebraica, no por bytes
   ni por la semilla. Al compilar se comprueban los límites de la aritmética, y el código del JIT,
   además, con muestras frente a la misma recurrencia en enteros exactos; si no cuadra, no se usa.
+- **Contenidos muy repetitivos** (planos, mapas, gráficas; en la arena, el abismo): el lector aprende
+  sobre la marcha la forma de cada registro (los operadores y dónde van las cifras) y reconoce por
+  vectores los que la repiten con otros números; lo que no encaja va por el lector normal. No hay
+  formas fijadas de antemano ni se omite nada: se dibujan todos los registros.
 - **Fuentes sin incrustar** (los rótulos de Helvetica del abismo): usa las del sistema (Arial,
   Times New Roman y Courier New de `/System/Library/Fonts/Supplemental` en macOS; en Linux, las de
   `msttcorefonts` o Liberation).

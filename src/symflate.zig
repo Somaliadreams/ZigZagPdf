@@ -25,8 +25,9 @@ const CHUNK: usize = 256 << 10;
 const MAX_SEQS: usize = 2 << 20;
 const MAX_LITS: usize = 4 << 20;
 
-/// Trozos que descodifica cada tarea a la vez (inflate.decodeSyms2). En AArch64 dos cuestan un
-/// 30 % menos que uno tras otro; en x86-64, con la mitad de registros, nada.
+/// Trozos que descodifica cada tarea a la vez (inflate.decodeSyms2). En AArch64, según
+/// el núcleo, dos cuestan hasta un 30 % menos que uno tras otro (Neoverse-V3, M1) o un 7 % más
+/// (Neoverse-N2); en x86-64, con la mitad de registros, no se gana nada.
 const LANES = if (@import("builtin").cpu.arch == .aarch64) 2 else 1;
 
 fn Group(comptime lanes: usize) type {
