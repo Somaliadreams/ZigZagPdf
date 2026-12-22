@@ -318,7 +318,7 @@ const W = struct {
                 if (!p.isEmpty()) {
                     if (w.gs.dash.len != 0 or !isDevice(w.gs.stroke.cs)) return false;
                     const box = w.gs.clip_box.intersect(w.env.dst_r);
-                    switch (interp.dotSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, 1.0, box, w.env.clip_mask)) {
+                    switch (interp.dotSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, box, w.env.clip_mask)) {
                         .no => return false,
                         .skip => {},
                         .ok => |ds| try w.emitRaw(ds.x, ds.y, ds.a, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),

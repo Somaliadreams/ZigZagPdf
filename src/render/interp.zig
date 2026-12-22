@@ -1342,7 +1342,7 @@ pub const Renderer = struct {
     avg_k: f64 = 1,
     no_ss: bool = false,
     /// Sobremuestreo del lienzo en curso respecto al dispositivo (texturas de grupo, véase
-    /// TEX_OS_Q): las anchuras mínimas de trazo se miden en píxeles de dispositivo.
+    /// TEX_OS_Q): el límite de los trazos finos (thinLimit) se mide en píxeles de dispositivo.
     os: f64 = 1,
     no_defer: bool = false,
     group_cache: bool = true,
@@ -4916,7 +4916,7 @@ pub const Ctx = struct {
                 {
                     const box = c.gs.clip_box.intersect(c.dst.r);
                     const mk = if (c.gs.clip) |k| k.mask else null;
-                    switch (dotSplat(&r.path, c.gs.ctm, c.gs.lw, c.gs.cap, c.gs.CA, c.r.os, box, mk)) {
+                    switch (dotSplat(&r.path, c.gs.ctm, c.gs.lw, c.gs.cap, c.gs.CA, box, mk)) {
                         .skip => break :stroke_blk,
                         .ok => |ds| {
                             r.canvasReady(c.dst);
@@ -4978,15 +4978,10 @@ pub const Ctx = struct {
         }
     }
 
-    /// Anchura mínima de los trazos, en píxeles de dispositivo. Cómo sale un trazo más fino
-    /// que el píxel depende del dispositivo (8.4.3.2); sin mínimo, las líneas de un contenido
-    /// muy reducido se desvanecen del todo, mientras que a más resolución conservan algo de
-    /// tinta. Medido contra referencias sobremuestreadas: ~1/25 de píxel.
-    const MIN_STROKE_DEV = 0.04;
-
-    /// Grosor efectivo del trazo (la anchura 0 sigue siendo la línea más fina posible).
+    /// Grosor del trazo, sin mínimo: uno más fino que el píxel deja la tinta de su área. Engordarlo
+    /// (aunque sea a 1/25 de píxel) oscurece el contenido muy reducido, donde se suman muchos.
     pub fn strokeWidth(c: *const Ctx) f64 {
-        return strokeWidthRaw(c.gs.lw, c.gs.ctm, c.r.os);
+        return c.gs.lw;
     }
 
     /// Anchura (píxeles del lienzo) por debajo de la cual el trazo va como tinta directa: un
@@ -8338,14 +8333,6 @@ pub fn tinyPoly(path: *const Path, m: Matrix) TinyPoly {
     return .{ .ok = .{ .x = sx / (3 * area), .y = sy / (3 * area), .area = area * 0.5 } };
 }
 
-pub fn strokeWidthRaw(lw: f64, ctm: Matrix, os: f64) f64 {
-    if (!(lw > 0)) return lw;
-    const sc = ctm.scale();
-    const k = Ctx.MIN_STROKE_DEV * os;
-    if (lw * sc < k and sc > 0) return k / sc;
-    return lw;
-}
-
 pub const DotSplat = union(enum) {
     no,
     skip,
@@ -8354,7 +8341,7 @@ pub const DotSplat = union(enum) {
 
 /// Trazo de un único subtrayecto de longitud cero (ISO 32000-1 §8.4.3.3).
 /// Solo .round pinta un punto; .square y .butt no pintan nada.
-pub fn dotSplat(path: *const Path, m: Matrix, lw_in: f64, cap: raster.Cap, alpha: f64, os: f64, box: IRect, clip_mask: ?*const canvas.Mask) DotSplat {
+pub fn dotSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alpha: f64, box: IRect, clip_mask: ?*const canvas.Mask) DotSplat {
     const verbs = path.verbs.items;
     const pts = path.pts.items;
     const is_dot = switch (verbs.len) {
@@ -8364,7 +8351,6 @@ pub fn dotSplat(path: *const Path, m: Matrix, lw_in: f64, cap: raster.Cap, alpha
     };
     if (!is_dot) return .no;
     if (cap != .round) return .skip;
-    const lw = strokeWidthRaw(lw_in, m, os);
     const wdev = lw * m.scale();
     const max_d = lw * m.maxScale();
     if (!(wdev > 0) or !(max_d < 1.0) or !std.math.isFinite(max_d)) return .no;
