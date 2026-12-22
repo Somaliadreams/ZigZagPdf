@@ -11,6 +11,7 @@ const parallel = @import("../parallel.zig");
 const geom = @import("geom.zig");
 const raster = @import("raster.zig");
 const bigpath = @import("bigpath.zig");
+const nube = @import("nube.zig");
 const knockout = @import("knockout.zig");
 const canvas = @import("canvas.zig");
 const color = @import("color.zig");
@@ -4887,8 +4888,8 @@ pub const Ctx = struct {
                         .partial => {},
                     }
                 }
-                // nube de agujas (miles de triángulos finísimos): tinta a lo largo de cada una
-                if (r.path.verbs.items.len >= 4000 and r.ss == 1 and c.gs.cvx == null and c.gs.fill.cs.* != .pattern) {
+                // nube de agujas (miles de triángulos finísimos que se solapan): su unión
+                if (rule == .nonzero and r.path.verbs.items.len >= 4000 and r.ss == 1 and c.gs.cvx == null and c.gs.fill.cs.* != .pattern) {
                     const reg = c.gs.clip_box.intersect(c.dst.r);
                     const sink = canvas.FillSink{
                         .dst = c.dst,
@@ -4901,7 +4902,7 @@ pub const Ctx = struct {
                     try c.preDirect();
                     c.recBad();
                     const tn = tnow();
-                    const done = try raster.fillNeedles(r.gpa, &r.path, c.gs.ctm, reg, &sink);
+                    const done = try nube.fill(r.gpa, &r.path, c.gs.ctm, reg, &sink);
                     prof_ns[4] += tnow() - tn;
                     if (done) break :fill_blk;
                 }
@@ -5010,7 +5011,7 @@ pub const Ctx = struct {
                 // las mismas condiciones que en paint
                 .thin_ok = lw > 0 and wdev < c.thinLimit() and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and r.ss == 1,
                 .area_ok = r.ss == 1 and c.gs.cvx == null and !c.center_mode and !c.clip_center and fill_solid and r.rec == null and !r.avg_all,
-                .needle_ok = r.ss == 1 and c.gs.cvx == null and fill_solid and !region.isEmpty() and region.area() <= (4 << 20),
+                .needle_ok = r.ss == 1 and c.gs.cvx == null and fill_solid and !region.isEmpty() and region.area() <= nube.MAX_AREA,
             });
         }
         try r.big.?.spill(&r.path);
@@ -5031,8 +5032,8 @@ pub const Ctx = struct {
         const same = region.eql(b.p.region) and std.meta.eql(c.gs.ctm, b.p.m);
         const needles_now = r.ss == 1 and c.gs.cvx == null and c.gs.fill.cs.* != .pattern;
         if (b.mode == .store) {
-            // nube de agujas que solo se rellena: su tinta ya está sumada
-            if (fill != null and !stroke and c.pending_clip == null and b.hasNeedles() and same and needles_now) {
+            // nube de agujas que solo se rellena: sus muestras ya están encendidas
+            if (fill == .nonzero and !stroke and c.pending_clip == null and b.hasNeedles() and same and needles_now) {
                 defer r.path.reset();
                 c.flushSplats();
                 r.edges.reset();
@@ -5052,7 +5053,7 @@ pub const Ctx = struct {
         if (fill) |rule| fill_blk: {
             c.flushSplats();
             r.edges.reset();
-            if (b.hasNeedles() and needles_now) {
+            if (rule == .nonzero and b.hasNeedles() and needles_now) {
                 try c.paintNeedlesBig(b, b.p.region);
                 break :fill_blk;
             }

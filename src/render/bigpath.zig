@@ -6,11 +6,11 @@
 //! construye el path el estado gráfico no cambia. Lo decide el primer bloque:
 //!  - acumuladores, si sus segmentos son cortos, el trazo es fino (raster.thinStroke) y el relleno
 //!    liso y sin recorte convexo: tinta del trazo fino, área con signo del relleno (como
-//!    raster.fill, por bandas de 32 filas) y, si el path es una nube de agujas, su tinta (como
-//!    raster.fillNeedles). Cada píxel suma lo mismo y en el mismo orden que con el path entero.
+//!    raster.fill, por bandas de 32 filas) y, si el path es una nube de agujas, sus muestras
+//!    (nube.zig). Cada píxel suma lo mismo y en el mismo orden que con el path entero.
 //!  - almacén, en otro caso: los bloques se guardan tal cual y al pintar se rehace el path (lo
-//!    mismo que sin esto, menos la holgura del crecimiento). Si es una nube de agujas, su tinta
-//!    se acumula a la vez y su relleno no necesita rehacerlo.
+//!    mismo que sin esto, menos la holgura del crecimiento). Si es una nube de agujas, sus muestras
+//!    se encienden a la vez y su relleno no necesita rehacerlo.
 //! Los bloques se procesan en un hilo propio mientras el intérprete sigue leyendo, por rondas de
 //! varios bloques: mientras las bandas suman los de una ronda (cada banda, los suyos en orden),
 //! se preparan los de la siguiente. Un bloque suele ocupar una franja estrecha de la página, así
@@ -19,6 +19,8 @@ const std = @import("std");
 const geom = @import("geom.zig");
 const raster = @import("raster.zig");
 const parallel = @import("../parallel.zig");
+const nube = @import("nube.zig");
+const heap = @import("../heap.zig");
 const Matrix = geom.Matrix;
 const IRect = geom.IRect;
 const Path = geom.Path;
@@ -27,7 +29,7 @@ const Allocator = std.mem.Allocator;
 
 /// Puntos a partir de los que un path va por bloques (y tamaño de cada bloque).
 pub const SPILL_PTS: usize = 1 << 15;
-/// Filas por banda: las de raster.fill y raster.fillNeedles (el recorte de cada arista a su banda
+/// Filas por banda: las de raster.fill (el recorte de cada arista a su banda
 /// forma parte del redondeo).
 const BH: usize = 32;
 /// Longitud media (px) de los segmentos del primer bloque por debajo de la cual compensa acumular
@@ -47,7 +49,7 @@ pub const Params = struct {
     /// relleno y recorte reproducibles con el acumulador de área (liso, sin recorte convexo,
     /// sin muestreo por centro ni grabación)
     area_ok: bool,
-    /// el relleno probaría raster.fillNeedles
+    /// el relleno probaría nube.fill
     needle_ok: bool,
 };
 
@@ -93,14 +95,8 @@ const Area = struct {
     nlines: usize = 0,
 };
 
-/// celdas de descarte al final del búfer de cada banda de agujas (una por carril y suma)
-const NDUM: usize = 16;
-/// trozos como mucho de una banda de agujas, y celdas reservadas por trozo para sus descartes
-/// (las de dos trozos, en líneas de caché distintas: si no, los hilos se pelearían por ellas)
+/// trozos como mucho de una banda de agujas
 const MAX_SPLIT: usize = BH / MIN_ROWS;
-const DUM_STRIDE: usize = 32;
-/// celdas de descarte de cada banda
-const DUM_BAND: usize = MAX_SPLIT * DUM_STRIDE;
 /// filas mínimas de cada trozo de una banda de agujas repartida
 const MIN_ROWS: usize = 4;
 
@@ -117,8 +113,13 @@ const NTask = struct {
 };
 
 const Ndl = struct {
-    /// por banda: BH·w celdas y DUM_BAND de descarte al final
-    buf: []f32,
+    /// nube.SUB palabras por píxel, de `bits` muestras cada una
+    buf: []align(64) u8,
+    bits: u8,
+
+    fn words(nd: *const Ndl, comptime W: type) []W {
+        return @alignCast(std.mem.bytesAsSlice(W, nd.buf));
+    }
 };
 
 /// Partes (cortadas en un moveto) en que se construyen a la vez las aristas de un bloque.
@@ -161,7 +162,7 @@ const Prep = struct {
     chunks: std.ArrayList(raster.ThinChunk) = .empty,
     ap: [AREA_PARTS]AreaPart = .{ .{}, .{}, .{}, .{} },
     nparts: usize = 0,
-    needles: std.ArrayList(Needle) = .empty,
+    needles: std.ArrayList(nube.Span) = .empty,
     noff: std.ArrayList(u32) = .empty,
     nidx: std.ArrayList(u32) = .empty,
     /// trabajo estimado de las agujas en cada banda (pasos y un fijo por aguja)
@@ -192,8 +193,8 @@ pub const Big = struct {
     thin: ?Thin = null,
     area: ?Area = null,
     ndl: ?Ndl = null,
-    /// pila persistente para descomponer agujas con puentes entre bloques
-    ndl_stk: std.ArrayList([2]f64) = .empty,
+    /// descomposición del path en agujas (sigue de un bloque a otro)
+    ndl_b: nube.Builder,
     /// algún bloque ya preparado no es una nube de agujas (se suelta en un punto seguro)
     ndl_broken: bool = false,
     /// bloques guardados (modo almacén)
@@ -224,7 +225,7 @@ pub const Big = struct {
         const b = try gpa.create(Big);
         const w = p.region.w();
         const h = p.region.h();
-        b.* = .{ .gpa = gpa, .p = p, .w = w, .h = h, .nb = (h + BH - 1) / BH };
+        b.* = .{ .ndl_b = .{ .m = p.m, .region = p.region }, .gpa = gpa, .p = p, .w = w, .h = h, .nb = (h + BH - 1) / BH };
         return b;
     }
 
@@ -242,7 +243,7 @@ pub const Big = struct {
             a.edges.deinit(gpa);
         }
         b.dropNeedles();
-        b.ndl_stk.deinit(gpa);
+        b.ndl_b.deinit(gpa);
         for (b.store.items) |*q| q.deinit(gpa);
         b.store.deinit(gpa);
         for (&b.slots, 0..) |*q, i| {
@@ -462,21 +463,14 @@ pub const Big = struct {
             }
         }
         if (b.ndl != null and !b.ndl_broken) {
-            if (b.ndl_stk.items.len == 3) {
-                last.needles.clearRetainingCapacity();
-                const stk = b.ndl_stk.items;
-                if (emitNeedleTri(b, stk[0], stk[1], stk[2], &last.needles) catch false) {
-                    b.ndl_stk.items.len = 1;
-                    if (last.needles.items.len > 0) {
-                        last.do_ndl = true;
-                        try b.bucketNeedles(&last);
-                        try b.runRound(&one, &.{});
-                    }
-                } else {
-                    b.ndl_broken = true;
-                    b.dropNeedles();
+            last.needles.clearRetainingCapacity();
+            if (try b.ndl_b.finish(b.gpa, &last.needles) and b.ndl_b.isCloud()) {
+                if (last.needles.items.len > 0) {
+                    last.do_ndl = true;
+                    try b.bucketNeedles(&last);
+                    try b.runRound(&one, &.{});
                 }
-            } else if (b.ndl_stk.items.len > 1) {
+            } else {
                 b.ndl_broken = true;
                 b.dropNeedles();
             }
@@ -518,9 +512,11 @@ pub const Big = struct {
             b.mode = .store;
         }
         if (p.needle_ok and !p.region.isEmpty() and canBeNeedles(blk)) {
-            const buf = try gpa.alloc(f32, b.nb * (BH * b.w + DUM_BAND));
-            @memset(buf, 0);
-            b.ndl = .{ .buf = buf };
+            const bits = nube.wordBits(p.region.area());
+            const n = b.w * b.h * nube.SUB * (bits / 8);
+            const buf = try gpa.alignedAlloc(u8, .@"64", n);
+            if (!heap.freshZero(gpa, n)) @memset(buf, 0);
+            b.ndl = .{ .buf = buf, .bits = bits };
         }
     }
 
@@ -604,7 +600,7 @@ pub const Big = struct {
     fn prepNdl(b: *Big, q: *Prep) !void {
         if (b.ndl == null or b.ndl_broken) return;
         q.needles.clearRetainingCapacity();
-        if (try feedNeedles(b, &q.blk, &q.needles)) {
+        if (try b.ndl_b.feed(b.gpa, &q.blk, &q.needles)) {
             q.do_ndl = q.needles.items.len > 0;
             if (q.do_ndl) try b.bucketNeedles(q);
         } else b.ndl_broken = true;
@@ -722,17 +718,17 @@ pub const Big = struct {
                 const t = bb.ntasks.items[i];
                 const bi: usize = t.band;
                 const y0 = bi * BH;
-                const y1 = @min(bb.h, y0 + BH);
-                const buf = nd.buf[bi * (BH * bb.w + DUM_BAND) ..][0 .. (y1 - y0) * bb.w + DUM_BAND];
-                const dbase = (y1 - y0) * bb.w + t.part * DUM_STRIDE;
-                const fy0: f32 = @floatFromInt(y0);
-                const fy1: f32 = @floatFromInt(y1);
-                const sy0: f32 = @floatFromInt(y0 + t.r0);
-                const sy1: f32 = @floatFromInt(y0 + t.r1);
-                for (j.sum) |q| {
-                    if (!q.do_ndl) continue;
-                    const N = q.needles.items;
-                    for (q.nidx.items[q.noff.items[bi]..q.noff.items[bi + 1]]) |ni| needleRows(bb.w, buf, dbase, N[ni], fy0, fy1, sy0, sy1);
+                switch (nd.bits) {
+                    inline 64, 32, 16 => |bits| {
+                        const W = std.meta.Int(.unsigned, bits);
+                        const buf = nd.words(W);
+                        for (j.sum) |q| {
+                            if (!q.do_ndl) continue;
+                            const N = q.needles.items;
+                            for (q.nidx.items[q.noff.items[bi]..q.noff.items[bi + 1]]) |ni| nube.add(W, buf, bb.w, 0, N[ni], y0 + t.r0, y0 + t.r1);
+                        }
+                    },
+                    else => unreachable,
                 }
             }
             fn thinBand(j: *@This(), i: usize) void {
@@ -1006,7 +1002,7 @@ pub const Big = struct {
         return b.p.region;
     }
 
-    /// Cobertura 1 - exp(-tinta) de las agujas, como fillNeedles.
+    /// Cobertura de las agujas a partir de sus muestras.
     pub fn emitNeedles(b: *Big, sink: anytype) void {
         const Job = struct {
             b: *Big,
@@ -1016,21 +1012,12 @@ pub const Big = struct {
                 const w = bb.w;
                 const y0 = bi * BH;
                 const y1 = @min(bb.h, y0 + BH);
-                const buf = bb.ndl.?.buf[bi * (BH * w + DUM_BAND) ..];
-                var cov: [4096]f32 = undefined;
-                for (y0..y1) |y| {
-                    const row = buf[(y - y0) * w ..][0..w];
-                    var x: usize = 0;
-                    while (x < w) {
-                        const n = @min(4096, w - x);
-                        var any = false;
-                        for (row[x..][0..n], cov[0..n]) |v, *cv| {
-                            cv.* = 1 - @exp(-v);
-                            if (v > 0) any = true;
-                        }
-                        if (any) j.sink.span(bb.p.region.y0 + @as(i32, @intCast(y)), bb.p.region.x0 + @as(i32, @intCast(x)), cov[0..n]);
-                        x += n;
-                    }
+                switch (bb.ndl.?.bits) {
+                    inline 64, 32, 16 => |bits| {
+                        const W = std.meta.Int(.unsigned, bits);
+                        nube.emitRows(W, bb.ndl.?.words(W)[y0 * w * nube.SUB ..], w, bb.p.region, y0, y1, j.sink);
+                    },
+                    else => unreachable,
                 }
             }
         };
@@ -1172,14 +1159,11 @@ inline fn lineBands(l: raster.Line, ry0: f64, nb: usize) ?[2]usize {
 }
 
 /// Bandas en las que una aguja puede sumar (el mismo filtro que needleRows).
-inline fn needleBands(nd: Needle, nb: usize) ?[2]usize {
-    const fb: f32 = @floatFromInt(nb * BH);
-    if (!(nd.yhi >= 0) or !(nd.ylo < fb)) return null;
-    const lo: usize = if (nd.ylo <= 0) 0 else @intFromFloat(@floor(nd.ylo / BH));
-    const hi_f = @floor(nd.yhi / BH);
-    const hi: usize = if (hi_f >= @as(f32, @floatFromInt(nb - 1))) nb - 1 else @intFromFloat(hi_f);
-    if (lo > hi) return null;
-    return .{ lo, hi };
+inline fn needleBands(nd: nube.Span, nb: usize) ?[2]usize {
+    const a = @as(usize, @intCast(nd.t0)) / (BH * nube.SUB);
+    const e = @as(usize, @intCast(nd.t1 - 1)) / (BH * nube.SUB);
+    if (a >= nb) return null;
+    return .{ a, @min(e, nb - 1) };
 }
 
 inline fn nPts(v: Verb) usize {
@@ -1268,7 +1252,7 @@ fn avgSegLen(path: *const Path, m: Matrix) f64 {
 }
 
 // ------------------------------------------------------------ nube de agujas
-// (lo mismo que raster.fillNeedles, por bloques: cada banda suma las agujas en el orden del path)
+// (lo mismo que nube.fill, por bloques)
 
 /// Descarte rápido: ningún segmento curvo (la pila en feedNeedles valida puentes y agujas).
 fn canBeNeedles(path: *const Path) bool {
@@ -1279,363 +1263,9 @@ fn canBeNeedles(path: *const Path) bool {
     return true;
 }
 
-const Needle = struct {
-    point: bool,
-    steep: bool,
-    ylo: f32,
-    yhi: f32,
-    pa: f32,
-    pb: f32,
-    g: f32,
-    ig: f32,
-    inv: f32,
-    ka: f32,
-    invg: f32,
-    lo: f32,
-    hi: f32,
-};
-
-fn emitNeedleTri(b: *Big, a: [2]f64, c: [2]f64, d: [2]f64, out: *std.ArrayList(Needle)) !bool {
-    const m = b.p.m;
-    const ox: f64 = @floatFromInt(b.p.region.x0);
-    const oy: f64 = @floatFromInt(b.p.region.y0);
-    const p = [3][2]f64{ m.apply(a[0], a[1]), m.apply(c[0], c[1]), m.apply(d[0], d[1]) };
-    const nd = needleOf(p, ox, oy) orelse return false;
-    try out.append(b.gpa, nd);
-    return true;
-}
-
-/// Descompone agujas en `out` usando la pila persistente `b.ndl_stk`, cancelando puentes
-/// exactos de ida y vuelta y emitiendo ciclos cerrados de 3 vértices.
-fn feedNeedles(b: *Big, path: *const Path, out: *std.ArrayList(Needle)) !bool {
-    const verbs = path.verbs.items;
-    const pts = path.pts.items;
-    const stk = &b.ndl_stk;
-    var pi: usize = 0;
-    for (verbs) |v| {
-        switch (v) {
-            .curve => return false,
-            .move => {
-                const pt = pts[pi];
-                pi += 1;
-                if (stk.items.len == 3) {
-                    if (!try emitNeedleTri(b, stk.items[0], stk.items[1], stk.items[2], out)) return false;
-                } else if (stk.items.len == 2) {
-                    if (stk.items[0][0] != stk.items[1][0] or stk.items[0][1] != stk.items[1][1]) return false;
-                } else if (stk.items.len > 3) {
-                    return false;
-                }
-                stk.clearRetainingCapacity();
-                try stk.append(b.gpa, pt);
-            },
-            .line => {
-                const pt = pts[pi];
-                pi += 1;
-                if (stk.items.len == 0) {
-                    try stk.append(b.gpa, pt);
-                    continue;
-                }
-                const n = stk.items.len;
-                if (pt[0] == stk.items[n - 1][0] and pt[1] == stk.items[n - 1][1]) {
-                    continue;
-                } else if (n >= 2 and pt[0] == stk.items[n - 2][0] and pt[1] == stk.items[n - 2][1]) {
-                    _ = stk.pop();
-                } else if (n >= 3 and pt[0] == stk.items[n - 3][0] and pt[1] == stk.items[n - 3][1]) {
-                    if (!try emitNeedleTri(b, stk.items[n - 3], stk.items[n - 2], stk.items[n - 1], out)) return false;
-                    stk.items.len -= 2;
-                } else {
-                    if (n >= 65536) return false;
-                    try stk.append(b.gpa, pt);
-                }
-            },
-            .close => {
-                if (stk.items.len == 3) {
-                    if (!try emitNeedleTri(b, stk.items[0], stk.items[1], stk.items[2], out)) return false;
-                    stk.items.len = 1;
-                } else if (stk.items.len == 2) {
-                    stk.items.len = 1;
-                } else if (stk.items.len > 3) {
-                    return false;
-                }
-            },
-        }
-    }
-    return true;
-}
-
-fn needleOf(p: [3][2]f64, ox_: f64, oy_: f64) ?Needle {
-    var best: usize = 0;
-    var bl: f64 = std.math.inf(f64);
-    for (0..3) |k| {
-        const q0 = p[k];
-        const q1 = p[(k + 1) % 3];
-        const l = std.math.hypot(q1[0] - q0[0], q1[1] - q0[1]);
-        if (l < bl) {
-            bl = l;
-            best = k;
-        }
-    }
-    const q0 = p[best];
-    const q1 = p[(best + 1) % 3];
-    const apex = p[(best + 2) % 3];
-    const mx = (q0[0] + q1[0]) / 2;
-    const my = (q0[1] + q1[1]) / 2;
-    const len = std.math.hypot(apex[0] - mx, apex[1] - my);
-    if (!(bl < 0.5) or !std.math.isFinite(len)) return null;
-    if (!(len > 4 * bl)) {
-        if (!(len < 1)) return null;
-        const cx = (p[0][0] + p[1][0] + p[2][0]) / 3;
-        const cy = (p[0][1] + p[1][1] + p[2][1]) / 3;
-        const area = @abs((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1])) / 2;
-        const ly: f32 = @floatCast(cy - oy_);
-        return .{ .point = true, .steep = false, .ylo = ly, .yhi = ly, .pa = @floatCast(cx - ox_), .pb = ly, .g = 0, .ig = 0, .inv = 0, .ka = @floatCast(area), .invg = 0, .lo = 0, .hi = 0 };
-    }
-    const ax = mx - ox_;
-    const ay = my - oy_;
-    const dx = apex[0] - mx;
-    const dy = apex[1] - my;
-    const steep = @abs(dy) >= @abs(dx);
-    const pa = if (steep) ay else ax;
-    const da = if (steep) dy else dx;
-    const pb = if (steep) ax else ay;
-    const db = if (steep) dx else dy;
-    const inv = 1 / da;
-    const g = db * inv;
-    const k = bl * len;
-    return .{
-        .point = false,
-        .steep = steep,
-        .ylo = @floatCast(@min(ay, ay + dy)),
-        .yhi = @floatCast(@max(ay, ay + dy)),
-        .pa = @floatCast(pa),
-        .pb = @floatCast(pb),
-        .g = @floatCast(g),
-        .ig = if (@abs(g) > 1e-12) @floatCast(1 / g) else 0,
-        .inv = @floatCast(inv),
-        .ka = @floatCast(k * @abs(inv)),
-        .invg = if (@abs(g) > 1e-12) @floatCast(1 / @abs(g)) else 0,
-        .lo = @floatCast(@min(pa, pa + da)),
-        .hi = @floatCast(@max(pa, pa + da)),
-    };
-}
-
-/// Trabajo estimado de una aguja en la banda k (pasos por su eje mayor y un fijo).
-inline fn needleLoad(nd: Needle, k: usize) f32 {
-    if (nd.point) return 1;
-    const lo = @max(nd.ylo, @as(f32, @floatFromInt(k * BH)));
-    const hi = @min(nd.yhi, @as(f32, @floatFromInt(k * BH + BH)));
-    const e = @max(hi - lo, 0);
-    const steps = if (nd.steep) e else if (nd.invg != 0) @min(e * nd.invg, nd.hi - nd.lo) else nd.hi - nd.lo;
-    return steps + 8;
-}
-
-/// Suma en la celda (x, y) si cae en las filas [sy0, sy1) (la banda empieza en fy0).
-inline fn needleDeposit(w: usize, buf: []f32, fy0: f32, sy0: f32, sy1: f32, x: f32, y: f32, ink: f32) void {
-    if (!(x >= 0 and y >= sy0 and y < sy1)) return;
-    const ix: usize = @intFromFloat(x);
-    if (ix >= w) return;
-    const iy: usize = @intFromFloat(y - fy0);
-    buf[iy * w + ix] += ink;
-}
-
-/// La aguja en la banda [fy0, fy1), solo las sumas que caen en sus filas [sy0, sy1): las
-/// cuentas son las de la banda entera (el valor de cada paso depende solo de su columna o fila
-/// y de los extremos de la banda), así que repartir una banda por filas no cambia nada.
-/// `dbase`: primera de las NDUM celdas de descarte de esta tarea.
-fn needleRows(w: usize, buf: []f32, dbase: usize, nd: Needle, fy0: f32, fy1: f32, sy0: f32, sy1: f32) void {
-    if (nd.yhi < fy0 or nd.ylo >= fy1) return;
-    if (nd.point) return needleDeposit(w, buf, fy0, sy0, sy1, nd.pa, nd.pb, nd.ka);
-    // con holgura: las cuentas en f32 pueden caer un poco fuera de [ylo, yhi]
-    if (nd.yhi < sy0 - 1 or nd.ylo >= sy1 + 1) return;
-    const pa = nd.pa;
-    const pb = nd.pb;
-    const g = nd.g;
-    const inv = nd.inv;
-    const ka = nd.ka;
-    const invg = nd.invg;
-    var lo = nd.lo;
-    var hi = nd.hi;
-    if (nd.steep) {
-        lo = @max(lo, fy0);
-        hi = @min(hi, fy1);
-    } else if (nd.ig != 0) {
-        const t0 = pa + (fy0 - pb) * nd.ig;
-        const t1 = pa + (fy1 - pb) * nd.ig;
-        lo = @max(lo, @min(t0, t1));
-        hi = @min(hi, @max(t0, t1));
-    }
-    if (!(hi > lo)) return;
-    const steep = nd.steep;
-    const first = @floor(lo);
-    const last = @ceil(hi) - 1;
-    if (steep) {
-        // cada paso suma en su fila: de las filas [first, last], solo las de [sy0, sy1)
-        if (hi <= sy0 or lo >= sy1) return;
-        if (first >= sy0 and first < sy1) needleStep(w, buf, nd, fy0, sy0, sy1, first, lo, hi);
-        if (last > first and last >= sy0 and last < sy1) needleStep(w, buf, nd, fy0, sy0, sy1, last, lo, hi);
-    } else {
-        needleStep(w, buf, nd, fy0, sy0, sy1, first, lo, hi);
-        if (last > first) needleStep(w, buf, nd, fy0, sy0, sy1, last, lo, hi);
-    }
-    if (last - first < 2) return;
-    const VI = @Vector(8, i32);
-    var ci0: i32 = @as(i32, @intFromFloat(first)) + 1;
-    var ci1: i32 = @intFromFloat(last);
-    const by0: i32 = @intFromFloat(fy0);
-    const ry0: i32 = @intFromFloat(sy0);
-    const ry1: i32 = @intFromFloat(sy1);
-    if (steep) {
-        ci0 = @max(ci0, ry0);
-        ci1 = @min(ci1, ry1);
-    } else if (nd.ig != 0 and (sy0 != fy0 or sy1 != fy1)) {
-        // columnas cuyo paso puede caer en las filas [sy0, sy1); de sobra (2 columnas más lo
-        // que mueve 1/256 px de error en el eje menor): las demás sumas se descartan igual
-        const t0 = pa + (sy0 - pb) * nd.ig;
-        const t1 = pa + (sy1 - pb) * nd.ig;
-        const slack = 2 + @abs(nd.ig) * (1.0 / 256.0);
-        const c_lo = @floor(@min(t0, t1) - slack);
-        const c_hi = @ceil(@max(t0, t1) + slack);
-        if (c_lo > @as(f32, @floatFromInt(ci0))) ci0 = @intFromFloat(c_lo);
-        if (c_hi < @as(f32, @floatFromInt(ci1))) ci1 = @intFromFloat(c_hi);
-    }
-    const wi: i32 = @intCast(w);
-    const lane_i: VI = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-    // celdas de descarte distintas por carril: sumar 0 siempre a la misma encadenaría cada
-    // suma con la anterior (carga tras escritura en la misma dirección)
-    const dummy0: VI = @as(VI, @splat(@intCast(dbase))) + lane_i;
-    const dummy1: VI = dummy0 + @as(VI, @splat(8));
-    // sin el recorte a ±1e6 antes de pasar a entero si ningún paso puede salirse (|g| <= 1)
-    const span = @max(@abs(@as(f32, @floatFromInt(ci0)) - pa), @abs(@as(f32, @floatFromInt(ci1)) + 9 - pa));
-    const bound = @abs(pb) + span * @abs(g) + 4;
-    const lp = NeedleLoop{ .buf = buf, .ci0 = ci0, .ci1 = ci1, .by0 = by0, .ry0 = ry0, .ry1 = ry1, .wi = wi, .dummy0 = dummy0, .dummy1 = dummy1, .pa = pa, .pb = pb, .g = g, .inv = inv, .ka = ka, .invg = invg };
-    if (bound < 9e5) {
-        if (steep) lp.run(false, true) else lp.run(false, false);
-    } else {
-        if (steep) lp.run(true, true) else lp.run(true, false);
-    }
-}
-
-/// Las filas (o columnas) enteras de una aguja, de 8 en 8: cálculo en vector, suma a los píxeles
-/// una a una.
-const NeedleLoop = struct {
-    buf: []f32,
-    ci0: i32,
-    ci1: i32,
-    by0: i32,
-    ry0: i32,
-    ry1: i32,
-    wi: i32,
-    dummy0: @Vector(8, i32),
-    dummy1: @Vector(8, i32),
-    pa: f32,
-    pb: f32,
-    g: f32,
-    inv: f32,
-    ka: f32,
-    invg: f32,
-
-    inline fn run(lp: *const NeedleLoop, comptime clamp: bool, comptime steep: bool) void {
-        const V = @Vector(8, f32);
-        const VI = @Vector(8, i32);
-        const lane: V = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-        const lane_i: VI = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-        const big: V = @splat(1e6);
-        const buf = lp.buf;
-        const pa = lp.pa;
-        const pb = lp.pb;
-        const g = lp.g;
-        const inv = lp.inv;
-        const ka = lp.ka;
-        const invg = lp.invg;
-        const by0 = lp.by0;
-        const ry0 = lp.ry0;
-        const ry1 = lp.ry1;
-        const wi = lp.wi;
-        const ci1 = lp.ci1;
-        const dummy0 = lp.dummy0;
-        const dummy1 = lp.dummy1;
-        const wv: VI = @splat(wi);
-        var c = lp.ci0;
-        while (c < ci1) : (c += 8) {
-            const n: usize = @intCast(@min(8, ci1 - c));
-            const cv: V = @as(V, @splat(@floatFromInt(c))) + lane;
-            const rel = cv - @as(V, @splat(pa));
-            const b0v = @as(V, @splat(pb)) + @as(V, @splat(g)) * rel;
-            const b1v = b0v + @as(V, @splat(g));
-            const inkv = @as(V, @splat(ka)) * (@as(V, @splat(1)) - (rel + @as(V, @splat(0.5))) * @as(V, @splat(inv)));
-            const f0v = @floor(b0v);
-            const f1v = @floor(b1v);
-            const fracv = @min(@abs(@max(f0v, f1v) - b0v) * @as(V, @splat(invg)), @as(V, @splat(1)));
-            const v0v = @select(f32, f0v == f1v, inkv, inkv * fracv);
-            const v1v = inkv - v0v;
-            const ixa: VI = if (clamp) @intFromFloat(@max(@min(f0v, big), -big)) else @intFromFloat(f0v);
-            const ixb: VI = if (clamp) @intFromFloat(@max(@min(f1v, big), -big)) else @intFromFloat(f1v);
-            const ccv: VI = @as(VI, @splat(c)) + lane_i;
-            var id0: VI = undefined;
-            var id1: VI = undefined;
-            // máscaras enteras (todo unos o cero), sin vectores de bool: en NEON combinarlos
-            // cuesta muchas instrucciones de reordenado. En [0, n) ⇔ r | (n - 1 - r) sin signo.
-            const sh: VI = @splat(31);
-            const wm1: VI = @splat(wi - 1);
-            // la segunda suma, solo si el paso cruza de celda (f0 != f1: enteros exactos)
-            const dfx = ixb - ixa;
-            const cross = (dfx | -dfx) >> sh;
-            if (steep) {
-                const rowb = (ccv - @as(VI, @splat(by0))) * wv;
-                const m0 = ~((ixa | (wm1 - ixa)) >> sh);
-                const m1 = ~((ixb | (wm1 - ixb)) >> sh) & cross;
-                id0 = ((rowb + ixa) & m0) | (dummy0 & ~m0);
-                id1 = ((rowb + ixb) & m1) | (dummy1 & ~m1);
-            } else {
-                const hm1: VI = @splat(ry1 - ry0 - 1);
-                const colm = ~((ccv | (wm1 - ccv)) >> sh);
-                const ra = ixa - @as(VI, @splat(ry0));
-                const rb = ixb - @as(VI, @splat(ry0));
-                const m0 = ~((ra | (hm1 - ra)) >> sh) & colm;
-                const m1 = ~((rb | (hm1 - rb)) >> sh) & colm & cross;
-                const off: VI = @splat((ry0 - by0) * wi);
-                id0 = ((ra * wv + ccv + off) & m0) | (dummy0 & ~m0);
-                id1 = ((rb * wv + ccv + off) & m1) | (dummy1 & ~m1);
-            }
-            if (n == 8) {
-                inline for (0..8) |l| {
-                    buf[@intCast(id0[l])] += v0v[l];
-                    buf[@intCast(id1[l])] += v1v[l];
-                }
-            } else for (0..n) |l| {
-                buf[@intCast(id0[l])] += v0v[l];
-                buf[@intCast(id1[l])] += v1v[l];
-            }
-        }
-    }
-};
-
-fn needleStep(w: usize, buf: []f32, nd: Needle, fy0: f32, sy0: f32, sy1: f32, c0: f32, lo: f32, hi: f32) void {
-    const pa = nd.pa;
-    const pb = nd.pb;
-    const g = nd.g;
-    const steep = nd.steep;
-    const ua = @max(c0, lo);
-    const ub = @min(c0 + 1, hi);
-    if (!(ub > ua)) return;
-    const um = (ua + ub) * 0.5;
-    const ink = nd.ka * (ub - ua) * (1 - (um - pa) * nd.inv);
-    const b0 = pb + g * (ua - pa);
-    const b1 = pb + g * (ub - pa);
-    const f0 = @floor(b0);
-    const f1 = @floor(b1);
-    const cm = c0 + 0.5;
-    if (f0 == f1) {
-        if (steep) needleDeposit(w, buf, fy0, sy0, sy1, b0, cm, ink) else needleDeposit(w, buf, fy0, sy0, sy1, cm, b0, ink);
-        return;
-    }
-    const cut = @max(f0, f1);
-    const frac = @min(@abs(cut - b0) * nd.invg / (ub - ua), 1);
-    if (steep) {
-        needleDeposit(w, buf, fy0, sy0, sy1, b0, cm, ink * frac);
-        needleDeposit(w, buf, fy0, sy0, sy1, b1, cm, ink * (1 - frac));
-    } else {
-        needleDeposit(w, buf, fy0, sy0, sy1, cm, b0, ink * frac);
-        needleDeposit(w, buf, fy0, sy0, sy1, cm, b1, ink * (1 - frac));
-    }
+/// Trabajo estimado de una aguja en la banda k (filas y un fijo).
+inline fn needleLoad(nd: nube.Span, k: usize) f32 {
+    const lo = @max(nd.t0, @as(i32, @intCast(k * BH * nube.SUB)));
+    const hi = @min(nd.t1, @as(i32, @intCast((k + 1) * BH * nube.SUB)));
+    return @as(f32, @floatFromInt(@max(hi - lo, 0))) / nube.SUB + 4;
 }
