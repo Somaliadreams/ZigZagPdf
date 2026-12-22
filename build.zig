@@ -1,7 +1,16 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    // AArch64 sin SVE ni SME: con ellas (Neoverse) Zig 0.15.2 genera código que da resultados malos
+    // (las pruebas de pinflate fallan; en la misma máquina, sin ellas, pasan)
+    var query = b.standardTargetOptionsQueryOnly(.{});
+    if ((query.cpu_arch orelse b.graph.host.result.cpu.arch) == .aarch64) {
+        for (std.Target.aarch64.all_features) |f| {
+            if (std.mem.startsWith(u8, f.name, "sve") or std.mem.startsWith(u8, f.name, "sme"))
+                query.cpu_features_sub.addFeature(f.index);
+        }
+    }
+    const target = b.resolveTargetQuery(query);
     const optimize = b.standardOptimizeOption(.{});
 
     // -Dmemtrack=true: los asignadores del motor miden quién reserva cuánta memoria

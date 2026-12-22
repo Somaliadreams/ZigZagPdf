@@ -425,6 +425,8 @@ const VK = enum(u8) { input, inv, konst, temp };
 const Val = struct {
     kind: VK,
     k: u32 = 0, // registro del núcleo (entrada, invariante o constante)
+    /// entradas e invariantes: su posición en el estado (índice en Plan.pin), que no siempre es su registro
+    pos: u32 = 0,
     last: u32 = 0, // última operación que lo lee (END si es salida)
     uses: u32 = 0,
     fused: bool = false, // máscara de comparación usada solo como condición de selecciones
@@ -481,7 +483,7 @@ fn buildPlan(gpa: std.mem.Allocator, code: []const Ins, outs: []const u32, is_co
             if (i.d == k) written = true;
         }
         const inv = outs[k] == k and !written;
-        vals[nv] = .{ .kind = if (inv) .inv else .input, .k = @intCast(k) };
+        vals[nv] = .{ .kind = if (inv) .inv else .input, .k = @intCast(k), .pos = @intCast(k) };
         cur[k] = nv;
         nv += 1;
     }
@@ -617,12 +619,12 @@ fn allocSlots(p: *Plan, B: usize) bool {
         if (v.kind != .input) continue;
         if (nxt >= B) return false;
         v.slot = @intCast(nxt);
-        p.pin[v.k] = @intCast(nxt);
+        p.pin[v.pos] = @intCast(nxt);
         busy[nxt] = true;
         nxt += 1;
     }
     for (p.vals) |*v| {
-        if (v.kind == .inv) p.pin[v.k] = NOSLOT;
+        if (v.kind == .inv) p.pin[v.pos] = NOSLOT;
         if (v.kind != .inv or !v.res) continue;
         if (nxt >= B) return false;
         v.slot = @intCast(nxt);
@@ -1154,7 +1156,7 @@ pub fn genBatchStep(gpa: std.mem.Allocator, code: []const Ins, ins: []const u32,
             if (ci.d == ir) written = true;
         }
         const inv = outs[k] == ir and !written;
-        vals[nv] = .{ .kind = if (inv) .inv else .input, .k = ir };
+        vals[nv] = .{ .kind = if (inv) .inv else .input, .k = ir, .pos = @intCast(k) };
         cur[ir] = nv;
         nv += 1;
         store_r[k] = if (inv) NOSTORE else outs[k];

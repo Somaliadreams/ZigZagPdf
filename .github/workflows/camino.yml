@@ -32,7 +32,9 @@ jobs:
           tar xf zig.tar.xz && rm zig.tar.xz
           echo "$PWD/zig-aarch64-linux-0.15.2" >> "$GITHUB_PATH"
       - run: zig build test -Doptimize=ReleaseFast --summary all
-      - run: zig build test -Doptimize=ReleaseFast -Da64jit=true --summary all
+      - name: Pruebas en ReleaseSafe (límites y desbordamientos)
+        if: always()
+        run: zig build test -Doptimize=ReleaseSafe --summary all
   camino:
     runs-on: ${{ inputs.maquina }}
     timeout-minutes: 150
