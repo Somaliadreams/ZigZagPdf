@@ -2,7 +2,7 @@ name: Carreras
 # ThreadSanitizer sobre contenidos que se reparten entre hilos, y dos documentos a la vez (API en C)
 on:
   push:
-    branches: [revision]
+    branches: [revision, carreras-control]
   workflow_dispatch:
 jobs:
   tsan:

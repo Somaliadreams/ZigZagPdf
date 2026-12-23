@@ -6,8 +6,11 @@ const opts = @import("build_options");
 pub const memtrack = @import("memtrack.zig");
 
 pub const tracking = opts.memtrack;
-pub const gpa: std.mem.Allocator = if (tracking) memtrack.smp else std.heap.smp_allocator;
-pub const page: std.mem.Allocator = if (tracking) memtrack.page else std.heap.page_allocator;
+/// Con ThreadSanitizer, malloc: los de la biblioteca estándar agrandan los bloques con mremap, que
+/// el detector no ve, y da por compartida una dirección que solo se ha vuelto a usar.
+const tsan = @import("builtin").sanitize_thread;
+pub const gpa: std.mem.Allocator = if (tracking) memtrack.smp else if (tsan) std.heap.c_allocator else std.heap.smp_allocator;
+pub const page: std.mem.Allocator = if (tracking) memtrack.page else if (tsan) std.heap.c_allocator else std.heap.page_allocator;
 
 /// ¿Llegan ya a cero `n` bytes recién pedidos a `a`? smp_allocator pide al sistema cada bloque
 /// de más de medio slab (max(página, 64 KB)) y lo devuelve al soltarlo: son páginas nuevas, a
