@@ -3845,7 +3845,7 @@ pub const Ctx = struct {
         if (g.smask) |k| k.rc += 1;
     }
 
-    fn releaseClip(c: *Ctx, k: ?*Clip) void {
+    pub fn releaseClip(c: *Ctx, k: ?*Clip) void {
         const cl = k orelse return;
         cl.rc -= 1;
         if (cl.rc == 0) {

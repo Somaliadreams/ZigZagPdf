@@ -77,19 +77,30 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
         } else if (d.get("Mask")) |mo| {
             const mm = doc.resolve(mo);
             if (mm == .stream) {
-                var mi = readInfo(c, mm.stream.dict, mm.stream, .stencil) catch null;
-                if (mi) |*mii| alpha = decodeReduced(c, mm.stream.dict, mm.stream, mii, factor(mii.w, lx), factor(mii.h, ly)) catch null;
+                // sin /ImageMask pero con espacio de color es una imagen de grises: opacidad, como
+                // una /SMask (1 = se pinta; en una máscara de verdad, 1 = no se pinta)
+                const md = mm.stream.dict;
+                const gray = !(doc.getDictKey(md, "ImageMask").getBool() orelse false) and md.get("ColorSpace") != null;
+                var mi = readInfo(c, md, mm.stream, if (gray) .alpha else .stencil) catch null;
+                if (mi) |*mii| alpha = decodeReduced(c, md, mm.stream, mii, factor(mii.w, lx), factor(mii.h, ly)) catch null;
             }
         }
     }
     const inv = ctm.invert() orelse return;
     const interpolate = (doc.getDictKey(d, "Interpolate").getBool() orelse false) or img.w < info.w or img.h < info.h;
+    const pat = is_mask and c.gs.fill.cs.* == .pattern;
+    // máscara algo mayor que su sitio (menos del doble: no se ha reducido): coger un píxel de cada
+    // tantos se come líneas enteras y las tramas, así que se promedia lo que cubre cada píxel
+    const du = (@abs(inv.a) + @abs(inv.c)) * @as(f64, @floatFromInt(img.w));
+    const dv = (@abs(inv.b) + @abs(inv.d)) * @as(f64, @floatFromInt(img.h));
+    const area = is_mask and !interpolate and @max(du, dv) > 1.01 and @max(du, dv) < 4;
     const sh = ImgShader{
         .img = &img,
         .alpha = if (alpha) |*a| a else null,
         .inv = inv,
         .smooth = interpolate,
-        .stencil = if (is_mask) c.gs.fill.cs.toRGB(c.gs.fill.c[0..]) else null,
+        .area = if (area) .{ @max(1, du), @max(1, dv) } else null,
+        .stencil = if (is_mask and !pat) c.gs.fill.cs.toRGB(c.gs.fill.c[0..]) else null,
     };
     var edges = raster.Edges{};
     defer edges.deinit(r.gpa);
@@ -97,7 +108,58 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     defer p.deinit(r.gpa);
     try p.rect(r.gpa, 0, 0, 1, 1);
     try raster.flattenPath(r.gpa, &p, ctm, &edges);
+    if (pat) return fillStencil(c, &sh, dev, &edges);
+    // la máscara propia de la imagen sustituye a la del estado gráfico (ISO 32000-1, 11.6.4.3);
+    // la de color no, como hacen los demás lectores
+    const sm = .{ c.gs.smask, c.gs.smask_pend };
+    const own = alpha != null;
+    if (own) {
+        c.gs.smask = null;
+        c.gs.smask_pend = null;
+    }
+    defer if (own) {
+        c.gs.smask, c.gs.smask_pend = sm;
+    };
     try c.fillWith(&edges, .nonzero, .{ .shader = sh.shader() }, c.gs.ca);
+}
+
+/// Máscara de imagen pintada con un patrón: la máscara hace de recorte y el cuadrado de la
+/// imagen (`edges`) se rellena con el mosaico o el degradado, como cualquier otro path.
+fn fillStencil(c: *interp.Ctx, sh: *const ImgShader, dev: IRect, edges: *raster.Edges) !void {
+    const gpa = c.r.gpa;
+    const m = try canvas.Mask.init(gpa, dev, 0);
+    const k = gpa.create(interp.Clip) catch |e| {
+        m.deinit(gpa);
+        return e;
+    };
+    k.* = .{ .mask = m };
+    const w = dev.w();
+    const old = c.gs.clip;
+    var y = dev.y0;
+    while (y < dev.y1) : (y += 1) {
+        const row = m.data[@as(usize, @intCast(y - dev.y0)) * w ..][0..w];
+        var i: usize = 0;
+        while (i < w) {
+            var buf: [256][4]f32 = undefined;
+            const n = @min(buf.len, w - i);
+            const x0 = dev.x0 + @as(i32, @intCast(i));
+            sh.shader().row(y, x0, buf[0..n]);
+            for (row[i..][0..n], buf[0..n], 0..) |*v, px, q| {
+                const o: f32 = if (old) |ok| @floatFromInt(ok.mask.at(x0 + @as(i32, @intCast(q)), y)) else 255;
+                v.* = @intFromFloat(std.math.clamp(px[3] * o + 0.5, 0, 255));
+            }
+            i += n;
+        }
+    }
+    const box = c.gs.clip_box;
+    c.gs.clip = k;
+    c.gs.clip_box = dev;
+    defer {
+        c.releaseClip(c.gs.clip);
+        c.gs.clip = old;
+        c.gs.clip_box = box;
+    }
+    try c.fillEdges(edges, .nonzero, &c.gs.fill, c.gs.ca);
 }
 
 fn vlen(v: [2]f64) f64 {
@@ -360,7 +422,9 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
         }
         if (std.mem.eql(u8, f, "JPXDecode")) {
             // JPEG 2000: se descartan los niveles de resolución que no se verían
-            var img = jpx.decode(gpa, dec.data, .{ .reduce = reduce_hint }) catch return null;
+            // (los índices de una paleta no se pueden promediar: a resolución completa)
+            const indexed = info.kind == .color and info.cs.?.* == .indexed;
+            var img = jpx.decode(gpa, dec.data, .{ .reduce = if (indexed) 0 else reduce_hint, .raw_index = indexed }) catch return null;
             defer gpa.free(img.data);
             info.w = img.w;
             info.h = img.h;
@@ -379,7 +443,7 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
                     if (cn > 4) cn = 3;
                     info.nc = cn;
                     info.cs.?.defaultDecode(8, &info.decode);
-                }
+                } else if (indexed) info.cs.?.defaultDecode(8, &info.decode);
             } else {
                 info.nc = 1;
                 // (una máscara no tiene espacio de color: se queda con su /Decode)
@@ -1061,21 +1125,63 @@ const ImgShader = struct {
     alpha: ?*const Reduced,
     inv: Matrix,
     smooth: bool,
+    /// media de una caja de estos píxeles de imagen (solo la opacidad), en vez de una muestra
+    area: ?[2]f64 = null,
     stencil: ?[3]f32,
 
     fn shader(s: *const ImgShader) canvas.Shader {
         return .{ .ctx = s, .rowFn = rowThunk };
     }
 
+    /// Una fila con `area` y la imagen sin giro: las filas de imagen y sus pesos valen para toda ella.
+    fn areaRow(s: *const ImgShader, b: [2]f64, py: f64, x0: i32, out: [][4]f32) void {
+        const img = s.img;
+        const hf: f64 = @floatFromInt(img.h);
+        const v = std.math.clamp(1 - (s.inv.d * py + s.inv.f), 0, 1) * hf;
+        const y0 = std.math.clamp(v - b[1] / 2, 0, hf);
+        const y1 = std.math.clamp(v + b[1] / 2, 0, hf);
+        var rows: [6][]const u8 = undefined;
+        var wts: [6]f32 = undefined;
+        var n: usize = 0;
+        var y: usize = @intFromFloat(@floor(y0));
+        while (n < rows.len and y < img.h and @as(f64, @floatFromInt(y)) < y1) : (y += 1) {
+            const fy: f64 = @floatFromInt(y);
+            rows[n] = img.px[y * img.w * 4 ..][0 .. img.w * 4];
+            wts[n] = @floatCast((@min(y1, fy + 1) - @max(y0, fy)) / ((y1 - y0) * 255));
+            n += 1;
+        }
+        const wf: f32 = @floatFromInt(img.w);
+        const half: f32 = @floatCast(b[0] / 2);
+        const col = s.stencil orelse [3]f32{ 0, 0, 0 };
+        for (out, 0..) |*o, i| {
+            const px = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
+            const u: f32 = @as(f32, @floatCast(std.math.clamp(s.inv.a * px + s.inv.e, 0, 1))) * wf;
+            const xa = @max(u - half, 0);
+            const xb = @min(u + half, wf);
+            const ia: usize = @intFromFloat(xa);
+            const ib: usize = @min(img.w - 1, @as(usize, @intFromFloat(xb)));
+            var sum: f32 = 0;
+            var x = @min(ia, ib);
+            while (x <= ib) : (x += 1) {
+                const fx: f32 = @floatFromInt(x);
+                var t: f32 = 0;
+                for (rows[0..n], wts[0..n]) |r, w| t += w * @as(f32, @floatFromInt(r[x * 4 + 3]));
+                sum += t * @max(0, @min(xb, fx + 1) - @max(xa, fx));
+            }
+            o.* = .{ col[0], col[1], col[2], if (xb > xa) std.math.clamp(sum / (xb - xa), 0, 1) else 0 };
+        }
+    }
+
     fn rowThunk(ctx: *const anyopaque, y: i32, x0: i32, out: [][4]f32) void {
         const s: *const ImgShader = @ptrCast(@alignCast(ctx));
         const py = @as(f64, @floatFromInt(y)) + 0.5;
+        if (s.area) |b| if (s.inv.b == 0 and s.inv.c == 0) return s.areaRow(b, py, x0, out);
         for (out, 0..) |*o, i| {
             const px = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
             const uv = s.inv.apply(px, py);
             const u = std.math.clamp(uv[0], 0, 1);
             const v = std.math.clamp(1 - uv[1], 0, 1);
-            var p = sampleImg(s.img, u, v, s.smooth);
+            var p = if (s.area) |b| [4]f32{ 0, 0, 0, boxAlpha(s.img, u, v, b) } else sampleImg(s.img, u, v, s.smooth);
             if (s.alpha) |a| {
                 const m = sampleImg(a, u, v, true)[3];
                 p = .{ p[0] * m, p[1] * m, p[2] * m, p[3] * m };
@@ -1089,6 +1195,57 @@ const ImgShader = struct {
         }
     }
 };
+
+test "ImgShader: la fila sin giro, igual que píxel a píxel" {
+    var px: [7 * 5 * 4]u8 = undefined;
+    for (&px, 0..) |*v, i| v.* = @truncate(i / 4 * 97);
+    const img = Reduced{ .w = 7, .h = 5, .px = &px };
+    const s = ImgShader{ .img = &img, .alpha = null, .inv = .{ .a = 0.21, .b = 0, .c = 0, .d = -0.3, .e = -0.05, .f = 1.1 }, .smooth = false, .area = .{ 0.21 * 7, 0.3 * 5 }, .stencil = .{ 1, 0, 0 } };
+    var out: [6][4]f32 = undefined;
+    for (0..4) |y| {
+        s.shader().row(@intCast(y), 0, &out);
+        for (out, 0..) |o, x| {
+            const uv = s.inv.apply(@as(f64, @floatFromInt(x)) + 0.5, @as(f64, @floatFromInt(y)) + 0.5);
+            const want = boxAlpha(&img, std.math.clamp(uv[0], 0, 1), std.math.clamp(1 - uv[1], 0, 1), s.area.?);
+            try std.testing.expectApproxEqAbs(want, o[3], 1e-4);
+        }
+    }
+}
+
+/// Opacidad media (0..1) de la caja de box[0]×box[1] píxeles centrada en (u, v), recortada a la
+/// imagen; las cajas miden de 1 a 4 píxeles.
+fn boxAlpha(img: *const Reduced, u: f64, v: f64, box: [2]f64) f32 {
+    const wf: f64 = @floatFromInt(img.w);
+    const hf: f64 = @floatFromInt(img.h);
+    const x0 = std.math.clamp(u * wf - box[0] / 2, 0, wf);
+    const x1 = std.math.clamp(u * wf + box[0] / 2, 0, wf);
+    const y0 = std.math.clamp(v * hf - box[1] / 2, 0, hf);
+    const y1 = std.math.clamp(v * hf + box[1] / 2, 0, hf);
+    var sum: f64 = 0;
+    var y: usize = @intFromFloat(@floor(y0));
+    while (y < img.h and @as(f64, @floatFromInt(y)) < y1) : (y += 1) {
+        const fy: f64 = @floatFromInt(y);
+        const wy = @min(y1, fy + 1) - @max(y0, fy);
+        var row: f64 = 0;
+        var x: usize = @intFromFloat(@floor(x0));
+        while (x < img.w and @as(f64, @floatFromInt(x)) < x1) : (x += 1) {
+            const fx: f64 = @floatFromInt(x);
+            row += (@min(x1, fx + 1) - @max(x0, fx)) * @as(f64, @floatFromInt(img.px[(y * img.w + x) * 4 + 3]));
+        }
+        sum += row * wy;
+    }
+    const a = (x1 - x0) * (y1 - y0);
+    return if (a > 0) @floatCast(std.math.clamp(sum / (a * 255), 0, 1)) else 0;
+}
+
+test "boxAlpha: media exacta de la caja" {
+    var px = [_]u8{0} ** 16;
+    px[3] = 255; // solo el píxel de arriba a la izquierda, de 2×2
+    const img = Reduced{ .w = 2, .h = 2, .px = &px };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), boxAlpha(&img, 0.5, 0.5, .{ 2, 2 }), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), boxAlpha(&img, 0.25, 0.25, .{ 1, 1 }), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), boxAlpha(&img, 1, 1, .{ 1.5, 1.5 }), 1e-6);
+}
 
 /// Muestra (premultiplicada, 0..1) en coordenadas normalizadas (u, v) con v = 0 arriba.
 fn sampleImg(img: *const Reduced, u: f64, v: f64, smooth: bool) [4]f32 {
