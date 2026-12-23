@@ -145,3 +145,43 @@ test "contenido: más fuentes de las que se preparan al empezar" {
     }
     gpa.free(try d.check(res.items, "", &f));
 }
+
+/// Color (RGB) en el punto (x, y) de una página de 600x600 dibujada a 200x200 px.
+fn at(img: []const u8, x: usize, y: usize) []const u8 {
+    return img[((599 - y) / 3 * 200 + x / 3) * 3 ..][0..3];
+}
+
+test "imagen: máscara pintada con un patrón" {
+    // máscara de 2x1: solo se pinta la izquierda, con un mosaico de franjas rojas y azules
+    var d = Doc{};
+    try d.add("/Pattern cs /P0 scn 600 0 0 600 0 0 cm /I Do", .{});
+    const img = try d.check("/Pattern<</P0 5 0 R>>/XObject<</I 6 0 R>>", "", &.{
+        "<</PatternType 1/PaintType 1/TilingType 1/BBox[0 0 600 120]/XStep 600/YStep 120/Resources<<>>/Length 53>>\nstream\n1 0 0 rg 0 0 600 60 re f 0 0 1 rg 0 60 600 60 re f   \nendstream",
+        "<</Subtype/Image/Width 2/Height 1/ImageMask true/Filter/ASCIIHexDecode/Length 3>>\nstream\n40>\nendstream",
+    });
+    defer gpa.free(img);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, at(img, 100, 30));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255 }, at(img, 100, 90));
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, at(img, 500, 30));
+}
+
+test "imagen: su máscara sustituye a la del estado gráfico, y /Mask de grises es opacidad" {
+    // la máscara suave de /G es negra (grupo vacío): sin máscara propia no se vería nada
+    const gs = "<</SMask<</S/Luminosity/G 6 0 R>>>>";
+    const group = "<</Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/CS/DeviceGray>>/Length 3>>\nstream\nq Q\nendstream";
+    for ([_][]const u8{ "/SMask", "/Mask", "/Nada" }) |key| {
+        var d = Doc{};
+        try d.add("/G gs 600 0 0 600 0 0 cm /I Do", .{});
+        const im = try std.fmt.allocPrint(gpa, "<</Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8{s} 8 0 R/Filter/ASCIIHexDecode/Length 3>>\nstream\n00>\nendstream", .{key});
+        defer gpa.free(im);
+        const img = try d.check("/ExtGState<</G 5 0 R>>/XObject<</I 7 0 R>>", "", &.{
+            gs, group, im,
+            // 1 = se pinta (izquierda)
+            "<</Subtype/Image/Width 2/Height 1/ColorSpace/DeviceGray/BitsPerComponent 1/Filter/ASCIIHexDecode/Length 3>>\nstream\n80>\nendstream",
+        });
+        defer gpa.free(img);
+        const left: u8 = if (key[1] == 'N') 255 else 0;
+        try std.testing.expectEqualSlices(u8, &.{ left, left, left }, at(img, 30, 300));
+        try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, at(img, 570, 300));
+    }
+}
