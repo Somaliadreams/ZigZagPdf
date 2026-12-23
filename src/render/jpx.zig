@@ -25,7 +25,12 @@ pub const Image = struct {
     has_alpha: bool = false,
 };
 
-pub const Options = struct { reduce: u8 = 0 };
+pub const Options = struct {
+    reduce: u8 = 0,
+    /// Las muestras son índices de la paleta de quien llama (/Indexed en el PDF): sin escalar a
+    /// 8 bits y sin aplicar la paleta del propio fichero, que ese /ColorSpace sustituye.
+    raw_index: bool = false,
+};
 
 pub const Error = error{ BadJpx, TooLarge, OutOfMemory };
 
@@ -209,6 +214,9 @@ pub fn decode(gpa: Allocator, data: []const u8, opts: Options) Error!Image {
     const h: usize = pl.y1 - pl.y0;
     if (w == 0 or h == 0) return error.BadJpx;
 
+    const raw = opts.raw_index and pl.comps.len <= 2;
+    if (raw) j.pclr = null;
+
     // canales: (componente, columna de paleta o ninguna)
     const Src = struct { comp: usize, pcol: ?usize };
     var srcs: std.ArrayList(Src) = .empty;
@@ -278,7 +286,11 @@ pub fn decode(gpa: Allocator, data: []const u8, opts: Options) Error!Image {
             }
             ch.lut = lut;
         } else {
-            ch.lut = try scaleLut(a, p.info.prec);
+            const lut = try scaleLut(a, p.info.prec);
+            if (raw and si == 0) {
+                for (lut, 0..) |*e, v| e.* = @intCast(@min(v, 255));
+            }
+            ch.lut = lut;
         }
         const xm = try a.alloc(u32, w);
         const ym = try a.alloc(u32, h);
@@ -346,6 +358,16 @@ test "reducción de resolución" {
     const img2 = try decode(gpa, &tv.rgb_ll.data, .{ .reduce = 9 });
     defer gpa.free(img2.data);
     try std.testing.expectEqual(@as(usize, (tv.rgb_ll.w + 3) / 4), img2.w);
+}
+
+test "índices de paleta: muestras sin escalar" {
+    const gpa = std.testing.allocator;
+    const a = try decode(gpa, &tv.gray_lossy.data, .{});
+    defer gpa.free(a.data);
+    const b = try decode(gpa, &tv.gray_lossy.data, .{ .raw_index = true });
+    defer gpa.free(b.data);
+    // (a 8 bits, escalar no cambia nada)
+    try std.testing.expectEqualSlices(u8, a.data, b.data);
 }
 
 test "datos cortados o dañados no fallan" {
