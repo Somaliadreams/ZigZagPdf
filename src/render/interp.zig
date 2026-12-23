@@ -7427,7 +7427,7 @@ pub const Ctx = struct {
                     var cov: [256]f32 = undefined;
                     var i: usize = 0;
                     while (i < n) : (i += 256) {
-                        const k = @min(256, n - i);
+                        const k: usize = @min(256, n - i); // (con tipo: @min lo estrecharía a u9)
                         const x = j.pix.r.x0 + @as(i32, @intCast(i));
                         @memset(cov[0..k], @floatCast(j.c.gs.ca));
                         if (j.c.gs.clip) |cl| cl.mask.apply(yy, x, cov[0..k]);

@@ -81,7 +81,7 @@ pub const Font = struct {
             if (rec + 8 > c.len) break;
             const pid = rd16(c, rec);
             const eid = rd16(c, rec + 2);
-            const off = rd32(c, rec + 4);
+            const off: usize = rd32(c, rec + 4);
             if (off + 4 > c.len) continue;
             const fmt = rd16(c, off);
             if (fmt != 0 and fmt != 4 and fmt != 6 and fmt != 12) continue;
@@ -104,7 +104,7 @@ pub const Font = struct {
             },
             4 => {
                 if (code > 0xFFFF) return 0;
-                const segx2 = rd16(c, off + 6);
+                const segx2: usize = rd16(c, off + 6);
                 const ends = off + 14;
                 const starts = ends + segx2 + 2;
                 const deltas = starts + segx2;
@@ -122,24 +122,24 @@ pub const Font = struct {
                 const start = rd16(c, starts + seg * 2);
                 if (code < start) return 0;
                 const delta = rd16(c, deltas + seg * 2);
-                const ro = rd16(c, ranges + seg * 2);
+                const ro: usize = rd16(c, ranges + seg * 2);
                 if (ro == 0) return (code + delta) & 0xFFFF;
                 const gaddr = ranges + seg * 2 + ro + (code - start) * 2;
                 if (gaddr + 2 > c.len) return 0;
                 const g = rd16(c, gaddr);
                 if (g == 0) return 0;
-                return (g + delta) & 0xFFFF;
+                return g +% delta;
             },
             6 => {
-                const first = rd16(c, off + 6);
-                const cnt = rd16(c, off + 8);
+                const first: u32 = rd16(c, off + 6);
+                const cnt: u32 = rd16(c, off + 8);
                 if (code < first or code >= first + cnt) return 0;
                 const a = off + 10 + (code - first) * 2;
                 if (a + 2 > c.len) return 0;
                 return rd16(c, a);
             },
             12 => {
-                const ngroups = rd32(c, off + 12);
+                const ngroups: usize = rd32(c, off + 12);
                 var lo: usize = 0;
                 var hi: usize = ngroups;
                 while (lo < hi) {
@@ -152,7 +152,7 @@ pub const Font = struct {
                         hi = mid;
                     } else if (code > ec) {
                         lo = mid + 1;
-                    } else return @intCast(rd32(c, g + 8) + (code - sc));
+                    } else return rd32(c, g + 8) +% (code - sc);
                 }
                 return 0;
             },
@@ -201,14 +201,17 @@ pub const Font = struct {
     /// Añade el contorno del glifo a `p`, escalado a 1/1000 de em (espacio de glifo PDF) y
     /// transformado por m (en esas unidades).
     pub fn outline(f: *const Font, gpa: Allocator, gid: u32, p: *Path, m: [6]f64, depth: u32) Allocator.Error!void {
-        var left: u32 = 4096;
+        var left: u32 = 256;
         return f.outlinePart(gpa, gid, p, m, depth, &left);
     }
+
+    /// Puntos de un glifo compuesto a partir de los que no se añade nada más (fuentes dañadas).
+    const MAX_PTS = 1 << 16;
 
     /// `left`: componentes que quedan (un glifo que se incluye a sí mismo muchas veces crecería
     /// exponencialmente aun con la profundidad limitada).
     fn outlinePart(f: *const Font, gpa: Allocator, gid: u32, p: *Path, m: [6]f64, depth: u32, left: *u32) Allocator.Error!void {
-        if (depth > 8 or left.* == 0) return;
+        if (depth > 8 or left.* == 0 or p.pts.items.len > MAX_PTS) return;
         left.* -= 1;
         const g = f.glyphRange(gid) orelse return;
         if (g.len < 10) return;
@@ -219,7 +222,7 @@ pub const Font = struct {
             if (ncont == 0) return;
             if (10 + ncont * 2 + 2 > g.len) return;
             const npts: usize = @as(usize, rd16(g, 10 + (ncont - 1) * 2)) + 1;
-            const ilen = rd16(g, 10 + ncont * 2);
+            const ilen: usize = rd16(g, 10 + ncont * 2);
             var pos: usize = 12 + ncont * 2 + ilen;
             if (npts > 65536) return;
             const flags = try gpa.alloc(u8, npts);
@@ -258,6 +261,7 @@ pub const Font = struct {
                     v += @as(i16, @bitCast(rd16(g, pos)));
                     pos += 2;
                 }
+                if (v != @as(i16, @truncate(v))) return; // (coordenadas de 16 bits: si se salen, el glifo está dañado)
                 xs[k] = @floatFromInt(v);
             }
             v = 0;
@@ -273,6 +277,7 @@ pub const Font = struct {
                     v += @as(i16, @bitCast(rd16(g, pos)));
                     pos += 2;
                 }
+                if (v != @as(i16, @truncate(v))) return;
                 ys[k] = @floatFromInt(v);
             }
             var start: usize = 0;
@@ -348,7 +353,7 @@ pub const Font = struct {
         const t = f.post;
         if (t.len < 34) return 0;
         if (rd32(t, 0) != 0x00020000) return 0;
-        const n = rd16(t, 32);
+        const n: usize = rd16(t, 32);
         if (34 + n * 2 > t.len) return 0;
         // nombres Pascal a partir del índice 258
         var names = std.ArrayList([]const u8).empty;
@@ -357,7 +362,7 @@ pub const Font = struct {
         var extra: [1024][]const u8 = undefined;
         var ne: usize = 0;
         while (pos < t.len and ne < extra.len) {
-            const l = t[pos];
+            const l: usize = t[pos];
             if (pos + 1 + l > t.len) break;
             extra[ne] = t[pos + 1 .. pos + 1 + l];
             ne += 1;
