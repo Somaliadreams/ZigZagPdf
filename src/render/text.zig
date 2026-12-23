@@ -60,6 +60,8 @@ pub const Font = struct {
     tt: ?ttf.Font = null,
     t1: ?type1.Font = null, // Type 1 incrustada (FontFile)
     cf: ?cff.Font = null, // CFF incrustada (FontFile3: Type1C, CIDFontType0C u OpenType con CFF)
+    /// La CFF venía en un FontFile2 (CIDFontType2): el CID pasa por CIDToGIDMap, no por el charset.
+    cf_gid: bool = false,
     substitute: bool = false,
     code_gid: [256]u32 = [_]u32{0} ** 256,
     glyphs: std.AutoHashMapUnmanaged(u32, *GlyphInfo) = .empty,
@@ -161,7 +163,7 @@ pub const Font = struct {
             if (doc.getDictKey(x, "FontFile2") == .stream) {
                 const s = doc.getDictKey(x, "FontFile2").stream;
                 if (doc.decodeStreamRaw(s, r.arena(), 64 << 20)) |data| {
-                    f.tt = ttf.Font.parse(data) catch null;
+                    f.loadFontFile2(r, data);
                 } else |_| {}
             } else if (doc.getDictKey(x, "FontFile3") == .stream) {
                 const s = doc.getDictKey(x, "FontFile3").stream;
@@ -212,6 +214,7 @@ pub const Font = struct {
                     if (gid == 0 and !f.substitute) {
                         if (enc.macCode(n)) |mc| gid = tt.lookup(tt.cmap_10, mc);
                     }
+                    if (gid == 0 and !f.substitute) gid = indexName(n, tt.num_glyphs);
                 } else if (f.substitute) {
                     gid = tt.glyphForUnicode(@intCast(code));
                 }
@@ -220,6 +223,9 @@ pub const Font = struct {
                 const cc: u32 = @intCast(code);
                 gid = tt.lookup(tt.cmap_30, 0xF000 + cc);
                 if (gid == 0) gid = tt.lookup(tt.cmap_10, cc);
+                // simbólica que solo trae (3,1): los códigos van tal cual o en 0xF000
+                if (gid == 0 and symbolic) gid = tt.lookup(tt.cmap_31, cc);
+                if (gid == 0 and symbolic) gid = tt.lookup(tt.cmap_31, 0xF000 + cc);
             }
             f.code_gid[code] = gid;
             if (!f.has_width[code] and gid != 0) {
@@ -227,6 +233,28 @@ pub const Font = struct {
                 f.has_width[code] = true;
             }
         }
+    }
+
+    /// FontFile2: TrueType, o un OpenType con contornos CFF que no debería ir ahí pero se ve.
+    fn loadFontFile2(f: *Font, r: *interp.Renderer, data: []const u8) void {
+        f.tt = ttf.Font.parse(data) catch null;
+        if (f.tt) |tt| if (tt.glyf.len > 0) return;
+        if (cff.findCffTable(data) == null) return;
+        f.cf = cff.Font.parse(r.arena(), data) catch return;
+        f.cf_gid = true;
+        f.tt = null;
+    }
+
+    /// Nombres «g123», «gid123» o «glyph123» que no están en ninguna tabla: por convenio de
+    /// muchos generadores, el número es el índice del glifo.
+    fn indexName(n: []const u8, num_glyphs: u32) u32 {
+        const digits = for ([_][]const u8{ "glyph", "gid", "g" }) |p| {
+            if (std.mem.startsWith(u8, n, p)) break n[p.len..];
+        } else return 0;
+        if (digits.len == 0) return 0;
+        for (digits) |ch| if (ch < '0' or ch > '9') return 0;
+        const g = std.fmt.parseInt(u16, digits, 10) catch return 0;
+        return if (g < num_glyphs) g else 0;
     }
 
     /// Fuentes con nombres de glifo (Type 1, CFF): nombres solo donde la PDF los da (base o
@@ -294,7 +322,7 @@ pub const Font = struct {
         if (doc.getDictKey(cd, "FontDescriptor").getDict()) |fd| {
             if (doc.getDictKey(fd, "FontFile2") == .stream) {
                 if (doc.decodeStreamRaw(doc.getDictKey(fd, "FontFile2").stream, r.arena(), 64 << 20)) |data| {
-                    f.tt = ttf.Font.parse(data) catch null;
+                    f.loadFontFile2(r, data);
                 } else |_| {}
             } else if (doc.getDictKey(fd, "FontFile3") == .stream) {
                 const s = doc.getDictKey(fd, "FontFile3").stream;
@@ -441,7 +469,7 @@ pub const Font = struct {
     pub fn gidOf(f: *const Font, code: u32, cid: u32) u32 {
         if (f.kind == .type0) {
             // CFF CID: el charset de la fuente lleva de CID a glifo
-            if (f.cf) |*c| return c.cidToGid(cid);
+            if (f.cf) |*c| if (!f.cf_gid) return c.cidToGid(cid);
             if (f.cid_to_gid) |m| {
                 const o = @as(usize, cid) * 2;
                 if (o + 2 <= m.len) return (@as(u32, m[o]) << 8) | m[o + 1];

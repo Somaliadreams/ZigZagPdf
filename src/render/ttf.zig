@@ -36,12 +36,15 @@ pub const Font = struct {
             const rec = base + 12 + i * 16;
             if (rec + 16 > data.len) break;
             const tag = data[rec .. rec + 4];
-            const off = rd32(data, rec + 8);
-            const len = rd32(data, rec + 12);
+            const off: usize = rd32(data, rec + 8);
+            const len: usize = rd32(data, rec + 12);
             if (off > data.len) continue;
-            const t = data[off..@min(data.len, off + len)];
+            const t = data[off .. off + @min(data.len - off, len)];
             if (std.mem.eql(u8, tag, "head")) {
                 if (t.len >= 54) {
+                    // sin unidades por em la tabla no está donde dice el directorio (o está rota):
+                    // la fuente no sirve y quien llama busca otra
+                    if (rd16(t, 18) == 0) return error.Bad;
                     f.units = @floatFromInt(@max(16, rd16(t, 18)));
                     f.loca_long = rd16(t, 50) != 0;
                 }
@@ -61,6 +64,9 @@ pub const Font = struct {
                 f.post = t;
             }
         }
+        // (algunas dicen loca larga y la llevan corta)
+        const nl = @as(usize, f.num_glyphs) + 1;
+        if (f.loca_long and f.num_glyphs > 1 and f.loca.len <= nl * 2 + 3 and f.loca.len >= nl * 2) f.loca_long = false;
         f.pickCmaps();
         return f;
     }
@@ -174,32 +180,45 @@ pub const Font = struct {
         if (gid >= f.num_glyphs and f.num_glyphs != 0) return null;
         var a: usize = undefined;
         var b: usize = undefined;
+        const i: usize = gid;
+        const n: usize = if (f.loca_long) 4 else 2; // bytes por entrada
+        if ((i + 1) * n > f.loca.len) return null;
+        const last = (i + 2) * n > f.loca.len; // falta la entrada final
         if (f.loca_long) {
-            if ((gid + 2) * 4 > f.loca.len) return null;
-            a = rd32(f.loca, gid * 4);
-            b = rd32(f.loca, gid * 4 + 4);
+            a = rd32(f.loca, i * 4);
+            b = if (last) f.glyf.len else rd32(f.loca, i * 4 + 4);
         } else {
-            if ((gid + 2) * 2 > f.loca.len) return null;
-            a = @as(usize, rd16(f.loca, gid * 2)) * 2;
-            b = @as(usize, rd16(f.loca, gid * 2 + 2)) * 2;
+            a = @as(usize, rd16(f.loca, i * 2)) * 2;
+            b = if (last) f.glyf.len else @as(usize, rd16(f.loca, i * 2 + 2)) * 2;
         }
-        if (b <= a or b > f.glyf.len) return null;
+        if (a == b or a >= f.glyf.len) return null;
+        // Glifos guardados en otro orden (loca que retrocede) o final fuera de la tabla: el glifo
+        // se delimita solo, así que basta con su principio.
+        if (b < a or b > f.glyf.len) b = f.glyf.len;
         return f.glyf[a..b];
     }
 
     /// Añade el contorno del glifo a `p`, escalado a 1/1000 de em (espacio de glifo PDF) y
     /// transformado por m (en esas unidades).
     pub fn outline(f: *const Font, gpa: Allocator, gid: u32, p: *Path, m: [6]f64, depth: u32) Allocator.Error!void {
-        if (depth > 8) return;
+        var left: u32 = 4096;
+        return f.outlinePart(gpa, gid, p, m, depth, &left);
+    }
+
+    /// `left`: componentes que quedan (un glifo que se incluye a sí mismo muchas veces crecería
+    /// exponencialmente aun con la profundidad limitada).
+    fn outlinePart(f: *const Font, gpa: Allocator, gid: u32, p: *Path, m: [6]f64, depth: u32, left: *u32) Allocator.Error!void {
+        if (depth > 8 or left.* == 0) return;
+        left.* -= 1;
         const g = f.glyphRange(gid) orelse return;
         if (g.len < 10) return;
         const nc: i16 = @bitCast(rd16(g, 0));
         const s = 1000 / f.units;
         if (nc >= 0) {
             const ncont: usize = @intCast(nc);
+            if (ncont == 0) return;
             if (10 + ncont * 2 + 2 > g.len) return;
             const npts: usize = @as(usize, rd16(g, 10 + (ncont - 1) * 2)) + 1;
-            if (ncont == 0) return;
             const ilen = rd16(g, 10 + ncont * 2);
             var pos: usize = 12 + ncont * 2 + ilen;
             if (npts > 65536) return;
@@ -318,15 +337,10 @@ pub const Font = struct {
             // componente en unidades de la fuente -> 1/1000 em, luego m
             const cm = [6]f64{ a, b, c, d, dx * sc, dy * sc };
             const mm = mulM(cm, m);
-            try f.outlineScaled(gpa, sub, p, mm, depth + 1);
+            // (las coordenadas de la subcomponente ya se escalan a 1/1000 dentro)
+            try f.outlinePart(gpa, sub, p, mm, depth + 1, left);
             if (fl & 0x20 == 0) break;
         }
-    }
-
-    fn outlineScaled(f: *const Font, gpa: Allocator, gid: u32, p: *Path, m: [6]f64, depth: u32) Allocator.Error!void {
-        // las coordenadas de la subcomponente ya se escalan a 1/1000 en outline(); m incluye
-        // solo la transformación del componente
-        try f.outline(gpa, gid, p, m, depth);
     }
 
     /// Nombre de glifo (tabla post formato 2), para fuentes con /Differences.
@@ -488,3 +502,34 @@ pub const mac_names = [258][]const u8{
     "multiply",       "onesuperior",    "twosuperior",      "threesuperior",  "onehalf",       "onequarter",     "threequarters", "franc",         "Gbreve",         "gbreve",
     "Idotaccent",     "Scedilla",       "scedilla",         "Cacute",         "cacute",        "Ccaron",         "ccaron",        "dcroat",
 };
+
+test "loca que retrocede, sin entrada final, y cabecera sin unidades" {
+    const t = std.testing;
+    // un triángulo: 1 contorno, 3 puntos en línea recta (on), coordenadas de 16 bits
+    const tri = "\x00\x01" ++ "\x00" ** 8 ++ "\x00\x02" ++ "\x00\x00" ++ "\x01\x01\x01" ++
+        "\x00\x00\x00\x64\x00\x00" ++ "\x00\x00\x00\x00\x00\x64" ++ "\x00";
+    try t.expectEqual(@as(usize, 30), tri.len);
+    var f = Font{ .data = "", .num_glyphs = 3, .loca_long = true, .glyf = tri ++ tri };
+    // glifo 0 en 30, glifo 1 en 0 (retrocede), glifo 2 en 30 sin entrada final
+    f.loca = "\x00\x00\x00\x1e" ++ "\x00\x00\x00\x00" ++ "\x00\x00\x00\x1e";
+    for (0..3) |g| {
+        var p = Path{};
+        defer p.deinit(t.allocator);
+        try f.outline(t.allocator, @intCast(g), &p, .{ 1, 0, 0, 1, 0, 0 }, 0);
+        try t.expect(p.pts.items.len >= 3);
+    }
+    try t.expect(f.glyphRange(3) == null);
+    f.loca = "\xff\xff\xff\xff" ** 4;
+    try t.expect(f.glyphRange(0) == null);
+
+    // un compuesto que se incluye a sí mismo muchas veces acaba
+    const comp = "\xff\xff" ++ "\x00" ** 8 ++ "\x00\x22\x00\x00\x00\x00" ** 200;
+    f = .{ .data = "", .num_glyphs = 1, .loca = "\x00\x00\x02\x5d", .glyf = comp };
+    var p = Path{};
+    defer p.deinit(t.allocator);
+    try f.outline(t.allocator, 0, &p, .{ 1, 0, 0, 1, 0, 0 }, 0);
+
+    const dir = "\x00\x01\x00\x00\x00\x01" ++ "\x00" ** 6 ++ "head" ++ "\x00" ** 7 ++ "\x1c\x00\x00\x00\x36";
+    try t.expectError(error.Bad, Font.parse(dir ++ "\x00" ** 54));
+    _ = try Font.parse(dir ++ "\x00" ** 18 ++ "\x08\x00" ++ "\x00" ** 34);
+}
