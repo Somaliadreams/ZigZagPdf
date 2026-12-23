@@ -164,6 +164,8 @@ pub fn parseNumber(s: []const u8) ?Number {
     }
     if (!any) {
         if (seen_dot) return .{ .real = 0 };
+        // un signo suelto ("(v)-(e)" en un TJ) vale 0
+        if (i > 0) return .{ .int = 0 };
         return null;
     }
     if (!seen_dot and !overflow) {
@@ -570,4 +572,6 @@ test "numbers" {
     try t.expectEqual(Number{ .real = 0.09563047559630354 }, parseNumber("0.09563047559630354").?);
     try t.expectEqual(Number{ .real = 6e19 }, parseNumber("60000000000000000000.0").?);
     try t.expectEqual(Number{ .real = 1.25 }, parseNumber("+1.2500").?);
+    try t.expectEqual(Number{ .int = 0 }, parseNumber("-").?);
+    try t.expect(parseNumber("-a") == null);
 }
