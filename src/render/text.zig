@@ -4,7 +4,8 @@
 //! - Compuestas (Type0) con CMap Identity o incrustado, /W, /DW, /W2, /DW2 y CIDToGIDMap.
 //! - Type3: cada glifo es un contenido que se ejecuta.
 //! Contornos: TrueType incrustado (FontFile2) o, si no hay nada utilizable, una fuente del
-//! sistema equivalente (Arial para Helvetica, Times New Roman, Courier New...).
+//! sistema equivalente (Arial para Helvetica, Times New Roman, Courier New...), estrechada a los
+//! anchos de la PDF si no cabe en ellos. ZapfDingbats va con dibujos propios (dingbats.zig).
 //! Los glifos que miden pocos píxeles se "salpican": su tinta exacta (área del contorno) se
 //! reparte en los píxeles vecinos, sin rasterizar el contorno.
 const std = @import("std");
@@ -19,6 +20,8 @@ const type1 = @import("type1.zig");
 const cff = @import("cff.zig");
 const enc = @import("encodings.zig");
 const vmetrics = @import("vmetrics.zig");
+const dingbats = @import("dingbats.zig");
+const tounicode = @import("../textx/fonts.zig");
 
 const Obj = syn.Obj;
 const Dict = syn.Dict;
@@ -38,7 +41,8 @@ pub const GlyphInfo = struct {
 const Kind = enum { simple, type0, type3 };
 
 const CodeRange = struct { lo: u32, hi: u32, len: u8 };
-const CidRange = struct { lo: u32, hi: u32, cid: u32 };
+/// `len`: bytes de los códigos (0: cualquiera)
+const CidRange = struct { lo: u32, hi: u32, cid: u32, len: u8 = 0 };
 
 pub const Font = struct {
     gpa: Allocator,
@@ -61,6 +65,10 @@ pub const Font = struct {
     t1: ?type1.Font = null, // Type 1 incrustada (FontFile)
     cf: ?cff.Font = null, // CFF incrustada (FontFile3: Type1C, CIDFontType0C u OpenType con CFF)
     substitute: bool = false,
+    /// ZapfDingbats sin incrustar: el glifo es el código en su codificación (dingbats.zig)
+    ding: bool = false,
+    /// compuesta sin incrustar: código -> Unicode, de /ToUnicode
+    uni: ?*tounicode.UniMap = null,
     code_gid: [256]u32 = [_]u32{0} ** 256,
     glyphs: std.AutoHashMapUnmanaged(u32, *GlyphInfo) = .empty,
     // Type3
@@ -113,7 +121,16 @@ pub const Font = struct {
                 f.has_width[@intCast(code)] = true;
             }
         }
-        if (doc.getDictKey(d, "FontDescriptor").getDict()) |fd| f.missing_width = doc.getNum(fd, "MissingWidth", 0) * scale;
+        if (doc.getDictKey(d, "FontDescriptor").getDict()) |fd| {
+            f.missing_width = doc.getNum(fd, "MissingWidth", 0) * scale;
+            // con /Widths, los códigos de fuera miden MissingWidth, no lo que diga la fuente
+            if (f.missing_width > 0 and doc.getDictKey(d, "Widths").getArray() != null) {
+                for (&f.widths, &f.has_width) |*w, *has| if (!has.*) {
+                    w.* = f.missing_width;
+                    has.* = true;
+                };
+            }
+        }
     }
 
     /// Nombres de glifo por código: codificación base + /Differences.
@@ -177,12 +194,13 @@ pub const Font = struct {
                 } else |_| {}
             } else if (doc.getDictKey(x, "FontFile") == .stream) {
                 if (doc.decodeStreamRaw(doc.getDictKey(x, "FontFile").stream, r.arena(), 64 << 20)) |data| {
-                    f.t1 = type1.Font.parse(r.arena(), data) catch null;
+                    f.loadNamed(r, data);
                 } else |_| {}
             }
         }
         if (f.t1) |*t| return f.mapByNames(r, d, t);
         if (f.cf) |*t| return f.mapByNames(r, d, t);
+        if (f.tt == null and std.mem.indexOf(u8, base_name, "Dingbats") != null) return f.mapDingbats(r, d);
         const is_tt = std.mem.eql(u8, subtype, "TrueType");
         const default_names: *const [256]?[]const u8 = if (is_tt and !symbolic) &enc.standard else if (std.mem.indexOf(u8, base_name, "Symbol") != null) &enc.standard else &enc.standard;
         const names = encodingNames(r, d, default_names);
@@ -204,6 +222,8 @@ pub const Font = struct {
                 if (gid == 0) gid = tt.lookup(tt.cmap_10, cc);
                 if (gid == 0 and tt.cmap_30 == null and tt.cmap_10 == null and tt.cmap_31 == null) gid = cc;
             }
+            // sustitutas con cmap de símbolos (Symbol, Wingdings): su codificación propia
+            if (f.substitute and tt.cmap_30 != null and tt.cmap_31 == null) gid = tt.lookup(tt.cmap_30, 0xF000 + @as(u32, @intCast(code)));
             if (gid == 0) {
                 if (name) |n| {
                     const u = enc.nameToUnicode(n);
@@ -221,9 +241,50 @@ pub const Font = struct {
                 gid = tt.lookup(tt.cmap_30, 0xF000 + cc);
                 if (gid == 0) gid = tt.lookup(tt.cmap_10, cc);
             }
-            f.code_gid[code] = gid;
             if (!f.has_width[code] and gid != 0) {
                 f.widths[code] = tt.advance(gid);
+                f.has_width[code] = true;
+            } else if (!f.has_width[code] and f.substitute and name != null and std.mem.eql(u8, name.?, ".notdef")) {
+                // en las 14 estándar .notdef avanza lo que el espacio
+                f.widths[code] = tt.advance(tt.glyphForUnicode(' '));
+                f.has_width[code] = true;
+            }
+            f.code_gid[code] = if (f.substitute) narrowed(tt, gid, f.widths[code]) else gid;
+        }
+    }
+
+    /// Fuente de sustitución más ancha que lo que dice la PDF: el glifo se estrecha para que las
+    /// letras no se monten. El factor va con el glifo (bits 16 a 31, en 1/65536; 0: sin tocar).
+    fn narrowed(tt: *const ttf.Font, gid: u32, w: f64) u32 {
+        const adv = tt.advance(gid);
+        if (gid == 0 or gid > 0xFFFF or !(w > 0) or !(w < adv * 0.99)) return gid;
+        const k: u32 = @intFromFloat(w / adv * 65536);
+        return gid | @max(1, k) << 16;
+    }
+
+    /// Programa de FontFile: Type 1 o, mal etiquetado, CFF.
+    fn loadNamed(f: *Font, r: *interp.Renderer, data: []const u8) void {
+        if (data.len > 4 and (data[0] == 1 or std.mem.eql(u8, data[0..4], "OTTO"))) {
+            f.cf = cff.Font.parse(r.arena(), data) catch null;
+            if (f.cf != null) return;
+        }
+        f.t1 = type1.Font.parse(r.arena(), data) catch null;
+    }
+
+    /// ZapfDingbats sin incrustar: su codificación propia y los nombres de /Differences. (Una
+    /// codificación base de texto, frecuente en formularios, no le afecta.)
+    fn mapDingbats(f: *Font, r: *interp.Renderer, d: Dict) void {
+        const none = [_]?[]const u8{null} ** 256;
+        const named = encodingNames(r, d, &none);
+        f.ding = true;
+        for (0..256) |code| {
+            var g: u32 = @intCast(code);
+            if (named[code]) |n| {
+                if (dingbats.codeOf(n)) |x| g = x;
+            }
+            f.code_gid[code] = g;
+            if (!f.has_width[code]) {
+                f.widths[code] = dingbats.advance(g);
                 f.has_width[code] = true;
             }
         }
@@ -306,8 +367,52 @@ pub const Font = struct {
                     // CIDFontType0C, u OpenType con CFF
                     if (f.tt == null) f.cf = cff.Font.parse(r.arena(), data) catch null;
                 } else |_| {}
+            } else if (doc.getDictKey(fd, "FontFile") == .stream) {
+                if (doc.decodeStreamRaw(doc.getDictKey(fd, "FontFile").stream, r.arena(), 64 << 20)) |data| {
+                    f.loadNamed(r, data);
+                } else |_| {}
             }
         }
+        if (f.tt == null and f.cf == null and f.t1 == null) try f.substituteType0(r, d, cd);
+    }
+
+    /// Compuesta sin programa utilizable: fuente del sistema, con los caracteres que da /ToUnicode
+    /// (los CID de Identity no dicen nada fuera de la fuente original).
+    fn substituteType0(f: *Font, r: *interp.Renderer, d: Dict, cd: Dict) !void {
+        const doc = r.doc;
+        const tu = doc.getDictKey(d, "ToUnicode");
+        const m = try r.arena().create(tounicode.UniMap);
+        m.* = .{};
+        if (tu == .stream) {
+            var tmp = std.heap.ArenaAllocator.init(r.gpa);
+            defer tmp.deinit();
+            tounicode.parseToUnicode(m, r.arena(), tmp.allocator(), doc, tu.stream, 0) catch {};
+        }
+        // sin /ToUnicode solo queda el orden de glifos habitual de TrueType (gidOf)
+        if (m.isEmpty() and !(f.identity and doc.getDictKey(cd, "Subtype").isName("CIDFontType2"))) return;
+        const base = doc.getDictKey(cd, "BaseFont").getName() orelse doc.getDictKey(d, "BaseFont").getName() orelse "";
+        var flags: i64 = 0;
+        if (doc.getDictKey(cd, "FontDescriptor").getDict()) |fd| flags = doc.getInt(fd, "Flags", 0);
+        f.tt = systemFont(base, flags);
+        f.substitute = f.tt != null;
+        f.uni = m;
+    }
+
+    fn substituteGid(f: *const Font, code: u32, cid: u32) u32 {
+        const tt = &(f.tt orelse return 0);
+        const m = f.uni orelse return 0;
+        var u: u32 = 0;
+        if (m.isEmpty()) {
+            // orden estándar de Macintosh (tabla post 1.0 de OpenType): 3 es el espacio
+            if (cid >= 3 and cid <= 97) u = cid + 29;
+        } else {
+            var buf: [8]u21 = undefined;
+            const s = m.get(code, &buf) orelse return 0;
+            if (s.len == 1) u = s[0];
+        }
+        if (u <= ' ') return 0;
+        const gid = tt.glyphForUnicode(u);
+        return if (f.vertical) gid else narrowed(tt, gid, f.width(code, cid));
     }
 
     /// CMap incrustado: rangos de códigos y cidrange/cidchar.
@@ -344,10 +449,10 @@ pub const Font = struct {
                                 const b = hexVal(vals[1]);
                                 try codes.append(alloc, .{ .lo = a[0], .hi = b[0], .len = @intCast(@min(a[1], 4)) });
                             },
-                            2 => try cids.append(alloc, .{ .lo = hexVal(vals[0])[0], .hi = hexVal(vals[1])[0], .cid = intVal(vals[2]) }),
+                            2 => try cids.append(alloc, .{ .lo = hexVal(vals[0])[0], .hi = hexVal(vals[1])[0], .cid = intVal(vals[2]), .len = codeLen(vals[0]) }),
                             3 => {
                                 const a = hexVal(vals[0])[0];
-                                try cids.append(alloc, .{ .lo = a, .hi = a, .cid = intVal(vals[1]) });
+                                try cids.append(alloc, .{ .lo = a, .hi = a, .cid = intVal(vals[1]), .len = codeLen(vals[0]) });
                             },
                             else => {},
                         }
@@ -381,6 +486,9 @@ pub const Font = struct {
             .int => |i| return .{ vmetrics.cidArg(i), 1 },
             else => return .{ 0, 1 },
         }
+    }
+    fn codeLen(t: syn.Tok) u8 {
+        return if (t == .hex_string) @intCast(@min(hexVal(t)[1], 255)) else 0;
     }
     fn intVal(t: syn.Tok) u32 {
         return switch (t) {
@@ -423,8 +531,12 @@ pub const Font = struct {
         return .{ s[i], 1 };
     }
 
-    pub fn cidOf(f: *const Font, code: u32) u32 {
+    pub fn cidOf(f: *const Font, code: u32, len: u32) u32 {
         if (f.identity) return code;
+        // <20> y <0020> son códigos distintos
+        for (f.cid_ranges) |cr| {
+            if (code >= cr.lo and code <= cr.hi and (cr.len == len or cr.len == 0)) return cr.cid +| (code - cr.lo);
+        }
         for (f.cid_ranges) |cr| {
             if (code >= cr.lo and code <= cr.hi) return cr.cid +| (code - cr.lo);
         }
@@ -440,8 +552,9 @@ pub const Font = struct {
 
     pub fn gidOf(f: *const Font, code: u32, cid: u32) u32 {
         if (f.kind == .type0) {
+            if (f.substitute) return f.substituteGid(code, cid);
             // CFF CID: el charset de la fuente lleva de CID a glifo
-            if (f.cf) |*c| return c.cidToGid(cid);
+            if (f.cf) |*c| if (c.isCid() or f.cid_to_gid == null) return c.cidToGid(cid);
             if (f.cid_to_gid) |m| {
                 const o = @as(usize, cid) * 2;
                 if (o + 2 <= m.len) return (@as(u32, m[o]) << 8) | m[o + 1];
@@ -454,7 +567,9 @@ pub const Font = struct {
 
     pub fn glyph(f: *Font, gid: u32) ?*GlyphInfo {
         if (f.glyphs.get(gid)) |g| return g;
-        if (f.tt == null and f.t1 == null and f.cf == null) return null;
+        if (f.tt == null and f.t1 == null and f.cf == null and !f.ding) return null;
+        // a la sustituta le falta el carácter: mejor nada que el cuadro de su .notdef
+        if (f.substitute and gid == 0) return null;
         const g = f.gpa.create(GlyphInfo) catch return null;
         g.* = .{};
         const ident = [6]f64{ 1, 0, 0, 1, 0, 0 };
@@ -462,8 +577,12 @@ pub const Font = struct {
             t.outline(f.gpa, gid, &g.path, ident) catch {};
         } else if (f.t1) |*t| {
             t.outline(f.gpa, gid, &g.path, ident) catch {};
+        } else if (f.ding) {
+            dingbats.outline(f.gpa, gid, &g.path) catch {};
         } else if (f.tt) |*tt| {
-            tt.outline(f.gpa, gid, &g.path, ident, 0) catch {};
+            const k = if (f.substitute) gid >> 16 else 0;
+            const m = if (k == 0) ident else [6]f64{ @as(f64, @floatFromInt(k)) / 65536, 0, 0, 1, 0, 0 };
+            tt.outline(f.gpa, if (f.substitute) gid & 0xFFFF else gid, &g.path, m, 0) catch {};
         }
         measure(f.gpa, g);
         f.glyphs.put(f.gpa, gid, g) catch {
@@ -551,7 +670,7 @@ fn measure(gpa: Allocator, g: *GlyphInfo) void {
 
 const SysFont = struct { name: []const u8, font: ?ttf.Font };
 var sys_mutex: std.Thread.Mutex = .{};
-var sys_cache: [16]SysFont = undefined;
+var sys_cache: [64]SysFont = undefined;
 var sys_n: usize = 0;
 
 fn systemFont(base: []const u8, flags: i64) ?ttf.Font {
@@ -562,7 +681,35 @@ fn systemFont(base: []const u8, flags: i64) ?ttf.Font {
     const mono = std.mem.indexOf(u8, base, "Courier") != null or (flags & 1 != 0);
     const symbol = std.mem.indexOf(u8, base, "Symbol") != null;
     const file: []const u8 = if (symbol) "symbol.ttf" else if (mono) (if (bold and italic) "courbi.ttf" else if (bold) "courbd.ttf" else if (italic) "couri.ttf" else "cour.ttf") else if (serif) (if (bold and italic) "timesbi.ttf" else if (bold) "timesbd.ttf" else if (italic) "timesi.ttf" else "times.ttf") else (if (bold and italic) "arialbi.ttf" else if (bold) "arialbd.ttf" else if (italic) "ariali.ttf" else "arial.ttf");
+    if (!symbol) if (familyFile(base, bold, italic)) |name| {
+        if (loadSys(name)) |t| return t;
+    };
     return loadSys(file) orelse loadSys("arial.ttf");
+}
+
+/// Familias corrientes que suelen estar instaladas: si está la que pide la PDF, esa misma.
+/// Ficheros de la normal, negrita, cursiva y negrita cursiva.
+fn familyFile(base: []const u8, bold: bool, italic: bool) ?[]const u8 {
+    const T = struct { []const u8, [4][]const u8 };
+    const tab = [_]T{
+        .{ "Impact", .{ "impact.ttf", "impact.ttf", "impact.ttf", "impact.ttf" } },
+        .{ "Verdana", .{ "verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf" } },
+        .{ "Tahoma", .{ "tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf" } },
+        .{ "Georgia", .{ "georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf" } },
+        .{ "Trebuchet", .{ "trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf" } },
+        .{ "Calibri", .{ "calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf" } },
+        .{ "Consolas", .{ "consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf" } },
+        .{ "ComicSans", .{ "comic.ttf", "comicbd.ttf", "comici.ttf", "comicz.ttf" } },
+        .{ "Arial-Black", .{ "ariblk.ttf", "ariblk.ttf", "ariblk.ttf", "ariblk.ttf" } },
+        .{ "ArialBlack", .{ "ariblk.ttf", "ariblk.ttf", "ariblk.ttf", "ariblk.ttf" } },
+        .{ "Wingdings", .{ "wingding.ttf", "wingding.ttf", "wingding.ttf", "wingding.ttf" } },
+        .{ "ArialNarrow", .{ "arialn.ttf", "arialnb.ttf", "arialni.ttf", "arialnbi.ttf" } },
+    };
+    // sin el prefijo de subconjunto (ABCDEF+)
+    const name = if (base.len > 7 and base[6] == '+') base[7..] else base;
+    const k = @as(usize, @intFromBool(bold)) + 2 * @as(usize, @intFromBool(italic));
+    for (tab) |t| if (std.mem.startsWith(u8, name, t[0])) return t[1][k];
+    return null;
 }
 
 /// Nombres de macOS y de Liberation (mismas métricas) de los ficheros de Windows.
@@ -634,7 +781,7 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
         const cl = f.nextCode(s, i);
         const code = cl[0];
         i += cl[1];
-        const cid = if (f.kind == .type0) f.cidOf(code) else code;
+        const cid = if (f.kind == .type0) f.cidOf(code, cl[1]) else code;
         const w = f.width(code, cid);
         // en vertical el origen del contorno se aparta del punto de texto el vector de posición
         const vg: ?vmetrics.Glyph = if (f.vertical) f.vm.get(cid, w) else null;
@@ -740,7 +887,7 @@ pub fn tinyText(f: *Font, gs: *const interp.GState, tm: Matrix, s: []const u8, m
         const cl = f.nextCode(s, i);
         const code = cl[0];
         i += cl[1];
-        const cid = if (f.kind == .type0) f.cidOf(code) else code;
+        const cid = if (f.kind == .type0) f.cidOf(code, cl[1]) else code;
         const w = f.width(code, cid);
         if (f.glyph(f.gidOf(code, cid))) |g| {
             if (g.ink > 0) {
@@ -937,6 +1084,57 @@ pub inline fn splatAlphas(g: SplatGeom, area: f64, alpha: f64, box: geom.IRect) 
     return if (any) aq else null;
 }
 
+/// Contenido de un glifo Type 3. Tras d1 el glifo es solo una forma que toma el color del texto:
+/// los operadores de color no cuentan (ISO 32000, 9.6.5) y aquí se quitan, una vez por glifo.
+fn type3Content(f: *Font, a: Allocator, code: u32, data: []const u8) []const u8 {
+    if (f.t3_cache.get(code)) |s| return s;
+    const out = dropColors(a, data) catch data;
+    f.t3_cache.put(f.gpa, code, out) catch {};
+    return out;
+}
+
+fn dropColors(a: Allocator, data: []const u8) ![]const u8 {
+    var lex = syn.Lexer.init(data);
+    var out: std.ArrayList(u8) = .empty;
+    var done: usize = 0; // hasta dónde está copiado (o quitado)
+    var op_start: usize = 0; // fin del operador anterior
+    var d1 = false;
+    while (true) {
+        switch (lex.next()) {
+            .eof => break,
+            .keyword => |kw| {
+                const eq = std.mem.eql;
+                if (!d1) {
+                    if (eq(u8, kw, "d1")) d1 = true else if (!eq(u8, kw, "q")) return data;
+                } else if (eq(u8, kw, "BI")) {
+                    break; // datos binarios: lo que queda, tal cual
+                } else for ([_][]const u8{ "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN" }) |x| {
+                    if (!eq(u8, kw, x)) continue;
+                    try out.appendSlice(a, data[done..op_start]);
+                    try out.append(a, '\n');
+                    done = lex.pos;
+                    break;
+                }
+                op_start = lex.pos;
+            },
+            else => {},
+        }
+    }
+    if (done == 0) return data;
+    try out.appendSlice(a, data[done..]);
+    return out.items;
+}
+
+test "Type 3: tras d1 no cuentan los colores" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const s = try dropColors(a, "9 0 1 2 3 4 d1\n0 0 0 RG\n1 g [] 0 d /P scn\n1 2 m f BI 1 g");
+    try std.testing.expectEqualStrings("9 0 1 2 3 4 d1\n\n [] 0 d\n\n1 2 m f BI 1 g", s);
+    const c = "9 0 d0 1 g f";
+    try std.testing.expectEqual(c.ptr, (try dropColors(a, c)).ptr);
+}
+
 fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
     if (code >= 256 or c.t3_depth > 4) return;
     const name = f.t3_names[code] orelse return;
@@ -946,7 +1144,7 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
         .stream => |s| s,
         else => return,
     };
-    const content = r.getContent(s);
+    const content = type3Content(f, r.arena(), code, r.getContent(s));
     const m = f.t3_matrix.mul(trm);
     var sub = interp.Ctx.init(r, c.dst, f.t3_res orelse c.res, m);
     defer sub.finish();
