@@ -6605,6 +6605,7 @@ pub const Ctx = struct {
             const k = c.gs.clip.?;
             const box = c.gs.clip_box.intersect(c.dst.r);
             if (box.isEmpty() or !k.mask.r.containsRect(box) or !c.dst.r.containsRect(k.mask.r)) return false;
+            c.r.canvasReady(c.dst); // (escribe en el lienzo aunque no se pinte nada dentro)
             c.onion = try recorte.Onion.create(c.r.gpa, k.mask, c.dst, c.gs.clip_box, c.takeInitClip(k.mask));
         }
         try c.onion.?.clip(edges, rule, region);
@@ -6735,6 +6736,7 @@ pub const Ctx = struct {
                         }
                         if (c.onion == null) {
                             const k = c.gs.clip.?;
+                            c.r.canvasReady(c.dst); // (escribe en el lienzo aunque no se pinte nada dentro)
                             c.onion = try recorte.Onion.create(r.gpa, k.mask, c.dst, c.gs.clip_box, c.takeInitClip(k.mask));
                         }
                         try c.onion.?.clipRaw(path, c.gs.ctm, rule, region);

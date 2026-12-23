@@ -185,3 +185,22 @@ test "imagen: su máscara sustituye a la del estado gráfico, y /Mask de grises 
         try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, at(img, 570, 300));
     }
 }
+
+test "contenido: recortes anidados sin pintar nada, con el fondo aún pintándose" {
+    var d = Doc{};
+    defer d.c.deinit(gpa);
+    try d.add("q 0 600 m 0 0.04 l 599.5 0.04 l 599.5 600 l h W n 28.99 570.3 m 87 570.3 l 87 512.6 l 28.99 512.6 l h W n Q", .{});
+    var p = try d.pdf("", "", &.{});
+    defer p.deinit(gpa);
+    var err: [128]u8 = undefined;
+    const h = capi.zpdf_open_memory(p.items.ptr, p.items.len, &err, err.len) orelse return error.OpenFailed;
+    defer capi.zpdf_close(h);
+    const L = 1000;
+    const got = try gpa.alloc(u8, L * L * 3);
+    defer gpa.free(got);
+    // (depende de cuándo llegan los hilos: muchas veces)
+    for (0..60) |_| {
+        try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, L, L, capi.FMT_RGB, got.ptr, 0));
+        try std.testing.expect(std.mem.allEqual(u8, got, 255));
+    }
+}
