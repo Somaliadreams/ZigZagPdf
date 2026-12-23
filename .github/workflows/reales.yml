@@ -1,0 +1,29 @@
+name: PDFs reales
+# Los PDFs de pdf.js juzgados como en pdf-arena (cuatro jueces, en macOS, con las fuentes del sistema)
+on:
+  push:
+    branches: [reales-mac]
+  workflow_dispatch:
+jobs:
+  reales:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy pillow fonttools
+      - name: Fuentes del sistema
+        run: |
+          mkdir -p salida
+          ls /System/Library/Fonts /System/Library/Fonts/Supplemental > salida/fuentes.txt
+          python3 ci/fuentes.py > salida/tablas.txt || true
+          cat salida/tablas.txt
+      - run: brew install poppler pkg-config
+      - run: sh ci/reales.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reales
+          path: salida/
