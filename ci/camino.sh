@@ -26,6 +26,7 @@ ls -la "$B"
 if [ "${2:-}" = sin-velocidad ]; then
   python3 generar.py abismo --semilla "$SEMILLA"
   python3 generar.py pergamino --semilla "$SEMILLA"
+  python3 medir/referencia.py pergamino > /dev/null  # la pide interactividad.py
 else
   python3 generar.py todos --semilla "$SEMILLA"
   python3 medir/referencia.py > /dev/null
