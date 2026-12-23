@@ -47,6 +47,16 @@ for i in range(400000):
     if i%30000==0: L.append('/Fu%02d .4 Tf'%f)
     L.append('BT %.2f %.2f Td (a%d) Tj ET'%(x,y,i%10) if i%60000<50000 else 'BT /Fu%02d .3 Tf 1 0 0 1 %.2f %.2f Tm (b) Tj ET'%(f,x,y))
 pdf('06.pdf','\n'.join(L).encode(),'/Font<<'+''.join('/Fu%02d %d 0 R'%(i+1,i+5) for i in range(12))+'>>',[F%n for n in names])
+# 2e fuente nueva justo antes de cada corte de bloque (cstream: 128, 256 y luego 512 KB), sin texto hasta el siguiente
+c=bytearray(b'/Fv00 .4 Tf 0 g\n'); cut=0; size=128<<10; i=0
+for k in range(24):
+    cut+=size; size=min(512<<10,size*2)
+    while len(c)<cut-1500:
+        x,y=xy(i); i+=1; c+=b'BT %.2f %.2f Td (a%d) Tj ET\n'%(x,y,i%10)
+    c+=b'/Fv%02d .4 Tf\n'%(k+8)
+    while len(c)<cut+200:
+        i+=1; c+=tri(i).encode()+b'\n'
+pdf('07.pdf',bytes(c),'/Font<<'+''.join('/Fv%02d %d 0 R'%(k,k+5) for k in range(32))+'>>',[F%names[k%10] for k in range(32)])
 FN=['Helvetica','Times-Roman','Courier','Helvetica-Bold','Times-Bold','Courier-Bold','Symbol','ZapfDingbats']
 def gen(seed):
     r=random.Random(seed); out=[]; size=0; goal=r.randint(3,8)*10**6; W=600; depth=0
