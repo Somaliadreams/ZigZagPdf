@@ -43,8 +43,18 @@ pub const Crypt = struct {
     r: i64 = 2,
     stm: Method = .rc4,
     str: Method = .rc4,
+    /// adjuntos (/EFF); sin él, como los demás streams
+    eff: Method = .rc4,
+    /// filtros de /CF, para los streams que nombran el suyo con /Filter /Crypt
+    named: [8]Named = undefined,
+    nnamed: usize = 0,
     encrypt_metadata: bool = true,
     encrypt_obj: u32 = 0,
+    /// La contraseña vacía no vale, pero /StmF y /StrF son /Identity: el documento va sin cifrar
+    /// y solo quedan cerrados los streams con filtro propio (los adjuntos).
+    locked: bool = false,
+
+    const Named = struct { name: []const u8, method: Method };
 
     pub fn deinit(self: *Crypt, gpa: std.mem.Allocator) void {
         gpa.destroy(self);
@@ -63,11 +73,31 @@ pub const Crypt = struct {
         if (ed.get("EncryptMetadata")) |em| c.encrypt_metadata = doc.resolve(em).getBool() orelse true;
         c.stm = .rc4;
         c.str = .rc4;
+        var only_files = false;
         if (v >= 4) {
             const cf = doc.resolve(ed.get("CF") orelse syn.Obj.null).getDict();
-            c.stm = methodFor(doc, cf, doc.resolve(ed.get("StmF") orelse syn.Obj.null).getName() orelse "Identity", &length);
-            c.str = methodFor(doc, cf, doc.resolve(ed.get("StrF") orelse syn.Obj.null).getName() orelse "Identity", &length);
+            const stmf = doc.resolve(ed.get("StmF") orelse syn.Obj.null).getName() orelse "Identity";
+            const strf = doc.resolve(ed.get("StrF") orelse syn.Obj.null).getName() orelse "Identity";
+            only_files = std.mem.eql(u8, stmf, "Identity") and std.mem.eql(u8, strf, "Identity");
+            if (cf) |d| for (d.entries) |e| {
+                if (c.nnamed == c.named.len) break;
+                var other = length; // (la longitud de la clave la dan los que se usan)
+                c.named[c.nnamed] = .{ .name = e.key, .method = methodFor(doc, cf, e.key, &other) };
+                c.nnamed += 1;
+            };
+            c.eff = methodFor(doc, cf, doc.resolve(ed.get("EFF") orelse syn.Obj.null).getName() orelse stmf, &length);
+            c.stm = methodFor(doc, cf, stmf, &length);
+            c.str = methodFor(doc, cf, strf, &length);
         }
+        c.authenticate(doc, ed, id0, length) catch |err| {
+            if (!only_files) return err;
+            c.locked = true;
+        };
+        return c;
+    }
+
+    /// Comprueba la contraseña y calcula la clave del fichero.
+    fn authenticate(c: *Crypt, doc: anytype, ed: syn.Dict, id0: []const u8, length: i64) !void {
         const O = doc.resolve(ed.get("O") orelse syn.Obj.null).getString() orelse return error.Unsupported;
         const U = doc.resolve(ed.get("U") orelse syn.Obj.null).getString() orelse return error.Unsupported;
         const P: i64 = doc.resolve(ed.get("P") orelse syn.Obj{ .int = 0 }).asInt() orelse 0;
@@ -88,12 +118,12 @@ pub const Crypt = struct {
                 if (OE.len < 32) return error.Unsupported;
                 aes256CbcNoIvDecrypt(&ik, OE[0..32], c.key[0..32]);
             } else return error.BadPassword;
-            return c;
+            return;
         }
         c.key_len = @intCast(std.math.clamp(@divTrunc(length, 8), 5, 16));
         if (c.r == 2) c.key_len = 5;
         // Contraseña de usuario
-        if (c.computeKey(pw, O, P, id0) and c.checkUser(U, id0)) return c;
+        if (c.computeKey(pw, O, P, id0) and c.checkUser(U, id0)) return;
         // Contraseña de propietario: recupera la de usuario
         var okey: [16]u8 = undefined;
         var h: [16]u8 = undefined;
@@ -118,7 +148,7 @@ pub const Crypt = struct {
                 rc.apply(&upw);
             }
         }
-        if (c.computeKey(&upw, O, P, id0) and c.checkUser(U, id0)) return c;
+        if (c.computeKey(&upw, O, P, id0) and c.checkUser(U, id0)) return;
         return error.BadPassword;
     }
 
@@ -242,25 +272,46 @@ pub const Crypt = struct {
     }
 
     pub fn needsStreamDecrypt(self: *const Crypt, s: *const syn.Stream) bool {
-        if (self.stm == .none) return false;
-        if (s.ref.num == 0) return false;
-        if (s.dict.get("Type")) |t| {
-            if (t.isName("XRef")) return false;
-            if (t.isName("Metadata") and !self.encrypt_metadata) return false;
-        }
-        // /Filter [/Crypt] con /Identity
-        if (s.dict.get("Filter")) |f| {
-            if (f.isName("Crypt")) return false;
-            if (f.getArray()) |a| {
-                if (a.len > 0 and a[0].isName("Crypt")) return false;
-            }
-        }
-        return true;
+        return self.streamMethod(s) != .none;
     }
 
-    pub fn decryptStream(self: *const Crypt, alloc: std.mem.Allocator, ref: syn.Ref, raw: []const u8) ![]u8 {
-        const buf = try alloc.dupe(u8, raw);
-        const r = self.decryptInPlace(self.stm, ref, buf);
+    /// Cifrado de un stream (sin resolver referencias: se llama desde varios hilos).
+    fn streamMethod(self: *const Crypt, s: *const syn.Stream) Method {
+        if (s.ref.num == 0) return .none;
+        var m = self.stm;
+        if (s.dict.get("Type")) |t| {
+            if (t.isName("XRef")) return .none;
+            if (t.isName("Metadata") and !self.encrypt_metadata) return .none;
+            if (t.isName("EmbeddedFile")) m = self.eff;
+        }
+        // /Filter /Crypt: el que diga su /Name; sin él, /Identity
+        if (s.dict.get("Filter")) |f| {
+            const parms = s.dict.get("DecodeParms") orelse syn.Obj.null;
+            if (f.isName("Crypt")) return self.namedMethod(parms);
+            if (f.getArray()) |a| {
+                if (a.len > 0 and a[0].isName("Crypt")) {
+                    const pa = parms.getArray() orelse return self.namedMethod(parms);
+                    return self.namedMethod(if (pa.len > 0) pa[0] else syn.Obj.null);
+                }
+            }
+        }
+        return m;
+    }
+
+    fn namedMethod(self: *const Crypt, parms: syn.Obj) Method {
+        const d = parms.getDict() orelse return .none;
+        const name = (d.get("Name") orelse return .none).getName() orelse return .none;
+        for (self.named[0..self.nnamed]) |n| {
+            if (std.mem.eql(u8, n.name, name)) return n.method;
+        }
+        return .none;
+    }
+
+    pub fn decryptStream(self: *const Crypt, alloc: std.mem.Allocator, s: *const syn.Stream) ![]u8 {
+        // (sin la contraseña no hay clave)
+        if (self.locked) return error.Encrypted;
+        const buf = try alloc.dupe(u8, s.raw);
+        const r = self.decryptInPlace(self.streamMethod(s), s.ref, buf);
         if (r.ptr != buf.ptr) std.mem.copyForwards(u8, buf[0..r.len], r);
         if (r.len == buf.len) return buf;
         if (alloc.resize(buf, r.len)) return buf[0..r.len];

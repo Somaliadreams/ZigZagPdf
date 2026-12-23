@@ -129,6 +129,8 @@ pub const Doc = struct {
     depth: u32 = 0,
     reconstructed: bool = false,
     crypt: ?*crypt.Crypt = null,
+    /// durante load(): nadie guarda todavía punteros a los object streams
+    opening: bool = true,
     page_count: usize = 0,
     page_index: ?PageIndex = null,
     pages_root: ?Ref = null,
@@ -190,11 +192,14 @@ pub const Doc = struct {
         if (self.findStartxref()) |sx| {
             ok = self.loadXrefChain(sx) catch false;
         }
+        // antes de leer nada más: el catálogo o el árbol pueden ir en object streams cifrados
+        if (ok) try self.setupCrypt();
         if (ok) ok = self.rootValid();
         if (!ok) try self.reconstruct();
         try self.setupCrypt();
         const tp = std.time.nanoTimestamp();
         try self.initPages();
+        self.opening = false;
         if (std.process.hasEnvVarConstant("ZPDF_PROF")) std.debug.print("initPages {d} ms\n", .{@divTrunc(std.time.nanoTimestamp() - tp, 1000000)});
     }
 
@@ -602,13 +607,6 @@ pub const Doc = struct {
                 } else |_| {}
             }
         }
-        // Objetos dentro de object streams (si no están ya como objetos directos).
-        for (stms.items) |sn| {
-            const st = self.getObjStm(sn) catch continue;
-            for (st.nums) |n| {
-                if (n < self.xref.len and self.xref.get(n) == 0) self.xref.put(n, xStm(sn));
-            }
-        }
         // trailers
         pos = 0;
         while (std.mem.indexOfPos(u8, d, pos, "trailer")) |p| {
@@ -622,8 +620,17 @@ pub const Doc = struct {
         }
         if (last_trailer) |t| {
             self.trailer = t;
-            if (self.rootValid()) return;
+            // (los object streams pueden ir cifrados)
+            try self.setupCrypt();
         }
+        // Objetos dentro de object streams (si no están ya como objetos directos).
+        for (stms.items) |sn| {
+            const st = self.getObjStm(sn) catch continue;
+            for (st.nums) |n| {
+                if (n < self.xref.len and self.xref.get(n) == 0) self.xref.put(n, xStm(sn));
+            }
+        }
+        if (last_trailer != null and self.rootValid()) return;
         // Sin trailer válido: buscar un /Catalog.
         for (0..self.xref.len) |n| {
             if (self.xref.get(n) == 0) continue;
@@ -639,7 +646,8 @@ pub const Doc = struct {
         return Error.Damaged;
     }
 
-    fn setupCrypt(self: *Doc) !void {
+    fn setupCrypt(self: *Doc) Error!void {
+        if (self.crypt != null) return;
         const e = self.trailer.get("Encrypt") orelse return;
         const ed = self.resolve(e).getDict() orelse return;
         var id0: []const u8 = "";
@@ -653,9 +661,19 @@ pub const Doc = struct {
             error.BadPassword => return Error.Encrypted,
             else => return Error.Damaged,
         };
+        if (self.crypt != null) {
+            // (resolver el diccionario reconstruyó la xref, que ya lo preparó)
+            c.deinit(self.gpa);
+            return;
+        }
         self.crypt = c;
-        // Lo ya cacheado (p. ej. al validar el catálogo) se leyó sin descifrar.
+        // Lo ya cacheado se leyó sin descifrar.
         self.cache.clearRetainingCapacity();
+        if (self.opening) {
+            var it = self.objstms.valueIterator();
+            while (it.next()) |os| freeObjStm(self.gpa, os.*);
+            self.objstms.clearRetainingCapacity();
+        }
         var encrypt_ref: u32 = 0;
         if (e == .ref) encrypt_ref = e.ref.num;
         c.encrypt_obj = encrypt_ref;
@@ -806,7 +824,7 @@ pub const Doc = struct {
         var dec_buf: ?[]u8 = null;
         if (self.crypt) |c| {
             if (c.needsStreamDecrypt(s)) {
-                dec_buf = try c.decryptStream(alloc, s.ref, s.raw);
+                dec_buf = try c.decryptStream(alloc, s);
                 raw = dec_buf.?;
             }
         }
@@ -914,12 +932,36 @@ pub const Doc = struct {
         const p = cat.get("Pages") orelse return Error.Damaged;
         if (p == .ref) self.pages_root = p.ref;
         const pd = self.resolve(p).getDict() orelse return Error.Damaged;
+        if (p == .ref and pd.get("Kids") == null and self.getDictKey(pd, "Type").isName("Page"))
+            return self.singlePage(p.ref.num, pd);
         const cnt = self.resolve(pd.get("Count") orelse Obj{ .int = 0 }).asInt() orelse 0;
         if (cnt > 0 and cnt < 100_000_000) {
             self.page_count = @intCast(cnt);
         } else {
             try self.buildPageIndex();
         }
+    }
+
+    /// /Pages apunta a una página en vez de al árbol: el documento es esa página. Lo que no traiga
+    /// lo hereda de sus /Parent.
+    fn singlePage(self: *Doc, num: u32, pd: Dict) !void {
+        var run = AttrRun{ .first = 0, .m = 0, .c = 0, .r = 0, .res = 0 };
+        var cur = pd;
+        for (0..64) |_| {
+            const po = cur.get("Parent") orelse break;
+            if (po != .ref) break;
+            cur = self.resolve(po).getDict() orelse break;
+            const n = po.ref.num;
+            if (run.m == 0 and cur.get("MediaBox") != null) run.m = n;
+            if (run.c == 0 and cur.get("CropBox") != null) run.c = n;
+            if (run.r == 0 and cur.get("Rotate") != null) run.r = n;
+            if (run.res == 0 and cur.get("Resources") != null) run.res = n;
+        }
+        const pages = try self.gpa.dupe(u32, &.{num});
+        errdefer self.gpa.free(pages);
+        const runs = try self.gpa.dupe(AttrRun, &.{run});
+        self.page_index = .{ .pages = pages, .runs = runs };
+        self.page_count = 1;
     }
 
     fn isPageNode(self: *Doc, d: Dict) bool {
@@ -932,6 +974,22 @@ pub const Doc = struct {
     }
 
     pub fn getPage(self: *Doc, index: usize) !PageInfo {
+        const pi = try self.findPage(index);
+        // sin la contraseña solo se ve la página si su contenido va sin cifrar
+        if (self.crypt) |c| if (c.locked) {
+            switch (self.getDictKey(pi.dict, "Contents")) {
+                .stream => |s| if (c.needsStreamDecrypt(s)) return Error.Encrypted,
+                .array => |a| for (a) |o| switch (self.resolve(o)) {
+                    .stream => |s| if (c.needsStreamDecrypt(s)) return Error.Encrypted,
+                    else => {},
+                },
+                else => {},
+            }
+        };
+        return pi;
+    }
+
+    fn findPage(self: *Doc, index: usize) !PageInfo {
         if (index >= self.page_count) return Error.PageNotFound;
         if (self.page_index == null) {
             const td = std.time.nanoTimestamp();
@@ -2414,4 +2472,51 @@ fn readBE(b: []const u8) u64 {
 
 inline fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+/// Abre un PDF hecho con estos objetos (sin xref: se reconstruye).
+fn testDoc(comptime objs: []const []const u8, comptime trailer: []const u8) !*Doc {
+    comptime var s: []const u8 = "%PDF-1.7\n";
+    inline for (objs, 1..) |o, i| s = s ++ std.fmt.comptimePrint("{d} 0 obj\n{s}\nendobj\n", .{ i, o });
+    return Doc.openMemory(std.testing.allocator, s ++ "trailer\n<</Root 1 0 R" ++ trailer ++ ">>\n%%EOF\n");
+}
+
+test "/Pages apunta a una página suelta" {
+    const d = try testDoc(&.{
+        "<</Type/Catalog/Pages 3 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 50 70]>>",
+        "<</Type/Page/Parent 2 0 R>>",
+    }, "");
+    defer d.close();
+    try std.testing.expectEqual(@as(usize, 1), d.page_count);
+    const p = try d.getPage(0);
+    try std.testing.expectEqual([4]f64{ 0, 0, 50, 70 }, p.media);
+}
+
+test "cifrado que solo afecta a los adjuntos: sin contraseña se ve la página, y solo entonces" {
+    const enc = struct {
+        fn f(comptime stmf: []const u8) []const u8 {
+            // (ninguna contraseña da estos /O y /U)
+            return "<</Filter/Standard/V 5/R 6/Length 256/P -4/O<" ++ "11" ** 48 ++ ">/U<" ++ "22" ** 48 ++ ">/OE<" ++ "33" ** 32 ++ ">/UE<" ++ "44" ** 32 ++
+                ">/CF<</StdCF<</CFM/AESV3/Length 32>>>>/StmF/" ++ stmf ++ "/StrF/Identity/EFF/StdCF>>";
+        }
+    }.f;
+    const cat = "<</Type/Catalog/Pages 2 0 R>>";
+    const pages = "<</Type/Pages/Kids[3 0 R 5 0 R]/Count 2>>";
+    const page = "<</Type/Page/Parent 2 0 R/Contents 4 0 R>>";
+    const plain = "<</Length 3>>stream\nq Q\nendstream";
+    const page2 = "<</Type/Page/Parent 2 0 R/Contents 6 0 R>>";
+    const own = "<</Length 3/Filter/Crypt/DecodeParms<</Name/StdCF>>>>stream\nq Q\nendstream";
+    const file = "<</Type/EmbeddedFile/Length 3>>stream\nq Q\nendstream";
+    const d = try testDoc(&.{ cat, pages, page, plain, page2, own, file, enc("Identity") }, "/Encrypt 8 0 R");
+    defer d.close();
+    const p = try d.getPage(0);
+    const c = try d.decodeStreamRaw(d.getDictKey(p.dict, "Contents").stream, std.testing.allocator, 100);
+    defer std.testing.allocator.free(c);
+    try std.testing.expectEqualStrings("q Q", c);
+    // el contenido con el filtro cerrado, y el adjunto, no
+    try std.testing.expectError(Error.Encrypted, d.getPage(1));
+    try std.testing.expectError(Error.Encrypted, d.decodeStreamRaw(d.getObj(.{ .num = 7 }).stream, std.testing.allocator, 100));
+    // si los streams van cifrados, no se abre
+    try std.testing.expectError(Error.Encrypted, testDoc(&.{ cat, pages, page, plain, page2, own, file, enc("StdCF") }, "/Encrypt 8 0 R"));
 }
