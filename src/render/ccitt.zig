@@ -28,6 +28,9 @@ pub const Error = error{ OutOfMemory, InvalidData, TooLarge };
 /// Tope de memoria de salida (bytes) para no reservar barbaridades con datos corruptos.
 const max_output: usize = 256 << 20;
 const max_columns: u32 = 1 << 20;
+/// Tope de columnas de `G4`: el mapa colectivo de un diccionario de símbolos JBIG2 pone en una
+/// sola fila todos los símbolos de la misma altura, y pueden ser cientos de miles.
+const max_g4_columns: u32 = 1 << 26;
 
 // ---------------------------------------------------------------------------
 // Lector de bits (MSB primero)
@@ -199,7 +202,7 @@ fn readRun(br: *BitReader, color: u1) Error!u32 {
         br.skip(e.len);
         total += e.val;
         if (e.val < 64) return total;
-        if (total > max_columns * 2) return error.InvalidData;
+        if (total > max_g4_columns * 2) return error.InvalidData;
     }
 }
 
@@ -328,8 +331,9 @@ pub const G4 = struct {
     done: bool = false,
 
     pub fn init(gpa: Allocator, data: []const u8, cols: u32) Error!G4 {
-        if (cols == 0 or cols > max_columns) return error.InvalidData;
-        const cap = @as(usize, cols) + 8;
+        if (cols == 0 or cols > max_g4_columns) return error.InvalidData;
+        // cada elemento de cambio gasta al menos un bit: con pocos datos no hace falta más sitio
+        const cap = @min(@as(usize, cols), data.len *| 8) + 8;
         const ref = try gpa.alloc(u32, cap);
         errdefer gpa.free(ref);
         const cur = try gpa.alloc(u32, cap);
@@ -584,4 +588,37 @@ test "datos basura no revientan" {
         const out = decode(std.testing.allocator, buf[0 .. it * 9 % 2000], .{ .k = k, .columns = 1 + @as(u32, @intCast(it * 37 % 3000)), .end_of_line = it % 2 == 0, .encoded_byte_align = it % 5 == 0 }) catch continue;
         std.testing.allocator.free(out);
     }
+}
+
+test "G4: fila más ancha que el tope del filtro de fax" {
+    const gpa = std.testing.allocator;
+    const cols: u32 = 2_200_000;
+    // horizontal: 800 composiciones de 2560 blancos + 0, y 5 negros; lo demás, blanco (V0)
+    var bits: std.ArrayList(u8) = .empty;
+    defer bits.deinit(gpa);
+    var n: usize = 0;
+    const put = struct {
+        fn f(g: Allocator, b: *std.ArrayList(u8), k: *usize, len: u4, v: u16) !void {
+            var i: u4 = len;
+            while (i > 0) {
+                i -= 1;
+                if (k.* % 8 == 0) try b.append(g, 0);
+                b.items[k.* / 8] |= @as(u8, @intCast((v >> i) & 1)) << @intCast(7 - k.* % 8);
+                k.* += 1;
+            }
+        }
+    }.f;
+    try put(gpa, &bits, &n, 3, 0b001);
+    for (0..800) |_| try put(gpa, &bits, &n, 12, 0b000000011111);
+    try put(gpa, &bits, &n, 8, 0b00110101);
+    try put(gpa, &bits, &n, 4, 0b0011);
+    try put(gpa, &bits, &n, 1, 1);
+    var g4 = try G4.init(gpa, bits.items, cols);
+    defer g4.deinit();
+    const out = try gpa.alloc(u8, (cols + 7) / 8);
+    defer gpa.free(out);
+    try std.testing.expect(g4.row(out));
+    try std.testing.expectEqual(@as(u8, 0xf8), out[2560 * 800 / 8]);
+    try std.testing.expect(std.mem.allEqual(u8, out[0 .. 2560 * 800 / 8], 0));
+    try std.testing.expect(std.mem.allEqual(u8, out[2560 * 800 / 8 + 1 ..], 0));
 }
