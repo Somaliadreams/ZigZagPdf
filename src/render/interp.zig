@@ -6772,6 +6772,10 @@ pub const Ctx = struct {
         if (reg.isEmpty()) return .none;
         const inv = m.invert() orelse return .partial;
         const rr = reg.toRect();
+        // Una millonésima de píxel de margen: un fondo de 0 a 1000 en una página de 1000 a 992 px
+        // acaba en el borde justo, y la vuelta a usuario da 1000,0000000001.
+        const ex = 1e-6 * (@abs(inv.a) + @abs(inv.c));
+        const ey = 1e-6 * (@abs(inv.b) + @abs(inv.d));
         var inside: u32 = 0;
         var lx: u32 = 0;
         var rx: u32 = 0;
@@ -6780,7 +6784,7 @@ pub const Ctx = struct {
         for ([_][2]f64{ .{ rr.x0, rr.y0 }, .{ rr.x1, rr.y0 }, .{ rr.x0, rr.y1 }, .{ rr.x1, rr.y1 } }) |pt| {
             const q = inv.apply(pt[0], pt[1]);
             if (!std.math.isFinite(q[0]) or !std.math.isFinite(q[1])) return .partial;
-            if (q[0] >= ur.x0 and q[0] <= ur.x1 and q[1] >= ur.y0 and q[1] <= ur.y1) inside += 1;
+            if (q[0] >= ur.x0 - ex and q[0] <= ur.x1 + ex and q[1] >= ur.y0 - ey and q[1] <= ur.y1 + ey) inside += 1;
             if (q[0] < ur.x0) lx += 1;
             if (q[0] > ur.x1) rx += 1;
             if (q[1] < ur.y0) ly += 1;
@@ -8574,4 +8578,19 @@ test "interp: 16-bit dot splat accumulation avoids 8-bit stall" {
 
     const corner = pix.data[(5 * 100 + 5) * 4 ..][0..4];
     try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, corner);
+}
+
+test "interp: un fondo que acaba justo en el borde cubre la zona entera" {
+    const ur = Rect{ .x0 = 0, .y0 = 0, .x1 = 1000, .y1 = 1000 };
+    for (100..3000) |n| {
+        const k = @as(f64, @floatFromInt(n)) / 1000;
+        const px: i32 = @intCast(n);
+        const reg = IRect{ .x0 = 0, .y0 = 0, .x1 = px, .y1 = px };
+        for ([_]Matrix{ .{ .a = k, .d = -k, .f = @floatFromInt(n) }, .{ .a = k, .d = k }, .{ .b = k, .c = k, .a = 0, .d = 0 } }) |m| {
+            try std.testing.expectEqual(raster.Coverage.full, Ctx.rectCoverage(ur, m, reg));
+            // lo que falta de verdad, aunque sea poco, se nota
+            const less = Rect{ .x0 = 0, .y0 = 0, .x1 = 1000 - 0.001 / k, .y1 = 1000 };
+            try std.testing.expectEqual(raster.Coverage.partial, Ctx.rectCoverage(less, m, reg));
+        }
+    }
 }
