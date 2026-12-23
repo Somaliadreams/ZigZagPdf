@@ -162,7 +162,7 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                     /// salida de este trozo justo antes de la posición de escritura (hasta WIN)
                     hl: usize = 0,
                     out_bytes: usize = 0,
-                    z_len: usize,
+                    bomb: bool = false,
                     pub fn space(k: *@This()) !symflate.Space {
                         const bi = k.cur.* orelse blk: {
                             const n = k.sh.takeFree() orelse return error.Stopped;
@@ -174,9 +174,13 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                         const b = &k.sh.blocks[bi];
                         return .{ .buf = b.mem, .o = PREFIX + b.len, .target = PREFIX + k.target.* };
                     }
-                    pub fn wrote(k: *@This(), n: usize) !void {
+                    pub fn wrote(k: *@This(), n: usize, z_pos: usize) !void {
                         k.out_bytes += n;
-                        if (k.out_bytes > (64 << 20) and k.out_bytes > k.z_len * 200) return error.Stopped;
+                        // (como abajo: contra lo leído hasta aquí, no contra todo el flujo)
+                        if (k.out_bytes > (64 << 20) and k.out_bytes > (z_pos + 1) * 200) {
+                            k.bomb = true;
+                            return error.Stopped;
+                        }
                         const b = &k.sh.blocks[k.cur.*.?];
                         b.len += n;
                         k.hl = @min(WIN, k.hl + n);
@@ -194,9 +198,9 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                         cur = null;
                     }
                 }
-                var sink = Sink{ .sh = sh, .cur = &cur, .target = &target, .tail = tail, .z_len = z.len };
+                var sink = Sink{ .sh = sh, .cur = &cur, .target = &target, .tail = tail };
                 symflate.run(gpa, z, &sink) catch |e| {
-                    if (e == error.Stopped) return;
+                    if (e == error.Stopped and !sink.bomb) return;
                     // sin memoria: lo que haya salido se queda (como un flujo dañado)
                 };
                 platform.releasePages(z);

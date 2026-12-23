@@ -1808,7 +1808,7 @@ pub const Compiled = struct {
 
     fn stepScalar(_: *const Compiled, ph: *const Phase, scal: []f64, st: []f64, tmp: []f64) void {
         const s = &ph.step;
-        const r: []@Vector(1, f64) = @as([*]@Vector(1, f64), @ptrCast(scal.ptr))[0..scal.len];
+        const r: []@Vector(1, f64) = @as([*]@Vector(1, f64), @ptrCast(@alignCast(scal.ptr)))[0..scal.len];
         for (st, 0..) |v, k| r[k] = @splat(v);
         s.run(1, r);
         for (0..ph.depth) |k| tmp[k] = r[s.outs[k]][0];
@@ -1818,7 +1818,7 @@ pub const Compiled = struct {
     /// Termina un carril cuyo núcleo ha entrado en un ciclo de periodo `lam` tras `it` pasos.
     fn finishLane(c: *const Compiled, ph: *const Phase, scal: []f64, st: []f64, tmp: []f64, it: usize, lam: usize) void {
         const s = &ph.step;
-        s.loadConsts(1, @as([*]@Vector(1, f64), @ptrCast(scal.ptr))[0..scal.len]);
+        s.loadConsts(1, @as([*]@Vector(1, f64), @ptrCast(@alignCast(scal.ptr)))[0..scal.len]);
         var rem = ph.count - it;
         if (rem == 0) return;
         const D = ph.depth;

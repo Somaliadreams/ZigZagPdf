@@ -19,7 +19,7 @@ const ERR_PAGE: c_int = -2;
 const ERR_MEM: c_int = -3;
 const ERR_RENDER: c_int = -4;
 
-const FMT_RGB: c_int = 3;
+pub const FMT_RGB: c_int = 3;
 const FMT_RGBA: c_int = 4;
 
 /// Pila libre mínima para dibujar en el hilo de quien llama (las pruebas de la arena caben en 1 MB).
@@ -87,7 +87,7 @@ fn ansiToWtf8(s: []const u8) ?[]u8 {
     return std.unicode.wtf16LeToWtf8Alloc(gpa, w) catch null;
 }
 
-export fn zpdf_open_memory(data: ?*const anyopaque, len: usize, err: ?[*]u8, err_size: usize) ?*CDoc {
+pub export fn zpdf_open_memory(data: ?*const anyopaque, len: usize, err: ?[*]u8, err_size: usize) ?*CDoc {
     const d = data orelse {
         setErr(err, err_size, "datos nulos");
         return null;
@@ -107,7 +107,7 @@ export fn zpdf_open_memory(data: ?*const anyopaque, len: usize, err: ?[*]u8, err
     return cd;
 }
 
-export fn zpdf_close(cd: ?*CDoc) void {
+pub export fn zpdf_close(cd: ?*CDoc) void {
     const d = cd orelse return;
     if (d.renderer) |*r| r.deinit();
     d.doc.close();
@@ -246,7 +246,7 @@ fn flattenPx(px: []u8) void {
     }
 }
 
-export fn zpdf_render_page(cd: ?*CDoc, index: c_int, width: c_int, height: c_int, format: c_int, buf: ?[*]u8, stride: usize) c_int {
+pub export fn zpdf_render_page(cd: ?*CDoc, index: c_int, width: c_int, height: c_int, format: c_int, buf: ?[*]u8, stride: usize) c_int {
     const d = cd orelse return ERR_ARG;
     const b = buf orelse return ERR_ARG;
     if (format != FMT_RGB and format != FMT_RGBA) return ERR_ARG;
@@ -283,6 +283,10 @@ export fn zpdf_error_string(code: c_int) [*:0]const u8 {
         ERR_RENDER => "error al dibujar la página",
         else => "error desconocido",
     };
+}
+
+test {
+    _ = @import("test_contenido.zig");
 }
 
 test "API en C: abrir, contar, dibujar" {

@@ -1,0 +1,46 @@
+name: Carreras
+# ThreadSanitizer sobre contenidos que se reparten entre hilos, y dos documentos a la vez (API en C)
+on:
+  push:
+    branches: [revision]
+  workflow_dispatch:
+jobs:
+  tsan:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { maquina: ubuntu-latest, arq: x86_64, sha: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 }
+          - { maquina: ubuntu-24.04-arm, arq: aarch64, sha: '' }
+    runs-on: ${{ matrix.maquina }}
+    timeout-minutes: 60
+    env:
+      TSAN_OPTIONS: exitcode=66 history_size=4
+      ZPDF_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zig 0.15.2
+        run: |
+          curl -sSLo zig.tar.xz https://ziglang.org/download/0.15.2/zig-${{ matrix.arq }}-linux-0.15.2.tar.xz
+          if [ -n "${{ matrix.sha }}" ]; then echo "${{ matrix.sha }}  zig.tar.xz" | sha256sum -c; fi
+          tar xf zig.tar.xz && rm zig.tar.xz
+          echo "$PWD/zig-${{ matrix.arq }}-linux-0.15.2" >> "$GITHUB_PATH"
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: zig build arena lib -Doptimize=ReleaseFast -Dtsan=true
+      - run: mkdir pdfs && python3 ci/contenidos.py pdfs 3 8 10 17 69 79 230 && ls -la pdfs
+      - name: Un documento
+        run: |
+          mal=0
+          for p in pdfs/*.pdf; do for l in 200 800; do
+            zig-out/bin/zpdf-arena "$PWD/$p" $l "$PWD/s" 1 > /dev/null 2> log.txt; rc=$?
+            n=$(grep -c 'WARNING: ThreadSanitizer' log.txt || true); echo "$p $l: rc $rc, avisos $n"
+            if [ $rc != 0 ] || [ "$n" != 0 ]; then mal=1; head -60 log.txt; fi
+          done; done; exit $mal
+        shell: bash --noprofile --norc {0}
+      - name: Dos documentos a la vez
+        run: |
+          zig cc -fsanitize=thread -Izig-out/include tests/capi_test.c zig-out/lib/libzpdf.a -lpthread -lm -o capi_test
+          for q in "01 01" "02 03" "06 04"; do set -- $q
+            ./capi_test pdfs/$1.pdf pdfs/$2.pdf 2>&1 | head -80; [ ${PIPESTATUS[0]} = 0 ] || exit 1
+          done
+        shell: bash --noprofile --norc {0}

@@ -805,16 +805,33 @@ const Texture = struct {
 };
 const GroupEntry = struct { count: u32 = 0, tex: ?*Texture = null, failed: bool = false };
 
-var dbg_on: ?bool = null;
-pub var copies_drawn: usize = 0;
-pub var prof_ns = [_]i128{0} ** 12;
+/// Variables de entorno, leídas una vez (varios documentos pueden abrirse a la vez en hilos
+/// distintos): Renderer.init y dbg esperan a que lo estén.
+var env_once = std.once(readEnv);
+var dbg_on: bool = false;
+/// ZPDF_NOPPAR: sin repartir contenidos entre hilos
+pub var env_noppar: bool = false;
+pub fn readEnvOnce() void {
+    env_once.call();
+}
+fn readEnv() void {
+    prof_on = std.process.hasEnvVarConstant("ZPDF_PROF");
+    raster.stat_on = prof_on;
+    dbg_on = std.process.hasEnvVarConstant("ZPDF_DEBUG");
+    env_noppar = std.process.hasEnvVarConstant("ZPDF_NOPPAR");
+}
+pub var copies_drawn = std.atomic.Value(usize).init(0);
+pub var prof_ns = [_]std.atomic.Value(i64){.init(0)} ** 12;
+pub inline fn profAdd(i: usize, ns: i128) void {
+    // (sin perfiles, tnow da siempre 0)
+    if (ns != 0) _ = prof_ns[i].fetchAdd(@intCast(ns), .monotonic);
+}
 /// ZPDF_PROF: medir tiempos también en los caminos muy frecuentes (Renderer.init lo fija)
 pub var prof_on: bool = false;
 /// Reloj para los perfiles: solo se lee con ZPDF_PROF o ZPDF_DEBUG (en los caminos de cada
 /// relleno no es gratis).
 fn tnow() i128 {
-    if (dbg_on == null) dbg_on = std.process.hasEnvVarConstant("ZPDF_DEBUG");
-    return if (prof_on or dbg_on.?) std.time.nanoTimestamp() else 0;
+    return if (prof_on or dbg_on) std.time.nanoTimestamp() else 0;
 }
 /// Forms dibujados como mucho por página. Con cada uno llamando dos veces al siguiente, unos pocos
 /// objetos piden 2^48 dibujos; los grupos repetidos se dibujan una vez y no gastan.
@@ -822,8 +839,8 @@ pub const MAX_FORMS: usize = 1 << 20;
 
 pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
 pub fn dbg(comptime fmt: []const u8, args: anytype) void {
-    if (dbg_on == null) dbg_on = std.process.hasEnvVarConstant("ZPDF_DEBUG");
-    if (dbg_on.?) std.debug.print("zpdf: " ++ fmt ++ "\n", args);
+    env_once.call();
+    if (dbg_on) std.debug.print("zpdf: " ++ fmt ++ "\n", args);
 }
 
 /// @memset en paralelo, por trozos de 256 KB.
@@ -1442,8 +1459,7 @@ pub const Renderer = struct {
     first_clip: FirstClip = .{},
 
     pub fn init(gpa: Allocator, doc: *Doc) Renderer {
-        prof_on = std.process.hasEnvVarConstant("ZPDF_PROF");
-        raster.stat_on = prof_on;
+        env_once.call();
         return .{ .gpa = gpa, .arena_state = std.heap.ArenaAllocator.init(gpa), .doc = doc, .group_cache = !std.process.hasEnvVarConstant("ZPDF_NOCACHE"), .lex_only = std.process.hasEnvVarConstant("ZPDF_LEXONLY"), .tex_small = std.process.hasEnvVarConstant("ZPDF_TEX"), .no_ss = std.process.hasEnvVarConstant("ZPDF_NOSS"), .no_defer = std.process.hasEnvVarConstant("ZPDF_NODEFER"), .no_rec = std.process.hasEnvVarConstant("ZPDF_NOREC"), .avg_k = if (std.process.getEnvVarOwned(@import("../heap.zig").page, "ZPDF_AVGK")) |v| (std.fmt.parseFloat(f64, v) catch 1) else |_| 1 };
     }
 
@@ -1906,7 +1922,7 @@ pub const Renderer = struct {
         if (r.dfills.items.len == 0) return;
         defer r.clearDeferred();
         const t0 = tnow();
-        defer prof_ns[4] += tnow() - t0;
+        defer profAdd(4, tnow() - t0);
         if (r.defer_lazy) {
             // (los rellenos de este modo nunca llevan semiplanos ni van en otro hilo)
             r.defer_lazy = false;
@@ -3015,22 +3031,44 @@ pub const Renderer = struct {
         r.splat_hi_dst = null;
     }
 
-    pub fn queueSplats(r: *Renderer, q: []const Splat, cols: []const [3]f32) bool {
-        if (q.len == 0) return true;
-        if (r.splat_dst == null) return false;
-        const b = &r.sq;
-        const n0 = b.cols.items.len;
-        const same_col = n0 > 0 and std.mem.eql(f32, &b.cols.items[n0 - 1], &cols[0]);
-        const base: u32 = @intCast(if (same_col) n0 - 1 else n0);
-        b.cols.appendSlice(r.gpa, cols[@intFromBool(same_col)..]) catch return false;
-        b.q.ensureUnusedCapacity(r.gpa, q.len) catch return false;
-        for (q) |e| {
-            var x = e;
-            x.col += base;
-            b.q.appendAssumeCapacity(x);
+    /// Con las tandas cortadas donde las cortaría queueSplat una a una (el redondeo al lienzo
+    /// depende de ello). `dot`: entrada desde la que hay puntos (queueSplatDirect), si los hay.
+    pub fn queueSplats(r: *Renderer, q_in: []const Splat, cols: []const [3]f32, dot: ?usize) bool {
+        if (q_in.len == 0) {
+            if (dot != null) r.splat_use_hi = true;
+            return true;
         }
-        r.splat_n += q.len;
-        if (r.splat_n >= SPLAT_MAX) r.kickSplats();
+        if (r.splat_dst == null) return false;
+        // (sitio para todo antes de empezar: a medias no se podría deshacer)
+        r.sq.cols.ensureUnusedCapacity(r.gpa, cols.len) catch return false;
+        r.sq.q.ensureUnusedCapacity(r.gpa, @min(q_in.len, SPLAT_MAX)) catch return false;
+        if (r.splat_n + q_in.len >= SPLAT_MAX) {
+            // habrá que cambiar de cola: la otra, cuando ya no la use nadie (kickSplats también espera)
+            r.waitSplatBg();
+            r.sq_bg.cols.ensureTotalCapacity(r.gpa, cols.len) catch return false;
+            r.sq_bg.q.ensureTotalCapacity(r.gpa, @min(q_in.len, SPLAT_MAX)) catch return false;
+        }
+        var i: usize = 0;
+        while (i < q_in.len) {
+            const e = @min(q_in.len, i + (SPLAT_MAX - r.splat_n));
+            const b = &r.sq;
+            const n0 = b.cols.items.len;
+            const same_col = n0 > 0 and std.mem.eql(f32, &b.cols.items[n0 - 1], &cols[0]);
+            const base: u32 = @intCast(if (same_col) n0 - 1 else n0);
+            b.cols.appendSliceAssumeCapacity(cols[@intFromBool(same_col)..]);
+            for (q_in[i..e]) |x0| {
+                var x = x0;
+                x.col += base;
+                b.q.appendAssumeCapacity(x);
+            }
+            r.splat_n += e - i;
+            i = e;
+            if (dot) |d| if (d < e) {
+                r.splat_use_hi = true;
+            };
+            if (r.splat_n >= SPLAT_MAX) r.kickSplats();
+        }
+        if (dot != null) r.splat_use_hi = true;
         return true;
     }
 
@@ -3624,7 +3662,7 @@ pub const Renderer = struct {
                         try all.append(r.gpa, '\n');
                     }
                 }
-                prof_ns[7] += tnow() - td;
+                profAdd(7, tnow() - td);
                 try ctx.run(all.items);
             },
             else => {},
@@ -3857,7 +3895,7 @@ pub const Ctx = struct {
             reg = p.region;
         }
         const tsm = tnow();
-        defer prof_ns[5] += tnow() - tsm;
+        defer profAdd(5, tnow() - tsm);
         const nk = c.makeSoftMask(p.smd, p.ctm, reg, p.res) catch null;
         c.releaseClip(c.gs.smask);
         c.gs.smask = nk;
@@ -4966,7 +5004,7 @@ pub const Ctx = struct {
                     c.recBad();
                     const tn = tnow();
                     const done = try nube.fill(r.gpa, &r.path, c.gs.ctm, reg, &sink);
-                    prof_ns[4] += tnow() - tn;
+                    profAdd(4, tnow() - tn);
                     if (done) break :fill_blk;
                 }
                 try raster.flattenPath(r.gpa, &r.path, c.gs.ctm, &r.edges);
@@ -5008,7 +5046,7 @@ pub const Ctx = struct {
                     c.recBad();
                     const tps = tnow();
                     try raster.thinStroke(r.gpa, &r.path, c.gs.ctm, wdev, c.gs.cap, region, &sink);
-                    prof_ns[6] += tnow() - tps;
+                    profAdd(6, tnow() - tps);
                     break :stroke_blk;
                 }
                 r.edges.reset();
@@ -5022,7 +5060,7 @@ pub const Ctx = struct {
                 };
                 const tps = tnow();
                 const ink = try raster.strokePath(r.gpa, &r.path, c.gs.ctm, style, &r.edges);
-                prof_ns[6] += tnow() - tps;
+                profAdd(6, tnow() - tps);
                 // guiones menores que un píxel: el tono ya es la media, así que se muestrea el
                 // centro de cada píxel (sin suavizar bordes, que mezclaría tiras contiguas)
                 c.center_mode = ink < 1;
@@ -5085,7 +5123,7 @@ pub const Ctx = struct {
         const r = c.r;
         r.canvasReady(c.dst);
         defer b.destroy();
-        defer if (prof_on) std.debug.print("bigpath {s}: espera {d} ms, preparar {d} ms, bandas {d} ms\n", .{ @tagName(b.mode), @divTrunc(bigpath.prof_wait, 1000000), bigpath.prof_prep.load(.monotonic) / 1000000, @divTrunc(bigpath.prof_bands, 1000000) });
+        defer if (prof_on) std.debug.print("bigpath {s}: espera {d} ms, preparar {d} ms, bandas {d} ms\n", .{ @tagName(b.mode), bigpath.prof_wait.load(.monotonic) / 1000000, bigpath.prof_prep.load(.monotonic) / 1000000, bigpath.prof_bands.load(.monotonic) / 1000000 });
         if (close) try r.path.close(r.gpa);
         b.finishBuild(&r.path) catch |e| {
             r.path.reset();
@@ -5136,7 +5174,7 @@ pub const Ctx = struct {
             c.recBad();
             const tps = tnow();
             try b.emitThin(&sink);
-            prof_ns[6] += tnow() - tps;
+            profAdd(6, tnow() - tps);
         }
         if (c.pending_clip) |rule| {
             c.pending_clip = null;
@@ -5157,7 +5195,7 @@ pub const Ctx = struct {
         c.recBad();
         const tn = tnow();
         b.emitNeedles(&sink);
-        prof_ns[4] += tnow() - tn;
+        profAdd(4, tnow() - tn);
     }
 
     /// Relleno liso desde el acumulador de área: como fillEdges → fillWith → raster.fill.
@@ -5184,7 +5222,7 @@ pub const Ctx = struct {
         };
         const t0 = tnow();
         try b.emitArea(rule, region.intersect(st.bbox()), &sink);
-        prof_ns[4] += tnow() - t0;
+        profAdd(4, tnow() - t0);
     }
 
     /// Recorte desde el acumulador de área: como clipPath → clipEdges.
@@ -5197,7 +5235,7 @@ pub const Ctx = struct {
             return;
         }
         const tp = tnow();
-        defer prof_ns[5] += tnow() - tp;
+        defer profAdd(5, tnow() - tp);
         const m = try Mask.init(r.gpa, region, 0);
         errdefer m.deinit(r.gpa);
         const sink = canvas.MaskSink{ .m = m };
@@ -5358,7 +5396,7 @@ pub const Ctx = struct {
         const tft = tnow();
         const depth0 = r.depth;
         defer if (depth0 == 21) {
-            prof_ns[11] += tnow() - tft;
+            profAdd(11, tnow() - tft);
         };
         const tex_small = r.tex_small;
         const po = ps.pat;
@@ -5480,7 +5518,7 @@ pub const Ctx = struct {
                 const interior = can_rec and rec_state != .bad and c.copyInterior(ctm, tl.bbox);
                 if (interior and rec_state == .ok) {
                     const off = m.applyVec(@as(f64, @floatFromInt(i - rec_ij[0])) * tl.xstep, @as(f64, @floatFromInt(j - rec_ij[1])) * tl.ystep);
-                    copies_drawn += 1;
+                    _ = copies_drawn.fetchAdd(1, .monotonic);
                     try c.replay(&rec, off, false);
                     continue;
                 }
@@ -5524,7 +5562,7 @@ pub const Ctx = struct {
                 }
                 if (rec_edge and rec_state == .ok) {
                     const off = m.applyVec(@as(f64, @floatFromInt(i - rec_ij[0])) * tl.xstep, @as(f64, @floatFromInt(j - rec_ij[1])) * tl.ystep);
-                    copies_drawn += 1;
+                    _ = copies_drawn.fetchAdd(1, .monotonic);
                     try c.replay(&rec, off, true);
                     continue;
                 }
@@ -5540,7 +5578,7 @@ pub const Ctx = struct {
                     if (c.gs.clip == k0) {
                         if (c.gs.clip_box.isEmpty()) continue;
                         const off = m.applyVec(@as(f64, @floatFromInt(i - rec_ij[0])) * tl.xstep, @as(f64, @floatFromInt(j - rec_ij[1])) * tl.ystep);
-                        copies_drawn += 1;
+                        _ = copies_drawn.fetchAdd(1, .monotonic);
                         try c.replay(&rec, off, true);
                         continue;
                     }
@@ -5557,7 +5595,7 @@ pub const Ctx = struct {
                 var cst = Cvx{};
                 try sub.pushCvxRect(&cst, tl.bbox, ctm);
                 if (sub.gs.clip_box.isEmpty()) continue;
-                copies_drawn += 1;
+                _ = copies_drawn.fetchAdd(1, .monotonic);
                 if (interior and rec_state == .none) {
                     rec.parent = r.rec;
                     r.rec = &rec;
@@ -5803,7 +5841,7 @@ pub const Ctx = struct {
     fn stampTileCopies(c: *Ctx, tl: *const pattern.Tiling, m: Matrix, cr: CopyRange) !bool {
         const r = c.r;
         const tp = tnow();
-        defer prof_ns[2] += tnow() - tp;
+        defer profAdd(2, tnow() - tp);
         const vx = m.applyVec(tl.xstep, 0);
         const vy = m.applyVec(0, tl.ystep);
         const near = struct {
@@ -6271,7 +6309,7 @@ pub const Ctx = struct {
         // (solo la media de fuera: las de dentro se calculan dentro de ella)
         const outer = !r.avg_all;
         defer if (outer) {
-            prof_ns[0] += tnow() - tp;
+            profAdd(0, tnow() - tp);
         };
         if (r.depth > 60) return null;
         // (con áreas exactas por trapecios y la copia en coma flotante la media no depende del
@@ -6371,7 +6409,7 @@ pub const Ctx = struct {
         var late_cut = false;
         if (c.gs.cvx) |cv| cvx_blk: {
             const tcv = tnow();
-            defer prof_ns[8] += tnow() - tcv;
+            defer profAdd(8, tnow() - tcv);
             // caja de las aristas entera dentro de todos los semiplanos: no hay que recortar;
             // entera fuera de alguno: no se pinta nada
             const e = edges_in;
@@ -6429,7 +6467,7 @@ pub const Ctx = struct {
             if (dd == c.dst) {
                 if (p == .solid and mode == .center and c.gs.clip == null and !c.hasSmask() and c.gs.blend == .normal) {
                     const tdf = tnow();
-                    defer prof_ns[9] += tnow() - tdf;
+                    defer profAdd(9, tnow() - tdf);
                     return c.r.deferFill(edges, rule, p.solid, alpha, region, if (late_cut) cut[0..ncut] else &.{});
                 }
                 try c.r.flushDeferred();
@@ -6494,7 +6532,7 @@ pub const Ctx = struct {
             try raster.fill(c.r.gpa, edges, rule, mode, region, &sink);
         }
         const dt = tnow() - t0;
-        prof_ns[4] += dt;
+        profAdd(4, dt);
         if (dt > 2_000_000) dbg("fill lento {d} ms: {d} aristas, region {d},{d}-{d},{d} alfa {d} modo {s}", .{ @divTrunc(dt, 1000000), edges.lines.items.len, region.x0, region.y0, region.x1, region.y1, alpha, @tagName(mode) });
     }
 
@@ -6770,7 +6808,7 @@ pub const Ctx = struct {
             .partial => {},
         }
         const tp = tnow();
-        defer prof_ns[5] += tnow() - tp;
+        defer profAdd(5, tnow() - tp);
         const mode: raster.CovMode = if (c.clip_center or c.r.ss > 1) .center else if (edges.isThinCloud()) .solape else .normal;
         if (try c.onionClip(edges, rule, region, mode)) return;
         r.first_clip.valid = false;
@@ -7125,7 +7163,7 @@ pub const Ctx = struct {
                     const te = r.groups.getPtr(tkey).?;
                     if (te.tex == null and !te.failed) {
                         const tbt = tnow();
-                        defer prof_ns[10] += tnow() - tbt;
+                        defer profAdd(10, tnow() - tbt);
                         // la construcción dibuja grupos anidados que insertan en `r.groups`:
                         // `e` puede quedar invalidado, hay que volver a buscar la entrada
                         const built = c.buildTexture(tkey.q, up, bbox, res, content, knockout.isKnockout(r.doc, s.dict)) catch null;
@@ -7165,7 +7203,7 @@ pub const Ctx = struct {
                                 // (el texel i de la filtrada está centrado en la esquina i del nivel)
                                 mp = mp.mul(Matrix.translate(0.5, 0.5));
                                 const tct = tnow();
-                                defer prof_ns[9] += tnow() - tct;
+                                defer profAdd(9, tnow() - tct);
                                 c.compositeTexture(pv, mp, dev, c.gs.ca);
                                 return;
                             }
@@ -7178,7 +7216,7 @@ pub const Ctx = struct {
                                 map = map.mul(Matrix.scaling(k, kh));
                             }
                             const tct = tnow();
-                            defer prof_ns[9] += tnow() - tct;
+                            defer profAdd(9, tnow() - tct);
                             c.compositeTexture(lv, map, dev, c.gs.ca);
                             return;
                         }
@@ -7188,7 +7226,7 @@ pub const Ctx = struct {
         }
         const tpi = tnow();
         var pix = try Pixmap.init(r.gpa, dev);
-        prof_ns[8] += tnow() - tpi;
+        profAdd(8, tnow() - tpi);
         defer pix.deinit(r.gpa);
         {
             var ko = knockout.Ko{};
@@ -7205,7 +7243,7 @@ pub const Ctx = struct {
             try sub.onionEnd();
         }
         const tct = tnow();
-        defer prof_ns[9] += tnow() - tct;
+        defer profAdd(9, tnow() - tct);
         c.compositeTexture(&pix, Matrix{}, dev, c.gs.ca);
     }
 

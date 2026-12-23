@@ -119,8 +119,8 @@ pub fn main() !u8 {
         const dt = now() - tp;
         if (std.process.hasEnvVarConstant("ZPDF_PROF")) {
             const I = zpdf.render.interp;
-            for (I.prof_ns, I.PROF_NAMES) |ns, nm| std.debug.print("prof {s}: {d} ms\n", .{ nm, @divTrunc(ns, 1000000) });
-            std.debug.print("copias dibujadas: {d}\n", .{I.copies_drawn});
+            for (&I.prof_ns, I.PROF_NAMES) |*ns, nm| std.debug.print("prof {s}: {d} ms\n", .{ nm, @divTrunc(ns.load(.monotonic), 1000000) });
+            std.debug.print("copias dibujadas: {d}\n", .{I.copies_drawn.load(.monotonic)});
             std.debug.print("cola de tinta: entradas {d}, en bandas {d}, rellenos {d}, lotes {d}\n", .{ I.qstat[0].load(.monotonic), I.qstat[1].load(.monotonic), I.qstat[2].load(.monotonic), I.qstat[3].load(.monotonic) });
             std.debug.print("cola de tinta: espera al pool {d} ms, vaciados síncronos {d} ms\n", .{ I.qstat[4].load(.monotonic) / 1000000, I.qstat[5].load(.monotonic) / 1000000 });
             const R = zpdf.render.raster;

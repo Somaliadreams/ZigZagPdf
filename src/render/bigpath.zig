@@ -59,9 +59,9 @@ pub const Mode = enum { undecided, eager, store };
 
 /// tiempos (ns) con ZPDF_PROF: espera del intérprete, preparación de bloques (suma de tareas),
 /// rondas de bandas
-pub var prof_wait: i128 = 0;
+pub var prof_wait = std.atomic.Value(u64).init(0);
 pub var prof_prep = std.atomic.Value(u64).init(0);
-pub var prof_bands: i128 = 0;
+pub var prof_bands = std.atomic.Value(u64).init(0);
 
 /// Filas por banda del trazo fino: su suma por píxel no depende de la banda, y las de 8 filas
 /// reparten mejor un bloque (que suele ocupar una franja estrecha de la página).
@@ -232,8 +232,6 @@ pub const Big = struct {
     tiled: bool = false,
     /// al rehacer la preparación de unos bloques: sus agujas ya están
     ndl_skip: bool = false,
-    /// en esta ronda hay una tarea sacando las agujas de los bloques
-    ndl_busy: bool = false,
     /// bloques guardados (modo almacén)
     store: std.ArrayList(Path) = .empty,
     nverbs: usize = 0,
@@ -352,7 +350,7 @@ pub const Big = struct {
         const failed = b.failed;
         var nxt = b.spares.pop() orelse Path{};
         b.mu.unlock();
-        prof_wait += std.time.nanoTimestamp() - tw;
+        _ = prof_wait.fetchAdd(@intCast(std.time.nanoTimestamp() - tw), .monotonic);
         if (failed) {
             nxt.deinit(b.gpa);
             return error.OutOfMemory;
@@ -611,13 +609,10 @@ pub const Big = struct {
         @memset(rmin, std.math.maxInt(u32));
         @memset(rmax, 0);
         const y0 = oy + ya;
-        // los puntos, a dispositivo en su sitio: del bloque ya no hace falta nada más
-        // (salvo que otra tarea esté sacando de él las agujas)
-        var D = P;
-        if (b.ndl_busy) {
-            try t.dev.resize(gpa, P.len);
-            D = t.dev.items;
-        }
+        // los puntos, a dispositivo (aparte: si un bloque anterior no puede ir así, este se rehace
+        // por bandas desde los suyos)
+        try t.dev.resize(gpa, P.len);
+        const D = t.dev.items;
         for (P, D) |u, *d| d.* = m.apply(u[0], u[1]);
         var k = TileKernel{
             .thin = t.mem.items[0..n1],
@@ -1009,7 +1004,6 @@ pub const Big = struct {
             n_prep += 1;
         }
         n_prep += nruns;
-        b.ndl_busy = ndl_prep != std.math.maxInt(usize);
         const n_tile: usize = if (b.tiled) prep.len else 0;
         n_prep += n_tile;
         // los bloques con acumuladores propios van siempre antes que los demás
@@ -1074,7 +1068,7 @@ pub const Big = struct {
             var job = Job{ .b = b, .sum = sum, .prep = prep, .items = items[0..nitems], .runs = runs[0 .. nruns + 1], .truns = truns[0 .. n_truns + 1], .n_truns = n_truns, .ndl_prep = ndl_prep, .n_prep = n_prep, .n_tile = n_tile, .n_thin = n_thin, .n_area = n_area };
             const tb = std.time.nanoTimestamp();
             parallel.forEach(total, &job, Job.run);
-            prof_bands += std.time.nanoTimestamp() - tb;
+            _ = prof_bands.fetchAdd(@intCast(std.time.nanoTimestamp() - tb), .monotonic);
             if (job.failed.load(.monotonic)) return error.OutOfMemory;
         }
         // lo preparado: trazo fino (enlazado del estado inicial de los bloques independientes) y
@@ -1637,5 +1631,56 @@ test "bigpath: por bloques propios y por bandas, lo mismo" {
             sum += u;
         }
         try std.testing.expect(sum > 100);
+    }
+}
+
+test "bigpath: un bloque que va por bandas detrás de otros con acumuladores propios" {
+    const gpa = std.testing.allocator;
+    const N = 160;
+    const Sink = struct {
+        px: []f32,
+        pub fn canFull(_: *const @This()) bool {
+            return false;
+        }
+        pub fn spanFull(_: *const @This(), _: i32, _: i32, _: usize) bool {
+            return false;
+        }
+        pub fn span(s: *const @This(), y: i32, x: i32, cov: []const f32) void {
+            const o = @as(usize, @intCast(y)) * N + @as(usize, @intCast(x));
+            @memcpy(s.px[o..][0..cov.len], cov);
+        }
+    };
+    // una curva en distintos sitios: los bloques de su ronda que ya iban aparte se rehacen
+    for ([_]usize{ 5000, 40000, 70000, 100000 }) |curve| {
+        var img: [2][2][]f32 = undefined;
+        for (&img) |*a| for (a) |*p| {
+            p.* = try gpa.alloc(f32, N * N);
+            @memset(p.*, 0);
+        };
+        defer for (&img) |*a| for (a) |p| gpa.free(p);
+        for (0..2) |k| {
+            const b = try Big.create(gpa, .{ .m = .{ .a = 0.5, .d = -0.5, .f = N }, .region = .{ .x0 = 0, .y0 = 0, .x1 = N, .y1 = N }, .wdev = 0.1, .thin_ok = true, .area_ok = true, .needle_ok = false, .no_tiles = k == 1 });
+            defer b.destroy();
+            var path = Path{};
+            defer path.deinit(gpa);
+            for (0..120000) |i| {
+                const x = @as(f64, @floatFromInt(i % 170)) * 1.93 - 3;
+                const y = @as(f64, @floatFromInt(i / 170 % 170)) * 1.87 - 3;
+                try path.moveTo(gpa, x, y);
+                if (i == curve) try path.curveTo(gpa, x + 9, y, x + 9, y + 9, x, y + 9);
+                try path.lineTo(gpa, x + 0.9, y);
+                try path.lineTo(gpa, x + 0.9, y + 0.8);
+                try path.close(gpa);
+                if (path.pts.items.len >= SPILL_PTS) try b.spill(&path);
+            }
+            try b.finishBuild(&path);
+            try std.testing.expect(b.mode == .eager);
+            var sk = [2]Sink{ .{ .px = img[k][0] }, .{ .px = img[k][1] } };
+            try b.emitThin(&sk[0]);
+            try b.emitArea(.nonzero, b.p.region, &sk[1]);
+        }
+        for (img[0], img[1]) |a, c| {
+            for (a, c) |u, v| try std.testing.expectApproxEqAbs(v, u, 2e-3);
+        }
     }
 }

@@ -24,6 +24,13 @@ const CHUNK: usize = 256 << 10;
 /// bloques de cualquier tamaño.
 const MAX_SEQS: usize = 2 << 20;
 const MAX_LITS: usize = 4 << 20;
+/// Primer tamaño de las listas de un trozo.
+const MIN_SEQS: usize = 160 << 10;
+const MIN_LITS: usize = 256 << 10;
+const MIN_BYTES = MIN_LITS + MIN_SEQS * @sizeOf(u32);
+/// Memoria de las listas de todos los trozos en vuelo. Quien no puede crecer más se para, y el
+/// resto de su trozo se descodifica al aplicarlo.
+const BUDGET: usize = 40 << 20;
 
 /// Trozos que descodifica cada tarea a la vez (inflate.decodeSyms2). En AArch64, según
 /// el núcleo, dos cuestan hasta un 30 % menos que uno tras otro (Neoverse-V3, M1) o un 7 % más
@@ -80,6 +87,8 @@ const Chunk = struct {
     status: inflate.SymStatus = .limit,
     failed: bool = false,
     oom: bool = false,
+    /// lo que queda de BUDGET
+    left: *std.atomic.Value(usize) = undefined,
 
     fn begin(c: *Chunk) void {
         c.start = if (c.from == 0) 0 else pinflate.findStart(c.gpa, c.data, c.from, c.limit);
@@ -112,8 +121,8 @@ const Chunk = struct {
         const more_l = s.nl + 4 * inflate.Syms.SLACK > s.lits.len;
         const more_s = s.ns + 4 * inflate.Syms.SLACK > s.seqs.len;
         if ((more_l and s.lits.len >= MAX_LITS) or (more_s and s.seqs.len >= MAX_SEQS)) return false;
-        if (more_l) s.lits = resize(u8, c.gpa, s.lits, s.nl, @max(256 << 10, s.lits.len * 2)) orelse return c.noMem();
-        if (more_s) s.seqs = resize(u32, c.gpa, s.seqs, s.ns, @max(160 << 10, s.seqs.len * 2)) orelse return c.noMem();
+        if (more_l) s.lits = c.resize(u8, s.lits, s.nl, @max(MIN_LITS, s.lits.len * 2)) orelse return c.noMem();
+        if (more_s) s.seqs = c.resize(u32, s.seqs, s.ns, @max(MIN_SEQS, s.seqs.len * 2)) orelse return c.noMem();
         return true;
     }
 
@@ -123,10 +132,22 @@ const Chunk = struct {
         return false;
     }
 
-    fn resize(comptime T: type, gpa: Allocator, old: []T, used: usize, n: usize) ?[]T {
-        const b = gpa.alloc(T, n) catch return null;
+    fn resize(c: *Chunk, comptime T: type, old: []T, used: usize, n: usize) ?[]T {
+        const more = (n - old.len) * @sizeOf(T);
+        // (el primer tamaño no se pide: `nslots` ya cuenta con él)
+        if (old.len > 0) {
+            var l = c.left.load(.monotonic);
+            while (true) {
+                if (l < more) return null;
+                l = c.left.cmpxchgWeak(l, l - more, .monotonic, .monotonic) orelse break;
+            }
+        }
+        const b = c.gpa.alloc(T, n) catch {
+            if (old.len > 0) _ = c.left.fetchAdd(more, .monotonic);
+            return null;
+        };
         @memcpy(b[0..used], old[0..used]);
-        gpa.free(old);
+        c.gpa.free(old);
         return b;
     }
 };
@@ -136,7 +157,7 @@ const Chunk = struct {
 pub const Space = struct { buf: []u8, o: usize, target: usize };
 
 /// Descomprime `data` (Deflate sin cabecera). `sink.space()` da dónde escribir y
-/// `sink.wrote(n)` dice cuánto se escribió ahí; cualquiera de los dos puede parar con un error.
+/// `sink.wrote(n, z)` dice cuánto se escribió ahí y cuántos bytes comprimidos lleva leídos; cualquiera de los dos puede parar con un error.
 /// Un flujo dañado o cortado acaba donde deja de tener sentido, sin error.
 pub fn run(gpa: Allocator, data: []const u8, sink: anytype) !void {
     return runChunked(LANES, gpa, data, sink, CHUNK, true);
@@ -146,11 +167,12 @@ pub fn runChunked(comptime lanes: usize, gpa: Allocator, data: []const u8, sink:
     const nchunks = @max(1, (data.len + chunk - 1) / chunk);
     const ngroups = (nchunks + lanes - 1) / lanes;
     // en vuelo: una tarea por hilo y alguna más esperando
-    const nslots = @min(ngroups, parallel.threadCount() + 3);
+    const nslots = @min(ngroups, parallel.threadCount() + 3, BUDGET / (MIN_BYTES * lanes));
+    var left = std.atomic.Value(usize).init(BUDGET - nslots * lanes * MIN_BYTES);
     const slots = try gpa.alloc(Group(lanes), nslots);
     for (slots) |*g| {
         g.* = .{};
-        for (&g.c) |*c| c.* = .{ .gpa = gpa, .data = data };
+        for (&g.c) |*c| c.* = .{ .gpa = gpa, .data = data, .left = &left };
     }
     var next: usize = 0; // siguiente tarea que lanzar
     var cur: usize = 0; // trozo que toca aplicar
@@ -196,7 +218,7 @@ pub fn runChunked(comptime lanes: usize, gpa: Allocator, data: []const u8, sink:
                 const sp = try sink.space();
                 const e = inflate.applySyms(sp.buf, sp.o, sp.target, &c.sy, &at, if (total < WIN) total else null) catch return;
                 total += e - sp.o;
-                try sink.wrote(e - sp.o);
+                try sink.wrote(e - sp.o, @intCast(c.inf.bitPos() >> 3));
             }
             if (c.failed or c.status != .full) break;
             c.decode();
@@ -224,7 +246,7 @@ test "symflate igual al secuencial" {
         pub fn space(s: *@This()) !Space {
             return .{ .buf = s.got, .o = s.n, .target = @min(s.n + s.step, s.got.len - inflate.APPLY_SLACK) };
         }
-        pub fn wrote(s: *@This(), n: usize) !void {
+        pub fn wrote(s: *@This(), n: usize, _: usize) !void {
             s.n += n;
         }
     };

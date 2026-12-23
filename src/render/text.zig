@@ -625,7 +625,7 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
     const prof = interp.prof_on;
     const tp = if (prof) std.time.nanoTimestamp() else 0;
     defer if (prof) {
-        interp.prof_ns[3] += std.time.nanoTimestamp() - tp;
+        interp.profAdd(3, std.time.nanoTimestamp() - tp);
     };
     if (showTiny(c, f, s)) return;
     const gs = &c.gs;

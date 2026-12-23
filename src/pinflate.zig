@@ -19,10 +19,14 @@ const platform = @import("platform.zig");
 const Allocator = std.mem.Allocator;
 
 const WIN = 32768;
-var prof_state: ?bool = null;
+var prof_on = false;
+var prof_once = std.once(readProf);
+fn readProf() void {
+    prof_on = std.process.hasEnvVarConstant("ZPDF_PROF");
+}
 fn profOn() bool {
-    if (prof_state == null) prof_state = std.process.hasEnvVarConstant("ZPDF_PROF");
-    return prof_state.?;
+    prof_once.call();
+    return prof_on;
 }
 pub const CHUNK: usize = 2 << 20;
 

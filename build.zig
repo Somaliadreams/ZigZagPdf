@@ -52,6 +52,12 @@ pub fn build(b: *std.Build) void {
     if (b.option(u64, "stack", "Reserva de pila de zpdf-arena en bytes")) |st| arena.stack_size = st;
     const install_arena = b.addInstallArtifact(arena, .{});
     b.getInstallStep().dependOn(&install_arena.step);
+    // -Dtsan=true: con el detector de carreras entre hilos (Linux y macOS)
+    const tsan = b.option(bool, "tsan", "ThreadSanitizer en zpdf-arena, la biblioteca y las pruebas") orelse false;
+    if (tsan) for ([_]*std.Build.Module{ zpdf_mod, arena_mod }) |m| {
+        m.sanitize_thread = true;
+        m.link_libc = true;
+    };
     const arena_step = b.step("arena", "Compila solo zpdf-arena");
     arena_step.dependOn(&install_arena.step);
 
@@ -108,6 +114,7 @@ pub fn build(b: *std.Build) void {
         .pic = true,
     });
     lib_mod.addOptions("build_options", opts);
+    if (tsan) lib_mod.sanitize_thread = true;
     const lib = b.addLibrary(.{ .name = "zpdf", .linkage = .static, .root_module = lib_mod });
     // las rutinas de compiler-rt que use el código van dentro (el enlazador de C no las pone)
     lib.bundle_compiler_rt = true;

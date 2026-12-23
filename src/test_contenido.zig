@@ -1,0 +1,147 @@
+//! Contenidos grandes dibujados repartiendo el trabajo entre hilos (cstream, ppar) y en serie: tiene
+//! que salir lo mismo. Cada caso es un fallo que hubo.
+const std = @import("std");
+const capi = @import("capi.zig");
+const interp = @import("render/interp.zig");
+
+const gpa = std.testing.allocator;
+const Out = std.ArrayList(u8);
+
+const Doc = struct {
+    c: Out = .empty,
+
+    fn add(d: *Doc, comptime fmt: []const u8, args: anytype) !void {
+        try d.c.print(gpa, fmt, args);
+    }
+
+    /// PDF de una página de 600x600 con el contenido `c`, los recursos y objetos (del 5 en adelante).
+    fn pdf(d: *Doc, res: []const u8, cat: []const u8, extra: []const []const u8) !Out {
+        var o: Out = .empty;
+        errdefer o.deinit(gpa);
+        var off: [32]usize = undefined;
+        try o.appendSlice(gpa, "%PDF-1.7\n");
+        off[0] = o.items.len;
+        try o.print(gpa, "1 0 obj\n<</Type/Catalog/Pages 2 0 R {s}>>\nendobj\n", .{cat});
+        off[1] = o.items.len;
+        try o.appendSlice(gpa, "2 0 obj\n<</Type/Pages/Kids[3 0 R]/Count 1>>\nendobj\n");
+        off[2] = o.items.len;
+        try o.print(gpa, "3 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 600]/Contents 4 0 R/Resources<<{s}>>>>\nendobj\n", .{res});
+        off[3] = o.items.len;
+        try o.print(gpa, "4 0 obj\n<</Length {d}>>\nstream\n", .{d.c.items.len});
+        try o.appendSlice(gpa, d.c.items);
+        try o.appendSlice(gpa, "\nendstream\nendobj\n");
+        for (extra, 4..) |e, i| {
+            off[i] = o.items.len;
+            try o.print(gpa, "{d} 0 obj\n{s}\nendobj\n", .{ i + 1, e });
+        }
+        const n = 4 + extra.len;
+        const x = o.items.len;
+        try o.print(gpa, "xref\n0 {d}\n0000000000 65535 f \n", .{n + 1});
+        for (off[0..n]) |p| try o.print(gpa, "{d:0>10} 00000 n \n", .{p});
+        try o.print(gpa, "trailer\n<</Size {d}/Root 1 0 R>>\nstartxref\n{d}\n%%EOF\n", .{ n + 1, x });
+        return o;
+    }
+
+    fn check(d: *Doc, res: []const u8, cat: []const u8, extra: []const []const u8) ![]u8 {
+        defer d.c.deinit(gpa);
+        var p = try d.pdf(res, cat, extra);
+        defer p.deinit(gpa);
+        var err: [128]u8 = undefined;
+        const h = capi.zpdf_open_memory(p.items.ptr, p.items.len, &err, err.len) orelse return error.OpenFailed;
+        defer capi.zpdf_close(h);
+        interp.readEnvOnce();
+        const was = interp.env_noppar;
+        defer interp.env_noppar = was;
+        const L = 200;
+        const want = try gpa.alloc(u8, L * L * 3);
+        errdefer gpa.free(want);
+        interp.env_noppar = true;
+        try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, L, L, capi.FMT_RGB, want.ptr, 0));
+        const got = try gpa.alloc(u8, L * L * 3);
+        defer gpa.free(got);
+        interp.env_noppar = false;
+        // (qué se adelanta depende de los hilos: varias veces)
+        for (0..3) |_| {
+            try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, L, L, capi.FMT_RGB, got.ptr, 0));
+            try std.testing.expect(std.mem.eql(u8, want, got));
+        }
+        return want;
+    }
+};
+
+const Pt = struct {
+    x: f64,
+    y: f64,
+    fn at(i: usize) Pt {
+        return .{ .x = @as(f64, @floatFromInt(i % 1170)) * 0.5 + 5, .y = @as(f64, @floatFromInt(i / 1170 % 640)) * 0.9 + 5 };
+    }
+};
+
+fn tri(d: *Doc, i: usize) !void {
+    const p = Pt.at(i);
+    try d.add("{d:.2} {d:.2} m {d:.2} {d:.2} l {d:.2} {d:.2} l h f\n", .{ p.x, p.y, p.x + 0.3, p.y, p.x + 0.3, p.y + 0.3 });
+}
+
+test "contenido: relleno heredado del mismo color que el trazo" {
+    var d = Doc{};
+    try d.add("1 J 0.3 w 0 0 0 RG 0 0 0 rg\n", .{});
+    for (0..150000) |i| {
+        if (i % 30000 == 29999) try d.add("{s} rg\n", .{if (i / 30000 % 2 == 0) "1 0 0" else "0 0 0"});
+        try tri(&d, i);
+        const p = Pt.at(i);
+        try d.add("{d:.2} {d:.2} m {d:.2} {d:.2} l S\n", .{ p.x, p.y + 0.4, p.x, p.y + 0.4 });
+    }
+    gpa.free(try d.check("", "", &.{}));
+}
+
+test "contenido: capa oculta que cruza bloques" {
+    // con registros iguales (plantillas) y con huecos distintos en cada uno (tokens)
+    for ([_]bool{ false, true }) |gaps| {
+        var d = Doc{};
+        try d.add("1 0 0 rg\n", .{});
+        // (y contenido marcado sin capa, anidado y con cierres de más)
+        for (0..100000) |i| {
+            if (i < 5000 and i % 50 == 0) try d.add("EMC\n", .{});
+            if (i == 5000 or i == 60000) try d.add("/Span <</Lang(es)>> BDC /OC /MC0 BDC\n", .{});
+            if (i == 40000 or i == 90000) try d.add("EMC EMC\n", .{});
+            const hidden = i >= 5000 and i < 40000 or i >= 60000 and i < 90000;
+            if (i % 7 == 0) try d.add("/P BMC\n", .{});
+            const sp = " " ** 40;
+            if (gaps) try d.add("{s}0{s}g 1{s}0 0 rg\n", .{ sp[0 .. i * 7919 % 37], sp[0 .. 1 + i * 104729 % 31], sp[0 .. 1 + i * 1299709 % 29] });
+            try tri(&d, if (hidden) i + 400000 else i % 5000);
+            if (i % 7 == 0) try d.add("EMC\n", .{});
+        }
+        const img = try d.check("/Properties<</MC0 5 0 R>>", "/OCProperties<</OCGs[5 0 R]/D<</OFF[5 0 R]/Order[]>>>>", &.{"<</Type/OCG/Name(x)>>"});
+        defer gpa.free(img);
+        // lo de la capa cae en la mitad de arriba: en blanco
+        for (img[0 .. 100 * 200 * 3]) |v| try std.testing.expectEqual(@as(u8, 255), v);
+    }
+}
+
+test "contenido: desplazamiento de TJ antes de fijar la fuente" {
+    // el primer registro de cada bloque se desplaza con el tamaño que dejó el anterior: 9 o 360 pt.
+    // Con el tamaño supuesto, su letra cae en la columna que a esa altura está en blanco.
+    var d = Doc{};
+    for (0..120000) |i| {
+        const p = Pt.at(i * 5);
+        const size: u32 = if (i / 3000 % 2 == 0) 1 else 40;
+        try d.add("BT 1 0 0 1 {d:.2} {d:.2} Tm [-9000] TJ /F1 6 Tf (W) Tj /F1 {d:0>2} Tf ET\n", .{ p.x * 0.3, p.y, size });
+    }
+    gpa.free(try d.check("/Font<</F1 5 0 R>>", "", &.{"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"}));
+}
+
+test "contenido: más fuentes de las que se preparan al empezar" {
+    var d = Doc{};
+    const f = [_][]const u8{"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"} ** 12;
+    var res: Out = .empty;
+    defer res.deinit(gpa);
+    try res.appendSlice(gpa, "/Font<<");
+    for (0..12) |i| try res.print(gpa, "/Fu{d:0>2} {d} 0 R", .{ i, i + 5 });
+    try res.appendSlice(gpa, ">>");
+    for (0..150000) |i| {
+        const p = Pt.at(i);
+        if (i % 12000 == 0) try d.add("/Fu{d:0>2} .4 Tf\n", .{11 - i / 12000 % 12});
+        try d.add("BT {d:.2} {d:.2} Td (a{d}) Tj ET\n", .{ p.x, p.y, i % 10 });
+    }
+    gpa.free(try d.check(res.items, "", &f));
+}

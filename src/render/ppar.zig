@@ -40,10 +40,8 @@ const TextObj = @FieldType(Ctx, "t");
 const MAXC = 16;
 /// Tokens como mínimo en la ventana para repartirla.
 const MIN_TOKS: usize = 1024;
-var noppar_state: ?bool = null;
-fn noppar() bool {
-    if (noppar_state == null) noppar_state = std.process.hasEnvVarConstant("ZPDF_NOPPAR");
-    return noppar_state.?;
+inline fn noppar() bool {
+    return interp.env_noppar;
 }
 
 fn K(comptime s: []const u8) u32 {
@@ -120,13 +118,17 @@ const W = struct {
     cols: std.ArrayList([3]f32) = .empty,
     gpa: Allocator,
     env: *const Env,
-    has_dots: bool = false,
+    /// entrada de `out` desde la que hay puntos de trazo (van con más precisión)
+    first_dot: ?usize = null,
     // Estado inicial solo supuesto (Spec): qué se ha fijado aquí y qué se ha usado del supuesto.
     // El color de relleno heredado es siempre cols[0]: si no era el supuesto, basta cambiarlo.
     fill_set: bool = true,
     font_set: bool = true,
     font_read: bool = false,
     inherits: bool = false,
+    // Contenido marcado, respecto al de partida: niveles cerrados de los que había y abiertos aquí.
+    mc_drop: u32 = 0,
+    mc_rise: u32 = 0,
 
     fn num(o: Tok) ?f64 {
         if (o.kind != .num) return null;
@@ -167,9 +169,10 @@ const W = struct {
             }
             return error.Unsupported;
         }
+        // (el heredado es cols[0] aunque el último sea, por casualidad, igual al supuesto)
+        if (inh) return 0;
         const last_inh = w.inherits and n == 1;
-        if (n == 0 or (last_inh and !inh) or !std.mem.eql(f32, &w.cols.items[n - 1], &rgb)) {
-            if (inh) return if (last_inh) 0 else error.Unsupported;
+        if (n == 0 or last_inh or !std.mem.eql(f32, &w.cols.items[n - 1], &rgb)) {
             try w.cols.append(w.gpa, rgb);
             return @intCast(n);
         }
@@ -194,7 +197,7 @@ const W = struct {
     }
 
     fn emitRaw(w: *W, x: i32, yy: i32, aq: [4]f32, rgb: [3]f32) !void {
-        w.has_dots = true;
+        if (w.first_dot == null) w.first_dot = w.out.items.len;
         const dr = w.env.dst_r;
         const top_ok = yy >= dr.y0 and yy < dr.y1 and (aq[0] > 0 or aq[1] > 0);
         const bot_ok = yy + 1 >= dr.y0 and yy + 1 < dr.y1 and (aq[2] > 0 or aq[3] > 0);
@@ -403,7 +406,20 @@ const W = struct {
                 if (ops.len != 1 or !w.t_known or w.env.clip_mask != null) return false;
                 return w.tjArray(ops[0]);
             },
-            K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX"), K("d0"), K("d1"), K("ri"), K("i") => {},
+            K("BMC") => w.mc_rise += 1,
+            K("BDC") => {
+                // una capa (/OC) puede estar oculta: la mira el intérprete
+                if (ops.len >= 2) if (w.rawName(ops[ops.len - 2])) |tag| {
+                    if (std.mem.eql(u8, tag, "OC") or std.mem.indexOfScalar(u8, tag, '#') != null) return false;
+                };
+                w.mc_rise += 1;
+            },
+            K("EMC") => if (w.mc_rise > 0) {
+                w.mc_rise -= 1;
+            } else {
+                w.mc_drop += 1;
+            },
+            K("MP"), K("DP"), K("BX"), K("EX"), K("d0"), K("d1"), K("ri"), K("i") => {},
             else => return w.stateOp(k, ops),
         }
         return true;
@@ -523,16 +539,7 @@ const W = struct {
         if ((o.kind != .lit and o.kind != .hex) or o.len >= buf.len) return false;
         const raw = w.env.data[@intCast(o.val)..][0..o.len];
         const s = buf[0..if (o.kind == .lit) syn.decodeLiteral(&buf, raw) else syn.decodeHex(&buf, raw)];
-        const n0 = w.out.items.len;
-        const c0 = w.cols.items.len;
-        const t0 = w.t;
-        if (!try w.showStr(s)) {
-            w.out.items.len = n0;
-            w.cols.items.len = c0;
-            w.t = t0;
-            return false;
-        }
-        return true;
+        return w.showOrUndo(s);
     }
 
     fn tjArray(w: *W, o: Tok) !bool {
@@ -571,11 +578,13 @@ const W = struct {
         const n0 = w.out.items.len;
         const c0 = w.cols.items.len;
         const t0 = w.t;
+        const inh = w.inherits;
         for (items[0..n]) |it| {
             const ok = switch (it) {
                 .string => |s| try w.showStr(s),
                 .int, .real => blk: {
-                    // Ctx.tjItem
+                    // Ctx.tjItem (el tamaño de la fuente también cuenta como leído)
+                    if (!w.font_set) w.font_read = true;
                     const v = it.asNum().?;
                     const tx = -v / 1000 * w.gs.fsize * w.gs.th;
                     if (w.gs.font) |f| {
@@ -590,6 +599,7 @@ const W = struct {
                 w.out.items.len = n0;
                 w.cols.items.len = c0;
                 w.t = t0;
+                w.inherits = inh;
                 return false;
             }
         }
@@ -911,7 +921,7 @@ fn eligible(c: *Ctx) bool {
 fn eligibleState(c: *Ctx) bool {
     const r = c.r;
     return r.cancel == null and !r.lex_only and r.rec == null and r.defer_dst == null and r.splat_dst == c.dst and
-        c.onion == null and r.ss == 1 and r.os == 1 and !c.center_mode and
+        !c.ocHidden() and c.onion == null and r.ss == 1 and r.os == 1 and !c.center_mode and
         c.gs.cvx == null and c.gs.smask == null and c.gs.smask_pend == null and c.gs.blend == .normal and
         c.t3_depth == 0 and c.text_clip == null;
 }
@@ -1024,9 +1034,8 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
     }
     var env2 = env;
     env2.memo = p.memo.items;
-    if (c.gs.font) |f| {
-        if (f.kind == .simple) _ = text.prepTiny(f);
-    }
+    // (sin memoria para la tabla de la fuente no se reparte: la crearía otro hilo a la vez)
+    const font_ok = fontReady(c.gs.font);
     c.r.canvasReady(c.dst);
     var pw = W{ .gs = c.gs, .gpa = p.gpa, .env = &env2 };
     for (&p.slots) |*sl| sl.pred = false;
@@ -1035,7 +1044,7 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
     for (1..nc) |i| {
         const sl = &p.slots[i];
         sl.pred = false;
-        if (!applySum(&pw, &p.slots[i - 1].sum)) break;
+        if (!font_ok or !applySum(&pw, &p.slots[i - 1].sum)) break;
         sl.pred = true;
         sl.gs0 = pw.gs;
         sl.rng = .{ .a = cuts[i], .b = cuts[i + 1] };
@@ -1103,8 +1112,7 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
 /// Pasa a la cola la tinta de un trozo (como la habría puesto splat) y al intérprete, su estado
 /// al acabar o al pararse.
 fn deliver(c: *Ctx, w: *W) !void {
-    if (w.has_dots) c.r.splat_use_hi = true;
-    if (!c.r.queueSplats(w.out.items, w.cols.items)) {
+    if (!c.r.queueSplats(w.out.items, w.cols.items, w.first_dot)) {
         c.flushSplats();
         const dst = c.dst;
         for (w.out.items) |e| {
@@ -1120,6 +1128,7 @@ fn deliver(c: *Ctx, w: *W) !void {
         }
     }
     c.gs = w.gs;
+    c.mc_depth = (c.mc_depth -| w.mc_drop) + w.mc_rise;
     if (w.t_known) c.t = w.t;
     const rp = &c.r.path;
     if (!w.path.isEmpty()) {
@@ -1160,10 +1169,13 @@ pub const Pred = struct {
 
     /// El intérprete, tras el bloque `seq`: su estado de verdad (si es de los que se saben
     /// suponer) y las fuentes que resolvió.
-    pub fn publish(p: *Pred, c: *Ctx, par: *const Par, seq: usize, force: bool) void {
+    pub fn publish(p: *Pred, c: *Ctx, par: *Par, seq: usize, force: bool) void {
+        // los nombres de `memo` están en la ventana del bloque, que ahora vuelve al productor
+        defer par.memo.clearRetainingCapacity();
         const gs = &c.gs;
         // (sin recorte ni nada que otro hilo tuviera que mirar mientras el intérprete lo suelta)
-        const ok = !noppar() and eligibleState(c) and gs.clip == null and staticCS(gs.fill.cs) and staticCS(gs.stroke.cs) and gs.fill.pat == .null and gs.stroke.pat == .null;
+        // (y con la tabla de la fuente ya hecha: los lectores solo la leen)
+        const ok = !noppar() and eligibleState(c) and gs.clip == null and staticCS(gs.fill.cs) and staticCS(gs.stroke.cs) and gs.fill.pat == .null and gs.stroke.pat == .null and fontReady(gs.font);
         p.mu.lock();
         defer p.mu.unlock();
         for (par.memo.items) |m| {
@@ -1186,6 +1198,12 @@ pub const Pred = struct {
         }
     }
 };
+
+/// La fuente se puede usar desde otros hilos (una simple, con su tabla de tinta hecha).
+fn fontReady(font: ?*text.Font) bool {
+    const f = font orelse return true;
+    return f.kind != .simple or text.prepTiny(f);
+}
 
 fn staticCS(cs: *const color.CS) bool {
     return cs == &color.rgb_cs or cs == &color.gray_cs or cs == &color.cmyk_cs;
