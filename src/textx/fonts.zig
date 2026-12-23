@@ -684,7 +684,7 @@ fn utf16ToCps(b: []const u8, out: []u21) usize {
     return n;
 }
 
-fn parseToUnicode(m: *UniMap, alloc: Allocator, scratch: Allocator, doc: *Doc, s: *const syn.Stream, depth: u32) !void {
+pub fn parseToUnicode(m: *UniMap, alloc: Allocator, scratch: Allocator, doc: *Doc, s: *const syn.Stream, depth: u32) !void {
     if (depth > 4) return;
     // /UseCMap como stream: primero el padre
     const use = doc.getDictKey(s.dict, "UseCMap");

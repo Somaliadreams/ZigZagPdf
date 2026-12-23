@@ -898,19 +898,21 @@ const Ctx = struct {
                     c.sp = 0;
                     i += (c.nstems + 7) / 8;
                 },
+                // (valen los operandos de la cima: hay generadores que repiten la anchura delante de
+                // cada moveto, no solo del primero)
                 21 => { // rmoveto
                     c.takeWidth(c.sp > 2);
-                    if (c.sp >= 2) try c.moveTo(c.x + c.st[0], c.y + c.st[1]);
+                    if (c.sp >= 2) try c.moveTo(c.x + c.st[c.sp - 2], c.y + c.st[c.sp - 1]);
                     c.sp = 0;
                 },
                 22 => { // hmoveto
                     c.takeWidth(c.sp > 1);
-                    if (c.sp >= 1) try c.moveTo(c.x + c.st[0], c.y);
+                    if (c.sp >= 1) try c.moveTo(c.x + c.st[c.sp - 1], c.y);
                     c.sp = 0;
                 },
                 4 => { // vmoveto
                     c.takeWidth(c.sp > 1);
-                    if (c.sp >= 1) try c.moveTo(c.x, c.y + c.st[0]);
+                    if (c.sp >= 1) try c.moveTo(c.x, c.y + c.st[c.sp - 1]);
                     c.sp = 0;
                 },
                 5 => { // rlineto
@@ -1807,6 +1809,21 @@ test "fuente mínima: contornos, anchuras, seac, subrutinas, flex" {
     const s = pathPts(&p);
     try testing.expectEqual(@as(usize, 4), s.len);
     try testing.expectEqual([2]f64{ 157, 150 }, s[3]);
+}
+
+test "la anchura repetida delante de cada moveto no desplaza los contornos" {
+    const gpa = testing.allocator;
+    const data = try buildTestFont(gpa);
+    defer gpa.free(data);
+    var f = try Font.parse(gpa, data);
+    defer f.deinit(gpa);
+    var p: Path = .{};
+    defer p.deinit(gpa);
+    var c = Ctx{ .f = &f, .gpa = gpa, .p = &p, .m = .{ 1, 0, 0, 1, 0, 0 }, .fd = &f.fds[0] };
+    // 14 10 10 rmoveto 5 hlineto 14 20 20 rmoveto 5 hlineto endchar
+    try c.run(&.{ 153, 149, 149, 21, 144, 6, 153, 159, 159, 21, 144, 6, 14 }, 0);
+    try testing.expectEqual([2]f64{ 10, 10 }, pathPts(&p)[0]);
+    try testing.expectEqual([2]f64{ 35, 30 }, pathPts(&p)[2]);
 }
 
 test "datos corruptos no revientan" {
