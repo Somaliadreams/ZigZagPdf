@@ -221,6 +221,25 @@ pub fn codeOf(name: []const u8) ?u8 {
     return if (n >= 120 and n < 160) @intCast(n - 120 + 0xAC) else null;
 }
 
+/// Carácter Unicode de un código de ZapfDingbats (0 si no tiene): el bloque 2700 sigue su orden,
+/// menos los que ya estaban en otros bloques.
+pub fn unicodeOf(code: u32) u21 {
+    const fuera = [_][2]u21{
+        .{ 0x25, 0x260E }, .{ 0x2A, 0x261B }, .{ 0x2B, 0x261E }, .{ 0x48, 0x2605 }, .{ 0x6C, 0x25CF },
+        .{ 0x6E, 0x25A0 }, .{ 0x73, 0x25B2 }, .{ 0x74, 0x25BC }, .{ 0x75, 0x25C6 }, .{ 0x77, 0x25D7 },
+        .{ 0xA8, 0x2663 }, .{ 0xA9, 0x2666 }, .{ 0xAA, 0x2665 }, .{ 0xAB, 0x2660 }, .{ 0xD5, 0x2192 },
+        .{ 0xD6, 0x2194 }, .{ 0xD7, 0x2195 },
+    };
+    for (fuera) |f| if (f[0] == code) return f[1];
+    return switch (code) {
+        0x20 => 0x20,
+        0x21...0x7E => @intCast(code + 0x26E0),
+        0xA1...0xA7, 0xB6...0xD4, 0xD8...0xEF, 0xF1...0xFE => @intCast(code + 0x26C0),
+        0xAC...0xB5 => @intCast(0x2460 + code - 0xAC),
+        else => 0,
+    };
+}
+
 /// Números en un círculo (a120 a a159): {grupo, cifra}.
 fn circled(code: u32) ?[2]u32 {
     if (code < 0xAC or code >= 0xD4) return null;
@@ -434,6 +453,11 @@ const Dib = struct {
         try p.close(d.gpa);
     }
 };
+
+test "dingbats: Unicode" {
+    const t = std.testing;
+    for ([_][2]u32{ .{ 0x21, 0x2701 }, .{ 0x34, 0x2714 }, .{ 0x6C, 0x25CF }, .{ 0x7E, 0x275E }, .{ 0xA1, 0x2761 }, .{ 0xAC, 0x2460 }, .{ 0xB6, 0x2776 }, .{ 0xD4, 0x2794 }, .{ 0xD5, 0x2192 }, .{ 0xFE, 0x27BE }, .{ 0xF0, 0 }, .{ 0x80, 0 } }) |e| try t.expectEqual(e[1], unicodeOf(e[0]));
+}
 
 test "dingbats: todos los códigos dan un contorno dentro de su caja" {
     const gpa = std.testing.allocator;

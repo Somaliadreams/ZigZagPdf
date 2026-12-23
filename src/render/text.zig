@@ -284,12 +284,19 @@ pub const Font = struct {
         const none = [_]?[]const u8{null} ** 256;
         const named = encodingNames(r, d, &none);
         f.ding = true;
+        const sys = loadSys("ZapfDingbats.ttf", 0);
+        f.tt = sys;
         for (0..256) |code| {
             var g: u32 = @intCast(code);
             if (named[code]) |n| {
                 if (dingbats.codeOf(n)) |x| g = x;
             }
             f.code_gid[code] = g;
+            // el dibujo de la del sistema, si lo tiene; si no, el propio
+            if (sys) |*t| {
+                const sg = t.glyphForUnicode(dingbats.unicodeOf(g));
+                if (sg != 0) f.code_gid[code] = DING_SYS + sg;
+            }
             if (!f.has_width[code]) {
                 f.widths[code] = dingbats.advance(g);
                 f.has_width[code] = true;
@@ -606,6 +613,8 @@ pub const Font = struct {
             t.outline(f.gpa, gid, &g.path, ident) catch {};
         } else if (f.t1) |*t| {
             t.outline(f.gpa, gid, &g.path, ident) catch {};
+        } else if (f.ding and gid >= DING_SYS) {
+            f.tt.?.outline(f.gpa, gid - DING_SYS, &g.path, ident, 0) catch {};
         } else if (f.ding) {
             dingbats.outline(f.gpa, gid, &g.path) catch {};
         } else if (f.tt) |*tt| {
@@ -697,7 +706,10 @@ fn measure(gpa: Allocator, g: *GlyphInfo) void {
 
 // ------------------------------------------------------------------ fuentes del sistema
 
-const SysFont = struct { name: []const u8, font: ?ttf.Font };
+/// Glifos de la ZapfDingbats del sistema: van detrás de los 256 códigos de los dibujos propios.
+const DING_SYS = 256;
+
+const SysFont = struct { name: []const u8, style: u2, font: ?ttf.Font };
 var sys_mutex: std.Thread.Mutex = .{};
 var sys_cache: [64]SysFont = undefined;
 var sys_n: usize = 0;
@@ -711,9 +723,25 @@ fn systemFont(base: []const u8, flags: i64) ?ttf.Font {
     const symbol = std.mem.indexOf(u8, base, "Symbol") != null;
     const file: []const u8 = if (symbol) "symbol.ttf" else if (mono) (if (bold and italic) "courbi.ttf" else if (bold) "courbd.ttf" else if (italic) "couri.ttf" else "cour.ttf") else if (serif) (if (bold and italic) "timesbi.ttf" else if (bold) "timesbd.ttf" else if (italic) "timesi.ttf" else "times.ttf") else (if (bold and italic) "arialbi.ttf" else if (bold) "arialbd.ttf" else if (italic) "ariali.ttf" else "arial.ttf");
     if (!symbol) if (familyFile(base, bold, italic)) |name| {
-        if (loadSys(name)) |t| return t;
+        if (loadSys(name, 0)) |t| return t;
     };
-    return loadSys(file) orelse loadSys("arial.ttf");
+    // las estándar con su propio nombre (macOS las trae), antes que su equivalente
+    if (!symbol) if (standardFile(base)) |name| {
+        const style = @as(u2, @intFromBool(bold)) | @as(u2, @intFromBool(italic)) << 1;
+        if (loadSys(name, style)) |t| return t;
+    };
+    return loadSys(file, 0) orelse loadSys("arial.ttf", 0);
+}
+
+/// Colección de una de las 14 fuentes estándar, si es la que pide la PDF (no TimesNewRoman ni Arial).
+fn standardFile(base: []const u8) ?[]const u8 {
+    const tab = [_][2][]const u8{ .{ "Times", "Times.ttc" }, .{ "Helvetica", "Helvetica.ttc" }, .{ "Courier", "Courier.ttc" } };
+    for (tab) |t| {
+        if (!std.mem.startsWith(u8, base, t[0])) continue;
+        const rest = base[t[0].len..];
+        if (rest.len == 0 or rest[0] == '-' or rest[0] == ',') return t[1];
+    }
+    return null;
 }
 
 /// Familias corrientes que suelen estar instaladas: si está la que pide la PDF, esa misma.
@@ -758,16 +786,39 @@ fn sysAltNames(file: []const u8) [2][]const u8 {
         .{ "couri.ttf", "Courier New Italic.ttf", "LiberationMono-Italic.ttf" },
         .{ "courbi.ttf", "Courier New Bold Italic.ttf", "LiberationMono-BoldItalic.ttf" },
         .{ "symbol.ttf", "Symbol.ttf", "" },
+        .{ "arialn.ttf", "Arial Narrow.ttf", "LiberationSansNarrow-Regular.ttf" },
+        .{ "arialnb.ttf", "Arial Narrow Bold.ttf", "LiberationSansNarrow-Bold.ttf" },
+        .{ "arialni.ttf", "Arial Narrow Italic.ttf", "LiberationSansNarrow-Italic.ttf" },
+        .{ "arialnbi.ttf", "Arial Narrow Bold Italic.ttf", "LiberationSansNarrow-BoldItalic.ttf" },
+        .{ "impact.ttf", "Impact.ttf", "" },
+        .{ "verdana.ttf", "Verdana.ttf", "" },
+        .{ "verdanab.ttf", "Verdana Bold.ttf", "" },
+        .{ "verdanai.ttf", "Verdana Italic.ttf", "" },
+        .{ "verdanaz.ttf", "Verdana Bold Italic.ttf", "" },
+        .{ "tahoma.ttf", "Tahoma.ttf", "" },
+        .{ "tahomabd.ttf", "Tahoma Bold.ttf", "" },
+        .{ "georgia.ttf", "Georgia.ttf", "" },
+        .{ "georgiab.ttf", "Georgia Bold.ttf", "" },
+        .{ "georgiai.ttf", "Georgia Italic.ttf", "" },
+        .{ "georgiaz.ttf", "Georgia Bold Italic.ttf", "" },
+        .{ "trebuc.ttf", "Trebuchet MS.ttf", "" },
+        .{ "trebucbd.ttf", "Trebuchet MS Bold.ttf", "" },
+        .{ "trebucit.ttf", "Trebuchet MS Italic.ttf", "" },
+        .{ "trebucbi.ttf", "Trebuchet MS Bold Italic.ttf", "" },
+        .{ "comic.ttf", "Comic Sans MS.ttf", "" },
+        .{ "comicbd.ttf", "Comic Sans MS Bold.ttf", "" },
+        .{ "ariblk.ttf", "Arial Black.ttf", "" },
+        .{ "wingding.ttf", "Wingdings.ttf", "" },
     };
     for (tab) |t| if (std.mem.eql(u8, t[0], file)) return .{ t[1], t[2] };
     return .{ "", "" };
 }
 
-fn loadSys(file: []const u8) ?ttf.Font {
+fn loadSys(file: []const u8, style: u2) ?ttf.Font {
     sys_mutex.lock();
     defer sys_mutex.unlock();
     for (sys_cache[0..sys_n]) |e| {
-        if (std.mem.eql(u8, e.name, file)) return e.font;
+        if (e.style == style and std.mem.eql(u8, e.name, file)) return e.font;
     }
     var font: ?ttf.Font = null;
     // el mismo tipo de letra con el nombre de cada sistema (macOS) y su equivalente métrico libre (Linux)
@@ -784,12 +835,12 @@ fn loadSys(file: []const u8) ?ttf.Font {
             var buf: [512]u8 = undefined;
             const path = std.fmt.bufPrint(&buf, "{s}{s}", .{ dir, name }) catch continue;
             const mf = platform.MappedFile.open(@import("../heap.zig").page, path) catch continue;
-            font = ttf.Font.parse(mf.data) catch null;
+            font = ttf.Font.parseStyle(mf.data, style) catch null;
             if (font != null) break :search;
         }
     }
     if (sys_n < sys_cache.len) {
-        sys_cache[sys_n] = .{ .name = file, .font = font };
+        sys_cache[sys_n] = .{ .name = file, .style = style, .font = font };
         sys_n += 1;
     }
     return font;

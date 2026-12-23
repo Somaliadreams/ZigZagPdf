@@ -22,13 +22,25 @@ pub const Font = struct {
     cmap_10: ?usize = null, // Mac Roman (1,0)
 
     pub fn parse(data: []const u8) !Font {
+        return parseStyle(data, 0);
+    }
+
+    /// `style`: negrita (1) y cursiva (2), para elegir la cara de una colección.
+    pub fn parseStyle(data: []const u8, style: u2) !Font {
         var f = Font{ .data = data };
         if (data.len < 12) return error.Bad;
         var base: usize = 0;
-        // colección: primera fuente
+        // colección: la cara de ese estilo o, si no está, la primera
         if (std.mem.eql(u8, data[0..4], "ttcf")) {
             if (data.len < 16) return error.Bad;
             base = rd32(data, 12);
+            for (0..@min(rd32(data, 8), 64)) |k| {
+                const b: usize = rd32(data, 12 + 4 * k);
+                if (b != 0 and faceStyle(data, b) == style) {
+                    base = b;
+                    break;
+                }
+            }
         }
         const ntables = rd16(data, base + 4);
         var i: usize = 0;
@@ -69,6 +81,16 @@ pub const Font = struct {
         if (f.loca_long and f.num_glyphs > 1 and f.loca.len <= nl * 2 + 3 and f.loca.len >= nl * 2) f.loca_long = false;
         f.pickCmaps();
         return f;
+    }
+
+    /// Bits de negrita y cursiva de la tabla head de una cara.
+    fn faceStyle(data: []const u8, base: usize) ?u2 {
+        for (0..rd16(data, base + 4)) |i| {
+            const rec = base + 12 + i * 16;
+            if (rec + 16 > data.len) break;
+            if (std.mem.eql(u8, data[rec..][0..4], "head")) return @truncate(rd16(data, @as(usize, rd32(data, rec + 8)) + 44));
+        }
+        return null;
     }
 
     fn pickCmaps(f: *Font) void {
