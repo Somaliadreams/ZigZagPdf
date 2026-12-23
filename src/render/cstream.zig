@@ -226,7 +226,11 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                     const base = PREFIX + b.len - hl;
                     // hasta un poco más allá del objetivo (el inflate no llena justo hasta el final)
                     const end = PREFIX + @min(BLOCK, target + 512);
-                    const r = inf.run(b.mem[base..end], hl, null, false) catch break;
+                    const r = inf.run(b.mem[base..end], hl, null, false) catch {
+                        // (lo que salió antes del daño vale)
+                        b.len += inf.valid -| hl;
+                        break;
+                    };
                     b.len += r.o - hl;
                     out_bytes += r.o - hl;
                     if (out_bytes > (32 << 20) and out_bytes > (inf.pos + 1) * 200) break;

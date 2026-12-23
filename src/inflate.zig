@@ -335,6 +335,8 @@ pub fn Inflater(comptime T: type) type {
         stored_left: u32 = 0,
         tables: Tables = .{},
         use_fixed: bool = false,
+        /// Si `run` da error: hasta dónde es buena la salida.
+        valid: usize = 0,
         /// Límite inferior para las distancias: la salida válida empieza en out[0] (con ventana
         /// de marcadores incluida si la hay).
         pub fn init(in: []const u8) Self {
@@ -510,6 +512,8 @@ pub fn Inflater(comptime T: type) type {
         /// `one_block`: devuelve .block_end al terminar cada bloque.
         pub fn run(self: *Self, out: []T, o_in: usize, stop_bit: ?u64, one_block: bool) Error!struct { o: usize, status: Status } {
             var o = o_in;
+            self.valid = 0;
+            errdefer self.valid = @max(self.valid, o);
             while (true) {
                 switch (self.state) {
                     .done => return .{ .o = o, .status = .done },
@@ -622,6 +626,7 @@ pub fn Inflater(comptime T: type) type {
 
         fn decodeHuffman(self: *Self, out: []T, o_in: usize) Error!struct { o: usize, ended: bool } {
             var o = o_in;
+            errdefer self.valid = o;
             const lit: *const [LIT_TABLE_SIZE]u32 = if (self.use_fixed) &fixed_tables.lit else &self.tables.lit;
             const dst: *const [DIST_TABLE_SIZE]u32 = if (self.use_fixed) &fixed_tables.dist else &self.tables.dist;
             const lmask: u64 = (1 << LIT_ROOT) - 1;
@@ -1287,6 +1292,9 @@ pub fn inflateAlloc(gpa: std.mem.Allocator, data: []const u8, hint: usize, max_o
     var o: usize = 0;
     while (true) {
         const r = inf.run(buf, o, null, false) catch |err| {
+            // cortado o dañado: vale lo que salió antes (hay quien acaba en un vaciado de
+            // sincronización, 00 00 FF FF, sin bloque final)
+            o = @max(o, inf.valid);
             if (o == 0) {
                 gpa.free(buf);
                 return err;
@@ -1315,6 +1323,16 @@ test "inflate fixed + dynamic + stored" {
     const out = try inflateAlloc(gpa, &z, 0, 1 << 20);
     defer gpa.free(out);
     try std.testing.expectEqualStrings("hello hello hello", out);
+}
+
+test "inflate sin bloque final: vale lo leído" {
+    const gpa = std.testing.allocator;
+    // "hola " con código fijo y vaciado de sincronización, sin más
+    const z = [_]u8{ 0x78, 0x9c, 0xca, 0xc8, 0xcf, 0x49, 0x54, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff };
+    const out = try inflateAlloc(gpa, &z, 0, 1 << 20);
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings("hola ", out);
+    try std.testing.expectError(Error.BadStoredLen, inflateAlloc(gpa, z[0..2], 0, 1 << 20));
 }
 
 test "inflate por trozos (salida llena a mitad de símbolo)" {
