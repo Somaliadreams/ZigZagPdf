@@ -14,6 +14,7 @@ const platform = @import("../platform.zig");
 const geom = @import("geom.zig");
 const raster = @import("raster.zig");
 const canvas = @import("canvas.zig");
+const knockout = @import("knockout.zig");
 const interp = @import("interp.zig");
 const ttf = @import("ttf.zig");
 const type1 = @import("type1.zig");
@@ -985,7 +986,7 @@ fn clipGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) !void {
     };
 }
 
-fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) !void {
+pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void {
     const g = f.glyph(gid) orelse return;
     if (g.path.isEmpty()) return;
     const m = (Matrix{ .a = 0.001, .d = 0.001 }).mul(trm);
@@ -1000,6 +1001,8 @@ fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) !void {
         splat(c, p[0], p[1], area, c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
         return;
     }
+    // relleno y trazo con transparencia: un solo objeto
+    if ((c.gs.tr == 2 or c.gs.tr == 6) and knockout.oneObject(c)) return knockout.glyph(c, f, gid, &g.path, m, trm);
     c.flushSplats();
     const r = c.r;
     var e = raster.Edges{};

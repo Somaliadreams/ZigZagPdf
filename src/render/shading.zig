@@ -121,6 +121,9 @@ pub fn load(r: *interp.Renderer, o_in: Obj) !*Shading {
             sh.funcs = fs;
         }
     }
+    // las funciones son de dos entradas en el tipo 1 y de una en los demás (8.7.4.5): con otras el
+    // sombreado no vale y no pinta nada
+    for (sh.funcs) |f| if (f.m != @as(usize, if (kind == 1) 2 else 1)) return error.Bad;
     switch (kind) {
         1 => {
             if (sh.funcs.len == 0) return error.Bad;
@@ -475,10 +478,12 @@ pub const Inst = struct {
     owned: bool = true, // false: el búfer es de la caché del Renderer
     use_bg: bool,
     cache: ?*MeshSlot = null, // para soltar el uso al acabar
+    clip_bbox: bool = false, // la /BBox recorta (fuera de ella, el fondo o nada)
+    user: Matrix, // del dispositivo al espacio del sombreado, donde está la /BBox
 
     pub fn init(r: *interp.Renderer, sh: *const Shading, ctm: Matrix, region: IRect, is_pattern: bool) !Inst {
         const full = if (sh.kind == 1) sh.matrix.mul(ctm) else ctm;
-        var inst = Inst{ .sh = sh, .inv = full.invert() orelse Matrix{ .a = 0, .d = 0 }, .region = region, .use_bg = is_pattern and sh.background != null };
+        var inst = Inst{ .sh = sh, .inv = full.invert() orelse Matrix{ .a = 0, .d = 0 }, .region = region, .use_bg = is_pattern and sh.background != null, .clip_bbox = is_pattern and sh.bbox != null, .user = ctm.invert() orelse Matrix{ .a = 0, .d = 0 } };
         if (region.isEmpty()) return inst;
         if (sh.kind >= 4) {
             // la misma malla en el mismo sitio (p. ej. máscara y pintura): se reutiliza
@@ -533,6 +538,17 @@ pub const Inst = struct {
     fn rowThunk(ctx: *const anyopaque, y: i32, x0: i32, out: [][4]f32) void {
         const inst: *const Inst = @ptrCast(@alignCast(ctx));
         inst.row(y, x0, out);
+        if (inst.clip_bbox) inst.clipRow(y, x0, out);
+    }
+
+    /// Quita lo que cae fuera de la /BBox (por el centro de cada píxel).
+    fn clipRow(inst: *const Inst, y: i32, x0: i32, out: [][4]f32) void {
+        const bb = inst.sh.bbox.?;
+        const py = @as(f64, @floatFromInt(y)) + 0.5;
+        for (out, 0..) |*o, i| {
+            const p = inst.user.apply(@as(f64, @floatFromInt(x0)) + @as(f64, @floatFromInt(i)) + 0.5, py);
+            if (!(p[0] >= bb.x0 and p[0] <= bb.x1 and p[1] >= bb.y0 and p[1] <= bb.y1)) inst.setBg(o);
+        }
     }
 
     pub fn row(inst: *const Inst, y: i32, x0: i32, out: [][4]f32) void {

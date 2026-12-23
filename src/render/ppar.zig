@@ -613,7 +613,7 @@ inline fn eq2(a: [2]f64, b: [2]f64) bool {
 
 fn isDevice(cs: *const color.CS) bool {
     return switch (cs.*) {
-        .gray, .rgb, .cmyk => true,
+        .gray, .rgb, .cmyk, .calgray, .calrgb => true,
         else => false,
     };
 }

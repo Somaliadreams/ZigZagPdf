@@ -204,3 +204,47 @@ test "contenido: recortes anidados sin pintar nada, con el fondo aún pintándos
         try std.testing.expect(std.mem.allEqual(u8, got, 255));
     }
 }
+
+fn expectRgb(img: []const u8, x: usize, y: usize, want: [3]u8) !void {
+    const p = img[(y * 200 + x) * 3 ..][0..3];
+    for (p, want) |a, b| if (@abs(@as(i32, a) - b) > 2) {
+        std.debug.print("({d},{d}): {any}, esperado {any}\n", .{ x, y, p[0..3].*, want });
+        return error.TestExpectedEqual;
+    };
+}
+
+test "contenido: relleno y trazo con transparencia son un solo objeto" {
+    var d = Doc{};
+    // el trazo de 60 pt va de 70 a 130 y el relleno de 100 a 200, con opacidades distintas (abajo a la
+    // izquierda), con la misma (a la derecha), en Multiply (arriba) y con /AIS true (arriba a la derecha)
+    try d.add("1 1 0 rg 0 0 600 600 re f 0 0 1 rg 1 0 0 RG 60 w\n", .{});
+    try d.add("q /A gs 100 100 100 100 re B Q q /B gs 1 0 0 1 300 0 cm 100 100 100 100 re b* Q\n", .{});
+    try d.add("q /C gs 0 1 1 RG 1 0 0 1 0 300 cm 100 100 100 100 re B Q q /D gs 1 0 0 1 300 300 cm 100 100 100 100 re B Q\n", .{});
+    const img = try d.check("/ExtGState<</A<</ca .8/CA .4>>/B<</ca .4/CA .4>>/C<</BM/Multiply>>/D<</ca .8/CA .4/AIS true>>>>", "", &.{});
+    defer gpa.free(img);
+    try expectRgb(img, 38, 200 - 50, .{ 255, 153, 0 }); // el trazo, dentro del relleno
+    try expectRgb(img, 28, 200 - 50, .{ 255, 153, 0 }); // y fuera
+    try expectRgb(img, 50, 200 - 50, .{ 51, 51, 204 }); // solo el relleno
+    try expectRgb(img, 138, 200 - 50, .{ 255, 153, 0 });
+    try expectRgb(img, 150, 200 - 50, .{ 153, 153, 102 });
+    try expectRgb(img, 38, 200 - 150, .{ 0, 255, 0 });
+    try expectRgb(img, 28, 200 - 150, .{ 0, 255, 0 });
+    try expectRgb(img, 50, 200 - 150, .{ 0, 0, 0 });
+    // con /AIS true la opacidad es forma: el trazo no quita del todo el relleno
+    try expectRgb(img, 138, 200 - 150, .{ 133, 31, 122 });
+}
+
+test "contenido: espacios de color con nombre de familia, CalRGB y la /BBox de un degradado" {
+    var d = Doc{};
+    try d.add("/Indexed cs 1 sc 0 0 300 300 re f /CalRGB cs .5 .5 .5 sc 300 0 300 300 re f\n", .{});
+    try d.add("/Pattern cs /P scn 0 300 600 300 re f\n", .{});
+    const img = try d.check("/ColorSpace<</Indexed[/Indexed/DeviceRGB 1<000000102030>]/CalRGB[/CalRGB<</WhitePoint[.9505 1 1.089]" ++
+        "/Matrix[.4124 .2126 .0193 .3576 .7152 .1192 .1805 .0722 .9505]>>]>>/Pattern<</P<</PatternType 2/Shading<</ShadingType 2/ColorSpace/DeviceRGB" ++
+        "/Coords[0 0 1 0]/Extend[true true]/BBox[150 0 450 600]/Function<</FunctionType 2/Domain[0 1]/C0[1 0 0]/C1[1 0 0]/N 1>>>>>>>>", "", &.{});
+    defer gpa.free(img);
+    try expectRgb(img, 50, 150, .{ 16, 32, 48 });
+    try expectRgb(img, 150, 150, .{ 188, 188, 188 });
+    try expectRgb(img, 40, 50, .{ 255, 255, 255 });
+    try expectRgb(img, 100, 50, .{ 255, 0, 0 });
+    try expectRgb(img, 160, 50, .{ 255, 255, 255 });
+}

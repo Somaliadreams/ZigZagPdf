@@ -970,11 +970,36 @@ fn flushRow(acc: []const u32, out: []u8, w: usize, fx: usize, rows: usize) void 
     }
 }
 
+/// CalRGB con muestras de 8 bits: la gamma de cada componente y la codificación de sRGB, en tablas.
+const CalTab = struct {
+    const N = 4096;
+    col: [3][256]@Vector(4, f32), // lo que aporta cada componente a R, G y B lineales, en 0..N-1
+    enc: [N]u8,
+
+    fn create(gpa: Allocator, k: *const color.CalRGB) !*CalTab {
+        const t = try gpa.create(CalTab);
+        for (0..3) |i| for (&t.col[i], 0..) |*o, v| {
+            const p = std.math.pow(f64, @as(f64, @floatFromInt(v)) / 255, k.g[i]) * (N - 1);
+            o.* = .{ @floatCast(k.m[i] * p), @floatCast(k.m[3 + i] * p), @floatCast(k.m[6 + i] * p), 0 };
+        };
+        for (&t.enc, 0..) |*o, v| o.* = @intFromFloat(color.gamma(@as(f64, @floatFromInt(v)) / (N - 1)) * 255 + 0.5);
+        return t;
+    }
+
+    inline fn get(t: *const CalTab, s: [3]u8) [4]u8 {
+        const V = @Vector(4, f32);
+        const v = t.col[0][s[0]] + t.col[1][s[1]] + t.col[2][s[2]] + @as(V, @splat(0.5));
+        const q: @Vector(4, u32) = @intFromFloat(@max(@as(V, @splat(0)), @min(v, @as(V, @splat(N - 1)))));
+        return .{ t.enc[q[0]], t.enc[q[1]], t.enc[q[2]], 255 };
+    }
+};
+
 /// Convierte filas de muestras a RGBA8 premultiplicado.
 const Converter = struct {
     info: *const Info,
     lut: ?[]u8 = null, // 1 componente de <= 8 bits: valor de muestra -> rgb
-    fast: enum { none, gray8, rgb8, cmyk8 } = .none,
+    fast: enum { none, gray8, rgb8, cmyk8, cal8 } = .none,
+    cal: ?*CalTab = null, // CalRGB de 8 bits por componente
     maxv: f64,
 
     fn init(gpa: Allocator, info: *const Info) !Converter {
@@ -990,6 +1015,10 @@ const Converter = struct {
                 .gray => cv.fast = .gray8,
                 .rgb => cv.fast = .rgb8,
                 .cmyk => cv.fast = .cmyk8,
+                .calrgb => |*k| {
+                    cv.cal = try CalTab.create(gpa, k);
+                    cv.fast = .cal8;
+                },
                 else => {},
             }
         }
@@ -1008,6 +1037,7 @@ const Converter = struct {
 
     fn deinit(cv: *Converter, gpa: Allocator) void {
         if (cv.lut) |l| gpa.free(l);
+        if (cv.cal) |t| gpa.destroy(t);
     }
 
     inline fn sample(row: []const u8, idx: usize, bpc: u32) u32 {
@@ -1064,6 +1094,11 @@ const Converter = struct {
                     }
                     out[(x - xa) * 4 ..][0..4].* = last_rgb;
                 }
+                return;
+            },
+            .cal8 => {
+                const t = cv.cal.?;
+                for (xa..xb) |x| out[(x - xa) * 4 ..][0..4].* = t.get(row[x * 3 ..][0..3].*);
                 return;
             },
             .none => {},

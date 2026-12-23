@@ -18,6 +18,7 @@ pub const page: std.mem.Allocator = if (tracking) memtrack.page else if (tsan) s
 /// macOS, con páginas de 16 KB y fallos caros en máquinas virtuales, se nota).
 pub fn freshZero(a: std.mem.Allocator, n: usize) bool {
     // (en comptime: con un solo hilo smp_allocator no compila)
-    if (comptime tracking or @import("builtin").single_threaded) return false;
+    // (con comprobaciones, Allocator.alloc rellena de 0xAA lo que da)
+    if (comptime tracking or std.debug.runtime_safety or @import("builtin").single_threaded) return false;
     return a.vtable == std.heap.smp_allocator.vtable and n > @max(std.heap.page_size_max, 64 << 10);
 }

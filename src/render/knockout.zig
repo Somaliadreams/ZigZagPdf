@@ -15,6 +15,9 @@
 //! elementos el resultado es el mismo que aislado. Con otro modo (Ko.back) C_0 es ese fondo, píxel
 //! a píxel, y as·Cs pasa a ser as·((1 - α0)·Cs + α0·B(c0, Cs)). Un grupo no aislado con mezclas
 //! dentro de otro de knockout se funde solo con lo suyo, no con el fondo del de fuera.
+//!
+//! Rellenar y trazar a la vez (B, B*, b, b* y los modos de texto 2 y 6) con transparencia es también
+//! un grupo de knockout no aislado con esos dos elementos (11.7.4.4): fillStroke y glyph.
 const std = @import("std");
 const interp = @import("interp.zig");
 const canvas = @import("canvas.zig");
@@ -22,6 +25,7 @@ const raster = @import("raster.zig");
 const geom = @import("geom.zig");
 const parallel = @import("../parallel.zig");
 const syn = @import("../syntax.zig");
+const text = @import("text.zig");
 const docm = @import("../doc.zig");
 const Ctx = interp.Ctx;
 const Pixmap = canvas.Pixmap;
@@ -38,6 +42,8 @@ pub const Ko = struct {
     /// lienzos de paso, a cero entre elementos: el elemento opaco y su forma
     elem: ?Pixmap = null,
     shape: ?Pixmap = null,
+    /// un solo operador (fillStroke): los lienzos de paso cubren solo la región del elemento
+    tight: bool = false,
 
     pub fn deinit(ko: *Ko, gpa: std.mem.Allocator) void {
         if (ko.elem) |*p| p.deinit(gpa);
@@ -54,7 +60,10 @@ pub fn isKnockout(doc: *docm.Doc, d: syn.Dict) bool {
 const What = union(enum) {
     op: u32,
     inline_image: struct { data: []const u8, lex: *syn.Lexer },
+    glyph: Glyph,
 };
+
+const Glyph = struct { f: *text.Font, gid: u32, trm: geom.Matrix };
 
 const K = Ctx.K;
 
@@ -106,6 +115,77 @@ pub fn op(c: *Ctx, k: u32) !void {
     }
 }
 
+/// ¿Se nota si el relleno y el trazo de un mismo operador se pintan por separado? Un trazo opaco en
+/// modo Normal ya tapa el relleno, y con /AIS true la opacidad es forma: no quita lo que no cubre.
+/// (Un trazo con /CA 0 se deja sin efecto, como los demás lectores: al pie de la letra dejaría un hueco.)
+pub inline fn oneObject(c: *const Ctx) bool {
+    const gs = &c.gs;
+    if (gs.CA >= 1 and gs.blend == .normal and !c.hasSmask()) return false;
+    return gs.CA > 0 and c.ko == null and !c.r.shape_only and (gs.blend != .normal or !gs.ais);
+}
+
+/// B, B*, b o b* (`k`) como un solo objeto: donde se solapan solo se ve el trazo sobre el fondo.
+pub fn fillStroke(c: *Ctx, k: u32) anyerror!void {
+    const eo = k == K("B*") or k == K("b*");
+    const close = k == K("b") or k == K("b*");
+    return both(c, .{ .op = k }, .{ .op = if (eo) K("f*") else K("f") }, .{ .op = if (close) K("s") else K("S") }, pathRegion(c, true));
+}
+
+/// Lo mismo con un glifo en modo de texto 2 o 6 (el recorte del modo 6 va aparte, en text.show).
+pub fn glyph(c: *Ctx, f: *text.Font, gid: u32, path: *const Path, m: geom.Matrix, trm: geom.Matrix) anyerror!void {
+    const w = What{ .glyph = .{ .f = f, .gid = gid, .trm = trm } };
+    return both(c, w, w, w, ptsRegion(c, path.pts.items, m, true));
+}
+
+/// `all` pinta los dos; `fill` y `stroke`, uno (los glifos lo saben por el modo de texto).
+fn both(c: *Ctx, all: What, fill: What, stroke: What, region: IRect) anyerror!void {
+    const r = c.r;
+    // (nada que pintar: solo queda aplicar el recorte pendiente y acabar el path)
+    if (region.isEmpty()) return if (all == .op) c.opPlain(K("n"));
+    // se lee y se escribe el lienzo directamente: nada puede quedar aplazado
+    try c.preDirect();
+    c.recBad();
+    c.dst.fbad = true;
+    var ko = Ko{ .tight = true };
+    defer ko.deinit(r.gpa);
+    defer c.ko = null;
+    const tr = c.gs.tr;
+    defer c.gs.tr = tr;
+    const tf = isTiling(c, &c.gs.fill);
+    const ts = isTiling(c, &c.gs.stroke);
+    if (c.gs.ca == c.gs.CA and !tf and !ts) {
+        // la misma opacidad: los dos juntos, opacos, y se compone el resultado
+        ko.back = c.dst;
+        c.ko = &ko;
+        return element(c, all, c.gs.ca, false, region);
+    }
+    // el relleno va directamente al lienzo; el trazo lo quita y vuelve al fondo de antes
+    var back = try Pixmap.initUndef(r.gpa, region);
+    defer back.deinit(r.gpa);
+    const x0: usize = @intCast((region.x0 - c.dst.r.x0) * 4);
+    var y = region.y0;
+    while (y < region.y1) : (y += 1) @memcpy(back.row(y), c.dst.row(y)[x0..][0 .. region.w() * 4]);
+    if (all == .op) {
+        var keep = try clonePath(c);
+        const pend = c.pending_clip;
+        c.pending_clip = null;
+        const e = exec(c, fill);
+        r.path.deinit(r.gpa);
+        r.path = keep;
+        keep = .{};
+        c.pending_clip = pend;
+        try e;
+    } else {
+        c.gs.tr = 0;
+        try exec(c, fill);
+        c.gs.tr = 1;
+    }
+    try c.preDirect();
+    ko.back = &back;
+    c.ko = &ko;
+    return element(c, stroke, c.gs.CA, ts, region);
+}
+
 /// Imagen en línea en un grupo de knockout.
 pub fn inlineImage(c: *Ctx, data: []const u8, lex: *syn.Lexer) !void {
     c.r.first_clip.valid = false;
@@ -146,8 +226,10 @@ fn grow(r: geom.Rect, by: f64) IRect {
 
 /// Región donde puede pintar el path en curso (con holgura).
 fn pathRegion(c: *const Ctx, stroke: bool) IRect {
-    const pts = c.r.path.pts.items;
-    const m = c.gs.ctm;
+    return ptsRegion(c, c.r.path.pts.items, c.gs.ctm, stroke);
+}
+
+fn ptsRegion(c: *const Ctx, pts: []const [2]f64, m: geom.Matrix, stroke: bool) IRect {
     if (pts.len == 0 or !m.isFinite()) return box(c);
     var b = geom.Rect{ .x0 = std.math.inf(f64), .y0 = std.math.inf(f64), .x1 = -std.math.inf(f64), .y1 = -std.math.inf(f64) };
     for (pts) |q| {
@@ -159,7 +241,7 @@ fn pathRegion(c: *const Ctx, stroke: bool) IRect {
         b.y1 = @max(b.y1, p[1]);
     }
     var by: f64 = 3;
-    if (stroke) by += c.strokeWidth() * m.maxScale() * @max(1.5, c.gs.miter) + 2 * c.r.os;
+    if (stroke) by += c.strokeWidth() * c.gs.ctm.maxScale() * (if (c.gs.join == .miter) @max(1.5, c.gs.miter) else 1.5) + 2 * c.r.os;
     if (!std.math.isFinite(by)) return box(c);
     return grow(b, by).intersect(box(c));
 }
@@ -180,16 +262,17 @@ fn clonePath(c: *Ctx) !Path {
     return p;
 }
 
-fn exec(c: *Ctx, w: What) !void {
+fn exec(c: *Ctx, w: What) anyerror!void {
     switch (w) {
         .op => |k| try c.opPlain(k),
         .inline_image => |i| try c.inlineImage(i.data, i.lex),
+        .glyph => |g| try text.drawGlyph(c, g.f, g.gid, g.trm),
     }
 }
 
 /// Pinta un elemento con opacidad constante `alpha`. `inner`: puede llevar transparencia propia
 /// y hay que dibujar aparte su forma. `region`: dónde puede pintar.
-fn element(c: *Ctx, w: What, alpha: f64, inner: bool, region: IRect) !void {
+fn element(c: *Ctx, w: What, alpha: f64, inner: bool, region: IRect) anyerror!void {
     const r = c.r;
     const ko = c.ko.?;
     const gs = &c.gs;
@@ -204,8 +287,9 @@ fn element(c: *Ctx, w: What, alpha: f64, inner: bool, region: IRect) !void {
     if (region.isEmpty() or r.shape_only or (!mix and !inner and (gs.ais or (alpha >= 1 and !c.hasSmask())))) return exec(c, w);
 
     const dst = c.dst;
-    if (ko.elem == null) ko.elem = try Pixmap.init(r.gpa, dst.r);
-    if (inner and ko.shape == null) ko.shape = try Pixmap.init(r.gpa, dst.r);
+    const er = if (ko.tight) region else dst.r;
+    if (ko.elem == null) ko.elem = try Pixmap.init(r.gpa, er);
+    if (inner and ko.shape == null) ko.shape = try Pixmap.init(r.gpa, er);
     const old = .{ .ca = gs.ca, .CA = gs.CA, .smask = gs.smask, .pend = gs.smask_pend };
     gs.ca = 1;
     gs.CA = 1;
@@ -294,19 +378,28 @@ const Merge = struct {
 
     const BH: usize = 16;
 
+    inline fn blank(p: *const [64]u8) bool {
+        return @reduce(.Or, @as(@Vector(8, u64), @bitCast(p.*))) == 0;
+    }
+
     fn band(j: *const Merge, bi: usize) void {
         const y0 = j.reg.y0 + @as(i32, @intCast(bi * BH));
         const y1 = @min(j.reg.y1, y0 + @as(i32, @intCast(BH)));
         const off = @as(usize, @intCast(j.reg.x0 - j.dst.r.x0)) * 4;
+        const eoff = @as(usize, @intCast(j.reg.x0 - j.elem.r.x0)) * 4;
         const n = j.reg.w();
         var bg: V4 = j.bg;
         var y = y0;
         while (y < y1) : (y += 1) {
-            const er = j.elem.row(y)[off..][0 .. n * 4];
+            const er = j.elem.row(y)[eoff..][0 .. n * 4];
             const dr = j.dst.row(y)[off..][0 .. n * 4];
-            const sr = if (j.shape) |s| s.row(y)[off..][0 .. n * 4] else er;
+            const sr = if (j.shape) |s| s.row(y)[eoff..][0 .. n * 4] else er;
             const br: ?[]const u8 = if (j.back) |b| b.row(y)[@as(usize, @intCast(j.reg.x0 - b.r.x0)) * 4 ..][0 .. n * 4] else null;
-            for (0..n) |i| {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                // lo que no toca el elemento (casi todo, si es pequeño o fino), de 16 en 16
+                while (i + 16 <= n and blank(er[i * 4 ..][0..64]) and (j.shape == null or blank(sr[i * 4 ..][0..64]))) i += 16;
+                if (i >= n) break;
                 const e = er[i * 4 ..][0..4];
                 const sa = sr[i * 4 + 3];
                 if (sa == 0 and e[3] == 0) continue;
