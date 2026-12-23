@@ -4672,10 +4672,11 @@ pub const Ctx = struct {
             K("s") => try c.paint(null, true, true),
             K("f"), K("F") => try c.paint(.nonzero, false, false),
             K("f*") => try c.paint(.evenodd, false, false),
-            K("B") => try c.paint(.nonzero, true, false),
-            K("B*") => try c.paint(.evenodd, true, false),
-            K("b") => try c.paint(.nonzero, true, true),
-            K("b*") => try c.paint(.evenodd, true, true),
+            K("B"), K("B*"), K("b"), K("b*") => {
+                // con transparencia, un solo objeto (los paths gigantes ya han salido por bloques)
+                if (knockout.oneObject(c) and r.big == null and !c.ocHidden()) return knockout.fillStroke(c, k);
+                try c.paint(if (k == K("B") or k == K("b")) .nonzero else .evenodd, true, k == K("b") or k == K("b*"));
+            },
             K("n") => try c.paint(null, false, false),
             K("W") => c.pending_clip = .nonzero,
             K("W*") => c.pending_clip = .evenodd,
@@ -6605,6 +6606,8 @@ pub const Ctx = struct {
             const k = c.gs.clip.?;
             const box = c.gs.clip_box.intersect(c.dst.r);
             if (box.isEmpty() or !k.mask.r.containsRect(box) or !c.dst.r.containsRect(k.mask.r)) return false;
+            // (lee el lienzo aquí y lo reescribe al terminar: el blanco de la página tiene que estar)
+            c.r.canvasReady(c.dst);
             c.onion = try recorte.Onion.create(c.r.gpa, k.mask, c.dst, c.gs.clip_box, c.takeInitClip(k.mask));
         }
         try c.onion.?.clip(edges, rule, region);
@@ -6735,6 +6738,8 @@ pub const Ctx = struct {
                         }
                         if (c.onion == null) {
                             const k = c.gs.clip.?;
+                            // (como en onionClip)
+                            r.canvasReady(c.dst);
                             c.onion = try recorte.Onion.create(r.gpa, k.mask, c.dst, c.gs.clip_box, c.takeInitClip(k.mask));
                         }
                         try c.onion.?.clipRaw(path, c.gs.ctm, rule, region);
@@ -6954,6 +6959,8 @@ pub const Ctx = struct {
             try p.rect(c.r.gpa, rr.x0, rr.y0, rr.x1 - rr.x0, rr.y1 - rr.y0);
             try raster.flattenPath(c.r.gpa, &p, .{}, &edges);
         }
+        // (la región ya deja fuera lo que no es de la /BBox, si no está girada)
+        inst.clip_bbox = sh.bbox != null and !((c.gs.ctm.b == 0 and c.gs.ctm.c == 0) or (c.gs.ctm.a == 0 and c.gs.ctm.d == 0));
         try c.fillWith(&edges, .nonzero, .{ .shader = inst.shader() }, c.gs.ca);
     }
 
@@ -7995,8 +8002,13 @@ pub const Ctx = struct {
             }
         }
         var pos = p.lex.pos;
-        if (pos < data.len and syn.isWs(data[pos])) pos += 1;
         const dict = Dict{ .entries = entries.items };
+        if (pos < data.len and syn.isWs(data[pos])) {
+            // ID y un solo espacio, pero hay quien termina la línea con CR LF: con filtro se nota
+            // (ningún dato filtrado empieza así), y sin él podría ser ya la primera muestra
+            const crlf = data[pos] == '\r' and pos + 1 < data.len and data[pos + 1] == '\n';
+            pos += if (crlf and dict.get("Filter") != null) 2 else 1;
+        }
         // longitud: sin filtro se puede calcular; si no, se busca "EI"
         var end: usize = data.len;
         const doc = c.r.doc;

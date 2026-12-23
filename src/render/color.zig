@@ -12,7 +12,11 @@ pub const CS = union(enum) {
     gray,
     rgb,
     cmyk,
-    lab: struct { wp: [3]f64, range: [4]f64 },
+    /// (`rgb`: de XYZ, relativo al blanco del espacio, a sRGB lineal)
+    lab: struct { wp: [3]f64, range: [4]f64, rgb: [9]f64 },
+    /// CalGray: solo cuenta la gamma, porque el blanco del espacio pasa a ser el de la pantalla.
+    calgray: f64,
+    calrgb: CalRGB,
     indexed: struct { base: *const CS, hival: u32, lut: []const u8 },
     /// Separation y DeviceN: n componentes de tinta, transformadas con `func` al alternativo.
     sep: struct { n: u32, alt: *const CS, func: ?*const Function, none: bool },
@@ -21,8 +25,8 @@ pub const CS = union(enum) {
 
     pub fn ncomps(cs: *const CS) usize {
         return switch (cs.*) {
-            .gray => 1,
-            .rgb => 3,
+            .gray, .calgray => 1,
+            .rgb, .calrgb => 3,
             .cmyk => 4,
             .lab => 3,
             .indexed => 1,
@@ -55,7 +59,12 @@ pub const CS = union(enum) {
             },
             .rgb => .{ @floatCast(clamp01(c[0])), @floatCast(clamp01(c[1])), @floatCast(clamp01(c[2])) },
             .cmyk => cmykToRGB(c[0], c[1], c[2], c[3]),
-            .lab => |l| labToRGB(l.wp, c[0], c[1], c[2]),
+            .lab => |*l| labToRGB(l.wp, &l.rgb, c[0], c[1], c[2]),
+            .calgray => |g| v: {
+                const v = gamma(powg(clamp01(c[0]), g));
+                break :v .{ v, v, v };
+            },
+            .calrgb => |*k| k.toRGB(c[0..3].*),
             .indexed => |ix| blk: {
                 const i: usize = @intFromFloat(std.math.clamp(@round(if (c[0] != c[0]) 0 else c[0]), 0, @as(f64, @floatFromInt(ix.hival))));
                 const n = ix.base.ncomps();
@@ -214,7 +223,73 @@ pub fn cmykToRGB(c: f64, m: f64, y: f64, k: f64) [3]f32 {
     return .{ v[0], v[1], v[2] };
 }
 
-fn labToRGB(wp: [3]f64, l: f64, a: f64, b: f64) [3]f32 {
+/// CalRGB (8.6.5.3): cada componente con su gamma y una matriz a XYZ, aquí ya compuesta con la
+/// adaptación del blanco y el paso a sRGB lineal.
+pub const CalRGB = struct {
+    g: [3]f64,
+    m: [9]f64,
+
+    fn toRGB(k: *const CalRGB, c: [3]f64) [3]f32 {
+        var v: [3]f64 = undefined;
+        for (&v, c, k.g) |*o, x, g| o.* = powg(clamp01(x), g);
+        const l = mulVec(&k.m, v);
+        return .{ gamma(l[0]), gamma(l[1]), gamma(l[2]) };
+    }
+};
+
+inline fn powg(v: f64, g: f64) f64 {
+    return if (g == 1) v else std.math.pow(f64, v, g);
+}
+
+inline fn mulVec(m: *const [9]f64, v: [3]f64) [3]f64 {
+    return .{
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    };
+}
+
+fn mulMat(a: *const [9]f64, b: *const [9]f64) [9]f64 {
+    var o: [9]f64 = undefined;
+    for (0..3) |i| for (0..3) |j| {
+        o[3 * i + j] = a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j];
+    };
+    return o;
+}
+
+/// De XYZ con el blanco `wp` a sRGB lineal: adaptación de Bradford al blanco D65 y la matriz de sRGB.
+fn xyzToRGB(wp: [3]f64) [9]f64 {
+    const srgb = [9]f64{ 3.2406, -1.5372, -0.4986, -0.9689, 1.8758, 0.0415, 0.0557, -0.2040, 1.0570 };
+    const brad = [9]f64{ 0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296 };
+    const inv = [9]f64{ 0.9869929, -0.1470543, 0.1599627, 0.4323053, 0.5183603, 0.0492912, -0.0085287, 0.0400428, 0.9684867 };
+    const d65 = mulVec(&brad, .{ 0.9505, 1, 1.089 });
+    const w = mulVec(&brad, wp);
+    var s = brad;
+    for (0..3) |i| {
+        // (un blanco imposible se deja sin adaptar)
+        const k = if (w[i] > 1e-3) d65[i] / w[i] else 1;
+        for (0..3) |j| s[3 * i + j] *= k;
+    }
+    return mulMat(&srgb, &mulMat(&inv, &s));
+}
+
+/// WhitePoint de un espacio CIE; sin uno válido, D65.
+fn whitePoint(doc: *Doc, d: syn.Dict) [3]f64 {
+    var w: [3]f64 = undefined;
+    const a = doc.getDictKey(d, "WhitePoint").getArray() orelse return .{ 0.9505, 1, 1.089 };
+    if (a.len < 3) return .{ 0.9505, 1, 1.089 };
+    for (&w, a[0..3]) |*o, x| {
+        o.* = doc.resolve(x).asNum() orelse 0;
+        if (!(o.* > 0 and o.* < 100)) return .{ 0.9505, 1, 1.089 };
+    }
+    return w;
+}
+
+fn validGamma(g: f64) f64 {
+    return if (g > 0 and g < 100) g else 1;
+}
+
+fn labToRGB(wp: [3]f64, m: *const [9]f64, l: f64, a: f64, b: f64) [3]f32 {
     const fy = (l + 16) / 116;
     const fx = fy + a / 500;
     const fz = fy - b / 200;
@@ -223,17 +298,12 @@ fn labToRGB(wp: [3]f64, l: f64, a: f64, b: f64) [3]f32 {
             return if (t >= 6.0 / 29.0) t * t * t else 108.0 / 841.0 * (t - 4.0 / 29.0);
         }
     };
-    const X = wp[0] * g.f(fx);
-    const Y = wp[1] * g.f(fy);
-    const Z = wp[2] * g.f(fz);
-    // XYZ (D65 aprox.) -> sRGB lineal
-    const r = 3.2406 * X - 1.5372 * Y - 0.4986 * Z;
-    const gg = -0.9689 * X + 1.8758 * Y + 0.0415 * Z;
-    const bb = 0.0557 * X - 0.2040 * Y + 1.0570 * Z;
-    return .{ gamma(r), gamma(gg), gamma(bb) };
+    const v = mulVec(m, .{ wp[0] * g.f(fx), wp[1] * g.f(fy), wp[2] * g.f(fz) });
+    return .{ gamma(v[0]), gamma(v[1]), gamma(v[2]) };
 }
 
-fn gamma(v: f64) f32 {
+/// Codificación de sRGB de un valor lineal.
+pub fn gamma(v: f64) f32 {
     const c = clamp01(v);
     return @floatCast(if (c <= 0.0031308) 12.92 * c else 1.055 * std.math.pow(f64, c, 1.0 / 2.4) - 0.055);
 }
@@ -250,36 +320,62 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, d
     const o = doc.resolve(o_in);
     switch (o) {
         .name => |n| {
-            if (eqlAny(n, &.{ "DeviceGray", "G", "CalGray" })) return &gray_cs;
-            if (eqlAny(n, &.{ "DeviceRGB", "RGB", "CalRGB" })) return &rgb_cs;
-            if (eqlAny(n, &.{ "DeviceCMYK", "CMYK" })) return &cmyk_cs;
+            if (std.mem.eql(u8, n, "DeviceGray")) return &gray_cs;
+            if (std.mem.eql(u8, n, "DeviceRGB")) return &rgb_cs;
+            if (std.mem.eql(u8, n, "DeviceCMYK")) return &cmyk_cs;
             if (std.mem.eql(u8, n, "Pattern")) return &pattern_cs;
-            if (eqlAny(n, &.{ "Indexed", "I" })) return error.Bad;
+            // cualquier otro nombre puede ser de los recursos, también el de una familia (/Indexed)
             if (res_cs) |rd| {
                 if (rd.get(n)) |v| return load(doc, alloc, v, null, depth + 1);
             }
+            if (eqlAny(n, &.{ "G", "CalGray" })) return &gray_cs;
+            if (eqlAny(n, &.{ "RGB", "CalRGB" })) return &rgb_cs;
+            if (std.mem.eql(u8, n, "CMYK")) return &cmyk_cs;
             return error.Bad;
         },
         .array => |a| {
             if (a.len == 0) return error.Bad;
             const fam = doc.resolve(a[0]).getName() orelse return error.Bad;
             if (a.len == 1) return load(doc, alloc, a[0], res_cs, depth + 1);
-            if (eqlAny(fam, &.{ "CalGray", "DeviceGray", "G" })) return &gray_cs;
-            if (eqlAny(fam, &.{ "CalRGB", "DeviceRGB", "RGB" })) return &rgb_cs;
+            if (eqlAny(fam, &.{ "DeviceGray", "G" })) return &gray_cs;
+            if (eqlAny(fam, &.{ "DeviceRGB", "RGB" })) return &rgb_cs;
+            if (std.mem.eql(u8, fam, "CalGray")) {
+                const d = doc.resolve(a[1]).getDict() orelse return &gray_cs;
+                const cs = try alloc.create(CS);
+                cs.* = .{ .calgray = validGamma(doc.getNum(d, "Gamma", 1)) };
+                return cs;
+            }
+            if (std.mem.eql(u8, fam, "CalRGB")) {
+                const d = doc.resolve(a[1]).getDict() orelse return &rgb_cs;
+                var g = [3]f64{ 1, 1, 1 };
+                if (doc.getDictKey(d, "Gamma").getArray()) |v| {
+                    for (0..@min(3, v.len)) |i| g[i] = validGamma(doc.resolve(v[i]).asNum() orelse 1);
+                }
+                // /Matrix va por columnas: XYZ de A, de B y de C
+                var m = [9]f64{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+                if (doc.getDictKey(d, "Matrix").getArray()) |v| if (v.len >= 9) {
+                    for (v[0..9], 0..) |x, i| {
+                        const e = doc.resolve(x).asNum() orelse 0;
+                        if (!(@abs(e) < 100)) return &rgb_cs;
+                        m[i % 3 * 3 + i / 3] = e;
+                    }
+                };
+                const cs = try alloc.create(CS);
+                cs.* = .{ .calrgb = .{ .g = g, .m = mulMat(&xyzToRGB(whitePoint(doc, d)), &m) } };
+                return cs;
+            }
             if (eqlAny(fam, &.{ "CalCMYK", "DeviceCMYK", "CMYK" })) return &cmyk_cs;
             if (std.mem.eql(u8, fam, "Lab")) {
                 var wp = [3]f64{ 0.9505, 1, 1.089 };
                 var range = [4]f64{ -100, 100, -100, 100 };
                 if (doc.resolve(a[1]).getDict()) |d| {
-                    if (doc.getDictKey(d, "WhitePoint").getArray()) |w| {
-                        for (0..@min(3, w.len)) |i| wp[i] = doc.resolve(w[i]).asNum() orelse wp[i];
-                    }
+                    wp = whitePoint(doc, d);
                     if (doc.getDictKey(d, "Range").getArray()) |r| {
                         for (0..@min(4, r.len)) |i| range[i] = doc.resolve(r[i]).asNum() orelse range[i];
                     }
                 }
                 const cs = try alloc.create(CS);
-                cs.* = .{ .lab = .{ .wp = wp, .range = range } };
+                cs.* = .{ .lab = .{ .wp = wp, .range = range, .rgb = xyzToRGB(wp) } };
                 return cs;
             }
             if (std.mem.eql(u8, fam, "ICCBased")) {
