@@ -1407,6 +1407,10 @@ pub const Renderer = struct {
     /// activan los trazos de guiones menores que un píxel; se compone en coma flotante (un solo
     /// redondeo para todas las capas) y se desactiva en el primer volcado
     page_pix: ?*Pixmap = null,
+    /// El lienzo donde se dibuja el contenido de la página (page_pix, o el de su grupo si se compone
+    /// aparte) y la página en él, en píxeles sin redondear (véase Ctx.coversPage).
+    page_canvas: ?*const Pixmap = null,
+    page_box: Rect = .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 },
     defer_lazy: bool = false,
     /// lienzo pintándose de blanco en otro hilo (véase WhiteJob)
     white: ?*WhiteJob = null,
@@ -3658,6 +3662,13 @@ pub const Renderer = struct {
         }
         const c = r.doc.resolve(page.dict.get("Contents") orelse Obj.null);
         r.page_pix = &pix;
+        r.page_canvas = if (iso) &top else &pix;
+        r.page_box = m.transformRect(.{
+            .x0 = @min(page.crop[0], page.crop[2]),
+            .y0 = @min(page.crop[1], page.crop[3]),
+            .x1 = @max(page.crop[0], page.crop[2]),
+            .y1 = @max(page.crop[1], page.crop[3]),
+        });
         r.first_clip.valid = false;
         defer {
             // (también si hay error: nada aplazado debe sobrevivir a la página)
@@ -3673,6 +3684,7 @@ pub const Renderer = struct {
                 r.clearDeferred();
             }
             r.page_pix = null;
+            r.page_canvas = null;
         }
         if (!iso and try r.runStreamed(&ctx, c)) {
             try ctx.preDirect();
@@ -6900,6 +6912,7 @@ pub const Ctx = struct {
         const r = c.r;
         const had_clip = c.gs.clip != null;
         if (path.asRect()) |ur| {
+            if (c.coversPage(ur)) return;
             switch (rectCoverage(ur, c.gs.ctm, c.gs.clip_box.intersect(c.dst.r))) {
                 .full => return,
                 .none => {
@@ -7024,13 +7037,34 @@ pub const Ctx = struct {
         }
     }
 
+    /// ¿El rectángulo de usuario `ur` contiene toda la página que se ve en la zona de recorte? Entonces
+    /// no recorta nada. Con la página sin estirar, su lado menor puede acabar a mitad del último píxel
+    /// (2827,87 de 2828): por esa fracción, que ya no es página, el recorte a la página entera de un
+    /// formulario no debe costar una máscara del tamaño del lienzo.
+    fn coversPage(c: *const Ctx, ur: Rect) bool {
+        const r = c.r;
+        if (r.page_canvas != c.dst or r.ss != 1) return false;
+        const reg = c.gs.clip_box.intersect(c.dst.r);
+        if (reg.isEmpty()) return false;
+        const z = reg.toRect();
+        const b = r.page_box;
+        const seen = Rect{ .x0 = @max(z.x0, b.x0), .y0 = @max(z.y0, b.y0), .x1 = @min(z.x1, b.x1), .y1 = @min(z.y1, b.y1) };
+        // solo la fracción del redondeo: si falta un píxel o más, no es eso
+        if (seen.x0 - z.x0 >= 1 or seen.y0 - z.y0 >= 1 or z.x1 - seen.x1 >= 1 or z.y1 - seen.y1 >= 1) return false;
+        if (!(seen.x1 > seen.x0 and seen.y1 > seen.y0)) return false;
+        return coverageOf(ur, c.gs.ctm, seen) == .full;
+    }
+
     /// ¿El rectángulo de usuario `ur` (con la matriz `m`) cubre entera la zona `reg`, nada de
     /// ella, o en parte? Se decide en espacio de usuario: con escalas enormes las coordenadas
     /// de dispositivo pierden precisión, las de usuario no.
     pub fn rectCoverage(ur: Rect, m: Matrix, reg: IRect) raster.Coverage {
         if (reg.isEmpty()) return .none;
+        return coverageOf(ur, m, reg.toRect());
+    }
+
+    fn coverageOf(ur: Rect, m: Matrix, rr: Rect) raster.Coverage {
         const inv = m.invert() orelse return .partial;
-        const rr = reg.toRect();
         // Una millonésima de píxel de margen: un fondo de 0 a 1000 en una página de 1000 a 992 px
         // acaba en el borde justo, y la vuelta a usuario da 1000,0000000001.
         const ex = 1e-6 * (@abs(inv.a) + @abs(inv.c));

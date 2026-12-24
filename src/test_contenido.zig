@@ -380,3 +380,21 @@ test "contenido: miles de trazos de milésimas de píxel suman su tinta" {
     // tinta por px2: 0,06*0,6*0,4 / (0,15*0,5) = 0,192 -> 1 - e^-0,192 = 0,175
     try std.testing.expectApproxEqAbs(@as(f32, 210), @as(f32, @floatFromInt(img[((200 - 105) * 200 + 105) * 3])), 6);
 }
+
+test "contenido: el recorte a la página entera no recorta la fracción de píxel del redondeo" {
+    // La página mide 598 de alto: 199,33 de los 200 píxeles. El formulario recorta a la página y pinta
+    // más allá: la última fila (y la primera) sale entera, no mezclada con el papel.
+    const o5 = "<</Type/XObject/Subtype/Form/BBox[0 0 600 598]/Length 28>>\nstream\n1 0 0 rg -9 -9 700 700 re f \nendstream";
+    // (y uno que se queda corto sí recorta: el píxel 99 acaba a la mitad)
+    const o6 = "<</Type/XObject/Subtype/Form/BBox[0 0 298.5 300]/Length 28>>\nstream\n0 0 1 rg -9 -9 700 700 re f \nendstream";
+    var d = Doc{};
+    try d.add("/X Do /Y Do\n", .{});
+    const img = try d.check("/XObject<</X 5 0 R/Y 6 0 R>>>>/CropBox[0 0 600 598]/Nada<<", "", &.{ o5, o6 });
+    defer gpa.free(img);
+    try expectRgb(img, 150, 0, .{ 255, 0, 0 });
+    try expectRgb(img, 150, 199, .{ 255, 0, 0 });
+    try expectRgb(img, 98, 150, .{ 0, 0, 255 });
+    try expectRgb(img, 100, 150, .{ 255, 0, 0 });
+    const px = img[(150 * 200 + 99) * 3 ..][0..3];
+    try std.testing.expect(px[0] > 100 and px[0] < 155 and px[2] > 100 and px[2] < 155);
+}
