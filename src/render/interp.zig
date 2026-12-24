@@ -1422,6 +1422,7 @@ pub const Renderer = struct {
     patterns: std.AutoHashMapUnmanaged(u32, ?*pattern.Tiling) = .empty,
     /// color medio (premultiplicado) de la celda de cada patrón de mosaico
     tile_avg: std.AutoHashMapUnmanaged(u32, [4]f32) = .empty,
+    img_cache: image.Cache = .{},
     /// texturas de celda ya dibujadas
     tile_tex: std.AutoHashMapUnmanaged(pattern.TexKey, *Pixmap) = .empty,
     tile_tex_bytes: usize = 0,
@@ -1445,6 +1446,9 @@ pub const Renderer = struct {
     avg_k: f64 = 1,
     /// dibujando un mosaico en varias pasadas (fillTilingSS)
     tile_multi: bool = false,
+    /// objetos (formularios y mosaicos) que se están dibujando, de fuera a dentro (véase enter)
+    active: [128]u32 = undefined,
+    nactive: usize = 0,
     /// copias de celdas dibujadas o repetidas en la página
     tile_copies: usize = 0,
     no_ss: bool = false,
@@ -1491,6 +1495,7 @@ pub const Renderer = struct {
     }
 
     pub fn deinit(r: *Renderer) void {
+        r.img_cache.deinit(r.gpa);
         for (&r.mesh_cache) |*mc| if (mc.buf) |b| r.gpa.free(b);
         r.waitDeferred() catch {};
         r.dfills.deinit(r.gpa);
@@ -3128,6 +3133,20 @@ pub const Renderer = struct {
         w.wait();
     }
 
+    /// Empieza a dibujar el objeto `num` (formulario o mosaico). false: ya se está dibujando más
+    /// afuera. Cortar solo por profundidad no basta: con dos llamadas a sí mismo son 2^n dibujos.
+    fn enter(r: *Renderer, num: u32) bool {
+        if (r.nactive == r.active.len) return false;
+        if (std.mem.indexOfScalar(u32, r.active[0..r.nactive], num) != null) return false;
+        r.active[r.nactive] = num;
+        r.nactive += 1;
+        return true;
+    }
+
+    fn leave(r: *Renderer) void {
+        r.nactive -= 1;
+    }
+
     /// Compone la tinta pendiente sobre splat_dst, por bandas en paralelo (y espera a la que se
     /// esté componiendo en el pool).
     pub fn flushSplats(r: *Renderer) void {
@@ -3597,6 +3616,7 @@ pub const Renderer = struct {
     pub fn renderRect(r: *Renderer, page: docm.PageInfo, wpx: u32, hpx: u32, rect: geom.IRect) !Pixmap {
         r.ops_count = 0;
         r.forms_left = MAX_FORMS;
+        r.img_cache.clear(r.gpa);
         const in_target = if (r.target) |t| t.len == rect.area() * 4 else false;
         // (sin el borrado a cero de Pixmap.init: se pinta de blanco entero justo después)
         var pix = if (in_target) Pixmap{ .r = rect, .data = r.target.? } else Pixmap{ .r = rect, .data = try r.gpa.alloc(u8, rect.area() * 4) };
@@ -5418,6 +5438,11 @@ pub const Ctx = struct {
             }
         };
         if (ps.cs.* == .pattern and ps.pat == .ref) {
+            // (un mosaico no puede pintarse consigo mismo)
+            if (!r.enter(ps.pat.ref.num)) return;
+        }
+        defer if (ps.cs.* == .pattern and ps.pat == .ref) r.leave();
+        if (ps.cs.* == .pattern and ps.pat == .ref) {
             if (try c.fillTiling(edges, rule, ps, alpha, region)) return;
         }
         var holder = PaintHolder{};
@@ -7117,6 +7142,10 @@ pub const Ctx = struct {
         if (r.depth > 48) return;
         if (r.forms_left == 0) return;
         r.forms_left -= 1;
+        // (ISO 32000-1, 8.10.1: un formulario no puede contenerse, ni a través de otros)
+        const onum = s.ref.num;
+        if (onum != 0 and !r.enter(onum)) return;
+        defer if (onum != 0) r.leave();
         r.depth += 1;
         defer r.depth -= 1;
         const d = s.dict;

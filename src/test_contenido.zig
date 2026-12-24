@@ -332,3 +332,20 @@ test "imagen: /Predictor 2 con más /Colors que bytes tiene la fila" {
         "/DecodeParms[null<</Predictor 2/Colors 32/Columns 1/BitsPerComponent 8>>]/Length {d}>>\nstream\n{s}>\nendstream", .{ z.len + 1, z });
     gpa.free(try d.check("/XObject<</I 5 0 R>>", "", &.{o}));
 }
+
+test "contenido: un mosaico o un formulario dentro de sí mismo no se repite sin fin" {
+    var t = try std.time.Timer.start();
+    var d = Doc{};
+    try d.add("/Pattern cs /P scn 0 0 300 600 re f 1 0 0 1 300 0 cm /X Do\n", .{});
+    var b: [2][400]u8 = undefined;
+    // el mosaico: un cuadrado azul y, encima, él mismo; el formulario se llama dos veces y pinta en verde
+    const cel = "0 0 1 rg 0 0 50 50 re f /Pattern cs /P scn 0 0 30 30 re f 10 10 30 30 re f";
+    const frm = "/X Do /X Do 0 1 0 rg 0 0 300 600 re f";
+    const o5 = try std.fmt.bufPrint(&b[0], "<</PatternType 1/PaintType 1/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Resources<</Pattern<</P 5 0 R>>>>/Length {d}>>\nstream\n{s}\nendstream", .{ cel.len, cel });
+    const o6 = try std.fmt.bufPrint(&b[1], "<</Type/XObject/Subtype/Form/BBox[0 0 300 600]/Resources<</XObject<</X 6 0 R>>>>/Length {d}>>\nstream\n{s}\nendstream", .{ frm.len, frm });
+    const img = try d.check("/Pattern<</P 5 0 R>>/XObject<</X 6 0 R>>", "", &.{ o5, o6 });
+    defer gpa.free(img);
+    try expectRgb(img, 50, 100, .{ 0, 0, 255 });
+    try expectRgb(img, 150, 100, .{ 0, 255, 0 });
+    try std.testing.expect(t.read() < 20 * std.time.ns_per_s);
+}

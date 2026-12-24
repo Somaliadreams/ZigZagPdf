@@ -34,14 +34,65 @@ pub const Reduced = struct {
     w: usize,
     h: usize,
     px: []u8,
+    /// los píxeles son de la caché del renderizador (Cache)
+    shared: bool = false,
     fn size(r: *const Reduced) [2]f64 {
         return .{ if (r.fw > 0) r.fw else @floatFromInt(r.w), if (r.fh > 0) r.fh else @floatFromInt(r.h) };
     }
 
     fn deinit(r: *Reduced, gpa: Allocator) void {
-        gpa.free(r.px);
+        if (!r.shared) gpa.free(r.px);
     }
 };
+
+/// Imágenes grandes ya reducidas, para las páginas que ponen la misma muchas veces al mismo tamaño
+/// (descomprimir y reducir cada vez una de 150 megapíxeles son segundos).
+pub const Cache = struct {
+    const Key = struct { num: u32, kind: Kind, cs: usize, fx: usize, fy: usize };
+    const Entry = struct { img: Reduced, w: usize, h: usize };
+    /// píxeles a partir de los que se guardan, y memoria como mucho
+    const MIN_PX: usize = 1 << 20;
+    const MAX_BYTES: usize = 256 << 20;
+
+    map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
+    bytes: usize = 0,
+
+    /// Se vacía al empezar cada página.
+    pub fn clear(k: *Cache, gpa: Allocator) void {
+        var it = k.map.valueIterator();
+        while (it.next()) |e| gpa.free(e.img.px);
+        k.map.clearRetainingCapacity();
+        k.bytes = 0;
+    }
+
+    pub fn deinit(k: *Cache, gpa: Allocator) void {
+        k.clear(gpa);
+        k.map.deinit(gpa);
+    }
+};
+
+/// decodeReduced, o lo que ya dio con la misma imagen y las mismas cajas.
+fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]usize) !?Reduced {
+    const gpa = c.r.gpa;
+    const k = &c.r.img_cache;
+    if (s.ref.num == 0 or info.w *| info.h < Cache.MIN_PX) return decodeReduced(c, d, s, info, f[0], f[1]);
+    const key = Cache.Key{ .num = s.ref.num, .kind = info.kind, .cs = @intFromPtr(info.cs), .fx = f[0], .fy = f[1] };
+    if (k.map.get(key)) |e| {
+        info.w = e.w;
+        info.h = e.h;
+        return e.img;
+    }
+    var img = try decodeReduced(c, d, s, info, f[0], f[1]) orelse return null;
+    if (k.bytes + img.px.len <= Cache.MAX_BYTES) {
+        img.shared = true;
+        k.map.put(gpa, key, .{ .img = img, .w = info.w, .h = info.h }) catch {
+            img.shared = false;
+            return img;
+        };
+        k.bytes += img.px.len;
+    }
+    return img;
+}
 
 const Kind = enum { color, stencil, alpha };
 
@@ -71,7 +122,7 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const lx = vlen(ctm.applyVec(1, 0));
     const ly = vlen(ctm.applyVec(0, 1));
     const f = factors(info.w, info.h, lx, ly);
-    var img = try decodeReduced(c, d, s, &info, f[0], f[1]) orelse return;
+    var img = try cachedReduced(c, d, s, &info, f) orelse return;
     defer img.deinit(r.gpa);
     var alpha: ?Reduced = null;
     defer if (alpha) |*a| a.deinit(r.gpa);
@@ -83,7 +134,7 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
                 var ai = readInfo(c, sm.stream.dict, sm.stream, .alpha) catch null;
                 if (ai) |*aii| {
                     const fa = factors(aii.w, aii.h, lx, ly);
-                    alpha = decodeReduced(c, sm.stream.dict, sm.stream, aii, fa[0], fa[1]) catch null;
+                    alpha = cachedReduced(c, sm.stream.dict, sm.stream, aii, fa) catch null;
                 }
             }
         } else if (d.get("Mask")) |mo| {
@@ -96,7 +147,7 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
                 var mi = readInfo(c, md, mm.stream, if (gray) .alpha else .stencil) catch null;
                 if (mi) |*mii| {
                     const fa = factors(mii.w, mii.h, lx, ly);
-                    alpha = decodeReduced(c, md, mm.stream, mii, fa[0], fa[1]) catch null;
+                    alpha = cachedReduced(c, md, mm.stream, mii, fa) catch null;
                 }
             }
         }

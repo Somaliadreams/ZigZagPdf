@@ -61,7 +61,7 @@ FIN
   done
   mkdir -p "$ZZ/salida/docs" && cp docs/*.js "$ZZ/salida/docs/"
   R=0
-  node "$ZZ/ci/nota.js" docs zigzagpdf 814/816 > "$ZZ/salida/nota.txt" || R=$?
+  node "$ZZ/ci/nota.js" docs zigzagpdf 814/815 > "$ZZ/salida/nota.txt" || R=$?
   cat "$ZZ/salida/nota.txt"
   exit $R
 fi
