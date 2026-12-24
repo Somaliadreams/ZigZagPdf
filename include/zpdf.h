@@ -5,8 +5,8 @@
  * Hilos: cada documento es independiente (sin estado global por documento). Un mismo documento
  * admite una llamada a la vez; documentos distintos se pueden usar a la vez desde hilos
  * distintos. zpdf_render_page reparte el dibujo entre todos los núcleos (variable de entorno
- * ZPDF_THREADS para fijar cuántos) y lo hace en un hilo propio con pila de 16 MB, así que se
- * puede llamar desde cualquier hilo.
+ * ZPDF_THREADS para fijar cuántos). Se puede llamar desde cualquier hilo: si al que llama le quedan
+ * menos de 4 MB de pila, dibuja en un hilo propio con 16 MB. La imagen no depende del número de hilos.
  *
  * Índices de página: desde 0.
  */
