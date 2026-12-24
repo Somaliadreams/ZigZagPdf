@@ -380,3 +380,80 @@ test "contenido: miles de trazos de milésimas de píxel suman su tinta" {
     // tinta por px2: 0,06*0,6*0,4 / (0,15*0,5) = 0,192 -> 1 - e^-0,192 = 0,175
     try std.testing.expectApproxEqAbs(@as(f32, 210), @as(f32, @floatFromInt(img[((200 - 105) * 200 + 105) * 3])), 6);
 }
+
+test "contenido: un número de 19 cifras que no cabe en un entero no cambia de signo" {
+    var d = Doc{};
+    try d.add("9999999999999999999 0 0 rg 0 0 600 600 re f", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    try expectRgb(img, 100, 100, .{ 255, 0, 0 });
+}
+
+test "contenido: un mosaico sin otros dentro se dibuja una sola vez" {
+    const cel = "0 0 1 rg 0 0 25 50 re f";
+    const o5 = std.fmt.comptimePrint("<</PatternType 1/PaintType 1/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Resources<<>>/Length {d}>>\nstream\n{s}\nendstream", .{ cel.len, cel });
+    var d = Doc{};
+    try d.add("/Pattern cs /P scn 0 0 600 600 re f", .{});
+    const n0 = interp.copies_drawn.load(.monotonic);
+    const img = try d.check("/Pattern<</P 5 0 R>>", "", &.{o5});
+    defer gpa.free(img);
+    // check dibuja la página 4 veces, de 144 celdas (en 16 pasadas eran 2.704 copias cada vez)
+    const n = interp.copies_drawn.load(.monotonic) - n0;
+    try std.testing.expect(n > 0 and n <= 4 * 300);
+    try expectRgb(img, 4, 100, .{ 0, 0, 255 });
+    try expectRgb(img, 12, 100, .{ 255, 255, 255 });
+}
+
+test "sombreado: una malla de parches sin bits de bandera acaba con sus datos" {
+    // un parche que llena la página, en rojo, y otro cortado, que no se dibuja
+    const hex = "00000055" ++ "00AA00FF" ++ "55FFAAFF" ++ "FFFFFFAA" ++ "FF55FF00" ++ "AA005500" ++ "FF0000" ** 4 ++ "0000005500>";
+    const o5 = std.fmt.comptimePrint("<</ShadingType 6/ColorSpace/DeviceRGB/BitsPerCoordinate 8/BitsPerComponent 8/BitsPerFlag 0/Decode[0 600 0 600 0 1 0 1 0 1]/Filter/ASCIIHexDecode/Length {d}>>\nstream\n{s}\nendstream", .{ hex.len, hex });
+    var d = Doc{};
+    try d.add("/S sh", .{});
+    const img = try d.check("/Shading<</S 5 0 R>>", "", &.{o5});
+    defer gpa.free(img);
+    try expectRgb(img, 100, 100, .{ 255, 0, 0 });
+    try expectRgb(img, 20, 180, .{ 255, 0, 0 });
+}
+
+test "sombreado: función con menos salidas que componentes, las que faltan valen 0" {
+    const ps = "{pop pop 1}";
+    const f6 = std.fmt.comptimePrint("<</FunctionType 4/Domain[0 600 0 600]/Range[0 1]/Length {d}>>\nstream\n{s}\nendstream", .{ ps.len, ps });
+    var d = Doc{};
+    // el de la izquierda, con sh; el de la derecha, como patrón
+    try d.add("q 0 0 300 600 re W n /S sh Q /Pattern cs /P scn 300 0 300 600 re f", .{});
+    const img = try d.check("/Shading<</S 5 0 R>>/Pattern<</P 7 0 R>>", "", &.{
+        "<</ShadingType 1/ColorSpace/DeviceRGB/Domain[0 600 0 600]/Function 6 0 R>>", f6, "<</PatternType 2/Shading 5 0 R>>",
+    });
+    defer gpa.free(img);
+    try expectRgb(img, 50, 100, .{ 255, 0, 0 });
+    try expectRgb(img, 150, 100, .{ 255, 0, 0 });
+}
+
+/// ¿Se abre el PDF de una página con `old` cambiado por `new` (a partir de la tabla xref, que no se mueve)?
+fn openChanged(old: []const u8, new: []const u8, err: *[128]u8) !bool {
+    var d = Doc{};
+    defer d.c.deinit(gpa);
+    var p = try d.pdf("", "", &.{});
+    defer p.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, p.items, old) != null);
+    const b = try std.mem.replaceOwned(u8, gpa, p.items, old, new);
+    defer gpa.free(b);
+    const h = capi.zpdf_open_memory(b.ptr, b.len, err, err.len) orelse return false;
+    capi.zpdf_close(h);
+    return true;
+}
+
+test "xref: subsección cuyo inicio más su cuenta se sale de un entero" {
+    var err: [128]u8 = undefined;
+    const ok = try openChanged("xref\n0 5\n", "xref\n9223372036854775807 1\n0000000000 65535 f \n0 5\n", &err);
+    // la tabla no vale: se reconstruye recorriendo el fichero
+    try std.testing.expect(ok);
+}
+
+test "cifrado: /O más corta de lo debido" {
+    var err: [128]u8 = undefined;
+    const enc = "/Root 1 0 R/ID[(a)(b)]/Encrypt<</Filter/Standard/V 2/R 3/Length 128/P -4/O(abc)/U(abcdefghijklmnopqrstuvwxyz012345)>>";
+    try std.testing.expect(!try openChanged("/Root 1 0 R", enc, &err));
+    try std.testing.expectEqualStrings("Encrypted", std.mem.sliceTo(&err, 0));
+}

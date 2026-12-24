@@ -168,7 +168,7 @@ pub fn parseNumber(s: []const u8) ?Number {
         if (i > 0) return .{ .int = 0 };
         return null;
     }
-    if (!seen_dot and !overflow) {
+    if (!seen_dot and !overflow and mant <= std.math.maxInt(i64)) {
         const v: i64 = @intCast(mant);
         return .{ .int = if (neg) -v else v };
     }
@@ -573,5 +573,9 @@ test "numbers" {
     try t.expectEqual(Number{ .real = 6e19 }, parseNumber("60000000000000000000.0").?);
     try t.expectEqual(Number{ .real = 1.25 }, parseNumber("+1.2500").?);
     try t.expectEqual(Number{ .int = 0 }, parseNumber("-").?);
+    // 19 cifras: caben en un u64, pero no todas en un i64
+    try t.expectEqual(Number{ .int = std.math.maxInt(i64) }, parseNumber("9223372036854775807").?);
+    try t.expectEqual(Number{ .real = 9223372036854775808 }, parseNumber("9223372036854775808").?);
+    try t.expectEqual(Number{ .real = -1e19 }, parseNumber("-9999999999999999999").?);
     try t.expect(parseNumber("-a") == null);
 }

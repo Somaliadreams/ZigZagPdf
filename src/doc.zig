@@ -333,7 +333,8 @@ pub const Doc = struct {
             if (tc != .int) return null;
             const count = tc.int;
             if (startn < 0 or count < 0 or count > 50_000_000) return null;
-            try self.ensureXrefSize(@intCast(startn + count));
+            const fin = std.math.add(i64, startn, count) catch return null;
+            try self.ensureXrefSize(@intCast(fin));
             // Filas de 20 bytes "oooooooooo ggggg n\r\n"; se analiza con tolerancia.
             var i: i64 = 0;
             while (i < count) : (i += 1) {

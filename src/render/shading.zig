@@ -335,13 +335,13 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
             var p: [16][2]f64 = undefined;
             var cl: [4][4]f32 = undefined;
             var have = false;
-            while (true) {
-                const flag = br.read(bpflag) orelse break;
+            patches: while (true) {
+                const flag = br.read(bpflag) orelse break :patches;
                 var np: [16][2]f64 = undefined;
                 var nc: [4][4]f32 = undefined;
                 if (flag == 0 or !have) {
-                    for (0..npts) |i| np[i] = rd.point() orelse break;
-                    for (0..4) |i| nc[i] = rd.color() orelse break;
+                    for (0..npts) |i| np[i] = rd.point() orelse break :patches;
+                    for (0..4) |i| nc[i] = rd.color() orelse break :patches;
                 } else {
                     // aristas compartidas con el parche anterior (orden de contorno de 12 puntos)
                     const e: [4]usize = switch (flag) {
@@ -356,11 +356,11 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                     };
                     const pc = contour(sh.kind, p);
                     for (0..4) |i| np[i] = pc[e[i]];
-                    for (4..npts) |i| np[i] = rd.point() orelse break;
+                    for (4..npts) |i| np[i] = rd.point() orelse break :patches;
                     nc[0] = cl[ce[0]];
                     nc[1] = cl[ce[1]];
-                    nc[2] = rd.color() orelse break;
-                    nc[3] = rd.color() orelse break;
+                    nc[2] = rd.color() orelse break :patches;
+                    nc[3] = rd.color() orelse break :patches;
                     if (sh.kind == 7) {
                         // los 4 puntos interiores vienen al final y el resto sigue el contorno
                     }
@@ -779,6 +779,17 @@ fn radialS(sh: *const Shading, x: f64, y: f64) ?f64 {
     return null;
 }
 
+/// Color (rgb) de las salidas de una función. Si da menos que componentes tiene el espacio de color,
+/// las que faltan valen 0.
+inline fn outRGB(sh: *const Shading, v: []const f64) [3]f32 {
+    if (sh.cs.* == .rgb and v.len >= 3) return .{ @floatCast(clamp01(v[0])), @floatCast(clamp01(v[1])), @floatCast(clamp01(v[2])) };
+    const n = sh.cs.ncomps();
+    if (v.len >= n) return sh.cs.toRGB(v[0..n]);
+    var c = [_]f64{0} ** color.MAX_COMPS;
+    @memcpy(c[0..v.len], v);
+    return sh.cs.toRGB(c[0..n]);
+}
+
 fn evalPoints(sh: *const Shading, pts: []const f64, idx: []const u16, out: [][4]f32) void {
     const k = idx.len;
     const ncs = sh.cs.ncomps();
@@ -789,8 +800,7 @@ fn evalPoints(sh: *const Shading, pts: []const f64, idx: []const u16, out: [][4]
         if (n * k > res.len) return;
         f.evalMany(pts, res[0 .. n * k], k);
         for (0..k) |j| {
-            const comps = res[j * n ..][0..n];
-            const rgb = if (sh.cs.* == .rgb and n >= 3) [3]f32{ @floatCast(clamp01(comps[0])), @floatCast(clamp01(comps[1])), @floatCast(clamp01(comps[2])) } else sh.cs.toRGB(comps[0..@min(n, ncs)]);
+            const rgb = outRGB(sh, res[j * n ..][0..n]);
             out[idx[j]] = .{ rgb[0], rgb[1], rgb[2], 1 };
         }
     } else {
@@ -879,7 +889,6 @@ const SJob = struct {
         const sh = j.inst.sh;
         const f = sh.funcs[0];
         const n = f.n;
-        const ncs = sh.cs.ncomps();
         // el rango por puntero: copiar el opcional (520 bytes) en cada componente costaba más
         // que el resto del bucle
         const range: ?[]const f64 = if (f.range) |*rg| rg else null;
@@ -889,7 +898,7 @@ const SJob = struct {
                 comps[k] = out[q * n + k];
                 if (range) |rg| comps[k] = std.math.clamp(comps[k], rg[2 * k], rg[2 * k + 1]);
             }
-            const rgb = if (sh.cs.* == .rgb and n >= 3) [3]f32{ @floatCast(clamp01(comps[0])), @floatCast(clamp01(comps[1])), @floatCast(clamp01(comps[2])) } else sh.cs.toRGB(comps[0..@min(n, ncs)]);
+            const rgb = outRGB(sh, comps[0..n]);
             j.buf[@as(usize, id) * 4 ..][0..4].* = .{ to8(rgb[0]), to8(rgb[1]), to8(rgb[2]), 255 };
         }
     }
@@ -949,10 +958,8 @@ fn precompute(gpa: Allocator, inst: *const Inst) ![]u8 {
                 if (k == 0) return;
                 const n = f.n;
                 f.evalMany(pts[0 .. 2 * k], res[0 .. n * k], k);
-                const ncs = sh.cs.ncomps();
                 for (0..k) |q| {
-                    const comps = res[q * n ..][0..n];
-                    const rgb = if (sh.cs.* == .rgb and n >= 3) [3]f32{ @floatCast(clamp01(comps[0])), @floatCast(clamp01(comps[1])), @floatCast(clamp01(comps[2])) } else sh.cs.toRGB(comps[0..@min(n, ncs)]);
+                    const rgb = outRGB(sh, res[q * n ..][0..n]);
                     j.buf[idx[q] * 4 ..][0..4].* = .{ to8(rgb[0]), to8(rgb[1]), to8(rgb[2]), 255 };
                 }
             }

@@ -6133,7 +6133,9 @@ pub const Ctx = struct {
         const gpa = r.gpa;
         const w: usize = @intCast(region.w());
         const h: usize = @intCast(region.h());
-        const passes: usize = if (w * h <= TILE_PASS_AREA) 16 else if (w * h <= 4 * TILE_PASS_AREA) 4 else 1;
+        // (solo los mosaicos con otros dentro tienen motivos menores que una muestra)
+        const nested = if (r.doc.getDictKey(tl.res, "Pattern").getDict()) |pd| pd.entries.len > 0 else false;
+        const passes: usize = if (!nested and !r.tile_multi) 1 else if (w * h <= TILE_PASS_AREA) 16 else if (w * h <= 4 * TILE_PASS_AREA) 4 else 1;
         if (passes == 1) return c.fillTilingPass(edges, rule, tl, m, region, alpha, null, .{ 0, 0 });
         var small = Pixmap{ .r = .{ .x1 = @intCast(w), .y1 = @intCast(h) }, .data = try gpa.alloc(u8, w * h * 4) };
         defer small.deinit(gpa);
