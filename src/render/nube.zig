@@ -291,7 +291,7 @@ pub fn emitRows(comptime W: type, buf: []const W, w: usize, region: IRect, y0: u
     for (y0..y1) |y| {
         var x: usize = 0;
         while (x < w) : (x += cov.len) {
-            const n = @min(cov.len, w - x);
+            const n: usize = @min(cov.len, w - x); // (con tipo: @min lo estrecharía a u11 y n * SUB no cabe)
             if (coverage(W, buf[((y - y0) * w + x) * SUB ..][0 .. n * SUB], cov[0..n]))
                 sink.span(region.y0 + @as(i32, @intCast(y)), region.x0 + @as(i32, @intCast(x)), cov[0..n]);
         }
