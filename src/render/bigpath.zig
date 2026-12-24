@@ -501,7 +501,7 @@ pub const Big = struct {
         }
         if (b.ndl != null and !b.ndl_broken) {
             last.needles.clearRetainingCapacity();
-            if (try b.ndl_b.finish(b.gpa, &last.needles) and b.ndl_b.isCloud()) {
+            if (try b.ndl_b.finish(b.gpa, &last.needles) and b.ndl_b.isCloud() and try b.lightRest()) {
                 if (last.needles.items.len > 0) {
                     last.do_ndl = true;
                     try b.bucketNeedles(&last);
@@ -512,6 +512,34 @@ pub const Big = struct {
                 b.dropNeedles();
             }
         }
+    }
+
+    /// Lo que hay entre las agujas (nube.Builder.rest), sobre las mismas muestras. false: con eso la
+    /// unión no es la respuesta.
+    fn lightRest(b: *Big) !bool {
+        if (b.ndl_b.rest.items.len == 0) return true;
+        const Job = struct {
+            b: *Big,
+            back: std.atomic.Value(usize) = .init(0),
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(j: *@This(), bi: usize) void {
+                const bb = j.b;
+                const y0 = bi * BH;
+                const y1 = @min(bb.h, y0 + BH);
+                switch (bb.ndl.?.bits) {
+                    inline 64, 32, 16 => |bits| {
+                        const W = std.meta.Int(.unsigned, bits);
+                        const n = bb.ndl_b.lightRest(W, heap.gpa, bb.ndl.?.words(W)[y0 * bb.w * nube.SUB ..], bb.w, y0, y1) catch return j.failed.store(true, .monotonic);
+                        _ = j.back.fetchAdd(n, .monotonic);
+                    },
+                    else => unreachable,
+                }
+            }
+        };
+        var job = Job{ .b = b };
+        parallel.forEach(b.nb, &job, Job.run);
+        if (job.failed.load(.monotonic)) return error.OutOfMemory;
+        return job.back.load(.monotonic) <= nube.MAX_BACK_BITS;
     }
 
     /// Verbos de todo el path.
@@ -525,7 +553,7 @@ pub const Big = struct {
         const p = b.p;
         const cheap = avgSegLen(blk, p.m) <= CHEAP_PX;
         const gpa = b.gpa;
-        if (p.thin_ok and p.area_ok and cheap and !p.region.isEmpty()) {
+        if (p.thin_ok and p.area_ok and cheap and !p.region.isEmpty() and !piledUp(blk)) {
             const acc = try gpa.alloc(f32, b.w * b.h);
             errdefer gpa.free(acc);
             const rows = try gpa.alloc(u8, b.h);
@@ -1561,16 +1589,58 @@ fn avgSegLen(path: *const Path, m: Matrix) f64 {
     return if (std.math.isFinite(avg)) avg else std.math.inf(f64);
 }
 
+/// ¿Son figuras unas encima de otras? (Muchas, y sus áreas suman más de la mitad de la caja de todas.)
+/// El acumulador de área cuenta dos veces lo que se pisa dentro de un píxel, y luego no se puede
+/// deshacer: esos paths se guardan enteros y los pinta raster.fill, que elige el modo solape.
+fn piledUp(blk: *const Path) bool {
+    const pts = blk.pts.items;
+    var lo = [2]f64{ std.math.inf(f64), std.math.inf(f64) };
+    var hi = [2]f64{ -std.math.inf(f64), -std.math.inf(f64) };
+    var sum: f64 = 0;
+    var subs: usize = 0;
+    var pi: usize = 0;
+    var start: usize = 0;
+    var a2: f64 = 0;
+    for (blk.verbs.items) |v| {
+        const n: usize = switch (v) {
+            .move, .line => 1,
+            .curve => 3,
+            .close => 0,
+        };
+        if (v == .move) {
+            sum += @abs(a2) / 2;
+            a2 = 0;
+            start = pi;
+            subs += 1;
+        }
+        // (de una curva basta su final; relativo al principio, que no pierda cifras)
+        if (n > 0 and v != .move and pi > 0) {
+            const o = pts[start];
+            const p = pts[pi - 1];
+            const q = pts[pi + n - 1];
+            a2 += (p[0] - o[0]) * (q[1] - o[1]) - (q[0] - o[0]) * (p[1] - o[1]);
+        }
+        if (n > 0) for (0..2) |k| {
+            lo[k] = @min(lo[k], pts[pi + n - 1][k]);
+            hi[k] = @max(hi[k], pts[pi + n - 1][k]);
+        };
+        pi += n;
+    }
+    sum += @abs(a2) / 2;
+    return subs >= 100 and sum > 0.5 * (hi[0] - lo[0]) * (hi[1] - lo[1]);
+}
+
 // ------------------------------------------------------------ nube de agujas
 // (lo mismo que nube.fill, por bloques)
 
-/// Descarte rápido: ningún segmento curvo (la pila en feedNeedles valida puentes y agujas).
+/// Descarte rápido: casi ningún segmento curvo (la pila de nube.Builder valida lo demás).
 fn canBeNeedles(path: *const Path) bool {
     if (path.verbs.items.len == 0) return false;
+    var n: usize = 0;
     for (path.verbs.items) |v| {
-        if (v == .curve) return false;
+        if (v == .curve) n += 1;
     }
-    return true;
+    return n * 20 <= path.verbs.items.len;
 }
 
 /// Trabajo estimado de una aguja en la banda k (filas y un fijo).

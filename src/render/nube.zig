@@ -5,9 +5,15 @@
 //! Cada pieza convexa enciende las muestras que caen dentro. Si todas giran en el mismo sentido,
 //! con la regla no nula una muestra está dentro si lo está de alguna pieza, así que el resultado es
 //! el índice de giro de verdad en cada muestra, sin suponer nada de cómo se reparten las piezas.
+//!
+//! Entre las agujas puede haber lo que sea (polígonos, curvas, contornos con agujeros): son ciclos
+//! cerrados como los demás, y su índice de giro, el de todos juntos, se calcula en cada línea de
+//! muestras con sus cruces (Builder.rest). El total es la suma de los dos, y el de las agujas nunca
+//! es negativo; mientras el otro tampoco lo sea, una muestra está dentro si lo está de alguno.
 const std = @import("std");
 const geom = @import("geom.zig");
 const parallel = @import("../parallel.zig");
+const raster = @import("raster.zig");
 const Path = geom.Path;
 const Matrix = geom.Matrix;
 const IRect = geom.IRect;
@@ -35,6 +41,12 @@ pub fn wordBits(area: usize) u8 {
 /// t0 + k, el tramo [x + g·k, x + g·k + w + gw·k) en píxeles.
 pub const Span = struct { t0: i32, t1: i32, x: f32, g: f32, w: f32, gw: f32 };
 
+/// Arista de lo que no son agujas, en píxeles de la región y de arriba abajo. d: lo que cambia el
+/// índice de giro al cruzarla de izquierda a derecha.
+const Edge = struct { x: f64, y0: f64, y1: f64, g: f64, d: i32 };
+/// Aristas de ese tipo como mucho (con más, no es una nube con cuatro cosas sueltas).
+const MAX_REST: usize = 1 << 18;
+
 /// Descompone un path en piezas convexas. Los puentes de ida y vuelta entre piezas se anulan y cada
 /// ciclo que se cierra es una pieza: la suma de los índices de giro no cambia.
 pub const Builder = struct {
@@ -45,9 +57,12 @@ pub const Builder = struct {
     turn: [2]f64 = .{ 0, 0 },
     pieces: usize = 0,
     needles: usize = 0,
+    /// lo que no son agujas
+    rest: std.ArrayList(Edge) = .empty,
 
     pub fn deinit(b: *Builder, gpa: Allocator) void {
         b.stk.deinit(gpa);
+        b.rest.deinit(gpa);
     }
 
     /// ¿Son agujas casi todas las piezas vistas?
@@ -55,13 +70,22 @@ pub const Builder = struct {
         return b.needles > 0 and b.needles * 10 >= b.pieces * 9;
     }
 
-    /// false: no es una nube (hay curvas, piezas cóncavas o giros opuestos).
+    /// false: no es una nube (casi todo son otras cosas, o hay agujas de giros opuestos).
     pub fn feed(b: *Builder, gpa: Allocator, path: *const Path, out: *std.ArrayList(Span)) !bool {
         const pts = path.pts.items;
         const stk = &b.stk;
         var pi: usize = 0;
         for (path.verbs.items) |v| switch (v) {
-            .curve => return false,
+            .curve => {
+                const n = stk.items.len;
+                if (n == 0) return false;
+                if (n >= 65536) return false;
+                const q = pts[pi..][0..3].*;
+                pi += 3;
+                try raster.flattenCubicUser(gpa, stk, stk.items[n - 1], q[0], q[1], q[2], 0.02 / @max(b.m.maxScale(), 1e-300));
+                // (el final exacto: puede cerrar un ciclo con lo que venga)
+                stk.items[stk.items.len - 1] = q[2];
+            },
             .move => {
                 if (!try b.finish(gpa, out)) return false;
                 stk.clearRetainingCapacity();
@@ -96,8 +120,11 @@ pub const Builder = struct {
     pub fn finish(b: *Builder, gpa: Allocator, out: *std.ArrayList(Span)) !bool {
         const n = b.stk.items.len;
         if (n < 2) return true;
-        if (n > MAXV) return false;
-        if (n >= 3 and !try b.piece(gpa, b.stk.items, out)) return false;
+        // (lo que queda es un ciclo: puede llevar puentes, que recorridos a la ida y a la vuelta se anulan)
+        if (n > MAXV) {
+            b.pieces += 1;
+            if (!try b.other(gpa, b.stk.items)) return false;
+        } else if (n >= 3 and !try b.piece(gpa, b.stk.items, out)) return false;
         b.stk.items.len = 1;
         return true;
     }
@@ -122,18 +149,105 @@ pub const Builder = struct {
             const dy = c[1] - a[1];
             long2 = @max(long2, dx * dx + dy * dy);
         }
-        if (area2 == 0) return true;
-        const sg: i8 = if (area2 > 0) 1 else -1;
-        b.turn[@intFromBool(sg > 0)] += @abs(area2) / 2;
-        if (@min(b.turn[0], b.turn[1]) > MAX_BACK) return false;
-        if (n > 3 and !convex(p[0..n], sg)) return false;
+        if (area2 == 0 and n == 3) return true;
         b.pieces += 1;
+        const sg: i8 = if (area2 > 0) 1 else -1;
+        if (n > 3 and (area2 == 0 or !convex(p[0..n], sg))) return b.other(gpa, src);
         const width = @abs(area2) / @sqrt(long2) / (if (n == 3) @as(f64, 1) else 2);
         // fina y alargada; los triángulos de menos de un píxel también (la punta de una aguja vista
         // de lejos), pero una nube de cuadritos sueltos no se solapa: esa, por áreas
-        if (width < 0.5 and (long2 > 16 * width * width) and (n == 3 or long2 >= 16)) b.needles += 1 else if (n == 3 and long2 < 1) b.needles += 1;
+        const needle = (width < 0.5 and long2 > 16 * width * width and (n == 3 or long2 >= 16)) or (n == 3 and long2 < 1);
+        if (!needle) return b.other(gpa, src);
+        b.needles += 1;
+        b.turn[@intFromBool(sg > 0)] += @abs(area2) / 2;
+        if (@min(b.turn[0], b.turn[1]) > MAX_BACK) return false;
         try b.spans(gpa, p[0..n], out);
         return true;
+    }
+
+    /// Un ciclo cualquiera: sus aristas, a `rest`.
+    fn other(b: *Builder, gpa: Allocator, src: []const [2]f64) !bool {
+        if (b.rest.items.len + src.len > MAX_REST) return false;
+        const ox: f64 = @floatFromInt(b.region.x0);
+        const oy: f64 = @floatFromInt(b.region.y0);
+        const hf: f64 = @floatFromInt(b.region.h());
+        var a = b.m.apply(src[src.len - 1][0], src[src.len - 1][1]);
+        a = .{ a[0] - ox, a[1] - oy };
+        for (src) |s| {
+            var c = b.m.apply(s[0], s[1]);
+            c = .{ c[0] - ox, c[1] - oy };
+            defer a = c;
+            if (!(@abs(c[0]) < 1e7) or !(@abs(c[1]) < 1e7)) return false;
+            if (a[1] == c[1] or @max(a[1], c[1]) <= 0 or @min(a[1], c[1]) >= hf) continue;
+            const u = if (a[1] < c[1]) a else c;
+            const v = if (a[1] < c[1]) c else a;
+            // (un ciclo de área positiva, como en piece, sube por su izquierda y da +1)
+            try b.rest.append(gpa, .{ .x = u[0], .y0 = u[1], .y1 = v[1], .g = (v[0] - u[0]) / (v[1] - u[1]), .d = if (c[1] < a[1]) 1 else -1 });
+        }
+        return true;
+    }
+
+    /// Enciende en `buf` (que empieza en la fila r0; null: solo cuenta) las muestras de las filas
+    /// [r0, r1) que quedan dentro de `rest`. Devuelve en cuántas su índice de giro va al revés que
+    /// el de las agujas: ahí la unión no es la respuesta.
+    pub fn lightRest(b: *const Builder, comptime W: type, gpa: Allocator, buf: ?[]W, w: usize, r0: usize, r1: usize) !usize {
+        const BITS = @bitSizeOf(W);
+        const Cross = struct { x: f64, d: i32 };
+        const lo: f64 = @floatFromInt(r0);
+        const hi: f64 = @floatFromInt(r1);
+        var near: std.ArrayList(Edge) = .empty;
+        defer near.deinit(gpa);
+        for (b.rest.items) |e| {
+            if (e.y1 > lo and e.y0 < hi) try near.append(gpa, e);
+        }
+        if (near.items.len == 0) return 0;
+        var cross: std.ArrayList(Cross) = .empty;
+        defer cross.deinit(gpa);
+        const sign: i32 = if (b.turn[1] >= b.turn[0]) 1 else -1;
+        const top: f64 = @floatFromInt(w * BITS);
+        var back: usize = 0;
+        for (r0 * SUB..r1 * SUB) |t| {
+            const y = (@as(f64, @floatFromInt(t)) + 0.5) / SUB;
+            cross.clearRetainingCapacity();
+            for (near.items) |e| {
+                if (e.y0 <= y and y < e.y1) try cross.append(gpa, .{ .x = e.x + e.g * (y - e.y0), .d = e.d });
+            }
+            std.sort.pdq(Cross, cross.items, {}, struct {
+                fn lt(_: void, p: Cross, q: Cross) bool {
+                    return p.x < q.x;
+                }
+            }.lt);
+            const l = t % SUB;
+            var wind: i32 = 0;
+            for (cross.items, 0..) |k, i| {
+                wind += k.d * sign;
+                if (wind == 0 or i + 1 == cross.items.len) continue;
+                // (las mismas muestras que en add)
+                const ua = std.math.clamp(@ceil(k.x * BITS - JIT[l]), 0, top);
+                const ub = std.math.clamp(@ceil(cross.items[i + 1].x * BITS - JIT[l]), 0, top);
+                if (!(ua < ub)) continue;
+                const u: usize = @intFromFloat(ua);
+                const v: usize = @as(usize, @intFromFloat(ub)) - 1;
+                if (wind < 0) {
+                    back += v + 1 - u;
+                    continue;
+                }
+                const row = (buf orelse continue)[(t / SUB - r0) * w * SUB ..][0 .. w * SUB];
+                const full = ~@as(W, 0);
+                const mu = full << @intCast(u % BITS);
+                const mv = full >> @intCast(BITS - 1 - v % BITS);
+                const pu = u / BITS;
+                const pv = v / BITS;
+                if (pu == pv) {
+                    row[pu * SUB + l] |= mu & mv;
+                } else {
+                    row[pu * SUB + l] |= mu;
+                    for (pu + 1..pv) |q| row[q * SUB + l] = full;
+                    row[pv * SUB + l] |= mv;
+                }
+            }
+        }
+        return back;
     }
 
     fn convex(p: []const [2]f64, sg: i8) bool {
@@ -205,6 +319,9 @@ pub const Builder = struct {
         }
     }
 };
+
+/// Muestras con el giro al revés que se toleran en toda la región (redondeos en los bordes).
+pub const MAX_BACK_BITS: usize = 64;
 
 const F = @Vector(SUB, f32);
 /// Sitio de la primera muestra de cada línea dentro de su casilla (van der Corput: que las líneas
@@ -306,9 +423,12 @@ pub fn fill(gpa: Allocator, path: *const Path, m: Matrix, region: IRect, sink: a
     var list: std.ArrayList(Span) = .empty;
     defer list.deinit(gpa);
     if (!try b.feed(gpa, path, &list) or !try b.finish(gpa, &list) or !b.isCloud()) return false;
+    // (antes de pintar nada)
+    if (b.rest.items.len > 0 and try b.lightRest(u64, gpa, null, region.w(), 0, region.h()) > MAX_BACK_BITS) return false;
     const BH = 16;
     const Job = struct {
         spans: []const Span,
+        b: *const Builder,
         region: IRect,
         sink: @TypeOf(sink),
         failed: std.atomic.Value(bool) = .init(false),
@@ -321,10 +441,11 @@ pub fn fill(gpa: Allocator, path: *const Path, m: Matrix, region: IRect, sink: a
             defer hgpa.free(buf);
             @memset(buf, 0);
             for (j.spans) |s| add(u64, buf, w, y0, s, y0, y1);
+            _ = j.b.lightRest(u64, hgpa, buf, w, y0, y1) catch return j.failed.store(true, .monotonic);
             emitRows(u64, buf, w, j.region, y0, y1, j.sink);
         }
     };
-    var job = Job{ .spans = list.items, .region = region, .sink = sink };
+    var job = Job{ .spans = list.items, .b = &b, .region = region, .sink = sink };
     parallel.forEach((region.h() + BH - 1) / BH, &job, Job.run);
     if (job.failed.load(.monotonic)) return error.OutOfMemory;
     return true;
@@ -399,4 +520,87 @@ test "nube: la unión no cuenta dos veces los solapes" {
     try p.lineTo(gpa, 30.25, 5);
     try p.close(gpa);
     try std.testing.expect(!try fill(gpa, &p, .{}, .{ .x1 = 50, .y1 = 50 }, &sink));
+}
+
+test "nube: figuras entre las agujas, con curvas, agujeros y puentes" {
+    const gpa = std.testing.allocator;
+    // las mismas figuras solas (por áreas, exactas: no se solapan) y entre miles de agujas que caen fuera
+    const Fig = struct {
+        fn add(p: *Path, bridge: bool) !void {
+            const g = std.testing.allocator;
+            // cuadrado con un agujero (al revés) y, dentro, un cuadradito
+            try p.rect(g, 10, 10, 20, 20);
+            try p.moveTo(g, 15, 15);
+            try p.lineTo(g, 15, 25);
+            try p.lineTo(g, 25, 25);
+            try p.lineTo(g, 25, 15);
+            try p.close(g);
+            // una L y un disco, sueltos o colgados de un puente de ida y vuelta
+            try p.moveTo(g, 40, 10);
+            if (bridge) try p.lineTo(g, 40.5, 12);
+            const at: [2]f64 = if (bridge) .{ 40.5, 12 } else .{ 40, 10 };
+            for ([_][2]f64{ .{ 20, 0 }, .{ 20, 5 }, .{ 5, 5 }, .{ 5, 20 }, .{ 0, 20 }, .{ 0, 0 } }) |q| try p.lineTo(g, at[0] + q[0], at[1] + q[1]);
+            if (bridge) try p.lineTo(g, 40, 10);
+            try p.close(g);
+            const k = 0.5522847498;
+            try p.moveTo(g, 30, 50);
+            try p.curveTo(g, 30, 50 + 10 * k, 20 + 10 * k, 60, 20, 60);
+            try p.curveTo(g, 20 - 10 * k, 60, 10, 50 + 10 * k, 10, 50);
+            try p.curveTo(g, 10, 50 - 10 * k, 20 - 10 * k, 40, 20, 40);
+            try p.curveTo(g, 20 + 10 * k, 40, 30, 50 - 10 * k, 30, 50);
+            if (!bridge) try p.close(g); // (sin h se cierra igual)
+        }
+        fn needles(p: *Path) !void {
+            const g = std.testing.allocator;
+            for (0..2000) |i| {
+                const x = 72 + @as(f64, @floatFromInt(i)) * 0.004;
+                try p.moveTo(g, x, 2);
+                try p.lineTo(g, x + 0.01, 2);
+                try p.lineTo(g, x, 60);
+                try p.close(g);
+            }
+        }
+    };
+    const N = 90;
+    var img: [2][N * N]f32 = undefined;
+    for (&img, 0..) |*im, i| {
+        @memset(im, 0);
+        var p = Path{};
+        defer p.deinit(gpa);
+        const sink = TestSink{ .img = im, .w = N };
+        const reg = IRect{ .x1 = N, .y1 = N };
+        if (i == 1) {
+            try Fig.needles(&p);
+            try Fig.add(&p, true);
+            try Fig.needles(&p);
+            try std.testing.expect(try fill(gpa, &p, .{}, reg, &sink));
+        } else {
+            try Fig.add(&p, false);
+            try p.rect(gpa, 40, 60, 0, 0);
+            var e = raster.Edges{};
+            defer e.deinit(gpa);
+            try raster.flattenPath(gpa, &p, .{}, &e);
+            try raster.fill(gpa, &e, .nonzero, .normal, reg, &sink);
+        }
+    }
+    // (la L colgada del puente está corrida: se comprueba aparte)
+    for (0..N) |y| for (0..70) |x| {
+        if (y >= 36 or (x >= 38 and x < 64)) continue;
+        try std.testing.expectApproxEqAbs(img[0][y * N + x], img[1][y * N + x], 0.01);
+    };
+    // el disco, contra su área exacta (raster lo aplana con más holgura)
+    var disc: f64 = 0;
+    for (38..64) |y| for (0..36) |x| {
+        disc += img[1][y * N + x];
+    };
+    try std.testing.expectApproxEqAbs(std.math.pi * 100.0, disc, 0.5);
+    const at = struct {
+        fn f(im: []const f32, x: usize, y: usize) f32 {
+            return im[y * N + x];
+        }
+    }.f;
+    try std.testing.expectApproxEqAbs(@as(f32, 1), at(&img[1], 43, 25), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), at(&img[1], 55, 25), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), at(&img[1], 20, 20), 0.01); // el agujero
+    try std.testing.expect(at(&img[1], 74, 10) > 0.5);
 }

@@ -1423,6 +1423,8 @@ pub const Renderer = struct {
     /// color medio (premultiplicado) de la celda de cada patrón de mosaico
     tile_avg: std.AutoHashMapUnmanaged(u32, [4]f32) = .empty,
     img_cache: image.Cache = .{},
+    /// recursos ya mirados por pageBlends
+    blend_seen: std.AutoHashMapUnmanaged(usize, bool) = .empty,
     /// texturas de celda ya dibujadas
     tile_tex: std.AutoHashMapUnmanaged(pattern.TexKey, *Pixmap) = .empty,
     tile_tex_bytes: usize = 0,
@@ -1496,6 +1498,7 @@ pub const Renderer = struct {
 
     pub fn deinit(r: *Renderer) void {
         r.img_cache.deinit(r.gpa);
+        r.blend_seen.deinit(r.gpa);
         for (&r.mesh_cache) |*mc| if (mc.buf) |b| r.gpa.free(b);
         r.waitDeferred() catch {};
         r.dfills.deinit(r.gpa);
@@ -3629,7 +3632,12 @@ pub const Renderer = struct {
         } else parallelSet(pix.data, 255);
         defer r.waitWhite();
         const m = pageMatrix(page, wpx, hpx);
-        var ctx = Ctx.init(r, &pix, page.resources, m);
+        // La página es un grupo aislado: su fondo es transparente, y el papel se pone al final (ISO
+        // 32000-1, 11.4.7). Solo se nota si se mezcla con un modo en el que el blanco no es neutro.
+        const iso = r.pageBlends(page.resources, 0);
+        var top = if (iso) try Pixmap.init(r.gpa, rect) else pix;
+        defer if (iso) top.deinit(r.gpa);
+        var ctx = Ctx.init(r, if (iso) &top else &pix, page.resources, m);
         defer ctx.finish();
         ctx.gs.clip_box = pix.r;
         // cola de tinta sobre este lienzo (se vacía al salir)
@@ -3643,7 +3651,7 @@ pub const Renderer = struct {
                 } else |_| {}
             }
         }
-        if (r.sq.off.len == nb + 1 and r.sq_bg.off.len == nb + 1 and nb > 0) r.splat_dst = &pix;
+        if (!iso and r.sq.off.len == nb + 1 and r.sq_bg.off.len == nb + 1 and nb > 0) r.splat_dst = &pix;
         defer {
             r.flushSplats();
             r.splat_dst = null;
@@ -3666,7 +3674,7 @@ pub const Renderer = struct {
             }
             r.page_pix = null;
         }
-        if (try r.runStreamed(&ctx, c)) {
+        if (!iso and try r.runStreamed(&ctx, c)) {
             try ctx.preDirect();
             r.drawAnnots(&pix, page, m);
             return pix;
@@ -3723,8 +3731,60 @@ pub const Renderer = struct {
             else => {},
         }
         try ctx.preDirect();
+        if (iso) {
+            try ctx.onionEnd();
+            r.canvasReady(&pix);
+            var paper = Ctx.init(r, &pix, page.resources, m);
+            defer paper.finish();
+            paper.gs.clip_box = pix.r;
+            paper.compositeTexture(&top, Matrix{}, pix.r, 1);
+        }
         r.drawAnnots(&pix, page, m);
         return pix;
+    }
+
+    /// ¿Hay a mano de la página (en sus recursos, los de sus formularios no aislados y sus fuentes
+    /// Type3) algún modo de mezcla que no dé el color de la fuente sobre blanco? (Multiply sí lo da,
+    /// también con el fondo a medias.)
+    fn pageBlends(r: *Renderer, res: Dict, depth: u32) bool {
+        if (depth > 16) return false;
+        const doc = r.doc;
+        if (doc.getDictKey(res, "ExtGState").getDict()) |egs| for (egs.entries) |e| {
+            const gd = doc.resolve(e.val).getDict() orelse continue;
+            const bm = doc.getDictKey(gd, "BM");
+            // (de una lista vale el primero que se conozca: con uno que cuente basta)
+            for (if (bm.getArray()) |a| a else @as([]const Obj, &.{bm})) |o| {
+                const nm = doc.resolve(o).getName() orelse continue;
+                const k = Blend.fromName(nm);
+                if (k != .normal and k != .multiply) return true;
+            }
+        };
+        if (doc.getDictKey(res, "XObject").getDict()) |xo| for (xo.entries) |e| {
+            const s = switch (doc.resolve(e.val)) {
+                .stream => |x| x,
+                else => continue,
+            };
+            if (!doc.getDictKey(s.dict, "Subtype").isName("Form")) continue;
+            if (doc.getDictKey(s.dict, "Group").getDict()) |g| {
+                if (doc.getDictKey(g, "S").isName("Transparency") and Ctx.isolatedGroup(doc, g)) continue;
+            }
+            const fr = doc.getDictKey(s.dict, "Resources").getDict() orelse continue;
+            const key = @intFromPtr(fr.entries.ptr);
+            const seen = r.blend_seen.getOrPut(r.gpa, key) catch continue;
+            if (!seen.found_existing) {
+                seen.value_ptr.* = false; // (corta ciclos)
+                const v = r.pageBlends(fr, depth + 1);
+                r.blend_seen.put(r.gpa, key, v) catch {};
+                if (v) return true;
+            } else if (seen.value_ptr.*) return true;
+        };
+        if (doc.getDictKey(res, "Font").getDict()) |fd| for (fd.entries) |e| {
+            const f = doc.resolve(e.val).getDict() orelse continue;
+            if (!doc.getDictKey(f, "Subtype").isName("Type3")) continue;
+            const fr = doc.getDictKey(f, "Resources").getDict() orelse continue;
+            if (r.pageBlends(fr, depth + 1)) return true;
+        };
+        return false;
     }
 
     /// Apariencias (/AP /N) de las anotaciones de la página, encima del contenido y en su orden
@@ -5084,6 +5144,7 @@ pub const Ctx = struct {
                         .no => {},
                     }
                 }
+                if (try c.strokeTiny()) break :stroke_blk;
                 c.flushSplats();
                 const lw = c.strokeWidth();
                 // trazo muy fino con color liso: tinta directa, sin polígonos
@@ -5387,6 +5448,63 @@ pub const Ctx = struct {
             .x0 = x0,
             .x1 = x1,
         });
+    }
+
+    /// Trazo que cabe en un píxel: su área, como tinta en la cola. De uno en uno, miles de trazos de
+    /// milésimas de píxel se redondearían todos a nada en un lienzo de 8 bits.
+    fn strokeTiny(c: *Ctx) !bool {
+        const r = c.r;
+        const pts = r.path.pts.items;
+        if (pts.len < 2 or pts.len > 8 or r.ss != 1 or c.gs.cvx != null or c.gs.dash.len != 0 or c.gs.stroke.cs.* == .pattern) return false;
+        if (r.splat_dst != c.dst or r.rec != null or c.gs.blend != .normal or c.hasSmask()) return false;
+        const lw = c.strokeWidth();
+        const wd = lw * c.gs.ctm.maxScale();
+        if (!(lw > 0) or !(wd < 1)) return false;
+        const a = c.gs.ctm.apply(pts[0][0], pts[0][1]);
+        var lo = a;
+        var hi = a;
+        for (pts[1..]) |p| {
+            const q = c.gs.ctm.apply(p[0], p[1]);
+            for (0..2) |k| {
+                lo[k] = @min(lo[k], q[k]);
+                hi[k] = @max(hi[k], q[k]);
+            }
+        }
+        if (!(hi[0] - lo[0] + wd < 1) or !(hi[1] - lo[1] + wd < 1)) return false;
+        var area: f64 = 0;
+        var mid = [2]f64{ (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2 };
+        const vb = r.path.verbs.items;
+        if (pts.len == 2 and vb.len == 2 and vb[0] == .move and vb[1] == .line) {
+            // un segmento: rectángulo y remates en espacio de usuario, por el determinante
+            const len = std.math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]);
+            const caps: f64 = switch (c.gs.cap) {
+                .butt => 0,
+                .round => std.math.pi / 4.0,
+                .square => if (len > 0) 1 else 0,
+            };
+            area = (len * lw + caps * lw * lw) * @abs(c.gs.ctm.det());
+        } else {
+            r.edges.reset();
+            const ink = try raster.strokePath(r.gpa, &r.path, c.gs.ctm, .{ .width = lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter }, &r.edges);
+            const e = &r.edges;
+            defer e.reset();
+            if (!(e.abs_area > 0)) return true;
+            // (las piezas de un trazo se pisan en las esquinas: como mucho, su caja)
+            area = @min(e.abs_area, @as(f64, e.maxx - e.minx) * (e.maxy - e.miny)) * ink;
+            mid = .{ (e.minx + e.maxx) / 2, (e.miny + e.maxy) / 2 };
+        }
+        if (!(area > 0)) return true;
+        if (c.r.defer_dst) |dd| {
+            if (dd == c.dst) try c.r.flushDeferred();
+        }
+        const g = text.splatGeom(mid[0], mid[1], area) orelse return true;
+        var al = text.splatAlphas(g, area, c.gs.CA, c.gs.clip_box.intersect(c.dst.r)) orelse return true;
+        if (c.gs.clip) |k| for (&al, 0..) |*v, i| {
+            if (v.* > 0) v.* *= @as(f32, @floatFromInt(k.mask.at(g.x0 + @as(i32, @intCast(i & 1)), g.y0 + @as(i32, @intCast(i >> 1))))) * (1.0 / 255.0);
+        };
+        r.canvasReady(c.dst);
+        r.queueSplatDirect(g.x0, g.y0, al, c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]));
+        return true;
     }
 
     fn fillTiny(c: *Ctx) bool {

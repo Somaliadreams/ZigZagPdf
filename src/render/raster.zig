@@ -113,11 +113,16 @@ pub const Edges = struct {
         if (!(e.maxx >= e.minx) or !(e.maxy >= e.miny)) return .{};
         return IRect.fromRect(.{ .x0 = e.minx, .y0 = e.miny, .x1 = e.maxx, .y1 = e.maxy });
     }
-    /// ¿Conviene el modo solape? Muchos subpaths y grosor medio por debajo de medio píxel.
+    /// ¿Conviene el modo solape? Sumar áreas solo se equivoca donde dos bordes que se pisan caen en el
+    /// mismo píxel, así que lo que cuenta es cuántos hay: muchas piezas de menos de medio píxel de
+    /// grosor, o bordes de sobra para que haya uno en casi cada píxel de su caja. No importa qué
+    /// figuras sean ni en cuántos subpaths estén escritas. (Donde no hay solapes da lo mismo.)
     pub fn isThinCloud(e: *const Edges) bool {
-        if (e.subpaths < 1000 or e.perim <= 0) return false;
+        if ((e.subpaths < 1000 and e.lines.items.len < 4000) or e.perim <= 0) return false;
         const mean_w = 2.0 * e.abs_area / e.perim;
-        return mean_w < 0.5;
+        if (mean_w < 0.5) return true;
+        const box = @as(f64, e.maxx - e.minx) * @as(f64, e.maxy - e.miny);
+        return e.perim > 0.7 * box and e.perim < 1e8;
     }
 };
 
@@ -1307,7 +1312,7 @@ inline fn unit(a: [2]f64, b: [2]f64) [2]f64 {
     return .{ (b[0] - a[0]) / l, (b[1] - a[1]) / l };
 }
 
-fn flattenCubicUser(gpa: std.mem.Allocator, out: *std.ArrayList([2]f64), q0: [2]f64, q1: [2]f64, q2: [2]f64, q3: [2]f64, tol: f64) !void {
+pub fn flattenCubicUser(gpa: std.mem.Allocator, out: *std.ArrayList([2]f64), q0: [2]f64, q1: [2]f64, q2: [2]f64, q3: [2]f64, tol: f64) !void {
     // Copias explícitas: los parámetros pueden llegar por referencia y apuntar dentro de `out`,
     // que se realoja al crecer.
     const x0 = q0[0];

@@ -349,3 +349,34 @@ test "contenido: un mosaico o un formulario dentro de sí mismo no se repite sin
     try expectRgb(img, 150, 100, .{ 0, 255, 0 });
     try std.testing.expect(t.read() < 20 * std.time.ns_per_s);
 }
+
+test "contenido: la página es un grupo aislado: el papel no entra en las mezclas" {
+    const gs = "/ExtGState<</D<</BM/Difference>>/L<</BM/Luminosity>>/S<</BM/Screen>>/M<</BM/Multiply>>/N<</BM/Normal>>>>";
+    const form = "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency>>/Resources<<" ++ gs ++ ">>/Length 62>>\nstream\n/D gs .2 .8 0 rg 0 0 150 150 re f /S gs 0 0 0 rg 0 0 1 1 re f\nendstream";
+    var d = Doc{};
+    // sobre papel, el color tal cual; sobre algo pintado, la mezcla
+    try d.add("/X Do /D gs .2 .8 0 rg 150 0 150 150 re f /L gs 300 0 150 150 re f /S gs 450 0 150 150 re f\n", .{});
+    try d.add("/N gs 1 1 1 rg 0 300 600 300 re f /D gs .2 .8 0 rg 0 300 150 150 re f /M gs 150 300 150 150 re f /S gs 300 300 150 150 re f\n", .{});
+    const img = try d.check(gs ++ "/XObject<</X 5 0 R>>", "", &.{form});
+    defer gpa.free(img);
+    for (0..4) |i| try expectRgb(img, 25 + 50 * i, 175, .{ 51, 204, 0 });
+    try expectRgb(img, 25, 75, .{ 204, 51, 255 });
+    try expectRgb(img, 75, 75, .{ 51, 204, 0 });
+    try expectRgb(img, 125, 75, .{ 255, 255, 255 });
+    try expectRgb(img, 175, 175 - 60, .{ 255, 255, 255 });
+}
+
+test "contenido: miles de trazos de milésimas de píxel suman su tinta" {
+    // de 0,06 x 0,6 puntos (0,004 px2) y al 40 %: juntos cubren la zona
+    var d = Doc{};
+    try d.add("/G gs 0 0 0 RG .6 w\n", .{});
+    for (0..200) |i| for (0..60) |j| {
+        const x = 300 + @as(f64, @floatFromInt(i)) * 0.15;
+        const y = 300 + @as(f64, @floatFromInt(j)) * 0.5;
+        try d.add("{d:.3} {d:.3} m {d:.3} {d:.3} l S\n", .{ x, y, x + 0.06, y });
+    };
+    const img = try d.check("/ExtGState<</G<</CA .4>>>>", "", &.{});
+    defer gpa.free(img);
+    // tinta por px2: 0,06*0,6*0,4 / (0,15*0,5) = 0,192 -> 1 - e^-0,192 = 0,175
+    try std.testing.expectApproxEqAbs(@as(f32, 210), @as(f32, @floatFromInt(img[((200 - 105) * 200 + 105) * 3])), 6);
+}
