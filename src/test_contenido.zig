@@ -3,6 +3,7 @@
 const std = @import("std");
 const capi = @import("capi.zig");
 const interp = @import("render/interp.zig");
+const parallel = @import("parallel.zig");
 
 const gpa = std.testing.allocator;
 const Out = std.ArrayList(u8);
@@ -456,4 +457,40 @@ test "cifrado: /O más corta de lo debido" {
     const enc = "/Root 1 0 R/ID[(a)(b)]/Encrypt<</Filter/Standard/V 2/R 3/Length 128/P -4/O(abc)/U(abcdefghijklmnopqrstuvwxyz012345)>>";
     try std.testing.expect(!try openChanged("/Root 1 0 R", enc, &err));
     try std.testing.expectEqualStrings("Encrypted", std.mem.sliceTo(&err, 0));
+}
+
+test "hilos: los recortes anidados salen iguales con cualquier número de hilos" {
+    var d = Doc{};
+    defer d.c.deinit(gpa);
+    for (0..100) |i| {
+        const f: f64 = @floatFromInt(i);
+        const cx = 300 + 150 * @sin(f * 1.7);
+        const cy = 300 + 150 * @cos(f * 2.3);
+        try d.add("q\n", .{});
+        for (0..12) |k| {
+            const kf: f64 = @floatFromInt(k);
+            for (0..4) |j| {
+                const a = f * 0.37 + kf * 0.21 + @as(f64, @floatFromInt(j)) * std.math.pi / 2.0;
+                try d.add("{d:.3} {d:.3} {s} ", .{ cx + (140 - 6 * kf) * @cos(a), cy + (140 - 6 * kf) * @sin(a), if (j == 0) "m" else "l" });
+            }
+            try d.add("h W n {d:.2} {d:.2} {d:.2} rg 0 0 600 600 re f\n", .{ @as(f64, @floatFromInt(i % 7)) / 7, kf / 12, @as(f64, @floatFromInt(i % 3)) / 3 });
+        }
+        try d.add("Q\n", .{});
+    }
+    var p = try d.pdf("", "", &.{});
+    defer p.deinit(gpa);
+    var err: [128]u8 = undefined;
+    const h = capi.zpdf_open_memory(p.items.ptr, p.items.len, &err, err.len) orelse return error.OpenFailed;
+    defer capi.zpdf_close(h);
+    const L = 600;
+    const img = try gpa.alloc(u8, 2 * L * L * 3);
+    defer gpa.free(img);
+    const all = parallel.limit;
+    defer parallel.limit = all;
+    for ([_]usize{ 1, 2, 3, all }, 0..) |n, i| {
+        parallel.limit = n;
+        const out = if (i == 0) img[0 .. L * L * 3] else img[L * L * 3 ..];
+        try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, L, L, capi.FMT_RGB, out.ptr, 0));
+        if (i > 0) try std.testing.expect(std.mem.eql(u8, img[0 .. L * L * 3], out));
+    }
 }
