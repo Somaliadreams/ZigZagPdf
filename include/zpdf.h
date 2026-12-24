@@ -45,7 +45,7 @@ typedef struct zpdf_page_info {
     double width, height;
 } zpdf_page_info;
 
-/* Versión del motor, p. ej. "0.1.5". */
+/* Versión del motor, p. ej. "0.1.6". */
 const char *zpdf_version(void);
 
 /* Abre un PDF (proyectado en memoria). NULL si falla; entonces, si err no es NULL, deja allí el
