@@ -1029,6 +1029,13 @@ inline fn putPx(d: *[4]u8, px: [4]u8) void {
 /// Muestras por píxel y eje de los mosaicos por muestras (fillTilingSS).
 const SS_K = 4;
 
+/// Píxeles de zona hasta los que un mosaico se dibuja en 16 pasadas (y hasta 4 veces más, en 4).
+const TILE_PASS_AREA: usize = 1 << 21;
+/// Trabajo (operadores y copias) que puede sumar un mosaico entre todas sus pasadas.
+const TILE_PASS_WORK: usize = 1 << 21;
+/// Orden de las 16 pasadas (sitios de 4x4): matriz de Bayer, para repartir bien las primeras.
+const TILE_ORDER = [16]u8{ 0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12 };
+
 /// Relleno liso aplazado (ver Renderer.defer_dst).
 const DFill = struct {
     l0: u32,
@@ -1436,6 +1443,10 @@ pub const Renderer = struct {
     rec: ?*Recording = null,
     no_rec: bool = false,
     avg_k: f64 = 1,
+    /// dibujando un mosaico en varias pasadas (fillTilingSS)
+    tile_multi: bool = false,
+    /// copias de celdas dibujadas o repetidas en la página
+    tile_copies: usize = 0,
     no_ss: bool = false,
     /// Sobremuestreo del lienzo en curso respecto al dispositivo (texturas de grupo, véase
     /// TEX_OS_Q): el límite de los trazos finos (thinLimit) se mide en píxeles de dispositivo.
@@ -3494,8 +3505,15 @@ pub const Renderer = struct {
         const rot = @mod(page.rotate, 360);
         const dw: f64 = if (rot == 90 or rot == 270) ph else pw;
         const dh: f64 = if (rot == 90 or rot == 270) pw else ph;
-        const sx = @as(f64, @floatFromInt(wpx)) / @max(dw, 1e-300);
-        const sy = @as(f64, @floatFromInt(hpx)) / @max(dh, 1e-300);
+        const wf: f64 = @floatFromInt(wpx);
+        const hf: f64 = @floatFromInt(hpx);
+        var sx = wf / @max(dw, 1e-300);
+        var sy = hf / @max(dh, 1e-300);
+        // Si las medidas solo difieren de las proporciones de la página por el redondeo del lado menor a
+        // píxeles, la escala es la del mayor en los dos ejes: la página no se estira.
+        if (wf >= hf) {
+            if (@abs(dh * sx - hf) < 1) sy = sx;
+        } else if (@abs(dw * sy - wf) < 1) sx = sy;
         const t = Matrix.translate(-x0, -y0);
         const m: Matrix = switch (rot) {
             90 => .{ .a = 0, .b = sy, .c = sx, .d = 0, .e = 0, .f = 0 },
@@ -5410,6 +5428,7 @@ pub const Ctx = struct {
 
     /// Celdas menores que esto (en píxeles) se pintan con su color medio.
     const TILE_AVG_PX = 100.0 / 60.0;
+    const TILE_AVG_MULTI_PX = 0.5;
     /// Copias como máximo para dibujar un mosaico directamente (sin textura).
     const TILE_DIRECT_MAX = 4096;
 
@@ -5447,7 +5466,10 @@ pub const Ctx = struct {
         const ly = @sqrt(vy[0] * vy[0] + vy[1] * vy[1]);
         if (!(lx > 0 and ly > 0)) return false;
         const under: ?[3]f32 = if (tl.colored) null else if (ps.cs.pattern) |u| u.toRGB(ps.c[0..]) else .{ 0, 0, 0 };
-        if (r.avg_all or @max(lx, ly) < TILE_AVG_PX * r.ss * r.avg_k) {
+        // (al dibujar en varias pasadas hay muestras de sobra para celdas de un píxel o menos)
+        const fine = r.tile_multi and @max(lx, ly) >= TILE_AVG_MULTI_PX * r.ss and
+            (if (tileCopyRange(tl, m, region)) |n| n.count() <= TILE_DIRECT_MAX else false);
+        if (r.avg_all or (@max(lx, ly) < TILE_AVG_PX * r.ss * r.avg_k and !fine)) {
             const avg = c.tileAverage(po.ref.num, tl) orelse return r.avg_all;
             if (!(avg[3] > 0)) return true;
             const rgb: [3]f32 = under orelse .{ avg[0] / avg[3], avg[1] / avg[3], avg[2] / avg[3] };
@@ -5555,6 +5577,7 @@ pub const Ctx = struct {
                 if (interior and rec_state == .ok) {
                     const off = m.applyVec(@as(f64, @floatFromInt(i - rec_ij[0])) * tl.xstep, @as(f64, @floatFromInt(j - rec_ij[1])) * tl.ystep);
                     _ = copies_drawn.fetchAdd(1, .monotonic);
+                    r.tile_copies += 1;
                     try c.replay(&rec, off, false);
                     continue;
                 }
@@ -5599,6 +5622,7 @@ pub const Ctx = struct {
                 if (rec_edge and rec_state == .ok) {
                     const off = m.applyVec(@as(f64, @floatFromInt(i - rec_ij[0])) * tl.xstep, @as(f64, @floatFromInt(j - rec_ij[1])) * tl.ystep);
                     _ = copies_drawn.fetchAdd(1, .monotonic);
+                    r.tile_copies += 1;
                     try c.replay(&rec, off, true);
                     continue;
                 }
@@ -5615,6 +5639,7 @@ pub const Ctx = struct {
                         if (c.gs.clip_box.isEmpty()) continue;
                         const off = m.applyVec(@as(f64, @floatFromInt(i - rec_ij[0])) * tl.xstep, @as(f64, @floatFromInt(j - rec_ij[1])) * tl.ystep);
                         _ = copies_drawn.fetchAdd(1, .monotonic);
+                        r.tile_copies += 1;
                         try c.replay(&rec, off, true);
                         continue;
                     }
@@ -5632,6 +5657,7 @@ pub const Ctx = struct {
                 try sub.pushCvxRect(&cst, tl.bbox, ctm);
                 if (sub.gs.clip_box.isEmpty()) continue;
                 _ = copies_drawn.fetchAdd(1, .monotonic);
+                r.tile_copies += 1;
                 if (interior and rec_state == .none) {
                     rec.parent = r.rec;
                     r.rec = &rec;
@@ -5955,11 +5981,62 @@ pub const Ctx = struct {
     /// Mosaico dibujado a 4x4 muestras por píxel, cada muestra por su centro (sin suavizado):
     /// cada muestra cae en una sola copia, como en la geometría exacta, y la media de las 16 da
     /// el borde suavizado sin las costuras de componer copias semitransparentes.
+    ///
+    /// Con 16 muestras por píxel, los motivos menores que un píxel (mosaicos dentro de mosaicos)
+    /// salen con ruido. Así que se dibuja varias veces, cada una con las muestras un poco corridas
+    /// (`sample_shift`), y se promedia: 16 pasadas son 256 muestras por píxel, todas distintas.
     fn fillTilingSS(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule, tl: *const pattern.Tiling, m: Matrix, region: IRect, alpha: f64) !bool {
         const r = c.r;
         const gpa = r.gpa;
+        const w: usize = @intCast(region.w());
+        const h: usize = @intCast(region.h());
+        const passes: usize = if (w * h <= TILE_PASS_AREA) 16 else if (w * h <= 4 * TILE_PASS_AREA) 4 else 1;
+        if (passes == 1) return c.fillTilingPass(edges, rule, tl, m, region, alpha, null, .{ 0, 0 });
+        var small = Pixmap{ .r = .{ .x1 = @intCast(w), .y1 = @intCast(h) }, .data = try gpa.alloc(u8, w * h * 4) };
+        defer small.deinit(gpa);
+        const acc = try gpa.alloc(u16, w * h * 4);
+        defer gpa.free(acc);
+        @memset(acc, 0);
+        const side: usize = if (passes == 16) 4 else 2;
+        // Un mosaico muy pesado no se repite 16 veces. Se cuenta el trabajo de la primera pasada, no el
+        // tiempo: el dibujo no puede depender de lo ocupada que esté la máquina. (El reloj solo corta
+        // los que, repetidos, tardarían minutos.)
+        const t0 = std.time.nanoTimestamp();
+        const work0 = r.ops_count + r.tile_copies;
+        var limit = passes;
+        const was_multi = r.tile_multi;
+        r.tile_multi = true;
+        defer r.tile_multi = was_multi;
+        var done: usize = 0;
+        while (done < limit) {
+            // (salteadas: si hay que parar antes, las hechas siguen bien repartidas)
+            const k = if (passes == 16) TILE_ORDER[done] else ([4]u8{ 0, 3, 1, 2 })[done];
+            const sh = [2]f64{ (@as(f64, @floatFromInt(k % side)) + 0.5) / @as(f64, @floatFromInt(side)) - 0.5, (@as(f64, @floatFromInt(k / side)) + 0.5) / @as(f64, @floatFromInt(side)) - 0.5 };
+            if (!try c.fillTilingPass(edges, rule, tl, m, region, alpha, &small, sh)) return false;
+            for (acc, small.data[0 .. w * h * 4]) |*a, v| a.* += v;
+            done += 1;
+            if (done == 1) {
+                const work = (r.ops_count + r.tile_copies) -| work0;
+                if (prof_on) std.debug.print("mosaico: trabajo de una pasada {d}\n", .{work});
+                limit = @min(passes, std.math.clamp(TILE_PASS_WORK / @max(work, 1), 1, 16));
+            }
+            if (std.time.nanoTimestamp() - t0 > 20 * std.time.ns_per_s) break;
+        }
+        const n: u32 = @intCast(done);
+        for (small.data[0 .. w * h * 4], acc) |*v, a| v.* = @intCast((@as(u32, a) + n / 2) / n);
+        r.canvasReady(c.dst);
+        const full_cov = raster.regionCoverage(edges, rule, region) == .full;
+        try c.compositeSmall(&small, region.x0, region.y0, w, h, alpha, if (full_cov) null else edges, rule);
+        return true;
+    }
+
+    /// Una pasada: 4x4 muestras por píxel, corridas `sample_shift` (en muestras). Con `into` (del
+    /// tamaño de la zona) deja ahí el resultado en vez de pintarlo.
+    fn fillTilingPass(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule, tl: *const pattern.Tiling, m: Matrix, region: IRect, alpha: f64, into: ?*Pixmap, sample_shift: [2]f64) !bool {
+        const r = c.r;
+        const gpa = r.gpa;
         const S = 4;
-        if (try c.stampTiling1x(edges, rule, tl, m, region, alpha)) return true;
+        if (into == null and try c.stampTiling1x(edges, rule, tl, m, region, alpha)) return true;
         const w: usize = @intCast(region.w());
         const h_all: usize = @intCast(region.h());
         const hs: usize = std.math.clamp((1 << 20) / @max(w, 1), 1, h_all);
@@ -5972,7 +6049,7 @@ pub const Ctx = struct {
         defer big.deinit(big_alloc);
         const full_cov = raster.regionCoverage(edges, rule, region) == .full;
         // el resultado va directamente al lienzo si componerlo es copiar
-        const direct = full_cov and c.directOut(alpha);
+        const direct = into == null and full_cov and c.directOut(alpha);
         var small = Pixmap{ .r = .{ .x1 = @intCast(w), .y1 = @intCast(hs) }, .data = if (direct) &.{} else try gpa.alloc(u8, w * hs * 4) };
         defer if (!direct) small.deinit(gpa);
         var y0: usize = 0;
@@ -5984,7 +6061,7 @@ pub const Ctx = struct {
             const oy = region.y0 + @as(i32, @intCast(y0));
             const ox = region.x0;
             const sf: f64 = S;
-            const to_big = Matrix.translate(-@as(f64, @floatFromInt(ox)), -@as(f64, @floatFromInt(oy))).mul(Matrix.scaling(sf, sf));
+            const to_big = Matrix.translate(-@as(f64, @floatFromInt(ox)), -@as(f64, @floatFromInt(oy))).mul(Matrix.scaling(sf, sf)).mul(Matrix.translate(sample_shift[0], sample_shift[1]));
             // rellenos aplazados y dibujados por bandas en paralelo (si no hay ya otro lienzo así)
             const own_defer = r.defer_dst == null and !r.no_defer;
             if (own_defer) {
@@ -6040,7 +6117,9 @@ pub const Ctx = struct {
             };
             const red = Red{ .big = &big, .out = rout, .w = w };
             if (!reduced) parallel.forEach(hh, &red, Red.run);
-            if (!direct) try c.compositeSmall(&small, ox, oy, w, hh, alpha, if (full_cov) null else edges, rule);
+            if (into) |p| {
+                @memcpy(p.data[y0 * w * 4 ..][0 .. hh * w * 4], small.data[0 .. hh * w * 4]);
+            } else if (!direct) try c.compositeSmall(&small, ox, oy, w, hh, alpha, if (full_cov) null else edges, rule);
         }
         return true;
     }
@@ -8812,4 +8891,14 @@ test "interp: un fondo que acaba justo en el borde cubre la zona entera" {
             try std.testing.expectEqual(raster.Coverage.partial, Ctx.rectCoverage(less, m, reg));
         }
     }
+}
+
+test "la página no se estira al redondear sus medidas" {
+    var page = std.mem.zeroInit(docm.PageInfo, .{});
+    page.crop = .{ 0, 0, 612, 792 };
+    const m = Renderer.pageMatrix(page, 767, 992); // 766,5 de ancho
+    try std.testing.expectApproxEqAbs(@as(f64, 992.0 / 792.0), m.a, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, -992.0 / 792.0), m.d, 1e-12);
+    // si se pide estirada, se estira
+    try std.testing.expectApproxEqAbs(@as(f64, 2), Renderer.pageMatrix(page, 1224, 792).a, 1e-12);
 }

@@ -13,8 +13,9 @@ const Matrix = geom.Matrix;
 const IRect = geom.IRect;
 const Allocator = std.mem.Allocator;
 
-/// Líneas de muestras por fila.
-pub const SUB = 8;
+/// Líneas de muestras por fila. (Una aguja mucho más fina que la separación entre muestras solo
+/// enciende algunas, al azar: con 8 líneas eso se veía como ruido.)
+pub const SUB = 32;
 /// Vértices como mucho de una pieza.
 const MAXV = 16;
 /// Área de la región a partir de la cual no compensa.
@@ -25,7 +26,7 @@ pub const MAX_AREA: usize = 4 << 20;
 /// todas en un píxel cambiarían su color.
 const MAX_BACK: f64 = 1.0 / 1024.0;
 
-/// Muestras por línea y píxel según el tamaño de la región (la memoria se queda en unos 80 MB).
+/// Muestras por línea y píxel según el tamaño de la región (la memoria se queda en unos 300 MB).
 pub fn wordBits(area: usize) u8 {
     return if (area <= (5 << 18)) 64 else if (area <= (5 << 19)) 32 else 16;
 }
@@ -208,7 +209,17 @@ pub const Builder = struct {
 const F = @Vector(SUB, f32);
 /// Sitio de la primera muestra de cada línea dentro de su casilla (van der Corput: que las líneas
 /// de una fila no miren todas en las mismas columnas).
-const JIT: F = .{ 0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375 };
+const JIT: F = blk: {
+    var j: [SUB]f32 = undefined;
+    for (&j, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(@bitReverse(@as(LineIdx, i)))) + 0.5) / SUB;
+    break :blk j;
+};
+const LineIdx = std.math.Log2Int(std.meta.Int(.unsigned, SUB));
+const LINES: F = blk: {
+    var j: [SUB]f32 = undefined;
+    for (&j, 0..) |*v, i| v.* = i;
+    break :blk j;
+};
 
 /// Enciende en `buf` (filas de w píxeles, SUB palabras por píxel, desde la fila `base`) las muestras
 /// de `s` que caen en las filas [r0, r1).
@@ -225,7 +236,7 @@ pub fn add(comptime W: type, buf: []W, w: usize, base: usize, s: Span, r0: usize
     const len: F = @splat(@floatFromInt(s.t1 - s.t0));
     const top: F = @splat(@floatFromInt(w * BITS));
     const zero: F = @splat(0);
-    var k: F = @as(F, @splat(@floatFromInt(@as(i32, @intCast(ra * SUB)) - s.t0))) + F{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var k: F = @as(F, @splat(@floatFromInt(@as(i32, @intCast(ra * SUB)) - s.t0))) + LINES;
     for (ra..rb) |r| {
         defer k += @splat(SUB);
         const a = x + g * k - JIT;
@@ -233,7 +244,7 @@ pub fn add(comptime W: type, buf: []W, w: usize, base: usize, s: Span, r0: usize
         const ca = @max(@ceil(a), zero);
         const ce = @min(@ceil(e), top);
         const ok = (ca < ce) & (k >= zero) & (k < len);
-        var hit: u8 = @bitCast(ok);
+        var hit: std.meta.Int(.unsigned, SUB) = @bitCast(ok);
         if (hit == 0) continue;
         const ia: [SUB]i32 = @as(@Vector(SUB, i32), @intFromFloat(@min(ca, top)));
         const ie: [SUB]i32 = @as(@Vector(SUB, i32), @intFromFloat(@max(ce, zero)));

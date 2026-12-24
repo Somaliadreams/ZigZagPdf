@@ -27,9 +27,17 @@ const Allocator = std.mem.Allocator;
 
 /// Imagen reducida: RGBA8 premultiplicado (las máscaras solo usan A).
 pub const Reduced = struct {
+    /// lo que mide de verdad, en cajas: la última de cada fila y columna puede estar a medias
+    /// (0: todas enteras)
+    fw: f64 = 0,
+    fh: f64 = 0,
     w: usize,
     h: usize,
     px: []u8,
+    fn size(r: *const Reduced) [2]f64 {
+        return .{ if (r.fw > 0) r.fw else @floatFromInt(r.w), if (r.fh > 0) r.fh else @floatFromInt(r.h) };
+    }
+
     fn deinit(r: *Reduced, gpa: Allocator) void {
         gpa.free(r.px);
     }
@@ -62,7 +70,8 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     // factores de reducción: píxeles de imagen por píxel de dispositivo en cada eje
     const lx = vlen(ctm.applyVec(1, 0));
     const ly = vlen(ctm.applyVec(0, 1));
-    var img = try decodeReduced(c, d, s, &info, factor(info.w, lx), factor(info.h, ly)) orelse return;
+    const f = factors(info.w, info.h, lx, ly);
+    var img = try decodeReduced(c, d, s, &info, f[0], f[1]) orelse return;
     defer img.deinit(r.gpa);
     var alpha: ?Reduced = null;
     defer if (alpha) |*a| a.deinit(r.gpa);
@@ -72,7 +81,10 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
             // (dibujando solo la forma, la opacidad de la imagen no cuenta)
             if (sm == .stream and (!r.shape_only or c.gs.ais)) {
                 var ai = readInfo(c, sm.stream.dict, sm.stream, .alpha) catch null;
-                if (ai) |*aii| alpha = decodeReduced(c, sm.stream.dict, sm.stream, aii, factor(aii.w, lx), factor(aii.h, ly)) catch null;
+                if (ai) |*aii| {
+                    const fa = factors(aii.w, aii.h, lx, ly);
+                    alpha = decodeReduced(c, sm.stream.dict, sm.stream, aii, fa[0], fa[1]) catch null;
+                }
             }
         } else if (d.get("Mask")) |mo| {
             const mm = doc.resolve(mo);
@@ -82,24 +94,27 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
                 const md = mm.stream.dict;
                 const gray = !(doc.getDictKey(md, "ImageMask").getBool() orelse false) and md.get("ColorSpace") != null;
                 var mi = readInfo(c, md, mm.stream, if (gray) .alpha else .stencil) catch null;
-                if (mi) |*mii| alpha = decodeReduced(c, md, mm.stream, mii, factor(mii.w, lx), factor(mii.h, ly)) catch null;
+                if (mi) |*mii| {
+                    const fa = factors(mii.w, mii.h, lx, ly);
+                    alpha = decodeReduced(c, md, mm.stream, mii, fa[0], fa[1]) catch null;
+                }
             }
         }
     }
     const inv = ctm.invert() orelse return;
     const interpolate = (doc.getDictKey(d, "Interpolate").getBool() orelse false) or img.w < info.w or img.h < info.h;
     const pat = is_mask and c.gs.fill.cs.* == .pattern;
-    // máscara algo mayor que su sitio (menos del doble: no se ha reducido): coger un píxel de cada
-    // tantos se come líneas enteras y las tramas, así que se promedia lo que cubre cada píxel
-    const du = (@abs(inv.a) + @abs(inv.c)) * @as(f64, @floatFromInt(img.w));
-    const dv = (@abs(inv.b) + @abs(inv.d)) * @as(f64, @floatFromInt(img.h));
-    const area = is_mask and !interpolate and @max(du, dv) > 1.01 and @max(du, dv) < 4;
+    // imagen mayor que su sitio: coger un píxel de cada tantos se come líneas enteras y las tramas, así
+    // que cada píxel es la media de lo que cubre. La reducción por cajas enteras de decodeReduced se
+    // queda corta a propósito (factors): lo que falta lo hace esta media, con las fracciones de los bordes
+    const area = coverBox(inv, &img);
     const sh = ImgShader{
         .img = &img,
         .alpha = if (alpha) |*a| a else null,
         .inv = inv,
         .smooth = interpolate,
-        .area = if (area) .{ @max(1, du), @max(1, dv) } else null,
+        .area = area,
+        .alpha_area = if (alpha) |*a| coverBox(inv, a) else null,
         .stencil = if (is_mask and !pat) c.gs.fill.cs.toRGB(c.gs.fill.c[0..]) else null,
     };
     var edges = raster.Edges{};
@@ -166,9 +181,30 @@ fn vlen(v: [2]f64) f64 {
     return @sqrt(v[0] * v[0] + v[1] * v[1]);
 }
 
-fn factor(n: usize, dev_len: f64) usize {
+/// Lo que cubre un píxel de dispositivo, en píxeles de la imagen, si es más de uno en algún eje.
+fn coverBox(inv: Matrix, img: *const Reduced) ?[2]f64 {
+    const sz = img.size();
+    const du = vlen(.{ inv.a, inv.c }) * sz[0];
+    const dv = vlen(.{ inv.b, inv.d }) * sz[1];
+    return if (@max(du, dv) > 1.01) .{ du, dv } else null;
+}
+
+/// Píxeles de la imagen reducida como mucho (salvo que ya con una caja por píxel sean más).
+const MAX_REDUCED: usize = 1 << 25;
+
+/// Cajas de la primera reducción: que queden al menos 4 por píxel de dispositivo y eje (los bordes de
+/// los píxeles no caen entre cajas), o menos si serían demasiadas.
+fn factors(w: usize, h: usize, lx: f64, ly: f64) [2]usize {
+    var k: f64 = 4;
+    while (true) : (k -= 1) {
+        const f = [2]usize{ factor(w, lx, k), factor(h, ly, k) };
+        if (k == 1 or (w / f[0] + 1) *| (h / f[1] + 1) <= MAX_REDUCED) return f;
+    }
+}
+
+fn factor(n: usize, dev_len: f64, k: f64) usize {
     if (!(dev_len >= 1)) return @max(1, n);
-    const f = @floor(@as(f64, @floatFromInt(n)) / dev_len);
+    const f = @floor(@as(f64, @floatFromInt(n)) / (dev_len * k));
     if (!(f >= 1)) return 1;
     return @intFromFloat(@min(f, @as(f64, @floatFromInt(n))));
 }
@@ -605,7 +641,7 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
         };
         const job = Job{ .conv = &conv, .full = src.full, .row_bytes = src.row_bytes, .w = w, .h = h, .fx = fx, .fy = fy, .w2 = w2, .out = out };
         parallel.forEach(h2, &job, Job.run);
-        return .{ .w = w2, .h = h2, .px = out };
+        return .{ .w = w2, .h = h2, .px = out, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
     }
     const acc = try gpa.alloc(u32, w2 * 4);
     defer gpa.free(acc);
@@ -654,7 +690,7 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
         }
     }
     if (rows_in > 0 and oy < h2) flushRow(acc, out[oy * w2 * 4 ..][0 .. w2 * 4], w, fx, rows_in);
-    return .{ .w = w2, .h = h2, .px = out };
+    return .{ .w = w2, .h = h2, .px = out, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
 }
 
 /// Flate grande sin predictor: inflate paralelo y reducción en paralelo por bandas de filas.
@@ -906,7 +942,7 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
             inline for (0..4) |k| o[k] = @intCast(@min(255, (a[k] + nn / 2) / nn));
         }
     }
-    return .{ .w = w2, .h = h2, .px = out };
+    return .{ .w = w2, .h = h2, .px = out, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
 }
 
 /// col[i] += row[i] (bytes a u16).
@@ -1161,8 +1197,9 @@ const ImgShader = struct {
     alpha: ?*const Reduced,
     inv: Matrix,
     smooth: bool,
-    /// media de una caja de estos píxeles de imagen (solo la opacidad), en vez de una muestra
+    /// media de una caja de estos píxeles de imagen, en vez de una muestra
     area: ?[2]f64 = null,
+    alpha_area: ?[2]f64 = null,
     stencil: ?[3]f32,
 
     fn shader(s: *const ImgShader) canvas.Shader {
@@ -1211,15 +1248,15 @@ const ImgShader = struct {
     fn rowThunk(ctx: *const anyopaque, y: i32, x0: i32, out: [][4]f32) void {
         const s: *const ImgShader = @ptrCast(@alignCast(ctx));
         const py = @as(f64, @floatFromInt(y)) + 0.5;
-        if (s.area) |b| if (s.inv.b == 0 and s.inv.c == 0) return s.areaRow(b, py, x0, out);
+        if (s.area) |b| if (s.stencil != null and s.alpha == null and s.inv.b == 0 and s.inv.c == 0 and @max(b[0], b[1]) < 4 and @min(b[0], b[1]) >= 1) return s.areaRow(b, py, x0, out);
         for (out, 0..) |*o, i| {
             const px = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
             const uv = s.inv.apply(px, py);
             const u = std.math.clamp(uv[0], 0, 1);
             const v = std.math.clamp(1 - uv[1], 0, 1);
-            var p = if (s.area) |b| [4]f32{ 0, 0, 0, boxAlpha(s.img, u, v, b) } else sampleImg(s.img, u, v, s.smooth);
+            var p = if (s.area) |b| boxColor(s.img, uv[0], 1 - uv[1], b) else sampleImg(s.img, u, v, s.smooth);
             if (s.alpha) |a| {
-                const m = sampleImg(a, u, v, true)[3];
+                const m = if (s.alpha_area) |b| boxColor(a, uv[0], 1 - uv[1], b)[3] else sampleImg(a, u, v, true)[3];
                 p = .{ p[0] * m, p[1] * m, p[2] * m, p[3] * m };
             }
             if (s.stencil) |col| {
@@ -1283,18 +1320,79 @@ test "boxAlpha: media exacta de la caja" {
     try std.testing.expectApproxEqAbs(@as(f32, 0), boxAlpha(&img, 1, 1, .{ 1.5, 1.5 }), 1e-6);
 }
 
+/// Tramo [c - l/2, c + l/2) de una fila de n píxeles, recortado a ella; si cae fuera, el del borde.
+inline fn boxSpan(c: f64, l: f64, n: f64) [2]f64 {
+    const a = std.math.clamp(c - l / 2, 0, n);
+    const b = std.math.clamp(c + l / 2, 0, n);
+    if (b - a > 1e-9) return .{ a, b };
+    const q = std.math.clamp(@floor(c), 0, @ceil(n) - 1);
+    return .{ q, q + 1 };
+}
+
+/// Media (premultiplicada, 0..1) de la caja de box[0]×box[1] píxeles centrada en (u, v), que pueden
+/// quedar fuera: cuenta la parte que cae en la imagen, cada píxel según lo que entra de él.
+fn boxColor(img: *const Reduced, u: f64, v: f64, box: [2]f64) [4]f32 {
+    const V = @Vector(4, f32);
+    const wf, const hf = img.size();
+    const xs = boxSpan(u * wf, box[0], wf);
+    const ys = boxSpan(v * hf, box[1], hf);
+    const x0: usize = @intFromFloat(@min(xs[0], @ceil(wf) - 1));
+    const x1: usize = @min(img.w, @as(usize, @intFromFloat(@ceil(xs[1]))));
+    var y: usize = @intFromFloat(@min(ys[0], @ceil(hf) - 1));
+    const y1: usize = @min(img.h, @as(usize, @intFromFloat(@ceil(ys[1]))));
+    var sum: V = @splat(0);
+    while (y < y1) : (y += 1) {
+        const fy: f64 = @floatFromInt(y);
+        const wy: f32 = @floatCast(@min(ys[1], fy + 1) - @max(ys[0], fy));
+        const row = img.px[(y * img.w + x0) * 4 ..][0 .. (x1 - x0) * 4];
+        var line: V = @splat(0);
+        for (0..x1 - x0) |i| {
+            var wx: f32 = 1;
+            if (i == 0 or i + 1 == x1 - x0) {
+                const fx: f64 = @floatFromInt(x0 + i);
+                wx = @floatCast(@min(xs[1], fx + 1) - @max(xs[0], fx));
+            }
+            line += @as(V, @floatFromInt(@as(@Vector(4, u8), row[i * 4 ..][0..4].*))) * @as(V, @splat(wx));
+        }
+        sum += line * @as(V, @splat(wy));
+    }
+    const a: f32 = @floatCast((xs[1] - xs[0]) * (ys[1] - ys[0]) * 255);
+    return @min(sum / @as(V, @splat(a)), @as(V, @splat(1)));
+}
+
+test "boxColor: media exacta, también con la caja a medias fuera" {
+    // 4x1: negro, blanco, blanco, rojo
+    var px = [_]u8{ 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255 };
+    const img = Reduced{ .w = 4, .h = 1, .px = &px };
+    const eq = std.testing.expectApproxEqAbs;
+    // de 0,5 a 3,5: medio negro, dos blancos, medio rojo
+    const m = boxColor(&img, 0.5, 0.5, .{ 3, 1 });
+    try eq(@as(f32, 2.5 / 3.0), m[0], 1e-6);
+    try eq(@as(f32, 2.0 / 3.0), m[1], 1e-6);
+    try eq(@as(f32, 1), m[3], 1e-6);
+    // centrada en el borde izquierdo: solo la mitad de dentro
+    const e = boxColor(&img, 0, 0, .{ 3, 1 });
+    try eq(@as(f32, 0.5 / 1.5), e[0], 1e-6);
+    // reducida de a dos, de 7 píxeles: la última caja vale media
+    var half = img;
+    half.fw = 3.5;
+    try eq(@as(f32, 2.5 / 3.5), boxColor(&half, 0.5, 0.5, .{ 3.5, 1 })[0], 1e-6);
+    // fuera del todo: el píxel del borde
+    try eq(@as(f32, 1), boxColor(&img, 1.9, 3, .{ 1.5, 1.5 })[0], 1e-6);
+    try eq(@as(f32, 0), boxColor(&img, 1.9, 3, .{ 1.5, 1.5 })[1], 1e-6);
+}
+
 /// Muestra (premultiplicada, 0..1) en coordenadas normalizadas (u, v) con v = 0 arriba.
 fn sampleImg(img: *const Reduced, u: f64, v: f64, smooth: bool) [4]f32 {
-    const wf: f64 = @floatFromInt(img.w);
-    const hf: f64 = @floatFromInt(img.h);
+    const wf, const hf = img.size();
     if (!smooth) {
-        const x: usize = @intFromFloat(@min(wf - 1, @floor(u * wf)));
-        const y: usize = @intFromFloat(@min(hf - 1, @floor(v * hf)));
+        const x: usize = @intFromFloat(@min(@ceil(wf) - 1, @floor(u * wf)));
+        const y: usize = @intFromFloat(@min(@ceil(hf) - 1, @floor(v * hf)));
         const p = img.px[(y * img.w + x) * 4 ..][0..4];
         return .{ @as(f32, @floatFromInt(p[0])) / 255, @as(f32, @floatFromInt(p[1])) / 255, @as(f32, @floatFromInt(p[2])) / 255, @as(f32, @floatFromInt(p[3])) / 255 };
     }
-    const fx = std.math.clamp(u * wf - 0.5, 0, wf - 1);
-    const fy = std.math.clamp(v * hf - 0.5, 0, hf - 1);
+    const fx = std.math.clamp(u * wf - 0.5, 0, @ceil(wf) - 1);
+    const fy = std.math.clamp(v * hf - 0.5, 0, @ceil(hf) - 1);
     const x0: usize = @intFromFloat(@floor(fx));
     const y0: usize = @intFromFloat(@floor(fy));
     const x1 = @min(x0 + 1, img.w - 1);
