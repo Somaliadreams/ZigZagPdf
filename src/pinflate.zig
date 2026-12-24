@@ -525,6 +525,9 @@ const Slot = struct {
     piece: Piece = .{},
     k: usize = 0, // índice del trozo comprimido que ocupa la casilla
     state: std.atomic.Value(u8) = .init(S_FREE),
+    /// trozo al que le toca la casilla. Quien coge un trozo lo hace antes de cambiar `state`: sin
+    /// esto, si el sistema lo para ahí, otro da la vuelta al anillo y la ve libre.
+    turn: std.atomic.Value(usize) = .init(0),
     empty: bool = false, // sin inicio propio (o descartado): no aporta salida
     stop_k: usize = 0, // índice del trozo en cuyo inicio termina este
     bytes: usize = 0, // memoria de su salida (cuenta en U.inflight)
@@ -562,7 +565,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
         }
         gpa.free(slots);
     }
-    for (slots) |*sl| sl.* = .{};
+    for (slots, 0..) |*sl, i| sl.* = .{ .turn = .init(i) };
     const scratch = try gpa.alloc([]u8, nt);
     for (scratch) |*s| s.* = &.{};
     defer {
@@ -667,7 +670,8 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
             const k = u.next_decode.load(.acquire);
             if (k >= u.limit.load(.acquire)) return false;
             const sl = &u.slots[k % u.slots.len];
-            if (sl.state.load(.acquire) != S_FREE) return false;
+            // (en este orden: con el turno ya visto, `state` no puede ser el de la vuelta anterior)
+            if (sl.turn.load(.acquire) != k or sl.state.load(.acquire) != S_FREE) return false;
             if (k > u.chain_at.load(.acquire) and u.inflight.load(.acquire) > u.inflight_max) return false;
             if (u.cap_backlog and u.backlog.load(.acquire) > u.inflight_max) return false;
             if (u.next_decode.cmpxchgStrong(k, k + 1, .acq_rel, .acquire) != null) return true; // otro la cogió: reintentar
@@ -785,7 +789,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                 u.chain_at.store(pos + 1, .release);
                 if (sl.empty or pos < u.skip_until) {
                     u.release(sl);
-                    sl.state.store(S_FREE, .release);
+                    u.free(sl);
                     u.wake();
                     continue;
                 }
@@ -839,6 +843,11 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
             sl.piece.drop(u.pools);
             for (sl.t8.items) |b| u.pools.b8.put(b);
             sl.t8.clearRetainingCapacity();
+        }
+
+        fn free(u: *Self, sl: *Slot) void {
+            sl.turn.store(sl.k + u.slots.len, .release);
+            sl.state.store(S_FREE, .release);
         }
 
         /// En modo ordenado, traduce b16 -> t8 en paralelo antes de la entrega en orden.
@@ -905,13 +914,19 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                 if (sl.state.load(.acquire) != want_state) continue;
                 if (ordered and sl.seq != u.consume_seq.load(.acquire)) continue;
                 if (sl.state.cmpxchgStrong(want_state, S_CONSUMING, .acq_rel, .acquire) != null) continue;
+                if (ordered and sl.seq != u.consume_seq.load(.acquire)) {
+                    // entre mirarla y cogerla la entregó otro y ya lleva un trozo posterior
+                    sl.state.store(want_state, .release);
+                    u.wake();
+                    continue;
+                }
                 const t0 = std.time.nanoTimestamp();
                 u.consume(sl, w);
                 _ = u.t_cons.fetchAdd(@intCast(std.time.nanoTimestamp() - t0), .monotonic);
                 _ = u.backlog.fetchSub(sl.bytes, .acq_rel);
                 u.release(sl);
                 if (ordered) _ = u.consume_seq.fetchAdd(1, .acq_rel);
-                sl.state.store(S_FREE, .release);
+                u.free(sl);
                 _ = u.pending.fetchSub(1, .acq_rel);
                 u.wake();
                 return true;

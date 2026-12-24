@@ -2,6 +2,7 @@
 const std = @import("std");
 const inflate = @import("inflate.zig");
 const pinflate = @import("pinflate.zig");
+const heap = @import("heap.zig");
 
 pub const Error = error{ OutOfMemory, BadData, Unsupported };
 
@@ -303,7 +304,9 @@ fn flateParallel(gpa: std.mem.Allocator, in: []const u8, hint: usize, max_out: u
     errdefer sk.out.deinit(gpa);
     try sk.out.ensureTotalCapacity(gpa, @min(if (hint > 0) hint else in.len * 4, max_out));
     const start = inflate.skipZlibHeader(in);
-    _ = try pinflate.runHint(gpa, in[start..], &sk, hint);
+    // (`gpa` puede ser una arena, que no admite varios hilos: solo para la salida, que se entrega
+    // de uno en uno; los bloques, que piden todos a la vez, del asignador general)
+    _ = try pinflate.runHint(heap.gpa, in[start..], &sk, hint);
     return sk.out.toOwnedSlice(gpa);
 }
 
@@ -323,4 +326,50 @@ test "RunLength y LZW paran al llegar al tope" {
     const lz = try lzw(gpa, &([_]u8{0} ** 9000), true, 100);
     defer gpa.free(lz);
     try std.testing.expect(lz.len >= 100 and lz.len < 100 + 4096);
+}
+
+test "flate en paralelo no usa el asignador de quien llama desde dos hilos a la vez" {
+    // (con una arena, dos hilos recibían la misma memoria: fuentes incrustadas de más de 4 MB)
+    const Solo = struct {
+        busy: std.atomic.Value(bool) = .init(false),
+        bad: std.atomic.Value(bool) = .init(false),
+        const vt = std.mem.Allocator.VTable{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+        fn in(ctx: *anyopaque) *@This() {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (s.busy.swap(true, .acq_rel)) s.bad.store(true, .release);
+            std.Thread.sleep(std.time.ns_per_ms); // que dos a la vez coincidan
+            return s;
+        }
+        fn alloc(ctx: *anyopaque, n: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const s = in(ctx);
+            defer s.busy.store(false, .release);
+            return std.heap.smp_allocator.rawAlloc(n, al, ra);
+        }
+        fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+            const s = in(ctx);
+            defer s.busy.store(false, .release);
+            return std.heap.smp_allocator.rawResize(m, al, n, ra);
+        }
+        fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+            const s = in(ctx);
+            defer s.busy.store(false, .release);
+            return std.heap.smp_allocator.rawRemap(m, al, n, ra);
+        }
+        fn free(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+            const s = in(ctx);
+            defer s.busy.store(false, .release);
+            std.heap.smp_allocator.rawFree(m, al, ra);
+        }
+    };
+    const z = @embedFile("testdata/chunks.z");
+    const want = @embedFile("testdata/chunks.bin");
+    var solo = Solo{};
+    const a = std.mem.Allocator{ .ptr = &solo, .vtable = &Solo.vt };
+    // (dando por grande la salida, los trozos son de los más pequeños: aquí, cuatro)
+    for (0..4) |_| {
+        const out = try flateParallel(a, z, 16 << 20, 1 << 30);
+        defer a.free(out);
+        try std.testing.expectEqualSlices(u8, want, out);
+    }
+    try std.testing.expect(!solo.bad.load(.acquire));
 }
