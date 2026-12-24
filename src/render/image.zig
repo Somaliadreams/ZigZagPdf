@@ -48,6 +48,7 @@ pub const Reduced = struct {
 /// Imágenes grandes ya reducidas, para las páginas que ponen la misma muchas veces al mismo tamaño
 /// (descomprimir y reducir cada vez una de 150 megapíxeles son segundos).
 pub const Cache = struct {
+    /// `cs`: el de los recursos al que se refiere la imagen por su nombre (csKey); 0 si va en ella
     const Key = struct { num: u32, kind: Kind, cs: usize, fx: usize, fy: usize };
     const Entry = struct { img: Reduced, w: usize, h: usize };
     /// píxeles a partir de los que se guardan, y memoria como mucho
@@ -71,12 +72,23 @@ pub const Cache = struct {
     }
 };
 
+/// Qué espacio de color de los recursos usa la imagen, para la clave de la caché. Si va escrito en ella,
+/// con su número de objeto basta; un nombre puede ser otro con otros recursos. (El *CS no vale: color.load
+/// crea uno nuevo en cada llamada, salvo los de dispositivo.)
+fn csKey(c: *interp.Ctx, d: Dict) usize {
+    const doc = c.r.doc;
+    const n = doc.resolve(d.get("ColorSpace") orelse return 0).getName() orelse return 0;
+    const rd = doc.resolve(c.res.get("ColorSpace") orelse return 0).getDict() orelse return 0;
+    const v = rd.get(n) orelse return 0;
+    return if (v == .ref) v.ref.num else @intFromPtr(rd.entries.ptr);
+}
+
 /// decodeReduced, o lo que ya dio con la misma imagen y las mismas cajas.
 fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]usize) !?Reduced {
     const gpa = c.r.gpa;
     const k = &c.r.img_cache;
     if (s.ref.num == 0 or info.w *| info.h < Cache.MIN_PX) return decodeReduced(c, d, s, info, f[0], f[1]);
-    const key = Cache.Key{ .num = s.ref.num, .kind = info.kind, .cs = @intFromPtr(info.cs), .fx = f[0], .fy = f[1] };
+    const key = Cache.Key{ .num = s.ref.num, .kind = info.kind, .cs = csKey(c, d), .fx = f[0], .fy = f[1] };
     if (k.map.get(key)) |e| {
         info.w = e.w;
         info.h = e.h;
