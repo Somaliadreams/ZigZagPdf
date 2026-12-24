@@ -327,7 +327,8 @@ const RowSource = struct {
         if (n < rs.row.len) @memset(rs.row[n..], 0);
         if (rs.pred == 2) {
             // TIFF: diferencias horizontales (8 bits)
-            if (rs.bpc == 8) {
+            // (/Colors no tiene por qué cuadrar con la imagen: puede pasar de la fila entera)
+            if (rs.bpc == 8 and rs.colors < rs.row_bytes) {
                 for (rs.colors..rs.row_bytes) |i| rs.row[i] +%= rs.row[i - rs.colors];
             }
         }

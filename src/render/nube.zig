@@ -20,6 +20,11 @@ const MAXV = 16;
 /// Área de la región a partir de la cual no compensa.
 pub const MAX_AREA: usize = 4 << 20;
 
+/// Área (px²) que pueden sumar en total las piezas que giran al revés que las demás. Al redondear sus
+/// coordenadas, un triángulo casi degenerado puede darse la vuelta; por debajo de esto ni juntándose
+/// todas en un píxel cambiarían su color.
+const MAX_BACK: f64 = 1.0 / 1024.0;
+
 /// Muestras por línea y píxel según el tamaño de la región (la memoria se queda en unos 80 MB).
 pub fn wordBits(area: usize) u8 {
     return if (area <= (5 << 18)) 64 else if (area <= (5 << 19)) 32 else 16;
@@ -35,8 +40,8 @@ pub const Builder = struct {
     m: Matrix,
     region: IRect,
     stk: std.ArrayList([2]f64) = .empty,
-    /// sentido de giro común
-    sign: i8 = 0,
+    /// área (px²) de las piezas que giran en cada sentido
+    turn: [2]f64 = .{ 0, 0 },
     pieces: usize = 0,
     needles: usize = 0,
 
@@ -118,8 +123,8 @@ pub const Builder = struct {
         }
         if (area2 == 0) return true;
         const sg: i8 = if (area2 > 0) 1 else -1;
-        if (b.sign == 0) b.sign = sg;
-        if (sg != b.sign) return false;
+        b.turn[@intFromBool(sg > 0)] += @abs(area2) / 2;
+        if (@min(b.turn[0], b.turn[1]) > MAX_BACK) return false;
         if (n > 3 and !convex(p[0..n], sg)) return false;
         b.pieces += 1;
         const width = @abs(area2) / @sqrt(long2) / (if (n == 3) @as(f64, 1) else 2);
@@ -358,6 +363,25 @@ test "nube: la unión no cuenta dos veces los solapes" {
         try std.testing.expectEqual(@as(f32, 1), img[y * 50 + 21]);
         try std.testing.expectEqual(@as(f32, 0), img[y * 50 + 22]);
     }
+    // una pieza diminuta del revés (un triángulo que el redondeo ha dado la vuelta) no lo cambia, ni
+    // al final ni al principio
+    var q = Path{};
+    defer q.deinit(gpa);
+    try q.moveTo(gpa, 30, 5);
+    try q.lineTo(gpa, 30, 5.0001);
+    try q.lineTo(gpa, 30.0001, 5);
+    try q.close(gpa);
+    const speck = q.verbs.items.len;
+    try q.verbs.appendSlice(gpa, p.verbs.items);
+    try q.pts.appendSlice(gpa, p.pts.items);
+    try q.verbs.appendSlice(gpa, q.verbs.items[0..speck]);
+    try q.pts.appendSlice(gpa, q.pts.items[0..3]);
+    const im2 = try gpa.alloc(f32, 50 * 50);
+    defer gpa.free(im2);
+    @memset(im2, 0);
+    const sink2 = TestSink{ .img = im2, .w = 50 };
+    try std.testing.expect(try fill(gpa, &q, .{}, .{ .x1 = 50, .y1 = 50 }, &sink2));
+    for (img, im2) |a, c| try std.testing.expectApproxEqAbs(a, c, 1.0 / 255.0);
     // con giros opuestos la regla no nula no es la unión: no se acepta
     try p.moveTo(gpa, 30, 5);
     try p.lineTo(gpa, 30, 45);

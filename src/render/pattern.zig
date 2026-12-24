@@ -44,11 +44,23 @@ pub const Tiling = struct {
         if (t.xstep == 0 or t.ystep == 0 or !std.math.isFinite(t.xstep) or !std.math.isFinite(t.ystep)) return error.Bad;
         return t;
     }
+
+    /// A cuántas copias de distancia, en cada eje, puede llegar al periodo lo de una celda (una /BBox
+    /// mayor que el paso). Con celdas tan solapadas que serían más de MAX_REACH, solo las cercanas.
+    pub fn reach(t: *const Tiling) [2]i64 {
+        const nx = @max(1, @ceil((t.bbox.x1 - t.bbox.x0) / @abs(t.xstep)) + 1);
+        const ny = @max(1, @ceil((t.bbox.y1 - t.bbox.y0) / @abs(t.ystep)) + 1);
+        if (nx * ny <= MAX_REACH) return .{ @intFromFloat(nx), @intFromFloat(ny) };
+        return .{ @intFromFloat(@min(nx, 8)), @intFromFloat(@min(ny, 8)) };
+    }
 };
 
 /// Clave de la caché de texturas de celda: el contenido de la textura solo depende del patrón,
 /// de su tamaño en píxeles y del modo de dibujo.
 pub const TexKey = struct { tl: usize, tw: u32, th: u32, ss: u32, avg: bool };
+
+/// Copias que como mucho se dibujan en un periodo.
+const MAX_REACH: f64 = 2048;
 
 pub const Inst = struct {
     pix: *const Pixmap,
@@ -86,10 +98,7 @@ pub const Inst = struct {
         pix.* = try Pixmap.init(r.gpa, .{ .x1 = @intFromFloat(tw), .y1 = @intFromFloat(th) });
         errdefer pix.deinit(r.gpa);
         // copias vecinas que caen en el periodo
-        const bw = tl.bbox.x1 - tl.bbox.x0;
-        const bh = tl.bbox.y1 - tl.bbox.y0;
-        const nx: i64 = @intFromFloat(std.math.clamp(@ceil(bw / ax) + 1, 1, 8));
-        const ny: i64 = @intFromFloat(std.math.clamp(@ceil(bh / ay) + 1, 1, 8));
+        const nx, const ny = tl.reach();
         r.depth += 1;
         defer r.depth -= 1;
         var j: i64 = -ny;

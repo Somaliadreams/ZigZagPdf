@@ -57,6 +57,7 @@ pub const Crypt = struct {
     const Named = struct { name: []const u8, method: Method };
 
     pub fn deinit(self: *Crypt, gpa: std.mem.Allocator) void {
+        for (self.named[0..self.nnamed]) |n| gpa.free(n.name);
         gpa.destroy(self);
     }
 
@@ -64,8 +65,8 @@ pub const Crypt = struct {
         const filter = doc.resolve(ed.get("Filter") orelse syn.Obj.null);
         if (!filter.isName("Standard")) return error.Unsupported;
         const c = try gpa.create(Crypt);
-        errdefer gpa.destroy(c);
         c.* = .{};
+        errdefer c.deinit(gpa);
         const v = doc.resolve(ed.get("V") orelse syn.Obj{ .int = 0 }).asInt() orelse 0;
         c.r = doc.resolve(ed.get("R") orelse syn.Obj{ .int = 2 }).asInt() orelse 2;
         var length = doc.resolve(ed.get("Length") orelse syn.Obj{ .int = 40 }).asInt() orelse 40;
@@ -82,7 +83,8 @@ pub const Crypt = struct {
             if (cf) |d| for (d.entries) |e| {
                 if (c.nnamed == c.named.len) break;
                 var other = length; // (la longitud de la clave la dan los que se usan)
-                c.named[c.nnamed] = .{ .name = e.key, .method = methodFor(doc, cf, e.key, &other) };
+                // (nombre propio: el diccionario puede venir de un object stream que se suelta al acabar)
+                c.named[c.nnamed] = .{ .name = try gpa.dupe(u8, e.key), .method = methodFor(doc, cf, e.key, &other) };
                 c.nnamed += 1;
             };
             c.eff = methodFor(doc, cf, doc.resolve(ed.get("EFF") orelse syn.Obj.null).getName() orelse stmf, &length);

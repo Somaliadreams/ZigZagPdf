@@ -1026,8 +1026,18 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
         if (neg or period <= 0 or !std.math.isFinite(period)) {
             dash = &.{};
         } else if (period * m.scale() < 1.0) {
-            // Guiones más pequeños que un píxel: se ve su tono medio.
-            ink = on / period;
+            // Guiones más pequeños que un píxel: se ve su tono medio. Con remate, cada guion se mete
+            // medio ancho en los huecos de sus lados: solo queda sin tinta lo que no alcanzan.
+            if (style.cap == .butt) {
+                ink = on / period;
+            } else {
+                const reps: usize = if (dash.len % 2 == 1) 2 else 1;
+                var bare: f64 = 0;
+                for (0..dash.len * reps) |i| {
+                    if (i % 2 == 1) bare += @max(0, dash[i % dash.len] - 2 * hw);
+                }
+                ink = 1 - bare / period;
+            }
             dash = &.{};
         }
     }
@@ -1121,7 +1131,8 @@ const Stroker = struct {
         // posición inicial dentro del patrón
         while (true) {
             const seg = d[idx % d.len];
-            if (phase < seg) break;
+            // (un guion de longitud 0 justo al empezar también se pinta: es un punto)
+            if (phase < seg or (on and phase == 0)) break;
             phase -= seg;
             idx += 1;
             on = !on;
@@ -1142,7 +1153,13 @@ const Stroker = struct {
                 const q = [2]f64{ a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t };
                 if (on) {
                     try cur.append(s.gpa, q);
-                    try s.polyline(cur.items, false);
+                    if (s.style.cap == .square and cur.items.len == 2 and samePt(cur.items[0], q)) {
+                        // guion de longitud 0: el cuadrado sigue la dirección de la línea
+                        const u = unit(pts[i - 1], b);
+                        const e0 = [2]f64{ q[0] - u[0] * s.hw, q[1] - u[1] * s.hw };
+                        const e1 = [2]f64{ q[0] + u[0] * s.hw, q[1] + u[1] * s.hw };
+                        try s.segQuad(e0, e1, e0, e1);
+                    } else try s.polyline(cur.items, false);
                     cur.clearRetainingCapacity();
                 } else {
                     try cur.append(s.gpa, q);
@@ -1794,4 +1811,37 @@ test "raster: trazo de longitud cero ISO 8.4.3.3" {
     try std.testing.expect(sum_r > 0);
     try std.testing.expectEqual(@as(f64, 0), sum_s);
     try std.testing.expectEqual(@as(f64, 0), sum_b);
+}
+
+test "raster: guiones de longitud cero y diminutos con remate" {
+    const gpa = std.testing.allocator;
+    var p = Path{};
+    defer p.deinit(gpa);
+    try p.moveTo(gpa, 10, 10);
+    try p.lineTo(gpa, 40, 50); // 50 de largo, dirección (3/5, 4/5)
+    // un hueco más largo que la línea: solo se ve el primer punto
+    var e = Edges{};
+    defer e.deinit(gpa);
+    _ = try strokePath(gpa, &p, .{}, .{ .width = 4, .cap = .round, .dash = &.{ 0, 60 } }, &e);
+    try std.testing.expect(e.lines.items.len > 0);
+    try std.testing.expectApproxEqAbs(@as(f64, 8), e.minx, 0.25);
+    try std.testing.expectApproxEqAbs(@as(f64, 12), e.maxx, 0.25);
+    // con remate cuadrado, girado con la línea: media diagonal en x = 2·(3/5 + 4/5)
+    e.reset();
+    _ = try strokePath(gpa, &p, .{}, .{ .width = 4, .cap = .square, .dash = &.{ 0, 60 } }, &e);
+    try std.testing.expectApproxEqAbs(@as(f64, 10 - 2.8), e.minx, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 10 + 2.8), e.maxx, 1e-3);
+    // desfasado, el punto queda antes de la línea: nada
+    e.reset();
+    _ = try strokePath(gpa, &p, .{}, .{ .width = 4, .cap = .round, .dash = &.{ 0, 60 }, .dash_phase = 1 }, &e);
+    try std.testing.expectEqual(@as(usize, 0), e.lines.items.len);
+    // guiones de milésimas: a medias a tope, macizos si los remates tapan los huecos
+    const d = [_]f64{ 0.0007, 0.0007 };
+    e.reset();
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), try strokePath(gpa, &p, .{}, .{ .width = 4, .dash = &d }, &e), 1e-9);
+    e.reset();
+    try std.testing.expectEqual(@as(f64, 1), try strokePath(gpa, &p, .{}, .{ .width = 4, .cap = .square, .dash = &d }, &e));
+    // y si no llegan a taparlos, lo que falta
+    e.reset();
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), try strokePath(gpa, &p, .{}, .{ .width = 0.1, .cap = .square, .dash = &.{ 0.2, 0.2 } }, &e), 1e-9);
 }

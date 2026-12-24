@@ -280,3 +280,55 @@ test "contenido: un grupo repetido toma el color, el grosor y los guiones de cad
     try expectRgb(img, 133 + 15, 200 - 55, .{ 0, 255, 0 }); // de 40
     try expectRgb(img, 166 + 15, 200 - 50, .{ 255, 255, 255 }); // hueco del guion
 }
+
+test "contenido: relleno y trazo con transparencia de un path gigante son un solo objeto" {
+    for ([_][]const u8{ "b", "b*" }) |op| {
+        var d = Doc{};
+        try d.add("/G gs 1 0 0 rg 0 0 1 RG 60 w 150 150 m\n", .{});
+        // un cuadrado de 300 con miles de puntos en cada lado (sale por bloques)
+        const n = 12000;
+        for (1..4 * n) |i| {
+            const t = 300 * @as(f64, @floatFromInt(i % n)) / n;
+            const p: [2]f64 = switch (i / n) {
+                0 => .{ t, 0 },
+                1 => .{ 300, t },
+                2 => .{ 300 - t, 300 },
+                else => .{ 0, 300 - t },
+            };
+            try d.add("{d:.3} {d:.3} l\n", .{ 150 + p[0], 150 + p[1] });
+        }
+        try d.add("{s}\n", .{op});
+        const img = try d.check("/ExtGState<</G<</CA .4/ca .4>>>>", "", &.{});
+        defer gpa.free(img);
+        try expectRgb(img, 100, 100, .{ 255, 153, 153 }); // relleno
+        try expectRgb(img, 45, 100, .{ 153, 153, 255 }); // trazo por fuera
+        try expectRgb(img, 55, 100, .{ 153, 153, 255 }); // y por dentro: el relleno no se ve debajo
+    }
+}
+
+test "contenido: mosaico con la celda mucho más ancha que el paso" {
+    // solo pinta el final de una celda de 500, y el paso es 30: entre todas lo cubren entero
+    for ([_][]const u8{ "/PaintType 1", "/PaintType 2" }, 0..) |pt, i| {
+        for ([_]u32{ 30, 2 }) |step| {
+            var d = Doc{};
+            try d.add("{s} scn 60 60 480 480 re f\n", .{if (i == 0) "/Pattern cs /P" else "/U cs 0 0 1 /P"});
+            const cel = if (i == 0) "0 0 1 rg 470 0 30 30 re f" else "470 0 30 30 re f";
+            var b: [256]u8 = undefined;
+            const o = try std.fmt.bufPrint(&b, "<</PatternType 1{s}/TilingType 1/BBox[0 0 500 30]/XStep {d}/YStep 30/Resources<<>>/Length {d}>>\nstream\n{s}\nendstream", .{ pt, step, cel.len, cel });
+            const img = try d.check("/ColorSpace<</U[/Pattern/DeviceRGB]>>/Pattern<</P 5 0 R>>", "", &.{o});
+            defer gpa.free(img);
+            for (0..14) |k| try expectRgb(img, 30 + 10 * k, 100, .{ 0, 0, 255 });
+        }
+    }
+}
+
+test "imagen: /Predictor 2 con más /Colors que bytes tiene la fila" {
+    var d = Doc{};
+    try d.add("600 0 0 600 0 0 cm /I Do\n", .{});
+    // (Flate sin comprimir de 8 bytes a 128)
+    const z = "7801010800f7ff8080808080808080";
+    var b: [400]u8 = undefined;
+    const o = try std.fmt.bufPrint(&b, "<</Type/XObject/Subtype/Image/Width 1/Height 8/BitsPerComponent 8/ColorSpace/DeviceGray/Filter[/ASCIIHexDecode/FlateDecode]" ++
+        "/DecodeParms[null<</Predictor 2/Colors 32/Columns 1/BitsPerComponent 8>>]/Length {d}>>\nstream\n{s}>\nendstream", .{ z.len + 1, z });
+    gpa.free(try d.check("/XObject<</I 5 0 R>>", "", &.{o}));
+}

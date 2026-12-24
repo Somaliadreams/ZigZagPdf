@@ -4690,8 +4690,8 @@ pub const Ctx = struct {
             K("f"), K("F") => try c.paint(.nonzero, false, false),
             K("f*") => try c.paint(.evenodd, false, false),
             K("B"), K("B*"), K("b"), K("b*") => {
-                // con transparencia, un solo objeto (los paths gigantes ya han salido por bloques)
-                if (knockout.oneObject(c) and r.big == null and !c.ocHidden()) return knockout.fillStroke(c, k);
+                // con transparencia, un solo objeto (un path gigante, que ha salido por bloques, se rehace)
+                if (knockout.oneObject(c) and !c.ocHidden() and try c.wholePath()) return knockout.fillStroke(c, k);
                 try c.paint(if (k == K("B") or k == K("b")) .nonzero else .evenodd, true, k == K("b") or k == K("b*"));
             },
             K("n") => try c.paint(null, false, false),
@@ -5127,13 +5127,31 @@ pub const Ctx = struct {
                 .region = region,
                 .wdev = wdev,
                 .cap = c.gs.cap,
-                // las mismas condiciones que en paint
-                .thin_ok = lw > 0 and wdev < c.thinLimit() and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and r.ss == 1,
+                // las mismas condiciones que en paint (con transparencia puede hacer falta entero: wholePath)
+                .thin_ok = !knockout.oneObject(c) and lw > 0 and wdev < c.thinLimit() and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and r.ss == 1,
                 .area_ok = r.ss == 1 and c.gs.cvx == null and !c.center_mode and !c.clip_center and fill_solid and r.rec == null and !r.avg_all,
                 .needle_ok = r.ss == 1 and c.gs.cvx == null and fill_solid and !region.isEmpty() and region.area() <= nube.MAX_AREA,
             });
         }
         try r.big.?.spill(&r.path);
+    }
+
+    /// Deja en r.path el path entero aunque haya salido por bloques. false: ya no se puede (va por
+    /// acumuladores, que solo se eligen sin transparencia al empezar el path).
+    fn wholePath(c: *Ctx) !bool {
+        const r = c.r;
+        const b = r.big orelse return true;
+        if (b.p.thin_ok) return false;
+        b.finishBuild(&r.path) catch |e| {
+            r.big = null;
+            b.destroy();
+            r.path.reset();
+            return e;
+        };
+        r.big = null;
+        defer b.destroy();
+        try b.materialize(&r.path);
+        return true;
     }
 
     /// Pintado de un path gigante: lo mismo que paint con el path entero.
@@ -6357,10 +6375,7 @@ pub const Ctx = struct {
         const to_tex = Matrix.translate(-tl.bbox.x0, -tl.bbox.y0).mul(Matrix.scaling(S / ax, S / ay));
         r.depth += 1;
         // copias vecinas que caen en el periodo (contenido que se sale de la BBox de una copia)
-        const bw = tl.bbox.x1 - tl.bbox.x0;
-        const bh = tl.bbox.y1 - tl.bbox.y0;
-        const nx: i64 = @intFromFloat(std.math.clamp(@ceil(bw / ax) + 1, 1, 4));
-        const ny: i64 = @intFromFloat(std.math.clamp(@ceil(bh / ay) + 1, 1, 4));
+        const nx, const ny = tl.reach();
         var j: i64 = -ny;
         while (j <= ny) : (j += 1) {
             var i: i64 = -nx;

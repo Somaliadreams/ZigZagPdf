@@ -573,6 +573,8 @@ pub const Doc = struct {
         var last_trailer: ?Dict = null;
         var stms: std.ArrayList(u32) = .empty;
         defer stms.deinit(self.gpa);
+        var xrefs: std.ArrayList(usize) = .empty; // xref streams
+        defer xrefs.deinit(self.gpa);
         var pos: usize = 0;
         while (std.mem.indexOfPos(u8, d, pos, "obj")) |p| {
             pos = p + 3;
@@ -599,23 +601,34 @@ pub const Doc = struct {
             // ¿object stream?
             const look = d[p + 3 .. @min(d.len, p + 3 + 200)];
             if (std.mem.indexOf(u8, look, "/ObjStm") != null) try stms.append(self.gpa, num);
-            if (std.mem.indexOf(u8, look, "/XRef") != null) {
-                if (self.parseIndirectAt(ns, null)) |xo| {
-                    if (xo.getDict()) |xd| {
-                        if (xd.get("Root") != null) last_trailer = xd;
-                    }
-                } else |_| {}
-            }
+            if (std.mem.indexOf(u8, look, "/XRef") != null) try xrefs.append(self.gpa, ns);
         }
-        // trailers
-        pos = 0;
-        while (std.mem.indexOfPos(u8, d, pos, "trailer")) |p| {
-            pos = p + 7;
+        // Vale el último trailer con /Root y, si no hay, el último xref stream. Desde el final y con un
+        // tope de intentos: uno roto puede obligar a leer hasta el final del fichero, y puede haber miles.
+        const tries = 16 + (128 << 20) / (d.len + 1);
+        var left = tries;
+        var end = d.len;
+        while (left > 0) : (left -= 1) {
+            const p = std.mem.lastIndexOf(u8, d[0..end], "trailer") orelse break;
+            end = p;
             var ps = syn.Parser.init(d, self.arena());
             ps.lex.pos = p + 7;
             const t = ps.parseObj() catch continue;
-            if (t.getDict()) |td| {
-                if (td.get("Root") != null) last_trailer = td;
+            const td = t.getDict() orelse continue;
+            if (td.get("Root") == null) continue;
+            last_trailer = td;
+            break;
+        }
+        if (last_trailer == null) {
+            var i = xrefs.items.len;
+            left = tries;
+            while (i > 0 and left > 0) : (left -= 1) {
+                i -= 1;
+                const xo = self.parseIndirectAt(xrefs.items[i], null) catch continue;
+                const xd = xo.getDict() orelse continue;
+                if (xd.get("Root") == null) continue;
+                last_trailer = xd;
+                break;
             }
         }
         if (last_trailer) |t| {
@@ -2519,4 +2532,23 @@ test "cifrado que solo afecta a los adjuntos: sin contraseña se ve la página, 
     try std.testing.expectError(Error.Encrypted, d.decodeStreamRaw(d.getObj(.{ .num = 7 }).stream, std.testing.allocator, 100));
     // si los streams van cifrados, no se abre
     try std.testing.expectError(Error.Encrypted, testDoc(&.{ cat, pages, page, plain, page2, own, file, enc("StdCF") }, "/Encrypt 8 0 R"));
+}
+
+test "reconstrucción: miles de trailer rotos no se leen todos, y vale el último bueno" {
+    const gpa = std.testing.allocator;
+    var f: std.ArrayList(u8) = .empty;
+    defer f.deinit(gpa);
+    try f.appendSlice(gpa, "%PDF-1.7\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n2 0 obj\n<</Type/Pages/Kids[3 0 R]/Count 1>>\nendobj\n" ++
+        "3 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>\nendobj\ntrailer\n<</Root 7 0 R>>\ntrailer\n<</Root 1 0 R>>\ntrailer\n<</Size 4>>\n");
+    {
+        const d = try Doc.openMemory(gpa, f.items);
+        defer d.close();
+        try std.testing.expectEqual(@as(usize, 1), d.page_count);
+    }
+    for (0..200000) |_| try f.appendSlice(gpa, "trailer(");
+    var t = try std.time.Timer.start();
+    const d = try Doc.openMemory(gpa, f.items);
+    defer d.close();
+    try std.testing.expectEqual(@as(usize, 1), d.page_count);
+    try std.testing.expect(t.read() < 20 * std.time.ns_per_s);
 }
