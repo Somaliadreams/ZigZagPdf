@@ -716,7 +716,22 @@ pub inline fn opKey(kw: []const u8) u32 {
     return k;
 }
 
-const GroupKey = struct { num: u32, q: i32 };
+/// `st`: huella de lo que el grupo hereda de quien lo llama (0: no depende de nada).
+const GroupKey = struct { num: u32, q: i32, st: u64 = 0 };
+/// Partes del estado gráfico que un formulario puede usar sin haberlas fijado él.
+const Inh = struct {
+    const fill: u16 = 1;
+    const stroke: u16 = 2;
+    const lw: u16 = 4;
+    const cap: u16 = 8;
+    const join: u16 = 16;
+    const miter: u16 = 32;
+    const dash: u16 = 64;
+    const font: u16 = 128;
+    const text: u16 = 256;
+    const pen: u16 = stroke | lw | cap | join | miter | dash;
+    const all: u16 = 511;
+};
 /// Formulario y recursos con los que se ejecuta (sin los suyos usa los de quien lo llama).
 const BackdropKey = struct { num: u32, res: usize };
 /// Textura de un grupo con su pirámide de reducciones 2x2 (la media se conserva).
@@ -1394,6 +1409,7 @@ pub const Renderer = struct {
     count_free: std.AutoHashMapUnmanaged(u32, bool) = .empty,
     /// formularios cuyo contenido se funde con lo que hay debajo (ver needsBackdrop)
     backdrop_dep: std.AutoHashMapUnmanaged(BackdropKey, bool) = .empty,
+    inherits: std.AutoHashMapUnmanaged(BackdropKey, u16) = .empty,
     /// dibujando un grupo solo por su alfa: los no aislados no necesitan el fondo
     alpha_only: bool = false,
     patterns: std.AutoHashMapUnmanaged(u32, ?*pattern.Tiling) = .empty,
@@ -1499,6 +1515,7 @@ pub const Renderer = struct {
         r.groups.deinit(r.gpa);
         r.count_free.deinit(r.gpa);
         r.backdrop_dep.deinit(r.gpa);
+        r.inherits.deinit(r.gpa);
         var fit = r.fonts.valueIterator();
         while (fit.next()) |f| if (f.*) |ff| ff.deinit();
         for (r.fonts_direct.items) |f| f.deinit();
@@ -7153,11 +7170,23 @@ pub const Ctx = struct {
                 // (escala de dispositivo: dentro de otra textura el lienzo ya va sobremuestreado)
                 const big_dev = @max(1e-6, @max(bbox.x1 - bbox.x0, bbox.y1 - bbox.y0) * sc / r.os);
                 const up: i32 = @intFromFloat(std.math.clamp(@floor(4 * @log2(TEX_OS_MAX / big_dev)), 0, @as(f64, TEX_OS_Q)));
-                const key = GroupKey{ .num = s.ref.num, .q = quantScale(sc / r.os) + up };
+                var key = GroupKey{ .num = s.ref.num, .q = quantScale(sc / r.os) + up };
                 const gop = try r.groups.getOrPut(r.gpa, key);
                 if (!gop.found_existing) gop.value_ptr.* = .{};
-                const e = gop.value_ptr;
-                e.count += 1;
+                gop.value_ptr.count += 1;
+                var e = gop.value_ptr.*;
+                // si usa el color, el grosor... de quien lo llama, una textura por cada estado
+                if (e.count >= 2) if (c.inheritedState(s, res)) |st| {
+                    if (st != 0) {
+                        key.st = st;
+                        const sg = try r.groups.getOrPut(r.gpa, key);
+                        if (!sg.found_existing) sg.value_ptr.* = .{};
+                        sg.value_ptr.count += 1;
+                        e = sg.value_ptr.*;
+                    }
+                } else {
+                    e.failed = true; // (un patrón heredado va anclado a la página)
+                };
                 if (e.count >= 2 and !e.failed) {
                     // Por debajo del tamaño mínimo la textura de un grupo sale igual a cualquier
                     // escala; si además su dibujo no depende de la caché (countFree: dentro no
@@ -7360,6 +7389,170 @@ pub const Ctx = struct {
         }
     }
 
+    /// Huella de la parte del estado actual de la que depende el dibujo del grupo `s`: 0 si de
+    /// ninguna o si toda está como al empezar una página, null si pinta con un patrón heredado.
+    fn inheritedState(c: *Ctx, s: *const Stream, res: Dict) ?u64 {
+        var need = inheritsOf(c.r, s, res, 0);
+        const g = &c.gs;
+        const own_res = s.dict.get("Resources") != null;
+        if (need & Inh.text != 0 and g.tr != 0) need |= Inh.pen;
+        const ini = GState{};
+        var same: u16 = 0;
+        if (samePaint(&g.fill, &ini.fill)) same |= Inh.fill;
+        if (samePaint(&g.stroke, &ini.stroke)) same |= Inh.stroke;
+        if (g.lw == ini.lw) same |= Inh.lw;
+        if (g.cap == ini.cap) same |= Inh.cap;
+        if (g.join == ini.join) same |= Inh.join;
+        if (g.miter == ini.miter) same |= Inh.miter;
+        if (g.dash.len == 0) same |= Inh.dash;
+        if (g.font == null) same |= Inh.font;
+        if (g.tc == 0 and g.tw == 0 and g.th == 1 and g.tl == 0 and g.rise == 0 and g.tr == 0) same |= Inh.text;
+        if (need & ~same == 0 and own_res) return 0;
+        var h = std.hash.Wyhash.init(need);
+        const add = struct {
+            fn f(w: *std.hash.Wyhash, v: anytype) void {
+                w.update(std.mem.asBytes(&v));
+            }
+        }.f;
+        // sin recursos propios usa los de quien lo llama
+        if (!own_res) add(&h, @intFromPtr(res.entries.ptr));
+        for ([_]*const PaintState{ &g.fill, &g.stroke }, [_]u16{ Inh.fill, Inh.stroke }) |p, bit| {
+            if (need & bit == 0) continue;
+            if (p.pat != .null) return null;
+            add(&h, @intFromPtr(p.cs));
+            h.update(std.mem.asBytes(&p.c));
+        }
+        if (need & Inh.lw != 0) add(&h, g.lw);
+        if (need & Inh.cap != 0) add(&h, @as(u32, @intFromEnum(g.cap)));
+        if (need & Inh.join != 0) add(&h, @as(u32, @intFromEnum(g.join)));
+        if (need & Inh.miter != 0) add(&h, g.miter);
+        if (need & Inh.dash != 0) {
+            h.update(std.mem.sliceAsBytes(g.dash));
+            add(&h, g.dash_phase);
+        }
+        if (need & Inh.font != 0) {
+            add(&h, if (g.font) |f| @intFromPtr(f) else 0);
+            add(&h, g.fsize);
+        }
+        if (need & Inh.text != 0) {
+            for ([_]f64{ g.tc, g.tw, g.th, g.tl, g.rise, @floatFromInt(g.tr) }) |v| add(&h, v);
+        }
+        return h.final() | 1;
+    }
+
+    fn samePaint(a: *const PaintState, b: *const PaintState) bool {
+        return a.cs == b.cs and a.pat == .null and std.mem.eql(f64, &a.c, &b.c);
+    }
+
+    /// Qué usa `s` (ejecutado con `res`) del estado gráfico de quien lo llama, él o los
+    /// formularios a los que llama. Ante la duda, de más: solo cuesta aciertos de la caché.
+    fn inheritsOf(r: *Renderer, s: *const Stream, res: Dict, depth: u32) u16 {
+        if (depth > 48) return Inh.all;
+        const key = BackdropKey{ .num = s.ref.num, .res = @intFromPtr(res.entries.ptr) };
+        if (key.num != 0) {
+            if (r.inherits.get(key)) |v| return v;
+            // (todo mientras se calcula: corta ciclos)
+            r.inherits.put(r.gpa, key, Inh.all) catch return Inh.all;
+        }
+        const v = inheritsCalc(r, s, res, depth);
+        if (key.num != 0) r.inherits.put(r.gpa, key, v) catch {};
+        return v;
+    }
+
+    fn inheritsCalc(r: *Renderer, s: *const Stream, res: Dict, depth: u32) u16 {
+        const doc = r.doc;
+        const content = r.getContent(s);
+        const egs = doc.getDictKey(res, "ExtGState").getDict();
+        const xo = doc.getDictKey(res, "XObject").getDict();
+        // con qué se pinta el texto: si puede ir trazado o ser Type3, también con el trazo
+        var txt: u16 = Inh.fill | Inh.font | Inh.text;
+        var tr_seen = false;
+        if (doc.getDictKey(res, "Font").getDict()) |fd| for (fd.entries) |e| {
+            const f = doc.resolve(e.val).getDict() orelse continue;
+            if (doc.getDictKey(f, "Subtype").isName("Type3")) txt |= Inh.pen;
+        };
+        var need: u16 = 0;
+        var set: u16 = 0; // lo que ya ha fijado él
+        var stack: [64]u16 = undefined;
+        var sp: usize = 0;
+        var lx = syn.Lexer.init(content);
+        var last: ?[]const u8 = null;
+        var nbuf: [128]u8 = undefined;
+        while (need != Inh.all) {
+            switch (lx.next()) {
+                .eof => break,
+                .name => |nm| last = nm,
+                .keyword => |kw| {
+                    defer last = null;
+                    const k = opKey(kw);
+                    switch (k) {
+                        K("q") => {
+                            if (sp == stack.len) return Inh.all;
+                            stack[sp] = set;
+                            sp += 1;
+                        },
+                        K("Q") => if (sp > 0) {
+                            sp -= 1;
+                            set = stack[sp];
+                        },
+                        K("g"), K("rg"), K("k"), K("cs") => set |= Inh.fill,
+                        K("G"), K("RG"), K("K"), K("CS") => set |= Inh.stroke,
+                        // (el espacio de color puede ser el heredado)
+                        K("f"), K("F"), K("f*"), K("sc"), K("scn") => need |= Inh.fill & ~set,
+                        K("SC"), K("SCN") => need |= Inh.stroke & ~set,
+                        K("S"), K("s") => need |= Inh.pen & ~set,
+                        K("B"), K("B*"), K("b"), K("b*") => need |= (Inh.fill | Inh.pen) & ~set,
+                        K("w") => set |= Inh.lw,
+                        K("J") => set |= Inh.cap,
+                        K("j") => set |= Inh.join,
+                        K("M") => set |= Inh.miter,
+                        K("d") => set |= Inh.dash,
+                        K("Tf") => set |= Inh.font,
+                        K("Tr") => {
+                            tr_seen = true;
+                            txt |= Inh.pen;
+                        },
+                        K("Tj"), K("TJ"), K("'"), K("\"") => need |= txt & ~set,
+                        K("ID") => {
+                            // imagen en línea (puede ser una máscara): sus datos, hasta su EI
+                            need |= Inh.fill & ~set;
+                            var i = lx.pos;
+                            lx.pos = while (std.mem.indexOfPos(u8, content, i, "EI")) |at| : (i = at + 1) {
+                                if (at > 0 and syn.isWs(content[at - 1]) and (at + 2 >= content.len or syn.isWs(content[at + 2]))) break at + 2;
+                            } else content.len;
+                        },
+                        K("gs"), K("Do") => {
+                            const raw = last orelse continue;
+                            var fba = std.heap.FixedBufferAllocator.init(&nbuf);
+                            const nm = if (std.mem.indexOfScalar(u8, raw, '#') == null) raw else syn.decodeName(fba.allocator(), raw) catch return Inh.all;
+                            var o: Obj = undefined;
+                            if (k == K("gs")) {
+                                const gd = doc.resolve((egs orelse continue).get(nm) orelse continue).getDict() orelse continue;
+                                const sm = doc.getDictKey(gd, "SMask").getDict() orelse continue;
+                                o = doc.resolve(sm.get("G") orelse continue);
+                            } else o = doc.resolve((xo orelse continue).get(nm) orelse continue);
+                            const fs = switch (o) {
+                                .stream => |x| x,
+                                else => continue,
+                            };
+                            if (!doc.getDictKey(fs.dict, "Subtype").isName("Form")) {
+                                if (doc.getDictKey(fs.dict, "ImageMask") != .null) need |= Inh.fill & ~set;
+                                continue;
+                            }
+                            const fres = if (fs.dict.get("Resources")) |ro| (doc.resolve(ro).getDict() orelse res) else res;
+                            var sub = inheritsOf(r, fs, fres, depth + 1);
+                            if (tr_seen and sub & Inh.text != 0) sub |= Inh.pen;
+                            need |= sub & ~set;
+                        },
+                        else => {},
+                    }
+                },
+                else => {},
+            }
+        }
+        return need;
+    }
+
     /// Dibuja el contenido de un grupo en `pix` (transparente, o con el fondo ya puesto).
     fn groupInto(c: *Ctx, pix: *Pixmap, m: Matrix, bbox: Rect, res: Dict, content: []const u8, ko: ?*knockout.Ko) !void {
         var sub = Ctx.init(c.r, pix, res, m);
@@ -7499,7 +7692,6 @@ pub const Ctx = struct {
         c.resetGroupState(&sub);
         sub.gs.ctm = to_tex;
         sub.gs.clip_box = t.pix.r;
-        sub.gs.dash = &.{};
         try sub.runCached(content);
         try sub.onionEnd();
         return t;

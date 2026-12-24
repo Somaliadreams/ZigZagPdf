@@ -9,6 +9,9 @@ const Out = std.ArrayList(u8);
 
 const Doc = struct {
     c: Out = .empty,
+    /// con grupos repetidos: la segunda pasada los saca de la caché y sus bordes no son idénticos;
+    /// devuelve esa pasada, sin compararla
+    cached: bool = false,
 
     fn add(d: *Doc, comptime fmt: []const u8, args: anytype) !void {
         try d.c.print(gpa, fmt, args);
@@ -63,8 +66,9 @@ const Doc = struct {
         // (qué se adelanta depende de los hilos: varias veces)
         for (0..3) |_| {
             try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, L, L, capi.FMT_RGB, got.ptr, 0));
-            try std.testing.expect(std.mem.eql(u8, want, got));
+            if (!d.cached) try std.testing.expect(std.mem.eql(u8, want, got));
         }
+        if (d.cached) @memcpy(want, got);
         return want;
     }
 };
@@ -247,4 +251,32 @@ test "contenido: espacios de color con nombre de familia, CalRGB y la /BBox de u
     try expectRgb(img, 40, 50, .{ 255, 255, 255 });
     try expectRgb(img, 100, 50, .{ 255, 0, 0 });
     try expectRgb(img, 160, 50, .{ 255, 255, 255 });
+}
+
+test "contenido: un grupo repetido toma el color, el grosor y los guiones de cada llamada" {
+    var d = Doc{ .cached = true };
+    // seis copias del mismo tamaño: con la segunda se guardaba su dibujo y las demás salían con sus colores
+    const col = [_][]const u8{ "1 0 0", "0 1 0", "0 0 1", "0 0 1", "0 0 1", "1 1 0" };
+    for (col, 0..) |k, i| try d.add("q {s} rg {s} RG {s} {d} w 1 0 0 1 {d} 0 cm /G Do Q\n", .{ k, col[5 - i], if (i == 5) "[30] 0 d" else "[] 0 d", if (i == 4) @as(u32, 40) else 10, i * 100 });
+    // y anidado: el de fuera no usa ningún color, el de dentro sí
+    for (col, 0..) |k, i| try d.add("q {s} rg 1 0 0 1 {d} 300 cm /H Do Q\n", .{ k, i * 100 });
+    const form = "<</Type/XObject/Subtype/Form/BBox[0 0 100 300]/Group<</S/Transparency/I true>>";
+    const g = "15 15 60 60 re f 0 150 m 90 150 l S";
+    const h = "/G Do";
+    var b1: [256]u8 = undefined;
+    var b2: [256]u8 = undefined;
+    const o5 = try std.fmt.bufPrint(&b1, "{s}/Resources<<>>/Length {d}>>\nstream\n{s}\nendstream", .{ form, g.len, g });
+    const o6 = try std.fmt.bufPrint(&b2, "{s}/Resources<</XObject<</G 5 0 R>>>>/Length {d}>>\nstream\n{s}\nendstream", .{ form, h.len, h });
+    const img = try d.check("/XObject<</G 5 0 R/H 6 0 R>>", "", &.{ o5, o6 });
+    defer gpa.free(img);
+    const rgb = [_][3]u8{ .{ 255, 0, 0 }, .{ 0, 255, 0 }, .{ 0, 0, 255 }, .{ 0, 0, 255 }, .{ 0, 0, 255 }, .{ 255, 255, 0 } };
+    for (rgb, 0..) |k, i| {
+        const x = i * 100 / 3;
+        try expectRgb(img, x + 15, 200 - 15, k);
+        try expectRgb(img, x + 15, 100 - 15, k);
+        try expectRgb(img, x + 5, 200 - 50, rgb[5 - i]);
+    }
+    try expectRgb(img, 100 + 15, 200 - 55, .{ 255, 255, 255 }); // trazo de 10
+    try expectRgb(img, 133 + 15, 200 - 55, .{ 0, 255, 0 }); // de 40
+    try expectRgb(img, 166 + 15, 200 - 50, .{ 255, 255, 255 }); // hueco del guion
 }
