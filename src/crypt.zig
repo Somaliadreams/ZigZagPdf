@@ -136,8 +136,9 @@ pub const Crypt = struct {
             for (0..50) |_| Md5.hash(h[0..c.key_len], &h, .{});
         }
         @memcpy(okey[0..c.key_len], h[0..c.key_len]);
-        var upw: [32]u8 = undefined;
-        @memcpy(&upw, O[0..@min(32, O.len)]);
+        var upw = [_]u8{0} ** 32;
+        const no = @min(32, O.len);
+        @memcpy(upw[0..no], O[0..no]);
         if (c.r == 2) {
             var rc = Rc4.init(okey[0..c.key_len]);
             rc.apply(&upw);
