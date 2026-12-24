@@ -432,8 +432,10 @@ pub const Onion = struct {
         const ext = try gpa.alloc(i32, mh * 2);
         errdefer gpa.free(ext);
         const nt = @max(1, parallel.threadCount());
-        // unas tres bandas por hilo (las filas vivas no se reparten igual), y no menos de 8 filas
-        const bh = std.math.clamp((mh + 3 * nt - 1) / (3 * nt), 8, BAND);
+        // unas 24 bandas (las filas vivas no se reparten igual), y no menos de 8 filas. No dependen de
+        // cuántos hilos hay: la x de cada arista se va sumando desde el principio de la banda, y con
+        // otras bandas se redondea distinto
+        const bh = std.math.clamp((mh + 23) / 24, 8, BAND);
         const work = try gpa.alloc(Work, nt);
         errdefer gpa.free(work);
         for (work) |*wk| wk.* = .{};

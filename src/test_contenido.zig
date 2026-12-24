@@ -3,6 +3,7 @@
 const std = @import("std");
 const capi = @import("capi.zig");
 const interp = @import("render/interp.zig");
+const parallel = @import("parallel.zig");
 
 const gpa = std.testing.allocator;
 const Out = std.ArrayList(u8);
@@ -474,4 +475,69 @@ test "cifrado: /O más corta de lo debido" {
     const enc = "/Root 1 0 R/ID[(a)(b)]/Encrypt<</Filter/Standard/V 2/R 3/Length 128/P -4/O(abc)/U(abcdefghijklmnopqrstuvwxyz012345)>>";
     try std.testing.expect(!try openChanged("/Root 1 0 R", enc, &err));
     try std.testing.expectEqualStrings("Encrypted", std.mem.sliceTo(&err, 0));
+}
+
+test "hilos: los recortes anidados salen iguales con cualquier número de hilos" {
+    var d = Doc{};
+    defer d.c.deinit(gpa);
+    for (0..100) |i| {
+        const f: f64 = @floatFromInt(i);
+        const cx = 300 + 150 * @sin(f * 1.7);
+        const cy = 300 + 150 * @cos(f * 2.3);
+        try d.add("q\n", .{});
+        for (0..12) |k| {
+            const kf: f64 = @floatFromInt(k);
+            for (0..4) |j| {
+                const a = f * 0.37 + kf * 0.21 + @as(f64, @floatFromInt(j)) * std.math.pi / 2.0;
+                try d.add("{d:.3} {d:.3} {s} ", .{ cx + (140 - 6 * kf) * @cos(a), cy + (140 - 6 * kf) * @sin(a), if (j == 0) "m" else "l" });
+            }
+            try d.add("h W n {d:.2} {d:.2} {d:.2} rg 0 0 600 600 re f\n", .{ @as(f64, @floatFromInt(i % 7)) / 7, kf / 12, @as(f64, @floatFromInt(i % 3)) / 3 });
+        }
+        try d.add("Q\n", .{});
+    }
+    var p = try d.pdf("", "", &.{});
+    defer p.deinit(gpa);
+    var err: [128]u8 = undefined;
+    const h = capi.zpdf_open_memory(p.items.ptr, p.items.len, &err, err.len) orelse return error.OpenFailed;
+    defer capi.zpdf_close(h);
+    const L = 600;
+    const img = try gpa.alloc(u8, 2 * L * L * 3);
+    defer gpa.free(img);
+    const all = parallel.limit;
+    defer parallel.limit = all;
+    for ([_]usize{ 1, 2, 3, all }, 0..) |n, i| {
+        parallel.limit = n;
+        const out = if (i == 0) img[0 .. L * L * 3] else img[L * L * 3 ..];
+        try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, L, L, capi.FMT_RGB, out.ptr, 0));
+        if (i > 0) try std.testing.expect(std.mem.eql(u8, img[0 .. L * L * 3], out));
+    }
+}
+
+test "imagen: la caché acierta con cualquier espacio de color, y distingue los de otros recursos" {
+    // de 1024x1024 a 1 bit, toda a unos
+    const bits = [_]u8{0xFF} ** (1024 * 1024 / 8);
+    const im = "<</Type/XObject/Subtype/Image/Width 1024/Height 1024/BitsPerComponent 1/ColorSpace{s}/Length 131072>>\nstream\n" ++ bits ++ "\nendstream";
+    const own = try std.fmt.allocPrint(gpa, im, .{"[/Indexed/DeviceRGB 1<0000FF00FF00>]"});
+    defer gpa.free(own);
+    const named = try std.fmt.allocPrint(gpa, im, .{"/C"});
+    defer gpa.free(named);
+    // la segunda, dos veces en la página (/C: rojo) y dos en un formulario (/C: azul)
+    const do = "q 90 0 0 90 200 200 cm /N Do Q q 90 0 0 90 300 200 cm /N Do Q";
+    const frm = std.fmt.comptimePrint("<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Resources<</ColorSpace<</C[/Indexed/DeviceRGB 1<0000000000FF>]>>/XObject<</N 6 0 R>>>>/Length {d}>>\nstream\n{s}\nendstream", .{ do.len, do });
+    var d = Doc{};
+    defer d.c.deinit(gpa);
+    for (0..5) |i| try d.add("q 90 0 0 90 {d} 0 cm /I Do Q\n", .{100 * i});
+    try d.add("q 90 0 0 90 0 200 cm /N Do Q q 90 0 0 90 100 200 cm /N Do Q /F Do\n", .{});
+    var p = try d.pdf("/ColorSpace<</C[/Indexed/DeviceRGB 1<000000FF0000>]>>/XObject<</I 5 0 R/N 6 0 R/F 7 0 R>>", "", &.{ own, named, frm });
+    defer p.deinit(gpa);
+    var err: [128]u8 = undefined;
+    const h = capi.zpdf_open_memory(p.items.ptr, p.items.len, &err, err.len) orelse return error.OpenFailed;
+    defer capi.zpdf_close(h);
+    const img = try gpa.alloc(u8, 200 * 200 * 3);
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, 200, 200, capi.FMT_RGB, img.ptr, 0));
+    // nueve imágenes, tres distintas
+    try std.testing.expectEqual(@as(usize, 3), h.renderer.?.img_cache.map.count());
+    for (0..5) |i| try expectRgb(img, 100 * i / 3 + 15, 185, .{ 0, 255, 0 });
+    for (0..4) |i| try expectRgb(img, 100 * i / 3 + 15, 118, if (i < 2) .{ 255, 0, 0 } else .{ 0, 0, 255 });
 }

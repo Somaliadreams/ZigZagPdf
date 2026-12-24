@@ -134,7 +134,6 @@ pub const Doc = struct {
     page_count: usize = 0,
     page_index: ?PageIndex = null,
     pages_root: ?Ref = null,
-    mutex: std.Thread.Mutex = .{},
     version: [3]u8 = "1.7".*,
 
     pub fn arena(self: *Doc) Allocator {

@@ -567,7 +567,8 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
         try fillBand(gpa, edges, rule, region, region.y0, region.y1, sink);
         return;
     }
-    // Bandas en paralelo: cada hilo recorre todas las aristas y se queda con las de su banda.
+    // Bandas en paralelo: cada hilo recorre todas las aristas y se queda con las de su banda, con las
+    // cuentas del relleno entero (fillRows): los mismos píxeles que con un solo hilo.
     const band_h: usize = 32;
     const nb = (h + band_h - 1) / band_h;
     const Ctx = struct {
@@ -581,7 +582,7 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
         fn run(c: *@This(), i: usize) void {
             const y0 = c.region.y0 + @as(i32, @intCast(i * c.band_h));
             const y1 = @min(c.region.y1, y0 + @as(i32, @intCast(c.band_h)));
-            fillBand(c.gpa, c.edges, c.rule, c.region, y0, y1, c.sink) catch c.failed.store(true, .monotonic);
+            fillRows(c.gpa, c.edges, c.rule, .normal, c.region, y0, y1, c.sink) catch c.failed.store(true, .monotonic);
         }
     };
     _ = w;
@@ -1849,4 +1850,39 @@ test "raster: guiones de longitud cero y diminutos con remate" {
     // y si no llegan a taparlos, lo que falta
     e.reset();
     try std.testing.expectApproxEqAbs(@as(f64, 0.75), try strokePath(gpa, &p, .{}, .{ .width = 0.1, .cap = .square, .dash = &.{ 0.2, 0.2 } }, &e), 1e-9);
+}
+
+test "raster: un relleno de muchas aristas sale igual por bandas que de una vez" {
+    const gpa = std.testing.allocator;
+    const W = 700;
+    // un contorno ondulado de 30.000 aristas
+    var e = Edges{ .minx = 0, .miny = 0, .maxx = W, .maxy = W, .subpaths = 1 };
+    defer e.deinit(gpa);
+    const n = 30_000;
+    var prev: [2]f32 = undefined;
+    for (0..n + 1) |i| {
+        const a = 2 * std.math.pi * @as(f64, @floatFromInt(i % n)) / n;
+        const r = 250 + 70 * @sin(7 * a) + 2.3 * @sin(3001 * a);
+        const p = [2]f32{ @floatCast(350.13 + r * @cos(a)), @floatCast(349.71 + r * @sin(a)) };
+        if (i > 0) try e.lines.append(gpa, .{ .x0 = prev[0], .y0 = prev[1], .x1 = p[0], .y1 = p[1] });
+        prev = p;
+    }
+    const Sink = struct {
+        cov: []f32,
+        pub fn span(s: *const @This(), y: i32, x0: i32, c: []const f32) void {
+            @memcpy(s.cov[@as(usize, @intCast(y)) * W + @as(usize, @intCast(x0)) ..][0..c.len], c);
+        }
+    };
+    const cov = try gpa.alloc(f32, 2 * W * W);
+    defer gpa.free(cov);
+    @memset(cov, 0);
+    const all = parallel.limit;
+    defer parallel.limit = all;
+    for ([_]usize{ 1, all }, 0..) |lim, i| {
+        parallel.limit = lim;
+        const sink = Sink{ .cov = cov[i * W * W ..][0 .. W * W] };
+        try fill(gpa, &e, .nonzero, .normal, .{ .x1 = W, .y1 = W }, &sink);
+    }
+    try std.testing.expect(cov[350 * W + 350] == 1);
+    try std.testing.expectEqualSlices(f32, cov[0 .. W * W], cov[W * W ..]);
 }

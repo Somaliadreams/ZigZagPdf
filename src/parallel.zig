@@ -133,9 +133,13 @@ pub fn helpOne() bool {
     return true;
 }
 
+/// Tope de hilos por reparto. Solo lo cambian las pruebas (sin nada en marcha), para comparar en un
+/// mismo proceso lo que sale con distintos números de hilos.
+pub var limit: usize = std.math.maxInt(usize);
+
 pub fn threadCount() usize {
     init_once.call();
-    return if (pool_ok) pool_threads else 1;
+    return if (pool_ok) @max(1, @min(pool_threads, limit)) else 1;
 }
 
 /// Trabajo suelto en el pool: `start` lo encola y vuelve enseguida; `wait` lo espera o, si
@@ -198,7 +202,7 @@ const MAX_HELPERS = 255;
 
 fn runShared(n: usize, ctx: anytype, comptime func: anytype, comptime with_worker: bool) void {
     if (n == 0) return;
-    init_once.call();
+    const nt = threadCount();
     const Ctx = @TypeOf(ctx);
     const Shared = struct {
         next: std.atomic.Value(usize) = .init(0),
@@ -226,11 +230,11 @@ fn runShared(n: usize, ctx: anytype, comptime func: anytype, comptime with_worke
         }
     };
     var sh = Shared{ .n = n, .ctx = ctx };
-    if (!pool_ok or n == 1) {
+    if (nt == 1 or n == 1) {
         sh.work(0);
         return;
     }
-    const helpers: u32 = @intCast(@min(pool_threads - 1, n - 1, MAX_HELPERS));
+    const helpers: u32 = @intCast(@min(nt - 1, n - 1, MAX_HELPERS));
     var hs: [MAX_HELPERS]Helper = undefined;
     for (0..helpers) |k| {
         hs[k] = .{ .sh = &sh, .w = k + 1 };
