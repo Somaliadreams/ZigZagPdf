@@ -36,7 +36,7 @@ Fuera de este capítulo (se enlazan donde toca):
 
 | Fichero | Líneas | Responsabilidad |
 |---|---:|---|
-| `src/render/image.zig` | 1461 | Entrada `draw`, `readInfo`, `RowSource` (Flate en streaming + predictores), despacho a decodificadores, `Converter` (muestras → RGBA8), reducción por cajas (secuencial, paralela en memoria y paralela sobre inflate desordenado), caché por página, `ImgShader` (muestreo), máscaras |
+| `src/render/image.zig` | 1473 | Entrada `draw`, `readInfo`, `RowSource` (Flate en streaming + predictores), despacho a decodificadores, `Converter` (muestras → RGBA8), reducción por cajas (secuencial, paralela en memoria y paralela sobre inflate desordenado), caché por página, `ImgShader` (muestreo), máscaras |
 | `src/render/color.zig` | 446 | `CS` (unión de espacios), `load`, `toRGB`, `defaultDecode`, polinomio CMYK→RGB, CalRGB/CalGray/Lab con adaptación de Bradford |
 | `src/render/jpeg.zig` | 694 | JPEG secuencial (base y extendido de 8 bits) y progresivo, Huffman, IDCT vectorial, submuestreo, YCbCr/YCCK |
 | `src/render/jpx.zig` | 406 | Cajas JP2 (`colr`, `pclr`, `cmap`, `cdef`), composición final a 8 bits, paleta, sYCC, alfa; pruebas con vectores |
@@ -46,7 +46,7 @@ Fuera de este capítulo (se enlazan donde toca):
 | `src/render/jpx/testdata.zig` | 263 | Vectores de prueba embebidos (reversible, irreversible, con teselas) |
 | `src/render/jbig2.zig` | 2159 | JBIG2 completo para PDF: segmentos, genérica, refinamiento, símbolos, texto, patrones, semitono, tablas Huffman, caché de `/JBIG2Globals` |
 | `src/render/ccitt.zig` | 624 | Fax G3 1-D (MH), G3 2-D (MR), G4 (MMR); `G4` público para JBIG2 |
-| `src/render/interp.zig` (parte) | — | `inlineImage` (BI/ID/EI) `:8410`, `doXObject` `:7223`, campo `img_cache` `:1425`, muestreadores de texturas (`sampleBilinear` `:8769`, `sampleCubic` `:8724`, `lumByte` `:8529`) |
+| `src/render/interp.zig` (parte) | — | `inlineImage` (BI/ID/EI) `:8433`, `doXObject` `:7238`, campo `img_cache` `:1427`, muestreadores de texturas (`sampleBilinear` `:8792`, `sampleCubic` `:8747`, `lumByte` `:8552`) |
 | `src/dbg_jpeg.zig` | 21 | Herramienta `dbg-jpeg`: decodifica un .jpg a crudo |
 | `src/dbg_jpx.zig` | 56 | Herramienta de JPEG 2000 a PGM/PPM/PAM con `--reduce` y `--bench` |
 | `src/dbg_bilevel.zig` | 85 | Herramienta de CCITT y JBIG2 a PBM con medida de tiempo |
@@ -57,7 +57,7 @@ Fuera de este capítulo (se enlazan donde toca):
 
 ```mermaid
 flowchart TD
-    A["Do /ImN (doXObject, interp.zig:7223)<br/>o BI … ID … EI (inlineImage, interp.zig:8410)"] --> B["image.draw (image.zig:111)"]
+    A["Do /ImN (doXObject, interp.zig:7238)<br/>o BI … ID … EI (inlineImage, interp.zig:8433)"] --> B["image.draw (image.zig:123)"]
     B --> C{"CTM finita y caja de<br/>dispositivo ∩ clip_box ∩ lienzo no vacía"}
     C -- no --> Z[nada]
     C -- sí --> D["readInfo: Width/Height, BPC,<br/>ColorSpace, Decode, /Mask en array"]
@@ -87,14 +87,14 @@ Las tres ideas que vertebran el diseño:
 
 ### Puntos de entrada
 
-**XObject de imagen.** `doXObject` (`src/render/interp.zig:7223`) respeta el contenido opcional
+**XObject de imagen.** `doXObject` (`src/render/interp.zig:7238`) respeta el contenido opcional
 (`ocHidden`, `/OC`) y, si `/Subtype` es `/Image`, llama a `image.draw(c, dict, stream, null)`.
 
-**Imagen en línea.** `Ctx.inlineImage` (`src/render/interp.zig:8410`):
+**Imagen en línea.** `Ctx.inlineImage` (`src/render/interp.zig:8433`):
 
 - Lee pares clave/valor hasta `ID`, expandiendo las abreviaturas con `expandKey`
-  (`:8489`: `BPC`, `CS`, `D`, `DP`, `F`, `H`, `IM`, `I`, `W`, `L`) y los nombres abreviados de
-  espacio con `expandVal` (`:8502`: `G`, `RGB`, `CMYK`). `/I` como familia Indexed lo resuelve
+  (`:8512`: `BPC`, `CS`, `D`, `DP`, `F`, `H`, `IM`, `I`, `W`, `L`) y los nombres abreviados de
+  espacio con `expandVal` (`:8525`: `G`, `RGB`, `CMYK`). `/I` como familia Indexed lo resuelve
   `color.load` (`src/render/color.zig:393`); los filtros abreviados (`Fl`, `DCT`, `CCF`, `AHx`,
   `A85`, `RL`, `LZW`) los entienden `doc.decodeStream` y `openSource`.
 - Tras `ID` se salta **un** blanco; si hay `CR LF` y la imagen tiene filtro se saltan los dos
@@ -104,16 +104,16 @@ Las tres ideas que vertebran el diseño:
   cálculo no cabe, se busca un `EI` precedido de blanco y seguido de blanco, delimitador o fin.
 - Construye un `Stream` sin referencia (`ref.num == 0`) y llama a `image.draw`. Que no tenga
   número de objeto implica que **las imágenes en línea nunca entran en la caché por página**
-  (`src/render/image.zig:78`).
+  (`src/render/image.zig:90`).
 - Dentro de un grupo de knockout la entrada es `knockout.inlineImage`
   (`src/render/knockout.zig:190`), que acaba en la misma función (ver [03-interprete.md](03-interprete.md)).
 
 ### `readInfo`: validación del diccionario
 
-`readInfo` (`src/render/image.zig:263`) construye un `Info` (`:99`):
+`readInfo` (`src/render/image.zig:275`) construye un `Info` (`:111`):
 
-- `Width` y `Height` deben estar en `1..2^24` (`:268`); si no, `error.Bad` y la imagen no se pinta.
-- Tres tipos (`Kind`, `:97`): `.color` (imagen normal), `.stencil` (máscara de 1 bit, o `/Mask` de
+- `Width` y `Height` deben estar en `1..2^24` (`:280`); si no, `error.Bad` y la imagen no se pinta.
+- Tres tipos (`Kind`, `:109`): `.color` (imagen normal), `.stencil` (máscara de 1 bit, o `/Mask` de
   más bits sin espacio de color) y `.alpha` (una `/SMask` o una `/Mask` de grises usadas como
   opacidad; siempre con `gray_cs`).
 - `BitsPerComponent` se recorta a `1..16`. El espacio de color se carga con `color.load`; si falla,
@@ -122,60 +122,60 @@ Las tres ideas que vertebran el diseño:
   `[0 2^bpc−1]`, Lab `[0 100 amin amax bmin bmax]`) y se sobrescribe si el array trae al menos
   `2·nc` números.
 - `/Mask` como **array** (color key) se guarda en `info.key` como enteros de muestra
-  (`:302-309`).
+  (`:314-321`).
 
 ### Fuentes de filas (`RowSource` y `openSource`)
 
-`openSource` (`src/render/image.zig:436`) decide de dónde salen las filas:
+`openSource` (`src/render/image.zig:448`) decide de dónde salen las filas:
 
-1. **Flate en streaming** (`:459-480`). Si el único filtro es `FlateDecode` y el documento no está
+1. **Flate en streaming** (`:471-492`). Si el único filtro es `FlateDecode` y el documento no está
    cifrado, no se descomprime todo: `RowSource` mantiene un búfer de `WIN + CHUNK` = 32 KiB de
-   ventana + 4 MiB (`:338-339`) e infla bajo demanda (`readBytes`, `:350`). Los predictores PNG
-   (`/Predictor ≥ 10`) se deshacen fila a fila (`next`, `:388`; Paeth en `:426`), y el TIFF 2 en
-   8 bits también (`:415-421`; desde `3172faf`, `/Colors` mayor que la fila ya no se sale).
+   ventana + 4 MiB (`:350-351`) e infla bajo demanda (`readBytes`, `:362`). Los predictores PNG
+   (`/Predictor ≥ 10`) se deshacen fila a fila (`next`, `:400`; Paeth en `:426`), y el TIFF 2 en
+   8 bits también (`:427-433`; desde `3172faf`, `/Colors` mayor que la fila ya no se sale).
    La memoria usada no depende del tamaño de la imagen.
-2. **Descompresión completa** (`:482-483`) en el resto de casos, con un tope de salida
+2. **Descompresión completa** (`:494-495`) en el resto de casos, con un tope de salida
    `min(max(2·row_bytes·h, 64 MiB), 8 GiB)`: la cadena de filtros genéricos de `doc.decodeStream`
    (ver [02-documento.md](02-documento.md)) se aplica hasta el primer **filtro de imagen**, que queda pendiente
-   en `dec.image_filter` (`src/doc.zig:889-894`). Así `[/ASCII85Decode /DCTDecode]` funciona sin
+   en `dec.image_filter` (`src/doc.zig:908-913`). Así `[/ASCII85Decode /DCTDecode]` funciona sin
    casos especiales.
 3. **Despacho al códec** según `image_filter`:
-   - `DCTDecode` → `jpeg.decode` (`:486`). **La imagen JPEG manda** en tamaño y número de
+   - `DCTDecode` → `jpeg.decode` (`:498`). **La imagen JPEG manda** en tamaño y número de
      componentes: si no cuadran con el diccionario, el espacio se sustituye por Gray/RGB/CMYK
-     según `nc` (`:492-500`). El CMYK con marcador Adobe **no se invierte** (`:501-502`): se
+     según `nc` (`:504-512`). El CMYK con marcador Adobe **no se invierte** (`:513-514`): se
      sigue a PDFium y pdf.js; quien escribe CMYK invertido debe decirlo con
      `/Decode [1 0 1 0 1 0 1 0]`.
    - `JPXDecode` → `jpx.decode` con `reduce` (descartar niveles de resolución) salvo que el espacio
-     sea Indexed (`:511-555`, ver más abajo). El alfa propio del JPX se descarta (`:520-521`).
-   - `JBIG2Decode` (`:560-570`), con `/JBIG2Globals` decodificado aparte (`decodeStreamRaw`,
+     sea Indexed (`:523-567`, ver más abajo). El alfa propio del JPX se descarta (`:532-533`).
+   - `JBIG2Decode` (`:572-582`), con `/JBIG2Globals` decodificado aparte (`decodeStreamRaw`,
      tope 64 MiB).
-   - `CCITTFaxDecode` (`:571-586`), con todos los parámetros de `/DecodeParms` recortados a
+   - `CCITTFaxDecode` (`:583-598`), con todos los parámetros de `/DecodeParms` recortados a
      rangos razonables; `Rows` por defecto = `Height`.
    - Los bitonales devuelven filas de 1 bit con **0 = negro** (la convención del filtro PDF) y,
      si la imagen es `.color`, se fuerza `DeviceGray` de 1 bit.
-   - Cualquier otro filtro de imagen desconocido → la imagen no se pinta (`:587`).
+   - Cualquier otro filtro de imagen desconocido → la imagen no se pinta (`:599`).
 
 ### Conversión a RGBA8 (`Converter`)
 
-`Converter` (`src/render/image.zig:1086`) convierte una fila (o un tramo de columnas,
-`convertRange`, `:1156`) a RGBA8 premultiplicado. Elige una ruta al crearse (`init`, `:1093`):
+`Converter` (`src/render/image.zig:1098`) convierte una fila (o un tramo de columnas,
+`convertRange`, `:1168`) a RGBA8 premultiplicado. Elige una ruta al crearse (`init`, `:1105`):
 
 | Ruta | Condición | Coste por píxel |
 |---|---|---|
 | `rgb8`, `gray8` | 8 bits, `/Decode` por defecto, sin color key | copia |
-| `cmyk8` | ídem, DeviceCMYK | polinomio de `color.cmykPoly`, **reutilizado mientras el píxel se repite** (zonas lisas, `:1169-1186`) |
-| `cal8` | ídem, CalRGB | tres consultas a tabla + suma vectorial + tabla de codificación sRGB de 4096 entradas (`CalTab`, `:1062`) |
-| LUT | 1 componente de ≤ 8 bits (Gray con Decode, Indexed, Separation, CalGray…) | una consulta; la tabla `2^bpc × 3` se precalcula con `toRGB` (`:1113-1122`) |
-| general | el resto (Lab, DeviceN, 16 bits, RGB con Decode…) | `toRGB` en `f64` por píxel (`:1216-1239`) |
+| `cmyk8` | ídem, DeviceCMYK | polinomio de `color.cmykPoly`, **reutilizado mientras el píxel se repite** (zonas lisas, `:1181-1198`) |
+| `cal8` | ídem, CalRGB | tres consultas a tabla + suma vectorial + tabla de codificación sRGB de 4096 entradas (`CalTab`, `:1074`) |
+| LUT | 1 componente de ≤ 8 bits (Gray con Decode, Indexed, Separation, CalGray…) | una consulta; la tabla `2^bpc × 3` se precalcula con `toRGB` (`:1125-1134`) |
+| general | el resto (Lab, DeviceN, 16 bits, RGB con Decode…) | `toRGB` en `f64` por píxel (`:1228-1251`) |
 
 Detalles:
 
-- `sample` (`:1131`) lee muestras de 1, 2, 4, 8 y 16 bits con atajos y cualquier otra anchura bit
+- `sample` (`:1143`) lee muestras de 1, 2, 4, 8 y 16 bits con atajos y cualquier otra anchura bit
   a bit.
 - **Color key**: se compara cada componente **antes** de aplicar `/Decode` (como dice la norma) y
-  el píxel enmascarado sale `{0,0,0,0}` (`:1224-1237`).
+  el píxel enmascarado sale `{0,0,0,0}` (`:1236-1249`).
 - **Stencil**: con 1 bit, pinta la muestra que coincide con `paint_on` (0 si `/Decode [0 1]`,
-  1 si `[1 0]`); con más bits (una `/Mask` sin `/ImageMask`), pinta las muestras 0 (`:1195-1201`).
+  1 si `[1 0]`); con más bits (una `/Mask` sin `/ImageMask`), pinta las muestras 0 (`:1207-1213`).
 - **Alpha**: la muestra (con su `/Decode`) es la opacidad, replicada en los cuatro canales.
 - Los resultados son premultiplicados por construcción: el alfa es 255 salvo en el color key
   (todo a 0), y en las máscaras los cuatro canales valen lo mismo.
@@ -183,31 +183,31 @@ Detalles:
 ### Reducción previa por cajas
 
 `draw` mide cuántos píxeles de dispositivo ocupa la imagen en cada eje: `lx = |CTM·(1,0)|`,
-`ly = |CTM·(0,1)|` (`src/render/image.zig:122-123`). `factors` (`:248`) elige factores enteros
+`ly = |CTM·(0,1)|` (`src/render/image.zig:134-135`). `factors` (`:260`) elige factores enteros
 `fx`, `fy` tales que queden **al menos 4 cajas por píxel de dispositivo** en cada eje (`k = 4`);
-si así la imagen reducida superase `MAX_REDUCED = 2^25` píxeles (`:244`), baja `k` hasta 1.
-`factor` (`:256`) devuelve `floor(n / (dev_len·k))`, como poco 1; si la imagen ocupa menos de un
+si así la imagen reducida superase `MAX_REDUCED = 2^25` píxeles (`:256`), baja `k` hasta 1.
+`factor` (`:268`) devuelve `floor(n / (dev_len·k))`, como poco 1; si la imagen ocupa menos de un
 píxel de dispositivo, la reduce a una sola caja.
 
-`decodeReduced` (`:622`) suma bloques de `fx × fy` muestras ya convertidas a RGBA y divide con
-redondeo (`flushRow`, `:1051`). Hay tres implementaciones del mismo cálculo:
+`decodeReduced` (`:634`) suma bloques de `fx × fy` muestras ya convertidas a RGBA y divide con
+redondeo (`flushRow`, `:1063`). Hay tres implementaciones del mismo cálculo:
 
-1. **`decodeReducedParallel`** (`:748`): Flate único de más de 16 MiB comprimidos, sin predictor,
+1. **`decodeReducedParallel`** (`:760`): Flate único de más de 16 MiB comprimidos, sin predictor,
    sin cifrado, no stencil, ≤ 8 bits y más de un hilo. Usa `pinflate.runUnorderedHint`, que entrega
    trozos **desordenados desde varios hilos** (ver [02-documento.md](02-documento.md)). Cada hilo acumula en su
    propio `Worker` y vuelca con un cerrojo al cambiar de fila reducida. En RGB8 suma byte a byte en
-   columnas `u16` (`addRow` vectorizado a 32 bytes, `:1000`; caben 257 tramos antes de volcar) y
+   columnas `u16` (`addRow` vectorizado a 32 bytes, `:1012`; caben 257 tramos antes de volcar) y
    así le sirven trozos que parten una fila; en el resto, las filas partidas se recomponen en
    `partials` antes de convertirlas. Como las sumas son enteras, **el orden de llegada no cambia
-   el resultado** (comentario en `:778-783`).
-2. **Paralela en memoria** (`:645-696`): cuando el códec ya dejó la imagen entera en memoria
+   el resultado** (comentario en `:790-795`).
+2. **Paralela en memoria** (`:657-708`): cuando el códec ya dejó la imagen entera en memoria
    (JPEG, JPX, bitonales o Flate cifrado), es grande (≥ 2^18 píxeles) y `fx ≤ SPAN = 4096`, se
    reparte por filas de salida con `parallel.forEach`; cada tarea convierte por tramos de columnas
    que caben en la pila.
-3. **Secuencial en streaming** (`:697-744`): una fila de acumuladores `u32` de anchura `w2`; se
+3. **Secuencial en streaming** (`:709-756`): una fila de acumuladores `u32` de anchura `w2`; se
    convierte y suma fila a fila.
 
-`boxRows` (`:617`) limita `fy` para que la suma de una caja (`fx·fy·255`) quepa en 32 bits; esto,
+`boxRows` (`:629`) limita `fy` para que la suma de una caja (`fx·fy·255`) quepa en 32 bits; esto,
 y `SPAN`, vienen del commit de robustez `7cd9e57` ("cajas de reducción de más de 4096 columnas o de
 más de 2^24 muestras").
 
@@ -217,9 +217,9 @@ la derecha y abajo. Ahora `Reduced` guarda además el tamaño real en cajas, `fw
 `fh = h/fy` (`:29-41`), y `size()` lo devuelve. Todos los muestreadores (`boxColor`, `sampleImg`)
 trabajan en ese espacio fraccional, de modo que la última caja ocupa solo su fracción.
 
-**Reducción del propio códec (JPEG 2000).** En `decodeReduced` (`:626-627`) se calcula
+**Reducción del propio códec (JPEG 2000).** En `decodeReduced` (`:638-639`) se calcula
 `reduce = floor(log2(min(fx, fy)))` (máx. 8) y se pasa a `openSource`; si el códec devuelve otra
-resolución, `fx`/`fy` se reescalan en proporción (`:635-636`). Para JPX esto ahorra la mayor parte
+resolución, `fx`/`fy` se reescalan en proporción (`:647-648`). Para JPX esto ahorra la mayor parte
 del trabajo (ver más abajo). JPEG no tiene un mecanismo equivalente: se decodifica entero.
 
 ### Caché de imágenes reducidas por página
@@ -228,46 +228,48 @@ Commit `f12b135`: *"las imágenes grandes repetidas se reducen una sola vez por 
 comentario de `Cache` (`src/render/image.zig:48-49`) da el motivo: *descomprimir y reducir cada vez
 una de 150 megapíxeles son segundos*.
 
-- Clave: número de objeto, `kind`, **puntero** al espacio de color, `fx`, `fy` (`:51`).
+- Clave: número de objeto, `kind`, espacio de color, `fx`, `fy` (`:52`). Del espacio de color solo
+  cuenta si la imagen lo cita por un nombre de los recursos (`csKey`, `:78`): entonces es el número de
+  objeto al que apunta ese nombre, o la dirección de sus recursos si va escrito en ellos. Si está en la
+  propia imagen, basta con el número de esta. No sirve el `*CS`: `color.load` crea uno nuevo en cada
+  llamada, salvo los de dispositivo.
 - Solo imágenes de ≥ 2^20 píxeles (`MIN_PX`) con número de objeto; tope total de 256 MiB
   (`MAX_BYTES`). Si no cabe, se devuelve sin guardar.
 - Las entradas se marcan `shared` para que `Reduced.deinit` no las libere (`:38`, `:43-45`).
-- Se vacía al empezar cada página (`renderRect`, `src/render/interp.zig:3622`). No hay caché
+- Se vacía al empezar cada página (`renderRect`, `src/render/interp.zig:3624`). No hay caché
   entre páginas.
-- `cachedReduced` (`:75`) también se usa para `/SMask` y `/Mask`.
-
-Ver en *Límites conocidos* la consecuencia de usar el puntero del espacio de color en la clave.
+- `cachedReduced` (`:87`) también se usa para `/SMask` y `/Mask`.
 
 ### Muestreo y dibujo (`ImgShader`)
 
 Tras obtener la imagen (y la máscara) reducidas, `draw`:
 
-1. Invierte la CTM (`:155`). Si no es invertible, no se pinta nada.
-2. Decide `interpolate` (`:156`): `/Interpolate true` **o** la imagen se ha reducido. Si se
+1. Invierte la CTM (`:167`). Si no es invertible, no se pinta nada.
+2. Decide `interpolate` (`:168`): `/Interpolate true` **o** la imagen se ha reducido. Si se
    amplía sin `/Interpolate`, se muestrea por vecino más próximo (píxeles nítidos).
-3. Calcula `coverBox` (`:236`): el tamaño, en píxeles de la imagen reducida, de lo que cubre un
+3. Calcula `coverBox` (`:248`): el tamaño, en píxeles de la imagen reducida, de lo que cubre un
    píxel de dispositivo (`|inv·eje| · tamaño`). Si en algún eje pasa de 1,01, se activa la
    **media del área**.
-4. Construye un `canvas.Shader` (`ImgShader`, `:1246`) y rellena el **cuadrado unidad
+4. Construye un `canvas.Shader` (`ImgShader`, `:1258`) y rellena el **cuadrado unidad
    transformado por la CTM** (`p.rect(0,0,1,1)` + `raster.flattenPath`) con
-   `Ctx.fillWith(..., .nonzero, shader, gs.ca)` (`:171-189`). El borde de la imagen queda
+   `Ctx.fillWith(..., .nonzero, shader, gs.ca)` (`:183-201`). El borde de la imagen queda
    antialiasado por cobertura como cualquier path; el recorte, el alfa `ca`, el modo de fusión y
    la máscara suave del estado gráfico los aplica la composición (ver [03-interprete.md](03-interprete.md)).
 
-Por cada píxel de dispositivo, `rowThunk` (`:1299`) toma el centro `(x+0,5, y+0,5)`, lo lleva al
+Por cada píxel de dispositivo, `rowThunk` (`:1311`) toma el centro `(x+0,5, y+0,5)`, lo lleva al
 espacio de la imagen con la inversa (`u`, `1−v`: el origen de la imagen está abajo y las filas se
 guardan de arriba abajo) y:
 
-- **`boxColor`** (`:1385`) si hay `area`: media premultiplicada de la caja de `area[0] × area[1]`
+- **`boxColor`** (`:1397`) si hay `area`: media premultiplicada de la caja de `area[0] × area[1]`
   píxeles centrada en `(u, v)`, ponderando cada píxel por la fracción que entra, también en los
-  bordes, y contando solo la parte que cae dentro de la imagen (`boxSpan`, `:1375`). Las pruebas
-  de `:1414` fijan los casos: caja a medias fuera, última caja fraccional (`fw = 3,5`) y caja
+  bordes, y contando solo la parte que cae dentro de la imagen (`boxSpan`, `:1387`). Las pruebas
+  de `:1426` fijan los casos: caja a medias fuera, última caja fraccional (`fw = 3,5`) y caja
   totalmente fuera (toma el píxel del borde).
-- **`areaRow`** (`:1261`): atajo para máscaras stencil sin `/SMask`, sin giro y con caja entre 1 y
+- **`areaRow`** (`:1273`): atajo para máscaras stencil sin `/SMask`, sin giro y con caja entre 1 y
   4 píxeles; las filas de imagen y sus pesos verticales se calculan una vez por fila de
-  dispositivo. La prueba de `:1323` comprueba que da lo mismo que píxel a píxel (con `boxAlpha`,
-  `:1341`).
-- **`sampleImg`** (`:1437`) si no: vecino más próximo, o bilineal (4 texeles) con `smooth`.
+  dispositivo. La prueba de `:1335` comprueba que da lo mismo que píxel a píxel (con `boxAlpha`,
+  `:1353`).
+- **`sampleImg`** (`:1449`) si no: vecino más próximo, o bilineal (4 texeles) con `smooth`.
   Las coordenadas se recortan a `[0, 1]`: fuera de la imagen se replica el borde (pero el
   cuadrado rasterizado ya limita el área pintada).
 - Si hay máscara propia, su alfa (media de área con su propio `coverBox`, o bilineal) multiplica
@@ -277,7 +279,7 @@ guardan de arriba abajo) y:
 
 Esta media de área es la mitad del algoritmo de reducción: la reducción previa por cajas
 enteras **se queda corta a propósito** (`factors` deja ≥ 4 cajas por píxel) y `boxColor` hace el
-resto con fracciones exactas (comentario en `:158-160`). Antes de `39c5f66` la media del área solo
+resto con fracciones exactas (comentario en `:170-172`). Antes de `39c5f66` la media del área solo
 se usaba en máscaras algo mayores que su sitio y la reducción previa llegaba hasta ~1 caja por
 píxel seguida de bilineal.
 
@@ -285,45 +287,45 @@ píxel seguida de bilineal.
 
 | Mecanismo | Cómo se detecta | Tratamiento |
 |---|---|---|
-| **Máscara de imagen (stencil)** | `/ImageMask true` | `kind = .stencil`, 1 bit; el color es el de relleno actual (`gs.fill.cs.toRGB`, `:169`); `/Decode [1 0]` invierte |
-| **Stencil pintado con patrón** | stencil y espacio de relleno `/Pattern` | `fillStencil` (`:194`): el alfa del sombreador, multiplicado por el recorte que ya hubiera, se convierte en un `canvas.Mask` de recorte y el cuadrado se rellena con el patrón como un path normal (commit `6925da2`) |
+| **Máscara de imagen (stencil)** | `/ImageMask true` | `kind = .stencil`, 1 bit; el color es el de relleno actual (`gs.fill.cs.toRGB`, `:181`); `/Decode [1 0]` invierte |
+| **Stencil pintado con patrón** | stencil y espacio de relleno `/Pattern` | `fillStencil` (`:206`): el alfa del sombreador, multiplicado por el recorte que ya hubiera, se convierte en un `canvas.Mask` de recorte y el cuadrado se rellena con el patrón como un path normal (commit `6925da2`) |
 | **`/Mask` stream con `/ImageMask`** (o sin espacio de color) | `d.get("Mask")` es stream | `kind = .stencil` reducida por su cuenta; 1 = no pintar |
-| **`/Mask` stream de grises** | sin `/ImageMask` y con `/ColorSpace` | `kind = .alpha`: se usa como opacidad, como una `/SMask` (`:143-146`, commit `6925da2`) |
+| **`/Mask` stream de grises** | sin `/ImageMask` y con `/ColorSpace` | `kind = .alpha`: se usa como opacidad, como una `/SMask` (`:155-158`, commit `6925da2`) |
 | **Color key** | `/Mask` array | en `Converter`: píxel transparente si todas las muestras caen en sus rangos |
-| **Máscara suave** | `/SMask` stream | `kind = .alpha`; su `/Decode` se respeta; resolución independiente de la imagen; si se dibuja solo la forma (`r.shape_only`) se ignora salvo con `gs.ais` (`:132-133`) |
+| **Máscara suave** | `/SMask` stream | `kind = .alpha`; su `/Decode` se respeta; resolución independiente de la imagen; si se dibuja solo la forma (`r.shape_only`) se ignora salvo con `gs.ais` (`:144-145`) |
 
 Reglas de prioridad:
 
-- `/SMask` tiene precedencia sobre `/Mask` (`:130-153`) y no se aplica a stencils.
+- `/SMask` tiene precedencia sobre `/Mask` (`:142-165`) y no se aplica a stencils.
 - **La máscara propia sustituye a la máscara suave del estado gráfico** mientras se dibuja la imagen
-  (ISO 32000-1, 11.6.4.3; `:178-188`). El color key, en cambio, no la sustituye, "como hacen los
+  (ISO 32000-1, 11.6.4.3; `:190-200`). El color key, en cambio, no la sustituye, "como hacen los
   demás lectores".
 - **`/Matte` no está implementado** (no aparece en el código). Una `/SMask` con `/Matte`
   supone que la imagen viene premultiplicada contra ese color; sin deshacerlo, los bordes
   semitransparentes pueden mostrar un halo del color mate. Tampoco se implementa
-  `/SMaskInData` de JPX: el canal alfa propio del JPX se descarta (`:520`).
+  `/SMaskInData` de JPX: el canal alfa propio del JPX se descarta (`:532`).
 
 ### Muestreadores de `interp.zig` (texturas, no imágenes)
 
 `interp.zig` tiene sus propios muestreadores, que **no usa `image.zig`**: sirven para componer
 texturas (grupos de transparencia rasterizados aparte, celdas de mosaico, el papel) con
-`compositeTexture` (`src/render/interp.zig:7943`). Se documentan aquí porque el encargo los
+`compositeTexture` (`src/render/interp.zig:7966`). Se documentan aquí porque el encargo los
 incluye y porque conviene no confundirlos con el muestreo de imágenes:
 
-- `sampleBilinear` (`:8769`), bilineal escalar con transparencia fuera del pixmap, y
-  `sampleBilinearV` (`:8615`), la misma con los cuatro canales en un vector y sin comprobaciones
+- `sampleBilinear` (`:8792`), bilineal escalar con transparencia fuera del pixmap, y
+  `sampleBilinearV` (`:8638`), la misma con los cuatro canales en un vector y sin comprobaciones
   dentro del pixmap (mismos pesos y mismo orden de suma: mismo resultado).
-- `bilinRow8` (`:8537`): ocho muestras bilineales seguidas de una fila con pesos de 8 bits y
+- `bilinRow8` (`:8560`): ocho muestras bilineales seguidas de una fila con pesos de 8 bits y
   aritmética entera (error menor que medio nivel); dos texeles por lectura de 8 bytes para no
   extraer bytes sueltos de vectores anchos, que en NEON va por registros generales.
-- `sampleCubic` (`:8724`) y `cubicRow8` (`:8658`): Catmull-Rom (`crWeights`, `:8650`) con el
+- `sampleCubic` (`:8747`) y `cubicRow8` (`:8681`): Catmull-Rom (`crWeights`, `:8673`) con el
   resultado recortado a un premultiplicado válido (los lóbulos negativos pueden salirse).
   `compositeTexture` lo elige cuando la textura se compone casi a su escala
-  (`sqrt|det| < 1,5`, `:8111`): con grupos anidados cada nivel remuestrea el anterior y el
+  (`sqrt|det| < 1,5`, `:8134`): con grupos anidados cada nivel remuestrea el anterior y el
   emborronado de la bilineal se acumula.
-- `lumByte` (`:8529`): luminancia `0,3R + 0,59G + 0,11B` sobre valores sRGB codificados (no
+- `lumByte` (`:8552`): luminancia `0,3R + 0,59G + 0,11B` sobre valores sRGB codificados (no
   lineales); se usa para el valor de fuera (`/BC`) de una máscara suave de luminosidad
-  (`:8164`). Ver [03-interprete.md](03-interprete.md).
+  (`:8187`). Ver [03-interprete.md](03-interprete.md).
 
 ### JPEG (`jpeg.zig`)
 
@@ -338,8 +340,8 @@ incluye y porque conviene no confundirlos con el muestreo de imágenes:
 
 **Estructura:**
 
-1. `decode` (`:514`) recorre marcadores. Si un segmento está cortado o un barrido falla **después
-   de haber leído alguno**, se para y se usa lo que haya (`:534-537`, `:556-559`).
+1. `decode` (`:526`) recorre marcadores. Si un segmento está cortado o un barrido falla **después
+   de haber leído alguno**, se para y se usa lo que haya (`:546-549`, `:568-571`).
 2. `Huff.build` (`:37`) crea la tabla canónica y una **tabla rápida de 9 bits** (`FAST`, `:26`)
    que resuelve casi todos los símbolos con una consulta; los códigos largos van por
    `maxcode`/`valptr`.
@@ -441,9 +443,9 @@ La imagen sale `2^reduce` veces más pequeña (redondeando hacia arriba). La pru
 **JPX con `/Indexed`** (commit `67757d6`): si el PDF declara un espacio Indexed, las muestras son
 índices de **la paleta del PDF**: se pide `raw_index` (sin escalar a 8 bits y sin aplicar la
 `pclr` del fichero, `:217-218`, `:290-292`) y **no se reduce resolución** (los índices no se pueden
-promediar, `image.zig:512-515`).
+promediar, `image.zig:524-527`).
 
-**Correspondencia con el espacio del PDF** (`image.zig:522-539`): si el diccionario no trae
+**Correspondencia con el espacio del PDF** (`image.zig:534-551`): si el diccionario no trae
 `/ColorSpace`, o su número de componentes no coincide con los canales de color del JPX, se usa
 Gray (1-2 canales), RGB (3 o más de 4) o CMYK (4). Como máscara (`/SMask` en JPX, commit `7cd9e57`)
 se toma el primer canal.
@@ -567,7 +569,7 @@ y sobreimpresión. Ninguno aparece en el código.
 - **Alternativas.** (a) Muestreo puntual o bilineal sobre la imagen completa; (b) una única
   reducción por cajas hasta ~1 caja por píxel y bilineal (lo que había antes de `39c5f66`);
   (c) filtros de mayor orden (Lanczos, Mitchell) sobre la imagen completa; (d) mipmaps.
-- **Por qué.** (a) "se come líneas enteras y las tramas" (`image.zig:158`): en un escaneo
+- **Por qué.** (a) "se come líneas enteras y las tramas" (`image.zig:170`): en un escaneo
   reducido 5:1 la mayoría de las líneas finas desaparecen y las tramas de impresión generan moiré.
   (b) La caja entera nunca coincide con el píxel de dispositivo (factores fraccionales, giros) y
   los bordes de píxel caen entre cajas; con ≥ 4 cajas por píxel el error de alinear es pequeño y
@@ -610,7 +612,7 @@ y sobreimpresión. Ninguno aparece en el código.
   ~4 MiB más la fila de acumuladores.
 - **Coste.** No se aplica con cifrado, con cadenas de filtros, ni con predictor PNG cuyo
   `/Columns·/Colors·/BPC` no coincida con la fila de la imagen (en ese caso el código desactiva el
-  predictor en esta vía, `:469-472`; ver *Límites*). Y es secuencial: por eso existe además el
+  predictor en esta vía, `:481-484`; ver *Límites*). Y es secuencial: por eso existe además el
   camino paralelo para Flate grandes.
 
 ### 5. Inflate paralelo desordenado con sumas enteras
@@ -678,7 +680,7 @@ y sobreimpresión. Ninguno aparece en el código.
   el marcador Adobe o por los ids de componente.
 - **Alternativas.** Invertir siempre los Adobe (lo que hace un decodificador JPEG genérico);
   respetar `/ColorTransform` de `/DecodeParms`.
-- **Por qué.** Comportamiento compatible con PDFium y pdf.js (`image.zig:501-502`): en PDF quien
+- **Por qué.** Comportamiento compatible con PDFium y pdf.js (`image.zig:513-514`): en PDF quien
   escribe CMYK invertido lo indica con `/Decode`.
 - **Coste.** Un PDF que dependa de `/ColorTransform 0` para un JPEG de 3 componentes con ids no RGB
   y sin marcador Adobe se verá con colores erróneos (el código no lee esa clave; no está claro si
@@ -757,11 +759,11 @@ y sobreimpresión. Ninguno aparece en el código.
 
 | Dónde | Tope | Referencia |
 |---|---|---|
-| Diccionario de imagen | `Width`, `Height` ≤ 2^24; BPC 1..16 | `image.zig:268`, `:286` |
-| Imagen reducida | ≤ 2^25 píxeles (salvo que con una caja por píxel ya sean más) | `image.zig:244` |
-| Caja de reducción | `fx·fy` ≤ 2^24 (suma en 32 bits); tramos de 4096 columnas | `image.zig:614-619` |
-| Salida de filtros genéricos de imagen | `min(max(2·fila·h, 64 MiB), 8 GiB)` | `image.zig:482` |
-| Caché por página | imágenes ≥ 2^20 px; ≤ 256 MiB | `image.zig:54-55` |
+| Diccionario de imagen | `Width`, `Height` ≤ 2^24; BPC 1..16 | `image.zig:280`, `:298` |
+| Imagen reducida | ≤ 2^25 píxeles (salvo que con una caja por píxel ya sean más) | `image.zig:256` |
+| Caja de reducción | `fx·fy` ≤ 2^24 (suma en 32 bits); tramos de 4096 columnas | `image.zig:626-631` |
+| Salida de filtros genéricos de imagen | `min(max(2·fila·h, 64 MiB), 8 GiB)` | `image.zig:494` |
+| Caché por página | imágenes ≥ 2^20 px; ≤ 256 MiB | `image.zig:55-56` |
 | JPEG | `w·h` ≤ 2^28; solo 8 bits | `jpeg.zig:203`, `:210` |
 | JPEG 2000 | ≤ 2^28 muestras de salida; ≤ 2^22 bloques por tesela; ≤ 2^24 precintos por resolución; ≤ 65535 teselas; ≤ 2000 pasadas por bloque; lotes de 2^25 coeficientes | `cs.zig:38-42`, `:170`, `:689`, `:817` |
 | JBIG2 | 2^29 píxeles por mapa; 2^22 símbolos/instancias; página ≤ 2^20 de ancho; 64 bytes de sobrelectura del MQ; 4 globales en caché | `jbig2.zig:30-37`, `:1244` |
@@ -788,23 +790,17 @@ y sobreimpresión. Ninguno aparece en el código.
 
 Estas no son fallos confirmados con un PDF, sino consecuencias que se siguen de leer el código:
 
-1. **La clave de la caché usa el puntero del espacio de color** (`image.zig:79`). `color.load`
-   devuelve punteros estáticos para los espacios de dispositivo (y para ICCBased resuelto a uno de
-   ellos), pero **reserva un `CS` nuevo en cada carga** para Indexed, CalRGB, CalGray, Lab,
-   Separation y DeviceN (`color.zig:344`, `:363`, `:377`, `:403`, `:425`), y `readInfo` lo carga en
-   cada dibujo. Por tanto una imagen grande Indexed repetida en la página **no acierta nunca** en
-   la caché. Una clave por referencia del objeto del espacio de color lo resolvería.
-2. **Los espacios de color y sus funciones no se memorizan.** Cada `readInfo` (y cada operador
-   `cs`/`CS` con espacio de recursos, `interp.zig:4971-4980`) vuelve a construir el espacio en el
+1. **Los espacios de color y sus funciones no se memorizan.** Cada `readInfo` (y cada operador
+   `cs`/`CS` con espacio de recursos, `interp.zig:4959-4968`) vuelve a construir el espacio en el
    arena del renderizador, que no se reinicia por página. Separation/DeviceN además recargan su
    función con `function.load` (no con la caché `r.getFunction`), y una función PostScript se
    vuelve a compilar (ver [07-funciones-sombreados.md](07-funciones-sombreados.md)). En documentos largos con muchos cambios de
    espacio el arena crece durante toda la vida del renderizador.
-3. **Predictor PNG con `/Columns` distinto de `Width`** en la vía de streaming: se pone
-   `pred = 1` ("sin streaming fino", `image.zig:471`), con lo que los bytes de tipo de filtro PNG
+2. **Predictor PNG con `/Columns` distinto de `Width`** en la vía de streaming: se pone
+   `pred = 1` ("sin streaming fino", `image.zig:483`), con lo que los bytes de tipo de filtro PNG
    se leerían como muestras. No está claro si la intención era caer a la vía completa
    (`decodeStream` + `applyPredictor`); en la práctica el caso parece raro.
-4. **CMYK con `adobe_inverted`**: el decodificador lo informa y nadie lo usa; es deliberado
+3. **CMYK con `adobe_inverted`**: el decodificador lo informa y nadie lo usa; es deliberado
    (decisión 10), pero el campo puede confundir.
 
 ## Rendimiento
@@ -813,8 +809,8 @@ Paralelismo (todo con `parallel.forEach`/`forEachWorker`; número de hilos en [0
 
 | Etapa | Granularidad | Referencia |
 |---|---|---|
-| Inflate de imágenes Flate > 16 MiB + reducción | trozos desordenados de `pinflate`, sumas por hilo | `image.zig:748-997` |
-| Conversión y reducción de imágenes en memoria ≥ 2^18 px | filas de salida | `image.zig:645-696` |
+| Inflate de imágenes Flate > 16 MiB + reducción | trozos desordenados de `pinflate`, sumas por hilo | `image.zig:760-1009` |
+| Conversión y reducción de imágenes en memoria ≥ 2^18 px | filas de salida | `image.zig:657-708` |
 | JPEG: IDCT | filas de bloques de todos los componentes | `jpeg.zig:579-601` |
 | JPEG: color y submuestreo | bandas de 16 filas | `jpeg.zig:607-659` |
 | JPX: nivel 1 | bloques de código, de mayor a menor | `cs.zig:1243-1265` |
@@ -825,7 +821,7 @@ Paralelismo (todo con `parallel.forEach`/`forEachWorker`; número de hilos en [0
 
 SIMD explícito (`@Vector`): IDCT JPEG en vectores de 8 `f32` (`jpeg.zig:464-512`); ondícula en
 bloques de 16 columnas (`dwt.zig:21`); `addRow` de 32 bytes en el inflate paralelo
-(`image.zig:1000`); `boxColor` con un `@Vector(4, f32)` por píxel (`image.zig:1385`); `CalTab` y
+(`image.zig:1012`); `boxColor` con un `@Vector(4, f32)` por píxel (`image.zig:1397`); `CalTab` y
 `cmykPoly` con vectores de 4. El nivel 1 de JPX, el MQ de JBIG2 y CCITT son escalares por
 naturaleza (dependencias en serie), y se optimizan con tablas precalculadas en compilación
 (`ZC`, `SC`, tablas de tramos de 13 bits, tabla Huffman de 9 bits) y con ventanas deslizantes de
@@ -851,7 +847,7 @@ No hay opciones específicas de imágenes ni de color. Influyen indirectamente:
 |---|---|---|
 | `ZPDF_THREADS` | número de hilos; con 1, desaparecen todos los caminos paralelos (incluido `decodeReducedParallel`, que exige ≥ 2) | `src/platform.zig:219` |
 | `ZPDF_JB2PROF` | solo en `dbg-bilevel`: imprime el tiempo y los píxeles de cada segmento JBIG2 (`jbig2.prof`) | `src/dbg_bilevel.zig:66`, `jbig2.zig:24`, `:1194-1199` |
-| `ZPDF_NOCACHE` | desactiva la caché de grupos del renderizador (no la de imágenes) | `interp.zig:1496` |
+| `ZPDF_NOCACHE` | desactiva la caché de grupos del renderizador (no la de imágenes) | `interp.zig:1498` |
 
 Las demás variables `ZPDF_*` del renderizador se documentan en [03-interprete.md](03-interprete.md) y
 [04-rasterizacion.md](04-rasterizacion.md).
@@ -879,17 +875,17 @@ ejecutable análogo al de `dbg-jpeg` (`build.zig:81-87`, con `addOptions("build_
 ### Pruebas existentes
 
 - `image.zig`: `boxAlpha`, `boxColor` (media exacta, bordes, fracciones) y equivalencia de
-  `areaRow` con píxel a píxel (`:1323-1434`).
+  `areaRow` con píxel a píxel (`:1335-1446`).
 - `jpx.zig`: vectores reversible/irreversible/teselas con tolerancia 0 o 2 niveles, reducción de
   resolución, índices de paleta, y **todos los cortes posibles** más 300 mutaciones aleatorias y
-  datos basura sin fallar (`:345-406`). `dwt.zig` y `t1.zig` tienen pruebas propias.
+  datos basura sin fallar (`:357-418`). `dwt.zig` y `t1.zig` tienen pruebas propias.
 - `jbig2.zig`: tablas Huffman (Kraft = 1), códigos canónicos, `compose`, genérica con TPGDON y AT,
   globales + texto traspuesto, basura (`:2065-2159`).
 - `ccitt.zig`: tablas, `setRun`, G4/G3 de libtiff, basura y la fila de 2,2 millones de columnas
   (`:528-624`).
 - `src/test_contenido.zig`: máscaras con patrón (`:158`), `/Mask` de grises como opacidad y
-  sustitución de la máscara del estado gráfico (`:172`), espacios con nombre de familia y CalRGB
-  (`:241`), predictor 2 con `/Colors` excesivo (`:325`).
+  sustitución de la máscara del estado gráfico (`:173`), espacios con nombre de familia y CalRGB
+  (`:242`), predictor 2 con `/Colors` excesivo (`:326`).
 
 ### Recetas
 
@@ -905,7 +901,7 @@ ejecutable análogo al de `dbg-jpeg` (`build.zig:81-87`, con `addOptions("build_
 
 ### Puntos de extensión
 
-- **Nuevo filtro de imagen**: añadir una rama en `openSource` (`image.zig:484-587`) que deje en
+- **Nuevo filtro de imagen**: añadir una rama en `openSource` (`image.zig:496-599`) que deje en
   `rs.full` las filas decodificadas y ajuste `info.w/h/bpc/nc/cs`; el resto (reducción, caché,
   máscaras) funciona sin cambios. Si el códec puede reducir por sí mismo, usar `reduce_hint`
   como hace JPX.

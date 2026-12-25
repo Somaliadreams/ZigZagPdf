@@ -34,7 +34,7 @@ Queda fuera:
 | `src/render/vmetrics.zig` | 109 | Escritura vertical: `/DW2`, `/W2`, vector de posición, `WMode` |
 | `src/dbg_cff.zig` | 207 | Herramienta de depuración del lector CFF (info, PGM por glifo, estrés, *fuzz*) |
 | `src/dbg_type1.zig` | 238 | Herramienta de depuración Type 1 (volcado de cobertura para comparar con FreeType, *fuzz*) |
-| `src/render/interp.zig` (partes) | — | Operadores de texto (`interp.zig:4823-4892`), camino rápido de `Tj`/`TJ` (`interp.zig:4569`), caché de fuentes del `Renderer` (`interp.zig:1413`, `interp.zig:3496`), recorte con texto (`interp.zig:3933-3956`) |
+| `src/render/interp.zig` (partes) | — | Operadores de texto (`interp.zig:4822-4891`), camino rápido de `Tj`/`TJ` (`interp.zig:4568`), caché de fuentes del `Renderer` (`interp.zig:1415`, `interp.zig:3498`), recorte con texto (`interp.zig:3932-3955`) |
 | `src/render/ppar.zig` (partes) | — | Tinta de texto diminuto calculada en paralelo con las mismas funciones (`text.tinyText`, `splatGeom`, `splatAlphas`) |
 | `src/render/knockout.zig` (partes) | — | Relleno y trazo de un glifo (modos 2 y 6) con transparencia como un solo objeto (`knockout.zig:135`) |
 
@@ -44,7 +44,7 @@ Queda fuera:
 
 ```mermaid
 flowchart TD
-    Tf["Tf /F1 12<br/>(interp.zig:4831)"] -->|nombre → recurso| getFont["Renderer.getFont<br/>caché por nº de objeto<br/>(interp.zig:3496)"]
+    Tf["Tf /F1 12<br/>(interp.zig:4830)"] -->|nombre → recurso| getFont["Renderer.getFont<br/>caché por nº de objeto<br/>(interp.zig:3498)"]
     getFont -->|primera vez| load["text.Font.load<br/>(text.zig:98)"]
     load --> simple["loadSimple<br/>Type1 / MMType1 / TrueType"]
     load --> t0["loadType0<br/>CIDFontType0 / CIDFontType2"]
@@ -71,8 +71,8 @@ Puntos clave:
 
 1. **Una fuente se carga una vez por documento.** El `Renderer` (que vive lo que el documento
    abierto, no una página) guarda `fonts: AutoHashMap(u32, ?*text.Font)` indexado por número de
-   objeto (`interp.zig:1413`). Una carga fallida también se recuerda (valor `null`), para no
-   repetirla en cada `Tf` (`interp.zig:3496-3507`).
+   objeto (`interp.zig:1415`). Una carga fallida también se recuerda (valor `null`), para no
+   repetirla en cada `Tf` (`interp.zig:3498-3509`).
 2. **Los contornos se guardan en espacio de glifo, sin transformar.** `Font.glyph(gid)` produce
    el `Path` en milésimas de em con matriz identidad (`text.zig:604-632`); el tamaño, la matriz
    de texto, la CTM, `Tz` y `Ts` se aplican al dibujar. Por eso la caché no depende del tamaño
@@ -234,7 +234,7 @@ Los nombres salen de `encodingNames` con base vacía (`text.zig:549-550`); el no
 El avance tras cada glifo (`text.zig:885-894`) sigue la norma: horizontal
 `tx = (w/1000·Tfs + Tc + Tw)·Th`, con `Tw` solo cuando el código es el byte único 32; vertical
 `ty = w1/1000·Tfs + Tc + Tw`. En `TJ`, los números desplazan `-v/1000·Tfs·Th` en horizontal o
-`-v/1000·Tfs` en vertical (`interp.zig:4619-4635`).
+`-v/1000·Tfs` en vertical (`interp.zig:4618-4634`).
 
 **Anchos de las 14 fuentes estándar.** zpdf no lleva las métricas AFM de las 14 fuentes base.
 Si una PDF antigua omite `/Widths` para Helvetica, los anchos salen de la `hmtx` de la fuente del
@@ -461,7 +461,7 @@ parámetro `may_init` y devuelve `.main` cuando haría falta preparar algo
 
 ### Modos de render de texto
 
-`Tr` se acota a 0…7 (`interp.zig:4830`).
+`Tr` se acota a 0…7 (`interp.zig:4829`).
 
 | Tr | Efecto | Implementación |
 |---:|---|---|
@@ -476,13 +476,13 @@ parámetro `may_init` y devuelve `.main` cuando haría falta preparar algo
 `Ctx.text_clip` y, si el área del glifo sale negativa, invierte sus aristas: así cada glifo entra
 con área positiva y la regla nonzero da la unión aunque se solapen glifos de sentido contrario
 (fuentes distintas, matrices con reflejo). En `ET`, `applyTextClip` corta el recorte vigente con
-esa unión (`interp.zig:3940-3956`). Si ningún glifo tenía contorno (solo espacios) no hay
+esa unión (`interp.zig:3939-3955`). Si ningún glifo tenía contorno (solo espacios) no hay
 `text_clip` y, como dice la norma (ISO 32000, 9.3.6), no se recorta. Un glifo fuera del lienzo no
 añade aristas pero sí cuenta como glifo con contorno (`text.zig:1023-1024`), así que un texto de
 recorte totalmente fuera del lienzo recorta todo. `BT` descarta un recorte de texto pendiente
-(`interp.zig:3933-3938`). Los glifos Type 3 no aportan al recorte (`text.zig:874`).
+(`interp.zig:3932-3937`). Los glifos Type 3 no aportan al recorte (`text.zig:874`).
 
-**Contenido opcional oculto**: `showText` (`interp.zig:8395-8406`) cambia temporalmente el modo
+**Contenido opcional oculto**: `showText` (`interp.zig:8418-8429`) cambia temporalmente el modo
 a 3 (o a 7 si era de recorte): lo oculto no se pinta, pero su avance y su recorte siguen valiendo.
 
 ### Texto diminuto (*splats*)
@@ -498,7 +498,7 @@ centroide (`splat`, `splatGeom`, `text.zig:1106-1149`). Dos niveles:
   simples usa la tabla `tiny` de 256 entradas, sin tocar la caché de glifos.
 
 Los *splats* pueden ir a una cola del `Renderer` (`queueSplat`) que se vuelca antes de cualquier
-escritura que no pase por ella (`Ctx.flushSplats`, `interp.zig:4655`). `ppar.zig` reproduce
+escritura que no pase por ella (`Ctx.flushSplats`, `interp.zig:4654`). `ppar.zig` reproduce
 exactamente las mismas cuentas en paralelo para contenidos enormes (mapas, planos con millones de
 textos diminutos), con resultado idéntico bit a bit al de la ejecución en serie
 (`ppar.zig:1-18`, `ppar.zig:430-445`). El detalle de la cola y del reparto está en el
@@ -516,9 +516,9 @@ textos diminutos), con resultado idéntico bit a bit al de la ejecución en seri
    tiene, los del contenido que la usa, y una copia del estado gráfico (`childState`): el glifo
    hereda el color de relleno, `ca`, el recorte, etc.
 5. Lo ejecuta con `runCached` (tokenizado en caché a partir de la segunda vez, clave: puntero
-   del contenido, `interp.zig:4136-4146`).
+   del contenido, `interp.zig:4135-4145`).
 
-Los operadores `d0` y `d1` no hacen nada en el intérprete (`interp.zig:4892`): ni la caja de
+Los operadores `d0` y `d1` no hacen nada en el intérprete (`interp.zig:4891`): ni la caja de
 `d1` se usa para recortar ni el `wx` sustituye a `/Widths`.
 
 **Colores tras `d1`** (commit ca440a0; `type3Content`/`dropColors`, `text.zig:1169-1208`):
@@ -537,15 +537,15 @@ diminuto. `Tr 3` y `Tr 7` no los dibujan; los modos 1, 2, 4-6 ejecutan el conten
 
 | Operador | Dónde | Notas |
 |---|---|---|
-| `BT` / `ET` | `interp.zig:4823-4824` | `BT` reinicia `Tm`/`Tlm`; `ET` aplica el recorte de texto |
-| `Tc Tw Tz TL Ts Tr` | `interp.zig:4825-4830` | `Tz` se guarda dividido por 100 (`gs.th`) |
-| `Tf` | `interp.zig:4831-4855` | Caché del último nombre de fuente por diccionario de recursos (`tf_name`, `tf_res`, `tf_font`) |
-| `Td TD Tm T*` | `interp.zig:4856-4866` | |
-| `Tj ' "` | `interp.zig:4867-4885` | Sin fuente (`gs.font == null`) no se dibuja ni se avanza (`interp.zig:8396`) |
-| `TJ` | `interp.zig:4886-4891`, `tjItem` `4619` | |
-| `d0 d1` | `interp.zig:4892` | Sin efecto (véase Type 3) |
+| `BT` / `ET` | `interp.zig:4822-4823` | `BT` reinicia `Tm`/`Tlm`; `ET` aplica el recorte de texto |
+| `Tc Tw Tz TL Ts Tr` | `interp.zig:4824-4829` | `Tz` se guarda dividido por 100 (`gs.th`) |
+| `Tf` | `interp.zig:4830-4854` | Caché del último nombre de fuente por diccionario de recursos (`tf_name`, `tf_res`, `tf_font`) |
+| `Td TD Tm T*` | `interp.zig:4855-4865` | |
+| `Tj ' "` | `interp.zig:4866-4884` | Sin fuente (`gs.font == null`) no se dibuja ni se avanza (`interp.zig:8419`) |
+| `TJ` | `interp.zig:4885-4890`, `tjItem` `4619` | |
+| `d0 d1` | `interp.zig:4891` | Sin efecto (véase Type 3) |
 
-Camino rápido (`textFast`, `interp.zig:4569-4616`): cuando `Tj`/`TJ` llevan su único operando
+Camino rápido (`textFast`, `interp.zig:4568-4615`): cuando `Tj`/`TJ` llevan su único operando
 literal en el flujo, la cadena se decodifica en un búfer de pila de 1024 bytes y el arreglo de
 `TJ` (hasta 32 elementos, solo cadenas y números) se recorre sin construir objetos; si no encaja,
 se usa el camino general.
@@ -599,7 +599,7 @@ distintos usados y no se recorta hasta cerrar el documento.
 **Qué se hizo.** `Renderer.fonts` vive lo que el `Renderer` (el documento abierto en la API en C
 y en el visor) y guarda también los fallos. Las fuentes en diccionario directo (sin referencia)
 no se pueden indexar: se cargan cada vez que `Tf` falla en la caché de nombre y se acumulan en
-`fonts_direct` hasta el final (`interp.zig:3504-3506`).
+`fonts_direct` hasta el final (`interp.zig:3506-3508`).
 
 **Alternativas.** Caché por página (memoria acotada), o una caché LRU con límite.
 
@@ -795,14 +795,14 @@ moveto), `cff.zig:1829` y `1872` (datos corruptos, subrutinas recursivas), `type
 ## Rendimiento
 
 - **Cachés**:
-  - fuentes por número de objeto en el `Renderer` (`interp.zig:3496`) y último nombre de `Tf` por
-    diccionario de recursos (`interp.zig:4833-4853`);
+  - fuentes por número de objeto en el `Renderer` (`interp.zig:3498`) y último nombre de `Tf` por
+    diccionario de recursos (`interp.zig:4832-4852`);
   - contornos y tinta por GID en cada `Font` (`text.zig:604`);
   - tabla `tiny` de 256 entradas por fuente simple (`text.zig:937-951`);
   - contenido filtrado de cada glifo Type 3 (`t3_cache`) y tokenizado (`runCached`);
   - fuentes del sistema, globales y compartidas entre documentos (`text.zig:712-715`);
   - avances de CFF calculados una vez, con atómicos (`cff.zig:546-557`).
-- **Camino rápido de `Tj`/`TJ`** sin construir objetos (`interp.zig:4569`).
+- **Camino rápido de `Tj`/`TJ`** sin construir objetos (`interp.zig:4568`).
 - **Texto diminuto**: un *splat* por glifo o por cadena en lugar de rasterizar; en contenidos
   enormes, reparto entre hilos con `ppar.zig` (desactivable con `ZPDF_NOPPAR`).
 - **Costes conocidos**: rasterizado por cada aparición de glifo (decisión 2); Type 3 interpretado
@@ -875,7 +875,7 @@ Para TrueType no hay herramienta dedicada; las pruebas de `ttf.zig` construyen g
 - **Hinting**: el lugar natural es entre la generación del contorno y `flattenPath`; requeriría una
   caché dependiente del tamaño.
 - **Type 3 con `d1`**: si se quisiera usar la caja de `d1`, el sitio es `drawType3` (y quitar la
-  ignorancia de `d0`/`d1` en `interp.zig:4892`).
+  ignorancia de `d0`/`d1` en `interp.zig:4891`).
 
 ## Glosario breve
 

@@ -3,8 +3,8 @@
 > Capítulo de referencia sobre cómo está organizado `zpdf` (ZigZagPdf): módulos, API pública,
 > recorrido de una página desde la API en C hasta los píxeles, modelo de hilos, estrategia de
 > memoria, compilación, plataformas, variables de entorno, manejo de errores, visor de Windows,
-> adaptador para pdf-arena y licencia. Basado en el código de la versión `0.1.6`
-> (`src/zpdf.zig:14`).
+> adaptador para pdf-arena y licencia. Basado en el código de la versión `0.1.7`
+> (`src/zpdf.zig:15`).
 
 Capítulos relacionados: [02 · Documento](02-documento.md) (sintaxis, xref, filtros, Deflate),
 [03 · Intérprete](03-interprete.md), [04 · Rasterización](04-rasterizacion.md),
@@ -42,7 +42,7 @@ subsistema está en los capítulos 02–09.
 
 ## Mapa de ficheros
 
-Ficheros que documenta este capítulo (líneas aproximadas a la versión 0.1.6):
+Ficheros que documenta este capítulo (líneas aproximadas a la versión 0.1.7):
 
 | Fichero | Líneas | Responsabilidad |
 |---|---:|---|
@@ -56,7 +56,7 @@ Ficheros que documenta este capítulo (líneas aproximadas a la versión 0.1.6):
 | `src/platform.zig` | 299 | Capa de sistema: `mmap`/`MapViewOfFile`, liberar páginas, memoria ejecutable (Windows), núcleos, pila restante, hilos con pila propia |
 | `src/heap.zig` | 24 | Selección de asignadores (`gpa`, `page`) y `freshZero` |
 | `src/memtrack.zig` | 182 | Medición de memoria por pila de llamada (`-Dmemtrack=true`) |
-| `src/parallel.zig` | 288 | Pool de hilos persistente: `forEach`, `forEachWorker`, `Async`, `helpOne` |
+| `src/parallel.zig` | 292 | Pool de hilos persistente: `forEach`, `forEachWorker`, `Async`, `helpOne` |
 | `src/render/render.zig` | 33 | Punto de entrada del dibujo: reexporta `Renderer`, `Pixmap`; `writePPM` |
 | `src/viewer_win32.zig` | 2105 | Visor: ventana, desplazamiento, zoom, caché LRU de mosaicos, búsqueda, índice |
 | `src/viewer/engine.zig` | 507 | Hilo de trabajo del visor (único dueño del `Doc`) |
@@ -175,7 +175,7 @@ Observaciones:
   de ellas y ellas no dependen del motor (salvo `platform → heap`, para leer `ZPDF_THREADS` con
   `heap.page`, `src/platform.zig:218-226`).
 - `doc.zig` ya usa el pool (`src/doc.zig:8`): la xref y el índice de páginas se construyen en
-  paralelo (`src/doc.zig:1139-1161`, `1776-1816`; ver [02](02-documento.md)).
+  paralelo (`src/doc.zig:1158-1180`, `1776-1816`; ver [02](02-documento.md)).
 - Hay una dependencia «hacia atrás» del dibujo hacia el texto: `render/text.zig` importa
   `textx/fonts.zig` para compartir la lógica de fuentes ([05](05-fuentes.md), [08](08-texto.md)).
 - `render/interp.zig` es el centro de gravedad (9.051 líneas): importa casi todo `render/`.
@@ -188,7 +188,7 @@ Observaciones:
 `build.zig:24-30` y lo inyecta `addImport("zpdf", zpdf_mod)`, p. ej. `build.zig:38`). Reexporta: `syntax`, `inflate`, `pinflate`,
 `filters`, `doc`, `crypt`, `platform`, `parallel`, `heap`, `textx`, `geom`, `raster`, `canvas`,
 `ps`, `psc`, `jit`, `function`, `render`, `recorte`, el alias `Doc = doc.Doc` y
-`version = "0.1.6"` (`src/zpdf.zig:2-30`). Sus bloques `test { _ = ... }` hacen que
+`version = "0.1.7"` (`src/zpdf.zig:2-30`). Sus bloques `test { _ = ... }` hacen que
 `zig build test` compile y ejecute las pruebas de esos módulos (`src/zpdf.zig:16-22`, `32-42`).
 
 La **API Zig de facto** (la que usan `main.zig`, `arena.zig` y el visor) es:
@@ -213,7 +213,7 @@ la de C.
 
 | Función | Implementación | Notas |
 |---|---|---|
-| `const char *zpdf_version(void)` | `src/capi.zig:36` | `"0.1.6"` |
+| `const char *zpdf_version(void)` | `src/capi.zig:36` | `"0.1.7"` |
 | `zpdf_doc *zpdf_open_file(path, err, err_size)` | `src/capi.zig:48` | Proyecta el fichero en memoria. En Windows, si la ruta no es WTF-8/UTF-8 válida, se interpreta en la página de códigos ANSI (`CP_ACP`) con `MultiByteToWideChar` (`src/capi.zig:56-63`, `80-88`) |
 | `zpdf_doc *zpdf_open_memory(data, len, err, err_size)` | `src/capi.zig:90` | **No copia**: `data` debe vivir hasta `zpdf_close` (`include/zpdf.h:56`) |
 | `int zpdf_page_count(const zpdf_doc *)` | `src/capi.zig:117` | 0 si `NULL`; recortado a `INT_MAX` |
@@ -246,10 +246,9 @@ español. Con éxito, `err` queda como cadena vacía (`src/capi.zig:74`).
 #### 4.2 Contrato de hilos
 
 - Cada `zpdf_doc` es independiente; documentos distintos pueden usarse a la vez desde hilos
-  distintos (`include/zpdf.h:5-8`, `src/capi.zig:3-5`).
+  distintos (`include/zpdf.h:5-9`, `src/capi.zig:3-5`).
 - **Un mismo documento: una llamada a la vez.** No hay cerrojo interno; llamar a la vez con el
   mismo `zpdf_doc` es una carrera de datos (las cachés de `Doc` y `Renderer` se modifican al leer).
-  `Doc` tiene un campo `mutex` (`src/doc.zig:137`) que **ningún código usa**.
 - `zpdf_render_page` usa el pool propio para repartir el trabajo y puede ejecutarse en un hilo
   nuevo con 16 MB de pila (§8.5).
 
@@ -314,49 +313,50 @@ Paso a paso, con los nombres reales:
 
 3. **Página y renderer** (`renderNow`, `src/capi.zig:178-180`): `doc.getPage(index)` resuelve el
    nodo de página con sus atributos heredados (MediaBox, CropBox, Rotate, Resources, UserUnit;
-   `src/doc.zig:989`, ver [02](02-documento.md)). El `Renderer` del documento se crea la primera
-   vez (`Renderer.init`, `src/render/interp.zig:1494`) y se reutiliza en las siguientes páginas:
+   `src/doc.zig:1008`, ver [02](02-documento.md)). El `Renderer` del documento se crea la primera
+   vez (`Renderer.init`, `src/render/interp.zig:1496`) y se reutiliza en las siguientes páginas:
    sus cachés (fuentes, funciones, sombreados, patrones, contenidos decodificados, texturas de
    grupos) sobreviven entre llamadas.
 
 4. **Dibujo directo** (`src/capi.zig:182-188`): si el formato es RGBA y `stride == width·4`, se pone
    `r.target = buf`; `renderRect` usa entonces la memoria del llamante como lienzo y no reserva
-   ni copia nada (`src/render/interp.zig:3623-3625`). En RGB o con relleno, el renderer reserva su
+   ni copia nada (`src/render/interp.zig:3625-3627`). En RGB o con relleno, el renderer reserva su
    propio lienzo RGBA de `w·h·4` bytes.
 
-5. **`Renderer.renderPage` → `renderRect`** (`src/render/interp.zig:3613-3744`):
+5. **`Renderer.renderPage` → `renderRect`** (`src/render/interp.zig:3615-3748`):
    - reinicia contadores de la página (`ops_count`, `forms_left = MAX_FORMS`) y vacía la caché de
-     imágenes reducidas (`img_cache.clear`, `:3620-3622`);
+     imágenes reducidas (`img_cache.clear`, `:3622-3624`);
    - **pinta el lienzo de blanco en segundo plano**: `WhiteJob` reparte el `memset(255)` en hasta 8
-     tareas `parallel.Async` (`:880-906`, `:3627-3633`) mientras este hilo sigue descomprimiendo
+     tareas `parallel.Async` (`:880-906`, `:3629-3635`) mientras este hilo sigue descomprimiendo
      e interpretando. Quien vaya a escribir en el lienzo llama antes a `canvasReady`, que espera
-     al blanco (`:3125-3131`);
-   - calcula la matriz página → dispositivo con `pageMatrix` (`:3522-3547`): recorte, giro de
+     al blanco (`:3127-3133`);
+   - calcula la matriz página → dispositivo con `pageMatrix` (`:3524-3549`): recorte, giro de
      `/Rotate` y escala; si las proporciones solo difieren por el redondeo del lado menor, usa la
      misma escala en los dos ejes para no estirar la página;
-   - `pageBlends` (`:3749`) decide si la página necesita tratarse como **grupo aislado** (solo si
+   - `pageBlends` (`:3753`) decide si la página necesita tratarse como **grupo aislado** (solo si
      hay modos de fusión en los que el blanco no es neutro): entonces se dibuja sobre un lienzo
-     transparente `top` y el papel se compone al final (ISO 32000-1 §11.4.7; `:3635-3639`,
-     `:3734-3741`);
-   - crea el contexto del intérprete `Ctx.init(r, dst, resources, m)` (`:3640`, `:3907`) y prepara
+     transparente `top` y el papel se compone al final (ISO 32000-1 §11.4.7; `:3637-3643`,
+     `:3739-3745`). Desde la 0.1.7 las rutas rápidas (cola de tinta, `runStreamed`, `Onion`) valen
+     también sobre ese lienzo;
+   - crea el contexto del intérprete `Ctx.init(r, dst, resources, m)` (`:3645`, `:3906`) y prepara
      la **cola de tinta** (glifos y polígonos diminutos de color liso que se componen luego por
-     bandas en paralelo; `:3642-3658`, ver [03](03-interprete.md));
+     bandas en paralelo; `:3646-3662`, ver [03](03-interprete.md));
    - ejecuta el contenido:
      - si los streams de `/Contents` suman ≥ 2 MB comprimidos y no hay cifrado, va por
        `runStreamed` → `cstream.run`: un hilo descomprime, tareas del pool trocean en tokens y el
        intérprete ejecuta en orden, con ejecución adelantada por trozos (`ppar.zig`)
-       (`:3552-3593`, `:3677-3680`; ver [03](03-interprete.md));
-     - si no, un stream único va por `ctx.run(r.getContent(s))` (`:3683`), y un array de streams
+       (`:3554-3595`, `:3688`; ver [03](03-interprete.md));
+     - si no, un stream único va por `ctx.run(r.getContent(s))` (`:3688`), y un array de streams
        se concatena con `\n` entre trozos, descomprimiendo en paralelo los trozos Flate simples
-       cuando hay entre 2 y 16 y suman ≥ 16 KB (`:3684-3730`);
-   - `ctx.preDirect()` vuelca lo aplazado (`:3733`), se cierra el grupo de página si lo hubo, y
-     `drawAnnots` dibuja las apariencias `/AP /N` de las anotaciones encima (`:3742`, `:3793`);
+       cuando hay entre 2 y 16 y suman ≥ 16 KB (`:3689-3735`);
+   - `ctx.preDirect()` vuelca lo aplazado (`:3738`), se cierra el grupo de página si lo hubo, y
+     `drawAnnots` dibuja las apariencias `/AP /N` de las anotaciones encima (`:3746`, `:3792`);
    - los `defer` garantizan que nada aplazado sobrevive a la página, también con error: se vacía
      la cola de tinta (`flushSplats`), se espera al blanco (`waitWhite`), se resetea el path y el
-     «path gigante» (`:3655-3676`).
+     «path gigante» (`:3659-3686`).
 
-   Dentro de `ctx.run` → `runWindow` (`:4170`) el intérprete lee tokens, apila operandos y, en cada
-   palabra clave, llama a `op` → `opK` (`:4672-4676`), que despacha a rellenos (`fillWith`,
+   Dentro de `ctx.run` → `runWindow` (`:4169`) el intérprete lee tokens, apila operandos y, en cada
+   palabra clave, llama a `op` → `opK` (`:4671-4675`), que despacha a rellenos (`fillWith`,
    `fillEdges` → `raster.fill`/`fillRows`), texto (`showText`), formularios (`drawForm`), imágenes,
    sombreados, etc. Todo eso se documenta en [03](03-interprete.md)–[07](07-funciones-sombreados.md).
 
@@ -431,31 +431,34 @@ memoria (`:138`).
 
 #### 8.2 `forEach` y `forEachWorker`
 
-`forEach(n, ctx, func)` ejecuta `func(ctx, i)` para `i ∈ [0, n)` (`:265`); `forEachWorker` pasa
-además el número de hilo (0 = el que llama) para usar memoria de trabajo propia por hilo (`:271`).
-Implementación (`runShared`, `:199-261`):
+`forEach(n, ctx, func)` ejecuta `func(ctx, i)` para `i ∈ [0, n)` (`:269`); `forEachWorker` pasa
+además el número de hilo (0 = el que llama) para usar memoria de trabajo propia por hilo (`:275`).
+Implementación (`runShared`, `:203-265`):
 
 1. Un `Shared` en la pila con un contador atómico `next`: cada participante hace
    `next.fetchAdd(1)` y procesa ese índice hasta agotarlos (reparto dinámico: «los hilos rápidos
    cogen más trabajo», `:1-2`).
-2. Se encolan `min(pool_threads − 1, n − 1, 255)` «ayudantes» (`MAX_HELPERS`, `:197`, `:233`)
+2. Se encolan `min(pool_threads − 1, n − 1, 255)` «ayudantes» (`MAX_HELPERS`, `:201`, `:238`)
    como una cadena, y el que llama trabaja también.
 3. Al acabar sus índices, el que llama espera a que terminen los ayudantes. Mientras espera,
    **solo ejecuta sus propios ayudantes que nadie haya empezado** (`pop(range)` con el rango de
-   direcciones de su array `hs`, `:241-249`): acaban al instante porque ya no quedan índices.
+   direcciones de su array `hs`, `:245-253`): acaban al instante porque ya no quedan índices.
    Nunca ejecuta una tarea ajena, que podría ser larga y depender de él (`:5-6`).
+
+`parallel.limit` (`:138`) es un tope de hilos por reparto que solo cambian las pruebas, para comparar
+en un mismo proceso lo que sale con distintos números de hilos.
 
 Esa regla hace que los `forEach` **anidados** no se bloqueen: un trabajador que dentro de una tarea
 llama a `forEach` encola sus ayudantes, trabaja, y si nadie los coge los «consume» él mismo
-(prueba `forEach anidado`, `:275-288`). `func` no puede fallar (no devuelve error): los errores se
+(prueba `forEach anidado`, `:279-292`). `func` no puede fallar (no devuelve error): los errores se
 señalan por el contexto (p. ej. un `atomic.Value(bool)`).
 
 #### 8.3 `Async` y `helpOne`
 
-- `Async` (`:144-195`) es trabajo suelto: `start` lo encola y vuelve; `wait` lo espera o, si nadie
+- `Async` (`:148-199`) es trabajo suelto: `start` lo encola y vuelve; `wait` lo espera o, si nadie
   lo ha empezado, lo ejecuta él mismo (`pop` de su propia dirección). `startBatch` encola varios
   de una vez. Lo usan el blanco de la página (`WhiteJob`), la composición en segundo plano de la
-  cola de tinta (`splat_bg`, `src/render/interp.zig:1474`), los lectores de bloques de `cstream`,
+  cola de tinta (`splat_bg`, `src/render/interp.zig:1476`), los lectores de bloques de `cstream`,
   los trozos de `ppar`, `recorte` y `symflate`.
 - `helpOne` (`:129-134`) permite a un hilo que espera dentro de una tarea larga (los
   descompresores de `pinflate`, `src/pinflate.zig:987-999`) ejecutar tareas en cola, para que un
@@ -470,7 +473,7 @@ productor que no compita con las tareas del pool o que pueda bloquearse:
 | Dónde | Para qué |
 |---|---|
 | `src/render/cstream.zig:396` | Productor que descomprime el contenido mientras el intérprete consume |
-| `src/render/interp.zig:2003` (`kickDeferred`) | Dibuja un lote grande de rellenos aplazados mientras se sigue interpretando (si no se puede crear el hilo, lo hace en el sitio) |
+| `src/render/interp.zig:2005` (`kickDeferred`) | Dibuja un lote grande de rellenos aplazados mientras se sigue interpretando (si no se puede crear el hilo, lo hace en el sitio) |
 | `src/render/bigpath.zig:344` | Trabajador de «paths gigantes» |
 | `src/pinflate.zig:576` | Hilo de *prefetch* (64 KB de pila) que adelanta la lectura de flujos > 64 MB |
 | `src/platform.zig:296` | Hilo de 16 MB de `runWithStack` (API en C) |
@@ -489,9 +492,7 @@ cuesta ~0,5 ms por página y pierde las cachés por hilo ya calientes, así que 
 hace falta. En Windows el hilo se crea con `STACK_SIZE_PARAM_IS_A_RESERVATION` (se reserva, no se
 compromete, `src/platform.zig:290-291`).
 
-> Nota: la cabecera dice que `zpdf_render_page` «lo hace en un hilo propio con pila de 16 MB»
-> (`include/zpdf.h:8-9`); el código solo lo hace si quedan menos de 4 MB. El README sí describe el
-> comportamiento real.
+La cabecera (`include/zpdf.h:8-9`) y el README describen este comportamiento.
 
 #### 8.6 Estado global compartido
 
@@ -504,7 +505,7 @@ compromete, `src/platform.zig:290-291`).
 | Variables `ZPDF_PROF`, `ZPDF_DEBUG`, `ZPDF_NOPPAR` | `src/render/interp.zig:825-837` | `std.once` (`env_once`; una carrera real corregida en `01af06f`) |
 | Contadores de perfiles | `interp.zig:838-839`, `raster.zig`, `pinflate.zig` | atómicos `.monotonic` |
 | `memo_uid` del compilador PostScript | `src/render/psc.zig:2224` | atómico |
-| Memorias de trabajo por hilo (`threadlocal`) | `raster.zig:674`, `psc.zig:1357/2195-2196/2223/3894`, `shading.zig:819-820`, `pinflate.zig:91` | una por hilo |
+| Memorias de trabajo por hilo (`threadlocal`) | `raster.zig:675`, `psc.zig:1357/2195-2196/2223/3894`, `shading.zig:829-830`, `pinflate.zig:91` | una por hilo |
 | Estado de `memtrack` | `src/memtrack.zig:12-23` | `lock` (solo con `-Dmemtrack`) |
 
 #### 8.7 Dónde se reparte el trabajo
@@ -537,7 +538,7 @@ pub const page = if (tracking) memtrack.page else if (tsan) std.heap.c_allocator
 - **`heap.page`** = `std.heap.page_allocator`: directo al sistema (`mmap`/`VirtualAlloc`). Se usa
   para tablas grandes que conviene que lleguen a cero sin `memset` y cuyas páginas solo cuentan al
   escribirse: la xref con ≥ 65536 entradas (`src/doc.zig:50-63`), memorias por hilo del compilador
-  PostScript y de los sombreados, arenas locales de la apertura (`src/doc.zig:2287`).
+  PostScript y de los sombreados, arenas locales de la apertura (`src/doc.zig:2306`).
 - **Con ThreadSanitizer** ambos pasan a `c_allocator` (malloc): los de la biblioteca estándar
   agrandan bloques con `mremap`, que TSan no ve, y da falsos positivos al reutilizar direcciones
   (`src/heap.zig:9-11`, commit `0b5a11f`).
@@ -554,9 +555,9 @@ comprobaciones de seguridad (`Allocator.alloc` rellena con `0xAA`) y en `single_
 
 | Arena | Dueño y vida | Qué contiene |
 |---|---|---|
-| `Doc.arena_state` | El `Doc`, hasta `close` (`src/doc.zig:122`, `:140`, `:174`) | Objetos PDF analizados (diccionarios, arrays, cadenas), `Stream` resueltos |
-| `Renderer.arena_state` | El `Renderer`, hasta `deinit` (`src/render/interp.zig:1364`, `:1552`, `:1564`) | Fuentes, programas de fuentes, funciones, espacios de color, sombreados, patrones y **contenidos decodificados** (`getContent`, `:3422-3428`) |
-| `Ctx.scratch` | Cada `Ctx`; se resetea tras **cada operador** (`resetScratch`, `:4666-4670`) | Operandos compuestos (arrays/dicts en línea) y temporales de un operador |
+| `Doc.arena_state` | El `Doc`, hasta `close` (`src/doc.zig:122`, `:140`, `:175`) | Objetos PDF analizados (diccionarios, arrays, cadenas), `Stream` resueltos |
+| `Renderer.arena_state` | El `Renderer`, hasta `deinit` (`src/render/interp.zig:1364`, `:1554`, `:1566`) | Fuentes, programas de fuentes, funciones, espacios de color, sombreados, patrones y **contenidos decodificados** (`getContent`, `:3424-3430`) |
+| `Ctx.scratch` | Cada `Ctx`; se resetea tras **cada operador** (`resetScratch`, `:4665-4669`) | Operandos compuestos (arrays/dicts en línea) y temporales de un operador |
 
 Fuera de las arenas, con `gpa` y liberación explícita: lienzos (`Pixmap`), tablas xref, object
 streams descomprimidos, mapas hash de las cachés, listas de rellenos aplazados, colas de tinta,
@@ -594,14 +595,14 @@ vuelven del fichero con el mismo contenido. Así, descomprimir un stream de 1 GB
 - Agrupación: en POSIX cada llamada cuesta (en macOS rehace la proyección bajo el cerrojo), así que
   los trozos cercanos se acumulan y se sueltan de 4 MB en 4 MB (`RELEASE_MIN`, `:86-113`).
 
-Lo usan la lectura de la xref (`src/doc.zig:386`), los object streams (`:2294`), `cstream`,
-`symflate`, `pinflate` y las mallas de sombreado (`src/render/shading.zig:1346`).
+Lo usan la lectura de la xref (`src/doc.zig:388`), los object streams (`:2313`), `cstream`,
+`symflate`, `pinflate` y las mallas de sombreado (`src/render/shading.zig:1353`).
 
 #### 9.4 Memorias por hilo
 
 Varias rutinas calientes guardan un búfer `threadlocal` que se reutiliza entre llamadas y **no se
 libera nunca**: el rasterizador por bandas (hasta 4 M `f32` = 16 MB por hilo,
-`src/render/raster.zig:673-675`; el comentario explica que pedir un búfer nuevo cada vez costaba
+`src/render/raster.zig:674-676`; el comentario explica que pedir un búfer nuevo cada vez costaba
 ~45 MB de fallos de página en un fondo de 4000 px), el compilador PostScript, los sombreados y la
 búsqueda de inicios de bloque Deflate. Con hilos del pool permanentes es exactamente lo que se
 quiere; ver «Límites conocidos» para el caso de los hilos de `runWithStack`.
@@ -707,9 +708,9 @@ El motor distingue dos tipos de fallo:
    (`Doc.Error = NotPdf, Damaged, OutOfMemory, Encrypted, Unsupported, BadData, PageNotFound`,
    `src/doc.zig:17`, más los de E/S). En la API en C se convierten en `NULL` + nombre del error, o en
    `ZPDF_ERR_PAGE`/`ZPDF_ERR_MEM`. Antes de rendirse, la apertura intenta **reconstruir la xref**
-   recorriendo el fichero (`src/doc.zig:181-200`, [02](02-documento.md)).
+   recorriendo el fichero (`src/doc.zig:182-201`, [02](02-documento.md)).
 2. **Fallos dentro del contenido**: se **tragan** para dibujar todo lo posible. El patrón central
-   está en `runWindow` (`src/render/interp.zig:4241-4245`):
+   está en `runWindow` (`src/render/interp.zig:4240-4244`):
 
    ```zig
    c.op(kw) catch |e| switch (e) {
@@ -719,9 +720,9 @@ El motor distingue dos tipos de fallo:
    ```
 
    Un operador mal formado, una fuente rota o una imagen corrupta afectan solo a ese operador. Lo
-   mismo con las imágenes en línea (`inlineImage(...) catch {}`, `:4240`), con cada anotación
-   (`:3797`), con los trozos de `/Contents` que no se pueden descomprimir (`catch continue`,
-   `:3722`), con las fuentes que no cargan (se recurre a las del sistema) y con un sinfín de
+   mismo con las imágenes en línea (`inlineImage(...) catch {}`, `:4239`), con cada anotación
+   (`:3796`), con los trozos de `/Contents` que no se pueden descomprimir (`catch continue`,
+   `:3727`), con las fuentes que no cargan (se recurre a las del sistema) y con un sinfín de
    recursos opcionales (`catch null`, `catch return`, ~150 casos de `catch return` en `src/`).
    En el visor, si `renderRect` falla, `renderRegion` reintenta de forma tolerante y, en último
    caso, entrega un mosaico en blanco (`src/viewer/engine.zig:367-381`, `:461-492`).
@@ -733,7 +734,7 @@ mallas, compilación PostScript; ~20 puntos de llamada). `psc.zig` imprime tambi
 compilador con `ZPDF_DEBUG` (`src/render/psc.zig:3777`, `:4722`).
 
 Cancelación: `Renderer.cancel` (puntero a `atomic.Value(bool)`) hace que el intérprete devuelva
-`error.Cancelled` comprobándolo cada 1024 operadores (`src/render/interp.zig:1483`, `:4127-4132`).
+`error.Cancelled` comprobándolo cada 1024 operadores (`src/render/interp.zig:1485`, `:4126-4131`).
 La usa el visor; la API en C no la expone.
 
 ### 13. El visor de Windows (`src/viewer_win32.zig`, `src/viewer/*`)
@@ -776,7 +777,7 @@ de la arena (no en este). Contiene:
   `zpdf_render_page(..., ZPDF_RGBA, rgba, 0)` (dibujo directo, sin copia) y PPM fuera del tiempo
   medido. El tiempo de página incluye geometría y dibujo (`zigzagpdf.c:69-120`).
 - `CMakeLists.txt`: **no hay copia del motor** en la arena. `FetchContent` descarga el repositorio
-  `ZPDF_GIT` en la etiqueta `ZPDF_REF` (`v0.1.6` por defecto) o usa una copia local
+  `ZPDF_GIT` en la etiqueta `ZPDF_REF` (`v0.1.7` por defecto) o usa una copia local
   (`-DZPDF_FUENTE`); busca Zig 0.15.2 (`-DZIG`, `PATH`, `lectores/zig`) y, si no lo hay, descarga el
   binario oficial comprobando su SHA-256 fijado (macOS/Linux, ARM64/x86-64). Compila con
   `zig build lib -Doptimize=ReleaseFast -Dcpu=native` con las cachés de Zig dentro de la carpeta de
@@ -784,7 +785,7 @@ de la arena (no en este). Contiene:
   `-Dtarget=native-windows-msvc` con MSVC (`CMakeLists.txt:118-125`). Enlaza `Threads::Threads m`
   o `ntdll`.
 - Implicación de mantenimiento: al publicar una versión hay que subir a la vez `version` en
-  `src/zpdf.zig:14`, la etiqueta git y `ZPDF_REF` en `adaptador/zigzagpdf/CMakeLists.txt:15`.
+  `src/zpdf.zig:15`, la etiqueta git y `ZPDF_REF` en `adaptador/zigzagpdf/CMakeLists.txt:16`.
 
 ### 15. Licencia: AGPL-3.0-or-later
 
@@ -853,8 +854,7 @@ de la arena (no en este). Contiene:
 ### D5. «Una llamada a la vez por documento», sin cerrojo interno
 
 - **Qué**: `Doc` y `Renderer` no son seguros entre hilos; el contrato lo traslada al llamante.
-- **Alternativas**: un `Mutex` por documento (el campo `Doc.mutex` existe pero no se usa), o un
-  `Doc` inmutable tras la apertura con cachés concurrentes.
+- **Alternativas**: un `Mutex` por documento, o un `Doc` inmutable tras la apertura con cachés concurrentes.
 - **Por qué**: las cachés perezosas (objetos, object streams, contenidos) se escriben al leer;
   protegerlas con cerrojos finos penalizaría el camino caliente, y el paralelismo ya se obtiene
   *dentro* de cada página.
@@ -993,14 +993,14 @@ de la arena (no en este). Contiene:
 | Lado del lienzo en la API en C | 65536 px | `src/capi.zig:29` (el comentario dice «como el adaptador de la arena», pero ese es 16384) |
 | Lado en `zpdf-arena` y en el adaptador C | 16384 px | `src/arena.zig:10`, `zigzagpdf.c:16` |
 | Formularios dibujados por página | 2^20 | `MAX_FORMS`, `src/render/interp.zig:853` (evita la explosión 2^48 de formularios que se llaman dos veces cada uno) |
-| Anidamiento de formularios/mosaicos activos | 128 | `active: [128]u32`, `src/render/interp.zig:1452` |
-| Profundidad al buscar modos de fusión | 16 | `src/render/interp.zig:3750` |
-| Contenido de página por stream (`getContent`) | 256 MB | `src/render/interp.zig:3426` |
-| Contenido de página en array de streams | 2^34 bytes por trozo | `src/render/interp.zig:3698`, `:3722` |
+| Anidamiento de formularios/mosaicos activos | 128 | `active: [128]u32`, `src/render/interp.zig:1454` |
+| Profundidad al buscar modos de fusión | 16 | `src/render/interp.zig:3754` |
+| Contenido de página por stream (`getContent`) | 256 MB | `src/render/interp.zig:3428` |
+| Contenido de página en array de streams | 2^34 bytes por trozo | `src/render/interp.zig:3703`, `:3727` |
 | Programa de fuente incrustada | 64 MB | `src/render/text.zig:183-199` |
 | Proyecciones con `releasePages` a la vez | 64 | `src/platform.zig:41` |
 | Fuentes del sistema en caché | 64 | `src/render/text.zig:714` |
-| Ayudantes por `forEach` | 255 | `src/parallel.zig:197` |
+| Ayudantes por `forEach` | 255 | `src/parallel.zig:201` |
 | Tabla de `memtrack` | 65536 bloques ≥ 32 KB | `src/memtrack.zig:9` |
 | Xref de 32 bits por entrada | ficheros < 2 GB (si no, 64 bits) | `src/doc.zig:19-48` |
 
@@ -1037,13 +1037,13 @@ cajas de reducción de imágenes) se listan en el commit `7cd9e57` y se document
   y `dbg_jpx.zig` existen en `src/` pero `build.zig` solo compila `dbg-psc`, `dbg-inflate` y
   `dbg-jpeg`.
 - **Sin anotaciones sin apariencia**: las anotaciones sin `/AP /N` no se dibujan
-  (`src/render/interp.zig:3790-3792`); no se generan apariencias de formularios.
+  (`src/render/interp.zig:3789-3791`); no se generan apariencias de formularios.
 
 ### Robustez frente a PDFs dañados (vista de conjunto)
 
 - Apertura: si la cadena de xref no carga o el catálogo no es válido, se reconstruye la xref
-  buscando `n g obj` en todo el fichero (`src/doc.zig:191-197`); la cabecera `%PDF-` puede estar en
-  el primer KB o, con tolerancia, en el primer MB (`:183-190`).
+  buscando `n g obj` en todo el fichero (`src/doc.zig:192-198`); la cabecera `%PDF-` puede estar en
+  el primer KB o, con tolerancia, en el primer MB (`:184-191`).
 - Geometría: tamaños no finitos o no positivos → 612×792 pt en la API y en la arena
   (`src/capi.zig:140-141`, `src/arena.zig:97-98`).
 - Contenido: errores por operador tragados (§12), ciclos de formularios cortados (commit `f12b135`:
@@ -1071,12 +1071,12 @@ su capítulo):
 - **Mediciones disponibles**: `ZPDF_PROF=1` (por categoría en `zpdf-arena`: `media`, `ss`,
   `estampar`, `texto`, `relleno`, `mascara`, `trazo`, `decodificar`, `cvx/grupo-init`,
   `aplazar/componer`, `textura-grupo`, `patron`; `src/render/interp.zig:855`), más tiempos de apertura
-  (`src/doc.zig:203`, `:448`, `:1009`, `:1114`), de `cstream` y de `pinflate`. `ZPDF_TPROF` mide
+  (`src/doc.zig:204`, `:450`, `:1028`, `:1133`), de `cstream` y de `pinflate`. `ZPDF_TPROF` mide
   `zpdf text`. `zpdf info` mide la apertura y `zpdf render` el dibujo.
 
 Cuidado al medir: `ZPDF_PROF` y `ZPDF_DEBUG` activan lecturas del reloj en caminos calientes
 (`tnow`, `src/render/interp.zig:846-851`) y contadores atómicos compartidos en el rasterizador
-(`src/render/raster.zig:771`), así que el tiempo total con perfiles es mayor que sin ellos.
+(`src/render/raster.zig:772`), así que el tiempo total con perfiles es mayor que sin ellos.
 
 ---
 
@@ -1088,21 +1088,21 @@ Cuidado al medir: `ZPDF_PROF` y `ZPDF_DEBUG` activan lecturas del reloj en camin
 |---|---|---|---|
 | `ZPDF_THREADS=N` | Número de hilos del pool (N > 0) | `src/platform.zig:219` | Una vez, al crear el pool |
 | `ZPDF_DEBUG` | Imprime errores tragados y diagnósticos (`zpdf: ...`) | `src/render/interp.zig:835`; `src/render/psc.zig:3777`, `:4722` | Una vez (`env_once`); en `psc`, en cada compilación |
-| `ZPDF_PROF` | Tiempos por categoría y contadores | `interp.zig:833`, `pinflate.zig:25`, `doc.zig:203/448/1009/1114`, `cstream.zig:420`, `arena.zig:120` | Mixto |
+| `ZPDF_PROF` | Tiempos por categoría y contadores | `interp.zig:833`, `pinflate.zig:25`, `doc.zig:204/448/1009/1114`, `cstream.zig:420`, `arena.zig:120` | Mixto |
 | `ZPDF_NOJIT` | Desactiva el JIT nativo (queda el núcleo vectorial) | `src/render/psc.zig:709`, `:726`, `:888`, `:4664`, `:4702` | En cada compilación de función |
 | `ZPDF_NOREGJIT` | Desactiva el bucle JIT con registros | `src/render/psc.zig:736` | Ídem |
 | `ZPDF_NOMASK` | Sin máscaras de «sin cambios» en los bucles del compilador PS | `src/render/psc.zig:1904`, `:3757` | Ídem |
 | `ZPDF_NOBATCH` | Sin paso por lotes en el compilador PS | `src/render/psc.zig:3769` | Ídem |
 | `ZPDF_NOMOD` | Sin reconocimiento de cadenas modulares | `src/render/psc.zig:3696` | Ídem |
 | `ZPDF_NOPPAR` | Sin ejecución adelantada de contenidos por trozos | `src/render/interp.zig:836` (usado en `ppar.zig:44`) | Una vez |
-| `ZPDF_NOCACHE` | Sin caché de grupos/formularios repetidos | `src/render/interp.zig:1496` | En cada `Renderer.init` |
-| `ZPDF_NODEFER` | Sin rellenos aplazados por bandas | `interp.zig:1496` | Ídem |
-| `ZPDF_NOREC` | Sin grabación/repetición de copias de mosaico | `interp.zig:1496` | Ídem |
-| `ZPDF_NOSS` | Sin mosaicos por muestras (`fillTilingSS`) | `interp.zig:1496` | Ídem |
-| `ZPDF_TEX` | Variante de texturas pequeñas en mosaicos por muestras (`tex_small`) | `interp.zig:1496`, `:5630` | Ídem |
-| `ZPDF_AVGK=f` | Factor del umbral para usar el color medio de una celda de mosaico | `interp.zig:1496`, `:5615` | Ídem |
-| `ZPDF_LEXONLY` | Solo lee los tokens del contenido, sin ejecutar operadores (medir el lector) | `interp.zig:1496`, `:4226-4230` | Ídem |
-| `ZPDF_PASSWORD` | Contraseña de usuario para PDFs cifrados | `src/crypt.zig:177` | Al abrir |
+| `ZPDF_NOCACHE` | Sin caché de grupos/formularios repetidos | `src/render/interp.zig:1498` | En cada `Renderer.init` |
+| `ZPDF_NODEFER` | Sin rellenos aplazados por bandas | `interp.zig:1498` | Ídem |
+| `ZPDF_NOREC` | Sin grabación/repetición de copias de mosaico | `interp.zig:1498` | Ídem |
+| `ZPDF_NOSS` | Sin mosaicos por muestras (`fillTilingSS`) | `interp.zig:1498` | Ídem |
+| `ZPDF_TEX` | Variante de texturas pequeñas en mosaicos por muestras (`tex_small`) | `interp.zig:1498`, `:5621` | Ídem |
+| `ZPDF_AVGK=f` | Factor del umbral para usar el color medio de una celda de mosaico | `interp.zig:1498`, `:5606` | Ídem |
+| `ZPDF_LEXONLY` | Solo lee los tokens del contenido, sin ejecutar operadores (medir el lector) | `interp.zig:1498`, `:4225-4229` | Ídem |
+| `ZPDF_PASSWORD` | Contraseña de usuario para PDFs cifrados | `src/crypt.zig:178` | Al abrir |
 | `ZPDF_TPROF` | Tiempo y páginas/s de `zpdf text` | `src/main.zig:130` | CLI |
 | `ZPDF_MEMREP` | Informe de `memtrack` al final de `zpdf-arena` (requiere `-Dmemtrack=true`) | `src/arena.zig:138` | Al salir |
 | `ZPDF_JB2PROF` | Perfiles JBIG2 en la herramienta `dbg_bilevel` | `src/dbg_bilevel.zig:66` | Herramienta |
@@ -1165,11 +1165,9 @@ Ver §10: `-Doptimize`, `-Dtarget`, `-Dcpu`, `-Dmemtrack`, `-Da64jit`, `-Dtsan`,
 
 | Documentación | Código |
 |---|---|
-| `include/zpdf.h:8-9`: dibuja «en un hilo propio con pila de 16 MB» siempre | Solo si quedan < 4 MB de pila (`src/capi.zig:270-273`); el README lo dice bien |
 | `src/capi.zig:28`: lado máximo «como el adaptador de la arena» | 65536 frente a 16384 de `arena.zig:10` y `zigzagpdf.c:16` |
 | `adaptador/zigzagpdf/README.md`: JIT «x86-64 con AVX2» | `jit.zig:17-18` exige AVX y Windows |
 | `build.zig:56`: TSan «en … las pruebas» | Los módulos de prueba no reciben `sanitize_thread` |
-| `src/doc.zig:137`: campo `mutex` | No se usa en ningún sitio |
 
 ---
 

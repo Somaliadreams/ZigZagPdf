@@ -3,7 +3,7 @@
 Referencia interna de cómo funciona el motor y **por qué** está hecho así: estructuras, algoritmos,
 decisiones de diseño con sus alternativas y costes, límites conocidos y cómo depurar cada parte.
 
-> **Versión documentada:** 0.1.6 (commit `29be458`). Las referencias `fichero:línea` apuntan a ese
+> **Versión documentada:** 0.1.7 (commit `0c0f1a5`). Las referencias `fichero:línea` apuntan a ese
 > commit; con el tiempo las líneas se desplazan. Si una cita no cuadra, busca el nombre de la
 > función o del campo que la acompaña.
 
@@ -92,14 +92,13 @@ Estas reglas aparecen en casi todos los capítulos. Conviene tenerlas presentes 
    commit base = commit nuevo). Esto obliga a repartir el trabajo en bandas de altura fija, a sumar
    lo mismo en el mismo orden, a no usar FMA en el JIT y a tener un `trig.zig` propio.
    Ver [03](03-interprete.md), [04 · D7](04-rasterizacion.md), [07 · D1](07-funciones-sombreados.md) y [09 · D1](09-pruebas-ci.md).
-   *Matiz:* el 04 señala dos sitios donde la igualdad podría no ser exacta (ver «Hallazgos»).
 
 2. **Paralelismo dentro de la página, no entre páginas.** Un pool de hilos propio reparte los datos
    de una página (bandas, filas, bloques de inflate) y aplica especulación verificada. El contenido
    no se divide en bandas. Ver [01 · D6](01-arquitectura.md) y [03 · Paralelismo](03-interprete.md).
 
 3. **Un documento, una llamada a la vez.** No hay estado global por documento, pero ni `Doc` ni
-   `Renderer` son seguros entre hilos, y no hay cerrojo interno (`Doc.mutex` existe pero no se usa).
+   `Renderer` son seguros entre hilos, y no hay cerrojo interno.
    Documentos distintos sí pueden usarse a la vez desde hilos distintos. El visor lo resuelve con un
    único hilo de trabajo dueño del documento.
 
@@ -142,7 +141,7 @@ Una selección de las decisiones más importantes de cada capítulo. La explicac
 | Inflate propio, paralelo y especulativo | Flujos enormes descomprimidos con todos los núcleos, con resultado exacto | Complejidad alta (marcadores `u16`, anillo con turno); no se comprueba Adler-32 | [02 · 4.12–4.14](02-documento.md) |
 | Interpretar desde los bytes; tokens solo si se amortizan | Sin coste de tokenizar en la página normal | Dos caminos de léxico que mantener (`runWindow` y `cstream`) | [03 · 1](03-interprete.md) |
 | Lienzo perezoso con barreras explícitas | Fusiona y aplaza escrituras: mucho más rápido | Cualquier escritura por otra vía necesita su barrera, o sale mal sin que nada avise | [03 · 7](03-interprete.md) |
-| Página como grupo aislado solo si se nota | Sin coste extra en la mayoría de páginas | Lógica para detectar mezclas no neutras | [03 · 11](03-interprete.md) |
+| Página como grupo aislado solo si se nota | Sin coste extra en la mayoría de páginas | Lógica para detectar mezclas no neutras; todas las rutas rápidas tienen que llevar el alfa | [03 · 11](03-interprete.md) |
 | Cobertura por área exacta en `f32` (sin supermuestreo) | Antialiasing exacto con coste proporcional a las aristas | Más difícil de hacer determinista; costuras entre piezas adyacentes que hay que tratar aparte (`solape`) | [04 · D1–D2](04-rasterizacion.md) |
 | Trazo como unión de piezas rellenas con no cero | Sencillo y correcto con CTM anisótropas | Más aristas que un trazador de contorno exacto | [04 · D3](04-rasterizacion.md) |
 | Contornos sin hinting, con caché por GID | Una caché que vale para cualquier tamaño o matriz; fiel a la geometría | Texto pequeño algo menos nítido que con hinting | [05 · 1–2](05-fuentes.md) |
@@ -164,20 +163,21 @@ Al leer el código para documentarlo han aparecido posibles fallos, código muer
 desactualizados. **Ninguno se ha confirmado con un PDF.** Son conclusiones de leer el código y
 conviene revisarlos uno a uno. El detalle está en el capítulo indicado.
 
+La 0.1.7 resolvió cinco de los que había aquí: la imagen distinta según el número de hilos, la caché de
+imágenes con Indexed, Lab y Separation, la lista de modos en `/BM`, `Doc.mutex` y los textos de `zpdf.h`
+y del README principal.
+
 ### Posibles fallos o comportamientos dudosos
 
 | Hallazgo | Dónde |
 |---|---|
-| Determinismo incompleto: `raster.fill` con más de 20.000 aristas solo reparte en bandas si hay más de un hilo, y los acumuladores por bloque de `bigpath` no coinciden bit a bit con la suma por bandas (la prueba usa una tolerancia de 1e-4) | [04 · D7](04-rasterizacion.md), `src/render/raster.zig:565`, `src/render/bigpath.zig:1700` |
-| La caché de imágenes usa como clave el puntero del espacio de color; Indexed, CalRGB, Lab y Separation/DeviceN crean un espacio nuevo en cada carga y no aciertan nunca | [06 · Observaciones](06-imagenes-color.md), `src/render/image.zig:79` |
 | Los espacios de color y sus funciones de tinta no se memorizan, y la arena del `Renderer` crece durante toda su vida | [06 · Observaciones](06-imagenes-color.md) |
-| Predictor PNG con `/Columns` distinto de `Width` en la vía de streaming: se pone `pred = 1` y los bytes de filtro se leerían como muestras | [06 · Observaciones](06-imagenes-color.md), `src/render/image.zig:471` |
+| Predictor PNG con `/Columns` distinto de `Width` en la vía de streaming: se pone `pred = 1` y los bytes de filtro se leerían como muestras | [06 · Observaciones](06-imagenes-color.md), `src/render/image.zig:483` |
 | Posible carrera: el índice de páginas descomprime object streams en paralelo, y si `/Filter` o `/DecodeParms` fueran indirectos se resolverían desde varios hilos | [02](02-documento.md) |
 | `decodeStreamRaw` no comprueba `image_filter`, aunque su comentario dice que sí | [02](02-documento.md) |
 | Los búferes `threadlocal` quizá no se liberan cuando `runWithStack` crea un hilo por llamada (posible fuga) | [01](01-arquitectura.md) |
 | El seno del JIT solo coincide bit a bit con el de referencia si \|a\| < 2^45; el paso por lotes nativo no excluye `sin`/`cos` | [07](07-funciones-sombreados.md) |
 | Fuera de la `/BBox` de un patrón de sombreado se pinta `/Background`; la norma sugiere no pintar nada | [07](07-funciones-sombreados.md) |
-| Con un array en `/BM`, `applyExtGState` toma el primer nombre aunque no lo reconozca (`pageBlends` mira todos) | [03](03-interprete.md) |
 | Las texturas de grupo no se liberan entre páginas; la sesión de texto del visor nunca libera páginas | [03](03-interprete.md), [08](08-texto.md) |
 
 ### Funcionalidad no implementada (según el código)
@@ -193,14 +193,11 @@ conviene revisarlos uno a uno. El detalle está en el capítulo indicado.
 
 | Texto | Realidad en el código | Dónde |
 |---|---|---|
-| `zpdf.h`: dibuja «en un hilo propio con pila de 16 MB» siempre | Solo si al hilo que llama le quedan menos de 4 MB de pila (el README lo dice bien) | `src/capi.zig:270-273` |
 | `capi.zig`: lado máximo «como el adaptador de la arena» | 65536 frente a 16384 en `arena.zig` y en el adaptador C | `src/capi.zig:28` |
 | `adaptador/zigzagpdf/README.md`: JIT «x86-64 con AVX2» | El JIT x86 exige Windows y AVX | `src/render/jit.zig:17-18` |
-| README: JIT AArch64 «probado en emulador» | La CI lo ejecuta en macOS ARM real (macos-15); `jit_a64.zig:1499` tampoco está al día | [07](07-funciones-sombreados.md) |
+| Comentario de `jit_a64.zig:1499`: el JIT AArch64 «no se ha ejecutado aún en ARM real» | La CI lo ejecuta en macOS ARM (macos-15) y Linux ARM64 | [07](07-funciones-sombreados.md) |
 | `build.zig`: TSan también «en las pruebas» | Los módulos de prueba no reciben `sanitize_thread` | `build.zig:56` |
-| Campo `Doc.mutex` | Declarado y nunca usado | `src/doc.zig:137` |
 | Cabecera de `inflate.zig`: raíz de 8 bits para distancias | El código usa 9 | [02](02-documento.md) |
-| Comentario de `thinStroke`: la cobertura «se satura a 1» | El código calcula `1 − exp(−v)` | [04](04-rasterizacion.md) |
 | `dbg_cff.zig`, `dbg_jpx.zig`, `dbg_bilevel.zig` | No tienen paso en `build.zig` y no compilan solos porque les falta `build_options` (el apaño está en el 09) | [09](09-pruebas-ci.md) |
 
 ---
