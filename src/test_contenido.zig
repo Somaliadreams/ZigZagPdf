@@ -3,6 +3,7 @@
 const std = @import("std");
 const capi = @import("capi.zig");
 const interp = @import("render/interp.zig");
+const parallel = @import("parallel.zig");
 
 const gpa = std.testing.allocator;
 const Out = std.ArrayList(u8);
@@ -379,4 +380,213 @@ test "contenido: miles de trazos de milésimas de píxel suman su tinta" {
     defer gpa.free(img);
     // tinta por px2: 0,06*0,6*0,4 / (0,15*0,5) = 0,192 -> 1 - e^-0,192 = 0,175
     try std.testing.expectApproxEqAbs(@as(f32, 210), @as(f32, @floatFromInt(img[((200 - 105) * 200 + 105) * 3])), 6);
+}
+
+test "contenido: el recorte a la página entera no recorta la fracción de píxel del redondeo" {
+    // La página mide 598 de alto: 199,33 de los 200 píxeles. El formulario recorta a la página y pinta
+    // más allá: la última fila (y la primera) sale entera, no mezclada con el papel.
+    const o5 = "<</Type/XObject/Subtype/Form/BBox[0 0 600 598]/Length 28>>\nstream\n1 0 0 rg -9 -9 700 700 re f \nendstream";
+    // (y uno que se queda corto sí recorta: el píxel 99 acaba a la mitad)
+    const o6 = "<</Type/XObject/Subtype/Form/BBox[0 0 298.5 300]/Length 28>>\nstream\n0 0 1 rg -9 -9 700 700 re f \nendstream";
+    var d = Doc{};
+    try d.add("/X Do /Y Do\n", .{});
+    const img = try d.check("/XObject<</X 5 0 R/Y 6 0 R>>>>/CropBox[0 0 600 598]/Nada<<", "", &.{ o5, o6 });
+    defer gpa.free(img);
+    try expectRgb(img, 150, 0, .{ 255, 0, 0 });
+    try expectRgb(img, 150, 199, .{ 255, 0, 0 });
+    try expectRgb(img, 98, 150, .{ 0, 0, 255 });
+    try expectRgb(img, 100, 150, .{ 255, 0, 0 });
+    const px = img[(150 * 200 + 99) * 3 ..][0..3];
+    try std.testing.expect(px[0] > 100 and px[0] < 155 and px[2] > 100 and px[2] < 155);
+}
+
+test "contenido: un número de 19 cifras que no cabe en un entero no cambia de signo" {
+    var d = Doc{};
+    try d.add("9999999999999999999 0 0 rg 0 0 600 600 re f", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    try expectRgb(img, 100, 100, .{ 255, 0, 0 });
+}
+
+test "contenido: un mosaico sin otros dentro se dibuja una sola vez" {
+    const cel = "0 0 1 rg 0 0 25 50 re f";
+    const o5 = std.fmt.comptimePrint("<</PatternType 1/PaintType 1/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Resources<<>>/Length {d}>>\nstream\n{s}\nendstream", .{ cel.len, cel });
+    var d = Doc{};
+    try d.add("/Pattern cs /P scn 0 0 600 600 re f", .{});
+    const n0 = interp.copies_drawn.load(.monotonic);
+    const img = try d.check("/Pattern<</P 5 0 R>>", "", &.{o5});
+    defer gpa.free(img);
+    // check dibuja la página 4 veces, de 144 celdas (en 16 pasadas eran 2.704 copias cada vez)
+    const n = interp.copies_drawn.load(.monotonic) - n0;
+    try std.testing.expect(n > 0 and n <= 4 * 300);
+    try expectRgb(img, 4, 100, .{ 0, 0, 255 });
+    try expectRgb(img, 12, 100, .{ 255, 255, 255 });
+}
+
+test "sombreado: una malla de parches sin bits de bandera acaba con sus datos" {
+    // un parche que llena la página, en rojo, y otro cortado, que no se dibuja
+    const hex = "00000055" ++ "00AA00FF" ++ "55FFAAFF" ++ "FFFFFFAA" ++ "FF55FF00" ++ "AA005500" ++ "FF0000" ** 4 ++ "0000005500>";
+    const o5 = std.fmt.comptimePrint("<</ShadingType 6/ColorSpace/DeviceRGB/BitsPerCoordinate 8/BitsPerComponent 8/BitsPerFlag 0/Decode[0 600 0 600 0 1 0 1 0 1]/Filter/ASCIIHexDecode/Length {d}>>\nstream\n{s}\nendstream", .{ hex.len, hex });
+    var d = Doc{};
+    try d.add("/S sh", .{});
+    const img = try d.check("/Shading<</S 5 0 R>>", "", &.{o5});
+    defer gpa.free(img);
+    try expectRgb(img, 100, 100, .{ 255, 0, 0 });
+    try expectRgb(img, 20, 180, .{ 255, 0, 0 });
+}
+
+test "sombreado: función con menos salidas que componentes, las que faltan valen 0" {
+    const ps = "{pop pop 1}";
+    const f6 = std.fmt.comptimePrint("<</FunctionType 4/Domain[0 600 0 600]/Range[0 1]/Length {d}>>\nstream\n{s}\nendstream", .{ ps.len, ps });
+    var d = Doc{};
+    // el de la izquierda, con sh; el de la derecha, como patrón
+    try d.add("q 0 0 300 600 re W n /S sh Q /Pattern cs /P scn 300 0 300 600 re f", .{});
+    const img = try d.check("/Shading<</S 5 0 R>>/Pattern<</P 7 0 R>>", "", &.{
+        "<</ShadingType 1/ColorSpace/DeviceRGB/Domain[0 600 0 600]/Function 6 0 R>>", f6, "<</PatternType 2/Shading 5 0 R>>",
+    });
+    defer gpa.free(img);
+    try expectRgb(img, 50, 100, .{ 255, 0, 0 });
+    try expectRgb(img, 150, 100, .{ 255, 0, 0 });
+}
+
+/// ¿Se abre el PDF de una página con `old` cambiado por `new` (a partir de la tabla xref, que no se mueve)?
+fn openChanged(old: []const u8, new: []const u8, err: *[128]u8) !bool {
+    var d = Doc{};
+    defer d.c.deinit(gpa);
+    var p = try d.pdf("", "", &.{});
+    defer p.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, p.items, old) != null);
+    const b = try std.mem.replaceOwned(u8, gpa, p.items, old, new);
+    defer gpa.free(b);
+    const h = capi.zpdf_open_memory(b.ptr, b.len, err, err.len) orelse return false;
+    capi.zpdf_close(h);
+    return true;
+}
+
+test "xref: subsección cuyo inicio más su cuenta se sale de un entero" {
+    var err: [128]u8 = undefined;
+    const ok = try openChanged("xref\n0 5\n", "xref\n9223372036854775807 1\n0000000000 65535 f \n0 5\n", &err);
+    // la tabla no vale: se reconstruye recorriendo el fichero
+    try std.testing.expect(ok);
+}
+
+test "cifrado: /O más corta de lo debido" {
+    var err: [128]u8 = undefined;
+    const enc = "/Root 1 0 R/ID[(a)(b)]/Encrypt<</Filter/Standard/V 2/R 3/Length 128/P -4/O(abc)/U(abcdefghijklmnopqrstuvwxyz012345)>>";
+    try std.testing.expect(!try openChanged("/Root 1 0 R", enc, &err));
+    try std.testing.expectEqualStrings("Encrypted", std.mem.sliceTo(&err, 0));
+}
+
+test "hilos: los recortes anidados salen iguales con cualquier número de hilos" {
+    var d = Doc{};
+    defer d.c.deinit(gpa);
+    for (0..100) |i| {
+        const f: f64 = @floatFromInt(i);
+        const cx = 300 + 150 * @sin(f * 1.7);
+        const cy = 300 + 150 * @cos(f * 2.3);
+        try d.add("q\n", .{});
+        for (0..12) |k| {
+            const kf: f64 = @floatFromInt(k);
+            for (0..4) |j| {
+                const a = f * 0.37 + kf * 0.21 + @as(f64, @floatFromInt(j)) * std.math.pi / 2.0;
+                try d.add("{d:.3} {d:.3} {s} ", .{ cx + (140 - 6 * kf) * @cos(a), cy + (140 - 6 * kf) * @sin(a), if (j == 0) "m" else "l" });
+            }
+            try d.add("h W n {d:.2} {d:.2} {d:.2} rg 0 0 600 600 re f\n", .{ @as(f64, @floatFromInt(i % 7)) / 7, kf / 12, @as(f64, @floatFromInt(i % 3)) / 3 });
+        }
+        try d.add("Q\n", .{});
+    }
+    var p = try d.pdf("", "", &.{});
+    defer p.deinit(gpa);
+    var err: [128]u8 = undefined;
+    const h = capi.zpdf_open_memory(p.items.ptr, p.items.len, &err, err.len) orelse return error.OpenFailed;
+    defer capi.zpdf_close(h);
+    const L = 600;
+    const img = try gpa.alloc(u8, 2 * L * L * 3);
+    defer gpa.free(img);
+    const all = parallel.limit;
+    defer parallel.limit = all;
+    for ([_]usize{ 1, 2, 3, all }, 0..) |n, i| {
+        parallel.limit = n;
+        const out = if (i == 0) img[0 .. L * L * 3] else img[L * L * 3 ..];
+        try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, L, L, capi.FMT_RGB, out.ptr, 0));
+        if (i > 0) try std.testing.expect(std.mem.eql(u8, img[0 .. L * L * 3], out));
+    }
+}
+
+test "imagen: la caché acierta con cualquier espacio de color, y distingue los de otros recursos" {
+    // de 1024x1024 a 1 bit, toda a unos
+    const bits = [_]u8{0xFF} ** (1024 * 1024 / 8);
+    const im = "<</Type/XObject/Subtype/Image/Width 1024/Height 1024/BitsPerComponent 1/ColorSpace{s}/Length 131072>>\nstream\n" ++ bits ++ "\nendstream";
+    const own = try std.fmt.allocPrint(gpa, im, .{"[/Indexed/DeviceRGB 1<0000FF00FF00>]"});
+    defer gpa.free(own);
+    const named = try std.fmt.allocPrint(gpa, im, .{"/C"});
+    defer gpa.free(named);
+    // la segunda, dos veces en la página (/C: rojo) y dos en un formulario (/C: azul)
+    const do = "q 90 0 0 90 200 200 cm /N Do Q q 90 0 0 90 300 200 cm /N Do Q";
+    const frm = std.fmt.comptimePrint("<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Resources<</ColorSpace<</C[/Indexed/DeviceRGB 1<0000000000FF>]>>/XObject<</N 6 0 R>>>>/Length {d}>>\nstream\n{s}\nendstream", .{ do.len, do });
+    var d = Doc{};
+    defer d.c.deinit(gpa);
+    for (0..5) |i| try d.add("q 90 0 0 90 {d} 0 cm /I Do Q\n", .{100 * i});
+    try d.add("q 90 0 0 90 0 200 cm /N Do Q q 90 0 0 90 100 200 cm /N Do Q /F Do\n", .{});
+    var p = try d.pdf("/ColorSpace<</C[/Indexed/DeviceRGB 1<000000FF0000>]>>/XObject<</I 5 0 R/N 6 0 R/F 7 0 R>>", "", &.{ own, named, frm });
+    defer p.deinit(gpa);
+    var err: [128]u8 = undefined;
+    const h = capi.zpdf_open_memory(p.items.ptr, p.items.len, &err, err.len) orelse return error.OpenFailed;
+    defer capi.zpdf_close(h);
+    const img = try gpa.alloc(u8, 200 * 200 * 3);
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, 200, 200, capi.FMT_RGB, img.ptr, 0));
+    // nueve imágenes, tres distintas
+    try std.testing.expectEqual(@as(usize, 3), h.renderer.?.img_cache.map.count());
+    for (0..5) |i| try expectRgb(img, 100 * i / 3 + 15, 185, .{ 0, 255, 0 });
+    for (0..4) |i| try expectRgb(img, 100 * i / 3 + 15, 118, if (i < 2) .{ 255, 0, 0 } else .{ 0, 0, 255 });
+}
+
+test "contenido: una línea de ida y vuelta cerrada lleva uniones en las puntas, no remates" {
+    var d = Doc{};
+    // redondas: medio círculo de 30 más allá de cada punta; en bisel no sobresale nada, aunque el remate sea cuadrado
+    try d.add("60 w 0 0 1 RG 1 j 0 J 200 450 m 400 450 l h S 2 j 2 J 200 150 m 400 150 l h S\n", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    try expectRgb(img, 59, 50, .{ 0, 0, 255 });
+    try expectRgb(img, 140, 50, .{ 0, 0, 255 });
+    try expectRgb(img, 58, 42, .{ 255, 255, 255 }); // (la esquina de un remate cuadrado)
+    try expectRgb(img, 100, 150, .{ 0, 0, 255 });
+    try expectRgb(img, 64, 150, .{ 255, 255, 255 });
+    try expectRgb(img, 135, 150, .{ 255, 255, 255 });
+}
+
+test "contenido: de una lista de /BM vale el primer modo que se conozca" {
+    var d = Doc{};
+    try d.add("1 .5 .5 rg 0 0 600 600 re f .5 1 1 rg /A gs 0 0 200 600 re f /B gs 200 0 200 600 re f /C gs 400 0 200 600 re f\n", .{});
+    const img = try d.check("/ExtGState<</A<</BM[/Inventado/Multiply]>>/B<</BM[/Compatible/Multiply]>>/C<</BM[/Otro/Inventado]>>>>", "", &.{});
+    defer gpa.free(img);
+    try expectRgb(img, 30, 100, .{ 128, 128, 128 });
+    try expectRgb(img, 100, 100, .{ 128, 255, 255 });
+    try expectRgb(img, 170, 100, .{ 128, 255, 255 });
+}
+
+test "contenido: con mezclas en los recursos la página sale igual, también con recortes anidados y tinta menuda" {
+    // el modo no se usa: solo obliga a componer la página aparte, sobre transparente
+    var imgs: [2][]u8 = undefined;
+    for ([_][]const u8{ "/ExtGState<</D<</BM/Normal>>>>", "/ExtGState<</D<</BM/Difference>>>>" }, &imgs) |res, *im| {
+        var d = Doc{};
+        for (0..3000) |i| {
+            const x = @as(f64, @floatFromInt((i * 37) % 600));
+            const y = @as(f64, @floatFromInt((i * 61) % 600));
+            try d.add(".{d} .4 .7 rg {d} {d} 13 16 re f .1 .{d} .2 RG .3 w {d} {d} m {d} {d} l S\n", .{ i % 9 + 1, x, y, i % 9 + 1, y, x, y + 9, x + 5 });
+        }
+        try d.add("q\n", .{});
+        for (0..60) |i| {
+            const a = @as(f64, @floatFromInt(i));
+            try d.add("{d} {d} m {d} {d} {d} {d} {d} {d} c {d} {d} l h W n .{d} .{d} .5 rg 0 0 600 600 re f\n", .{ 60 + 3 * a, 50 + 2 * a, 100 + a, 700 - 6 * a, 500 - a, 690 - 5 * a, 560 - 3 * a, 90 + 3 * a, 300, 40 + 3 * a, i % 7 + 2, i % 5 + 3 });
+        }
+        try d.add("Q\n", .{});
+        im.* = try d.check(res, "", &.{});
+    }
+    defer for (imgs) |i| gpa.free(i);
+    var max: u8 = 0;
+    for (imgs[0], imgs[1]) |a, b| max = @max(max, if (a > b) a - b else b - a);
+    // (cada capa redondea a 8 bits en un lienzo y en el otro)
+    try std.testing.expect(max <= 4);
 }

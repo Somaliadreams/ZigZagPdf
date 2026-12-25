@@ -46,6 +46,10 @@ geometría y el dibujo; el PPM se escribe fuera.
   sobre la marcha la forma de cada registro (los operadores y dónde van las cifras) y reconoce por
   vectores los que la repiten con otros números; lo que no encaja va por el lector normal. No hay
   formas fijadas de antemano ni se omite nada: se dibujan todos los registros.
+- **Lo que se aproxima**: en los trazados enormes (más de 16.000 tramos) de líneas de menos de un cuarto
+  de píxel, la cobertura es una estimación, `1 - exp(-tinta)`; en los demás trazos finos, su área. Los
+  mosaicos con celdas de hasta un píxel se pintan con su color medio. Los polígonos y textos de menos de
+  un píxel dejan su área en los píxeles que tocan.
 - **Fuentes sin incrustar** (los rótulos de Helvetica del abismo): usa las del sistema (Arial,
   Times New Roman y Courier New de `/System/Library/Fonts/Supplemental` en macOS; en Linux, las de
   `msttcorefonts` o Liberation).

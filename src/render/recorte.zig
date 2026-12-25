@@ -5,7 +5,7 @@
 //! cobertura parcial) y componer cada relleno sobre la máscara entera, cada píxel guarda una
 //! máscara exacta de 4×4 subpíxeles (`u16`, bit `sr*4 + sc` vivo si el subpíxel
 //! `(x + (sc + 0.5)/4, y + (sr + 0.5)/4)` sigue dentro de la intersección de todos los recortes)
-//! y el RGB acumulado de los subpíxeles ya fijados (`acc: [3]u16`, máx. `16·255 = 4080`).
+//! y el color premultiplicado, con su alfa, de los subpíxeles ya fijados (`acc: [4]u16`, máx. `16·255 = 4080`).
 //!
 //! - Un relleno opaco entre recortes solo actualiza el color vigente (`cur_rgb, has_fill`) en dos
 //!   instrucciones, sin recorrer ningún píxel.
@@ -146,38 +146,39 @@ inline fn subCol(x: f32, rx0: f32, max_g: i32) i32 {
 
 inline fn killPixel(
     sub_row: []u16,
-    acc_row: [][3]u16,
+    acc_row: [][4]u16,
     drow: []const u8,
     x_off: i32,
     px: usize,
     kill_mask: u16,
-    cur_rgb: [3]u16,
+    cur_rgb: [4]u16,
     has_fill: bool,
 ) void {
     const dead = sub_row[px] & kill_mask;
     if (dead == 0) return;
     sub_row[px] &= ~dead;
     const cnt: u16 = @popCount(dead);
-    const col: [3]u16 = if (has_fill) cur_rgb else blk: {
+    const col: [4]u16 = if (has_fill) cur_rgb else blk: {
         const off: usize = @intCast(x_off + @as(i32, @intCast(px)));
         const d = drow[off * 4 ..][0..4];
-        break :blk .{ d[0], d[1], d[2] };
+        break :blk .{ d[0], d[1], d[2], d[3] };
     };
     const ap = &acc_row[px];
     ap[0] += cnt * col[0];
     ap[1] += cnt * col[1];
     ap[2] += cnt * col[2];
+    ap[3] += cnt * col[3];
 }
 
 inline fn killSpan(
     sub_row: []u16,
-    acc_row: [][3]u16,
+    acc_row: [][4]u16,
     drow: []const u8,
     x_off: i32,
     a: i32,
     b: i32,
     sr: usize,
-    cur_rgb: [3]u16,
+    cur_rgb: [4]u16,
     has_fill: bool,
 ) void {
     if (b <= a) return;
@@ -392,13 +393,13 @@ pub const Onion = struct {
     tight_box: IRect,
     /// máscara exacta 4×4 de subpíxeles vivos por píxel de `mask.r`
     sub: []u16,
-    /// suma RGB de los subpíxeles ya muertos por píxel de `mask.r` (máx. 16·255)
-    acc: [][3]u16,
+    /// suma RGBA de los subpíxeles ya muertos por píxel de `mask.r` (máx. 16·255)
+    acc: [][4]u16,
     /// por fila de mask.r, en x absoluta: fuera de [nl, nr) no queda ningún subpíxel vivo
     nl: []i32,
     nr: []i32,
     /// color vigente heredado del lote anterior (y usado en `destroy()`)
-    batch_rgb: [3]u16 = .{ 0, 0, 0 },
+    batch_rgb: [4]u16 = .{ 0, 0, 0, 255 },
     batch_has_fill: bool = false,
     /// dos lotes: uno se llena (`cur`) mientras el otro se aplica (`proc`, en `job`)
     ops: [2]std.ArrayList(Op) = .{ .empty, .empty },
@@ -427,19 +428,21 @@ pub const Onion = struct {
         errdefer gpa.destroy(o);
         const sub = try gpa.alloc(u16, npix);
         errdefer gpa.free(sub);
-        const acc = try gpa.alloc([3]u16, npix);
+        const acc = try gpa.alloc([4]u16, npix);
         errdefer gpa.free(acc);
         const ext = try gpa.alloc(i32, mh * 2);
         errdefer gpa.free(ext);
         const nt = @max(1, parallel.threadCount());
-        // unas tres bandas por hilo (las filas vivas no se reparten igual), y no menos de 8 filas
-        const bh = std.math.clamp((mh + 3 * nt - 1) / (3 * nt), 8, BAND);
+        // unas 24 bandas (las filas vivas no se reparten igual), y no menos de 8 filas. No dependen de
+        // cuántos hilos hay: la x de cada arista se va sumando desde el principio de la banda, y con
+        // otras bandas se redondea distinto
+        const bh = std.math.clamp((mh + 23) / 24, 8, BAND);
         const work = try gpa.alloc(Work, nt);
         errdefer gpa.free(work);
         for (work) |*wk| wk.* = .{};
         errdefer for (work) |*wk| wk.deinit(gpa);
         @memset(sub, 0);
-        @memset(acc, .{ 0, 0, 0 });
+        @memset(acc, .{ 0, 0, 0, 0 });
         o.* = .{
             .gpa = gpa,
             .mask = mask,
@@ -527,8 +530,8 @@ pub const Onion = struct {
             var pxb: [4]u8 = .{ 0, 0, 0, 0 };
             canvas.compositeSolid(&pxb, ic.fill_rgb, &[_]f32{1}, .normal);
             o.batch_has_fill = ic.filled;
-            o.batch_rgb = .{ pxb[0], pxb[1], pxb[2] };
-            const fill1_255 = [3]f32{ ic.fill_rgb[0] * 255.0, ic.fill_rgb[1] * 255.0, ic.fill_rgb[2] * 255.0 };
+            o.batch_rgb = .{ pxb[0], pxb[1], pxb[2], 255 };
+            const fill1_255 = [4]f32{ ic.fill_rgb[0] * 255.0, ic.fill_rgb[1] * 255.0, ic.fill_rgb[2] * 255.0, 255.0 };
             const x_off = R.x0 - dst.r.x0;
             for (0..mh) |yi| {
                 const mrow = mask.data[yi * mw ..][0..mw];
@@ -543,18 +546,18 @@ pub const Onion = struct {
                     const dead_cnt: u16 = 16 - @as(u16, @popCount(s1));
                     if (dead_cnt == 0) continue;
                     const d = drow[@as(usize, @intCast(x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
-                    var bg: [3]u16 = undefined;
+                    var bg: [4]u16 = undefined;
                     if (!ic.filled or m0 == 0 or m0 == 255) {
-                        bg = .{ d[0], d[1], d[2] };
+                        bg = .{ d[0], d[1], d[2], d[3] };
                     } else {
                         const al: f32 = @as(f32, @floatFromInt(m0)) * (1.0 / 255.0);
                         const inv_k: f32 = 1.0 / (1.0 - al);
-                        inline for (0..3) |ch| {
+                        inline for (0..4) |ch| {
                             const bg_f = (@as(f32, @floatFromInt(d[ch])) - al * fill1_255[ch]) * inv_k;
                             bg[ch] = @intFromFloat(std.math.clamp(bg_f + 0.5, 0.0, 255.0));
                         }
                     }
-                    arow[xi] = .{ dead_cnt * bg[0], dead_cnt * bg[1], dead_cnt * bg[2] };
+                    arow[xi] = .{ dead_cnt * bg[0], dead_cnt * bg[1], dead_cnt * bg[2], dead_cnt * bg[3] };
                 }
             }
         } else {
@@ -575,7 +578,7 @@ pub const Onion = struct {
                         if (k < 16) {
                             const dead_cnt: u16 = @intCast(16 - k);
                             const d = drow[@as(usize, @intCast(x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
-                            arow[xi] = .{ dead_cnt * d[0], dead_cnt * d[1], dead_cnt * d[2] };
+                            arow[xi] = .{ dead_cnt * d[0], dead_cnt * d[1], dead_cnt * d[2], dead_cnt * d[3] };
                         }
                     }
                 }
@@ -643,15 +646,16 @@ pub const Onion = struct {
                 var sum = arow[xi];
                 const d = drow[@as(usize, @intCast(x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
                 if (live_cnt > 0) {
-                    const col: [3]u16 = if (has_fill) brgb else .{ d[0], d[1], d[2] };
+                    const col: [4]u16 = if (has_fill) brgb else .{ d[0], d[1], d[2], d[3] };
                     sum[0] += live_cnt * col[0];
                     sum[1] += live_cnt * col[1];
                     sum[2] += live_cnt * col[2];
+                    sum[3] += live_cnt * col[3];
                 }
                 d[0] = @intCast((sum[0] + 8) >> 4);
                 d[1] = @intCast((sum[1] + 8) >> 4);
                 d[2] = @intCast((sum[2] + 8) >> 4);
-                if (has_fill) d[3] = 255;
+                d[3] = @intCast((sum[3] + 8) >> 4);
                 mrow[xi] = @intCast((@as(u32, live_cnt) * 255 + 8) >> 4);
             }
         }
@@ -767,7 +771,7 @@ pub const Onion = struct {
         while (i > 0) {
             i -= 1;
             if (items[i].fill) {
-                o.batch_rgb = .{ items[i].rgb8[0], items[i].rgb8[1], items[i].rgb8[2] };
+                o.batch_rgb = .{ items[i].rgb8[0], items[i].rgb8[1], items[i].rgb8[2], 255 };
                 o.batch_has_fill = true;
                 break;
             }
@@ -862,7 +866,7 @@ pub const Onion = struct {
         for (o.ops[o.proc].items) |*op| {
             if (bs.live_cnt == 0) break;
             if (op.fill) {
-                cur_rgb = .{ op.rgb8[0], op.rgb8[1], op.rgb8[2] };
+                cur_rgb = .{ op.rgb8[0], op.rgb8[1], op.rgb8[2], 255 };
                 has_fill = true;
             } else o.clipRows(w, &bs, op, bi, by0, by1, cur_rgb, has_fill);
         }
@@ -870,7 +874,7 @@ pub const Onion = struct {
         @memcpy(o.nr[yi0..][0..bn], bs.nr[0..bn]);
     }
 
-    fn killRow(o: *Onion, bs: *BandState, y: i32, cur_rgb: [3]u16, has_fill: bool) void {
+    fn killRow(o: *Onion, bs: *BandState, y: i32, cur_rgb: [4]u16, has_fill: bool) void {
         const R = o.mask.r;
         const mw = R.w();
         const yi: usize = @intCast(y - R.y0);
@@ -894,7 +898,7 @@ pub const Onion = struct {
     }
 
     /// Un recorte en las filas [by0, by1).
-    fn clipRows(o: *Onion, w: *Work, bs: *BandState, op: *const Op, bi: usize, by0: i32, by1: i32, cur_rgb: [3]u16, has_fill: bool) void {
+    fn clipRows(o: *Onion, w: *Work, bs: *BandState, op: *const Op, bi: usize, by0: i32, by1: i32, cur_rgb: [4]u16, has_fill: bool) void {
         const R = o.mask.r;
         const mw = R.w();
         const rx0: f32 = @floatFromInt(R.x0);

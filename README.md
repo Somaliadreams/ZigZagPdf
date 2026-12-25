@@ -70,7 +70,7 @@ zpdf_close(doc);
 | Sistema | Estado |
 |---|---|
 | Windows x86-64 | Probado (ejecutable, pruebas, API en C con `zig cc` y con MSVC). JIT de funciones tipo 4 |
-| macOS ARM64, Linux ARM64 | Compila (ejecutables y biblioteca). JIT AArch64 NEON activado por defecto (probado en emulador; `-Da64jit=false` o `ZPDF_NOJIT=1` como respaldo) |
+| macOS ARM64, Linux ARM64 | Probado. JIT AArch64 NEON activado por defecto (`-Da64jit=false` o `ZPDF_NOJIT=1` lo apagan). La CI pasa las pruebas en un Mac con Apple Silicon en cada push y, a mano, en Linux ARM64 |
 | Linux x86-64 | Compila (ejecutables y biblioteca). Sin JIT: mismo resultado, más lento con funciones tipo 4 |
 
 Las fuentes que el PDF no incrusta se buscan en el sistema: Arial, Times New Roman y Courier New

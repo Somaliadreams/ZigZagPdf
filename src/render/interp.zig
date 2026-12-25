@@ -1407,6 +1407,8 @@ pub const Renderer = struct {
     /// activan los trazos de guiones menores que un píxel; se compone en coma flotante (un solo
     /// redondeo para todas las capas) y se desactiva en el primer volcado
     page_pix: ?*Pixmap = null,
+    /// La página en page_pix, en píxeles sin redondear (véase Ctx.coversPage).
+    page_box: Rect = .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 },
     defer_lazy: bool = false,
     /// lienzo pintándose de blanco en otro hilo (véase WhiteJob)
     white: ?*WhiteJob = null,
@@ -3637,7 +3639,9 @@ pub const Renderer = struct {
         const iso = r.pageBlends(page.resources, 0);
         var top = if (iso) try Pixmap.init(r.gpa, rect) else pix;
         defer if (iso) top.deinit(r.gpa);
-        var ctx = Ctx.init(r, if (iso) &top else &pix, page.resources, m);
+        // (a partir de aquí, el lienzo es `cv`: todas las rutas rápidas llevan también el alfa)
+        const cv = if (iso) &top else &pix;
+        var ctx = Ctx.init(r, cv, page.resources, m);
         defer ctx.finish();
         ctx.gs.clip_box = pix.r;
         // cola de tinta sobre este lienzo (se vacía al salir)
@@ -3651,13 +3655,19 @@ pub const Renderer = struct {
                 } else |_| {}
             }
         }
-        if (!iso and r.sq.off.len == nb + 1 and r.sq_bg.off.len == nb + 1 and nb > 0) r.splat_dst = &pix;
+        if (r.sq.off.len == nb + 1 and r.sq_bg.off.len == nb + 1 and nb > 0) r.splat_dst = cv;
         defer {
             r.flushSplats();
             r.splat_dst = null;
         }
         const c = r.doc.resolve(page.dict.get("Contents") orelse Obj.null);
-        r.page_pix = &pix;
+        r.page_pix = cv;
+        r.page_box = m.transformRect(.{
+            .x0 = @min(page.crop[0], page.crop[2]),
+            .y0 = @min(page.crop[1], page.crop[3]),
+            .x1 = @max(page.crop[0], page.crop[2]),
+            .y1 = @max(page.crop[1], page.crop[3]),
+        });
         r.first_clip.valid = false;
         defer {
             // (también si hay error: nada aplazado debe sobrevivir a la página)
@@ -3674,12 +3684,7 @@ pub const Renderer = struct {
             }
             r.page_pix = null;
         }
-        if (!iso and try r.runStreamed(&ctx, c)) {
-            try ctx.preDirect();
-            r.drawAnnots(&pix, page, m);
-            return pix;
-        }
-        switch (c) {
+        if (!try r.runStreamed(&ctx, c)) switch (c) {
             .stream => |s| try ctx.run(r.getContent(s)),
             .array => |a| {
                 // los trozos se unen con un separador (los cortes caen entre tokens)
@@ -3729,10 +3734,9 @@ pub const Renderer = struct {
                 try ctx.run(all.items);
             },
             else => {},
-        }
+        };
         try ctx.preDirect();
         if (iso) {
-            try ctx.onionEnd();
             r.canvasReady(&pix);
             var paper = Ctx.init(r, &pix, page.resources, m);
             defer paper.finish();
@@ -3751,13 +3755,8 @@ pub const Renderer = struct {
         const doc = r.doc;
         if (doc.getDictKey(res, "ExtGState").getDict()) |egs| for (egs.entries) |e| {
             const gd = doc.resolve(e.val).getDict() orelse continue;
-            const bm = doc.getDictKey(gd, "BM");
-            // (de una lista vale el primero que se conozca: con uno que cuente basta)
-            for (if (bm.getArray()) |a| a else @as([]const Obj, &.{bm})) |o| {
-                const nm = doc.resolve(o).getName() orelse continue;
-                const k = Blend.fromName(nm);
-                if (k != .normal and k != .multiply) return true;
-            }
+            const k = Ctx.blendMode(doc, doc.getDictKey(gd, "BM")) orelse continue;
+            if (k != .normal and k != .multiply) return true;
         };
         if (doc.getDictKey(res, "XObject").getDict()) |xo| for (xo.entries) |e| {
             const s = switch (doc.resolve(e.val)) {
@@ -4937,18 +4936,7 @@ pub const Ctx = struct {
             } else if (std.mem.eql(u8, key, "ca")) {
                 c.gs.ca = std.math.clamp(v.asNum() orelse 1, 0, 1);
             } else if (std.mem.eql(u8, key, "BM")) {
-                switch (v) {
-                    .name => |nm| c.gs.blend = Blend.fromName(nm),
-                    .array => |a| {
-                        for (a) |x| {
-                            if (doc.resolve(x).getName()) |nm| {
-                                c.gs.blend = Blend.fromName(nm);
-                                break;
-                            }
-                        }
-                    },
-                    else => {},
-                }
+                if (blendMode(doc, v)) |b| c.gs.blend = b;
             } else if (std.mem.eql(u8, key, "SMask")) {
                 c.releaseClip(c.gs.smask);
                 c.gs.smask = null;
@@ -5174,6 +5162,8 @@ pub const Ctx = struct {
                     .miter_limit = c.gs.miter,
                     .dash = c.gs.dash,
                     .dash_phase = c.gs.dash_phase,
+                    // (lo que se graba se repite en otros sitios: entero)
+                    .view = if (r.rec == null) c.gs.clip_box.intersect(c.dst.r) else null,
                 };
                 const tps = tnow();
                 const ink = try raster.strokePath(r.gpa, &r.path, c.gs.ctm, style, &r.edges);
@@ -5569,8 +5559,9 @@ pub const Ctx = struct {
         try c.fillWith(edges, rule, p, alpha);
     }
 
-    /// Celdas menores que esto (en píxeles) se pintan con su color medio.
-    const TILE_AVG_PX = 100.0 / 60.0;
+    /// Celdas de hasta un píxel se pintan con su color medio: en cada píxel cabe al menos una entera, así
+    /// que su media es la del mosaico. Las mayores se muestrean (fillTilingSS: 4 muestras por celda o más).
+    const TILE_AVG_PX = 1.0;
     const TILE_AVG_MULTI_PX = 0.5;
     /// Copias como máximo para dibujar un mosaico directamente (sin textura).
     const TILE_DIRECT_MAX = 4096;
@@ -6133,7 +6124,9 @@ pub const Ctx = struct {
         const gpa = r.gpa;
         const w: usize = @intCast(region.w());
         const h: usize = @intCast(region.h());
-        const passes: usize = if (w * h <= TILE_PASS_AREA) 16 else if (w * h <= 4 * TILE_PASS_AREA) 4 else 1;
+        // (solo los mosaicos con otros dentro tienen motivos menores que una muestra)
+        const nested = if (r.doc.getDictKey(tl.res, "Pattern").getDict()) |pd| pd.entries.len > 0 else false;
+        const passes: usize = if (!nested and !r.tile_multi) 1 else if (w * h <= TILE_PASS_AREA) 16 else if (w * h <= 4 * TILE_PASS_AREA) 4 else 1;
         if (passes == 1) return c.fillTilingPass(edges, rule, tl, m, region, alpha, null, .{ 0, 0 });
         var small = Pixmap{ .r = .{ .x1 = @intCast(w), .y1 = @intCast(h) }, .data = try gpa.alloc(u8, w * h * 4) };
         defer small.deinit(gpa);
@@ -6900,6 +6893,7 @@ pub const Ctx = struct {
         const r = c.r;
         const had_clip = c.gs.clip != null;
         if (path.asRect()) |ur| {
+            if (c.coversPage(ur)) return;
             switch (rectCoverage(ur, c.gs.ctm, c.gs.clip_box.intersect(c.dst.r))) {
                 .full => return,
                 .none => {
@@ -7024,13 +7018,34 @@ pub const Ctx = struct {
         }
     }
 
+    /// ¿El rectángulo de usuario `ur` contiene toda la página que se ve en la zona de recorte? Entonces
+    /// no recorta nada. Con la página sin estirar, su lado menor puede acabar a mitad del último píxel
+    /// (2827,87 de 2828): por esa fracción, que ya no es página, el recorte a la página entera de un
+    /// formulario no debe costar una máscara del tamaño del lienzo.
+    fn coversPage(c: *const Ctx, ur: Rect) bool {
+        const r = c.r;
+        if (r.page_pix != c.dst or r.ss != 1) return false;
+        const reg = c.gs.clip_box.intersect(c.dst.r);
+        if (reg.isEmpty()) return false;
+        const z = reg.toRect();
+        const b = r.page_box;
+        const seen = Rect{ .x0 = @max(z.x0, b.x0), .y0 = @max(z.y0, b.y0), .x1 = @min(z.x1, b.x1), .y1 = @min(z.y1, b.y1) };
+        // solo la fracción del redondeo: si falta un píxel o más, no es eso
+        if (seen.x0 - z.x0 >= 1 or seen.y0 - z.y0 >= 1 or z.x1 - seen.x1 >= 1 or z.y1 - seen.y1 >= 1) return false;
+        if (!(seen.x1 > seen.x0 and seen.y1 > seen.y0)) return false;
+        return coverageOf(ur, c.gs.ctm, seen) == .full;
+    }
+
     /// ¿El rectángulo de usuario `ur` (con la matriz `m`) cubre entera la zona `reg`, nada de
     /// ella, o en parte? Se decide en espacio de usuario: con escalas enormes las coordenadas
     /// de dispositivo pierden precisión, las de usuario no.
     pub fn rectCoverage(ur: Rect, m: Matrix, reg: IRect) raster.Coverage {
         if (reg.isEmpty()) return .none;
+        return coverageOf(ur, m, reg.toRect());
+    }
+
+    fn coverageOf(ur: Rect, m: Matrix, rr: Rect) raster.Coverage {
         const inv = m.invert() orelse return .partial;
-        const rr = reg.toRect();
         // Una millonésima de píxel de margen: un fondo de 0 a 1000 en una página de 1000 a 992 px
         // acaba en el borde justo, y la vuelta a usuario da 1000,0000000001.
         const ex = 1e-6 * (@abs(inv.a) + @abs(inv.c));
@@ -7536,14 +7551,22 @@ pub const Ctx = struct {
 
     /// ¿El estado gráfico `gd` pone un modo de mezcla distinto de Normal?
     fn setsBlend(doc: *Doc, gd: Dict) bool {
-        switch (doc.getDictKey(gd, "BM")) {
-            .name => |nm| return Blend.fromName(nm) != .normal,
-            .array => |a| for (a) |x| {
-                if (doc.resolve(x).getName()) |nm| return Blend.fromName(nm) != .normal;
+        return (blendMode(doc, doc.getDictKey(gd, "BM")) orelse .normal) != .normal;
+    }
+
+    /// El modo de un /BM ya resuelto: un nombre o una lista, de la que vale el primero que se conozca
+    /// (ISO 32000-1, 11.6.3). Si no se conoce ninguno, Normal. null: no es ni una cosa ni la otra.
+    fn blendMode(doc: *Doc, bm: Obj) ?Blend {
+        switch (bm) {
+            .name => |nm| return Blend.fromName(nm),
+            .array => |a| {
+                for (a) |x| if (doc.resolve(x).getName()) |nm| {
+                    if (Blend.known(nm)) |b| return b;
+                };
+                return .normal;
             },
-            else => {},
+            else => return null,
         }
-        return false;
     }
 
     fn anyBlend(doc: *Doc, res: Dict) bool {

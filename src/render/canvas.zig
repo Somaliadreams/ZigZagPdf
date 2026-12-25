@@ -113,6 +113,11 @@ pub const Blend = enum(u8) {
     luminosity,
 
     pub fn fromName(n: []const u8) Blend {
+        return known(n) orelse .normal;
+    }
+
+    /// null: no es ninguno de la norma
+    pub fn known(n: []const u8) ?Blend {
         const map = .{
             .{ "Normal", .normal },         .{ "Compatible", .normal },   .{ "Multiply", .multiply },
             .{ "Screen", .screen },         .{ "Overlay", .overlay },     .{ "Darken", .darken },
@@ -124,7 +129,7 @@ pub const Blend = enum(u8) {
         inline for (map) |e| {
             if (std.mem.eql(u8, n, e[0])) return e[1];
         }
-        return .normal;
+        return null;
     }
 };
 
