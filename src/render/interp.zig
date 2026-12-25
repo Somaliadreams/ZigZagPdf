@@ -1407,9 +1407,7 @@ pub const Renderer = struct {
     /// activan los trazos de guiones menores que un píxel; se compone en coma flotante (un solo
     /// redondeo para todas las capas) y se desactiva en el primer volcado
     page_pix: ?*Pixmap = null,
-    /// El lienzo donde se dibuja el contenido de la página (page_pix, o el de su grupo si se compone
-    /// aparte) y la página en él, en píxeles sin redondear (véase Ctx.coversPage).
-    page_canvas: ?*const Pixmap = null,
+    /// La página en page_pix, en píxeles sin redondear (véase Ctx.coversPage).
     page_box: Rect = .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 },
     defer_lazy: bool = false,
     /// lienzo pintándose de blanco en otro hilo (véase WhiteJob)
@@ -3641,7 +3639,9 @@ pub const Renderer = struct {
         const iso = r.pageBlends(page.resources, 0);
         var top = if (iso) try Pixmap.init(r.gpa, rect) else pix;
         defer if (iso) top.deinit(r.gpa);
-        var ctx = Ctx.init(r, if (iso) &top else &pix, page.resources, m);
+        // (a partir de aquí, el lienzo es `cv`: todas las rutas rápidas llevan también el alfa)
+        const cv = if (iso) &top else &pix;
+        var ctx = Ctx.init(r, cv, page.resources, m);
         defer ctx.finish();
         ctx.gs.clip_box = pix.r;
         // cola de tinta sobre este lienzo (se vacía al salir)
@@ -3655,14 +3655,13 @@ pub const Renderer = struct {
                 } else |_| {}
             }
         }
-        if (!iso and r.sq.off.len == nb + 1 and r.sq_bg.off.len == nb + 1 and nb > 0) r.splat_dst = &pix;
+        if (r.sq.off.len == nb + 1 and r.sq_bg.off.len == nb + 1 and nb > 0) r.splat_dst = cv;
         defer {
             r.flushSplats();
             r.splat_dst = null;
         }
         const c = r.doc.resolve(page.dict.get("Contents") orelse Obj.null);
-        r.page_pix = &pix;
-        r.page_canvas = if (iso) &top else &pix;
+        r.page_pix = cv;
         r.page_box = m.transformRect(.{
             .x0 = @min(page.crop[0], page.crop[2]),
             .y0 = @min(page.crop[1], page.crop[3]),
@@ -3684,14 +3683,8 @@ pub const Renderer = struct {
                 r.clearDeferred();
             }
             r.page_pix = null;
-            r.page_canvas = null;
         }
-        if (!iso and try r.runStreamed(&ctx, c)) {
-            try ctx.preDirect();
-            r.drawAnnots(&pix, page, m);
-            return pix;
-        }
-        switch (c) {
+        if (!try r.runStreamed(&ctx, c)) switch (c) {
             .stream => |s| try ctx.run(r.getContent(s)),
             .array => |a| {
                 // los trozos se unen con un separador (los cortes caen entre tokens)
@@ -3741,10 +3734,9 @@ pub const Renderer = struct {
                 try ctx.run(all.items);
             },
             else => {},
-        }
+        };
         try ctx.preDirect();
         if (iso) {
-            try ctx.onionEnd();
             r.canvasReady(&pix);
             var paper = Ctx.init(r, &pix, page.resources, m);
             defer paper.finish();
@@ -3763,13 +3755,8 @@ pub const Renderer = struct {
         const doc = r.doc;
         if (doc.getDictKey(res, "ExtGState").getDict()) |egs| for (egs.entries) |e| {
             const gd = doc.resolve(e.val).getDict() orelse continue;
-            const bm = doc.getDictKey(gd, "BM");
-            // (de una lista vale el primero que se conozca: con uno que cuente basta)
-            for (if (bm.getArray()) |a| a else @as([]const Obj, &.{bm})) |o| {
-                const nm = doc.resolve(o).getName() orelse continue;
-                const k = Blend.fromName(nm);
-                if (k != .normal and k != .multiply) return true;
-            }
+            const k = Ctx.blendMode(doc, doc.getDictKey(gd, "BM")) orelse continue;
+            if (k != .normal and k != .multiply) return true;
         };
         if (doc.getDictKey(res, "XObject").getDict()) |xo| for (xo.entries) |e| {
             const s = switch (doc.resolve(e.val)) {
@@ -4949,18 +4936,7 @@ pub const Ctx = struct {
             } else if (std.mem.eql(u8, key, "ca")) {
                 c.gs.ca = std.math.clamp(v.asNum() orelse 1, 0, 1);
             } else if (std.mem.eql(u8, key, "BM")) {
-                switch (v) {
-                    .name => |nm| c.gs.blend = Blend.fromName(nm),
-                    .array => |a| {
-                        for (a) |x| {
-                            if (doc.resolve(x).getName()) |nm| {
-                                c.gs.blend = Blend.fromName(nm);
-                                break;
-                            }
-                        }
-                    },
-                    else => {},
-                }
+                if (blendMode(doc, v)) |b| c.gs.blend = b;
             } else if (std.mem.eql(u8, key, "SMask")) {
                 c.releaseClip(c.gs.smask);
                 c.gs.smask = null;
@@ -5581,8 +5557,9 @@ pub const Ctx = struct {
         try c.fillWith(edges, rule, p, alpha);
     }
 
-    /// Celdas menores que esto (en píxeles) se pintan con su color medio.
-    const TILE_AVG_PX = 100.0 / 60.0;
+    /// Celdas de hasta un píxel se pintan con su color medio: en cada píxel cabe al menos una entera, así
+    /// que su media es la del mosaico. Las mayores se muestrean (fillTilingSS: 4 muestras por celda o más).
+    const TILE_AVG_PX = 1.0;
     const TILE_AVG_MULTI_PX = 0.5;
     /// Copias como máximo para dibujar un mosaico directamente (sin textura).
     const TILE_DIRECT_MAX = 4096;
@@ -7045,7 +7022,7 @@ pub const Ctx = struct {
     /// formulario no debe costar una máscara del tamaño del lienzo.
     fn coversPage(c: *const Ctx, ur: Rect) bool {
         const r = c.r;
-        if (r.page_canvas != c.dst or r.ss != 1) return false;
+        if (r.page_pix != c.dst or r.ss != 1) return false;
         const reg = c.gs.clip_box.intersect(c.dst.r);
         if (reg.isEmpty()) return false;
         const z = reg.toRect();
@@ -7572,14 +7549,22 @@ pub const Ctx = struct {
 
     /// ¿El estado gráfico `gd` pone un modo de mezcla distinto de Normal?
     fn setsBlend(doc: *Doc, gd: Dict) bool {
-        switch (doc.getDictKey(gd, "BM")) {
-            .name => |nm| return Blend.fromName(nm) != .normal,
-            .array => |a| for (a) |x| {
-                if (doc.resolve(x).getName()) |nm| return Blend.fromName(nm) != .normal;
+        return (blendMode(doc, doc.getDictKey(gd, "BM")) orelse .normal) != .normal;
+    }
+
+    /// El modo de un /BM ya resuelto: un nombre o una lista, de la que vale el primero que se conozca
+    /// (ISO 32000-1, 11.6.3). Si no se conoce ninguno, Normal. null: no es ni una cosa ni la otra.
+    fn blendMode(doc: *Doc, bm: Obj) ?Blend {
+        switch (bm) {
+            .name => |nm| return Blend.fromName(nm),
+            .array => |a| {
+                for (a) |x| if (doc.resolve(x).getName()) |nm| {
+                    if (Blend.known(nm)) |b| return b;
+                };
+                return .normal;
             },
-            else => {},
+            else => return null,
         }
-        return false;
     }
 
     fn anyBlend(doc: *Doc, res: Dict) bool {

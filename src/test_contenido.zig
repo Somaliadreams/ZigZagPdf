@@ -541,3 +541,52 @@ test "imagen: la caché acierta con cualquier espacio de color, y distingue los 
     for (0..5) |i| try expectRgb(img, 100 * i / 3 + 15, 185, .{ 0, 255, 0 });
     for (0..4) |i| try expectRgb(img, 100 * i / 3 + 15, 118, if (i < 2) .{ 255, 0, 0 } else .{ 0, 0, 255 });
 }
+
+test "contenido: una línea de ida y vuelta cerrada lleva uniones en las puntas, no remates" {
+    var d = Doc{};
+    // redondas: medio círculo de 30 más allá de cada punta; en bisel no sobresale nada, aunque el remate sea cuadrado
+    try d.add("60 w 0 0 1 RG 1 j 0 J 200 450 m 400 450 l h S 2 j 2 J 200 150 m 400 150 l h S\n", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    try expectRgb(img, 59, 50, .{ 0, 0, 255 });
+    try expectRgb(img, 140, 50, .{ 0, 0, 255 });
+    try expectRgb(img, 58, 42, .{ 255, 255, 255 }); // (la esquina de un remate cuadrado)
+    try expectRgb(img, 100, 150, .{ 0, 0, 255 });
+    try expectRgb(img, 64, 150, .{ 255, 255, 255 });
+    try expectRgb(img, 135, 150, .{ 255, 255, 255 });
+}
+
+test "contenido: de una lista de /BM vale el primer modo que se conozca" {
+    var d = Doc{};
+    try d.add("1 .5 .5 rg 0 0 600 600 re f .5 1 1 rg /A gs 0 0 200 600 re f /B gs 200 0 200 600 re f /C gs 400 0 200 600 re f\n", .{});
+    const img = try d.check("/ExtGState<</A<</BM[/Inventado/Multiply]>>/B<</BM[/Compatible/Multiply]>>/C<</BM[/Otro/Inventado]>>>>", "", &.{});
+    defer gpa.free(img);
+    try expectRgb(img, 30, 100, .{ 128, 128, 128 });
+    try expectRgb(img, 100, 100, .{ 128, 255, 255 });
+    try expectRgb(img, 170, 100, .{ 128, 255, 255 });
+}
+
+test "contenido: con mezclas en los recursos la página sale igual, también con recortes anidados y tinta menuda" {
+    // el modo no se usa: solo obliga a componer la página aparte, sobre transparente
+    var imgs: [2][]u8 = undefined;
+    for ([_][]const u8{ "/ExtGState<</D<</BM/Normal>>>>", "/ExtGState<</D<</BM/Difference>>>>" }, &imgs) |res, *im| {
+        var d = Doc{};
+        for (0..3000) |i| {
+            const x = @as(f64, @floatFromInt((i * 37) % 600));
+            const y = @as(f64, @floatFromInt((i * 61) % 600));
+            try d.add(".{d} .4 .7 rg {d} {d} 13 16 re f .1 .{d} .2 RG .3 w {d} {d} m {d} {d} l S\n", .{ i % 9 + 1, x, y, i % 9 + 1, y, x, y + 9, x + 5 });
+        }
+        try d.add("q\n", .{});
+        for (0..60) |i| {
+            const a = @as(f64, @floatFromInt(i));
+            try d.add("{d} {d} m {d} {d} {d} {d} {d} {d} c {d} {d} l h W n .{d} .{d} .5 rg 0 0 600 600 re f\n", .{ 60 + 3 * a, 50 + 2 * a, 100 + a, 700 - 6 * a, 500 - a, 690 - 5 * a, 560 - 3 * a, 90 + 3 * a, 300, 40 + 3 * a, i % 7 + 2, i % 5 + 3 });
+        }
+        try d.add("Q\n", .{});
+        im.* = try d.check(res, "", &.{});
+    }
+    defer for (imgs) |i| gpa.free(i);
+    var max: u8 = 0;
+    for (imgs[0], imgs[1]) |a, b| max = @max(max, if (a > b) a - b else b - a);
+    // (cada capa redondea a 8 bits en un lienzo y en el otro)
+    try std.testing.expect(max <= 4);
+}

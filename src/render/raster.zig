@@ -1113,17 +1113,15 @@ const Stroker = struct {
             if (buf.items.len == 0 or !samePt(buf.items[buf.items.len - 1], q)) try buf.append(s.gpa, q);
         }
         var pts = buf.items;
-        var is_closed = closed;
-        if (is_closed and pts.len > 1 and samePt(pts[0], pts[pts.len - 1])) pts = pts[0 .. pts.len - 1];
+        if (closed and pts.len > 1 and samePt(pts[0], pts[pts.len - 1])) pts = pts[0 .. pts.len - 1];
         if (pts.len == 1) {
             // Punto aislado: con extremo redondo o cuadrado se dibuja.
             if (raw.len >= 2 or closed) try s.dotCap(pts[0]);
             return;
         }
         if (pts.len < 2) return;
-        if (is_closed and pts.len < 3) is_closed = false;
-        if (s.dash.len > 0) return s.dashed(pts, is_closed);
-        try s.polyline(pts, is_closed);
+        if (s.dash.len > 0) return s.dashed(pts, closed);
+        try s.polyline(pts, closed);
     }
 
     fn dashed(s: *Stroker, pts: []const [2]f64, closed: bool) !void {
@@ -1190,7 +1188,8 @@ const Stroker = struct {
             if (n == 1) try s.dotCap(pts[0]);
             return;
         }
-        const nseg = if (closed) n else n - 1;
+        // (una línea cerrada de dos puntos vuelve por donde fue: un solo rectángulo, y en las puntas, uniones)
+        const nseg = if (closed and n > 2) n else n - 1;
         var k: usize = 0;
         while (k < nseg) : (k += 1) {
             const a = pts[k];
@@ -1369,8 +1368,9 @@ test "fill rect simple" {
 }
 
 /// Trazo mucho más fino que un píxel: cada tramo deja en los píxeles que cruza tinta igual a
-/// ancho × longitud (en trozos de medio píxel), sin construir polígonos. La cobertura se satura a
-/// 1 y se entrega por filas al `sink`.
+/// ancho × longitud (en trozos de medio píxel), sin construir polígonos. La cobertura se entrega por
+/// filas al `sink`: la tinta, que es el área exacta mientras el trazado no se pise; en los trazados
+/// enormes, donde los tramos se cruzan en casi cada píxel, la estimada con thinFinish.
 /// Trazados enormes: por bandas de filas en paralelo. Cada banda recorre los tramos en el mismo
 /// orden y solo suma lo que cae en sus filas, así que cada píxel acumula exactamente lo mismo.
 pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f64, cap: Cap, region_in: IRect, sink: anytype) !void {
@@ -1395,7 +1395,7 @@ pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f
         var t = base;
         const st_end = thinWalk(&t, path, m, .{}, nverbs, null);
         if (st_end.saw_zero and !st_end.has_seg) t.dot(st_end.cur[0], st_end.cur[1]);
-        thinFinish(gpa, &t, region, sink, 0, h) catch |e| return e;
+        thinFinish(gpa, &t, region, sink, 0, h, nverbs >= THIN_PAR_MIN) catch |e| return e;
         return;
     }
     // trozos del trazado con su estado inicial y su extensión vertical (dispositivo, local)
@@ -1444,7 +1444,7 @@ pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f
         failed: std.atomic.Value(bool) = .init(false),
         fn run(j: *@This(), bi: usize) void {
             const lo = bi * THIN_BH;
-            thinFinish(j.gpa, j.t, j.region, j.sink, lo, @min(j.t.h, lo + THIN_BH)) catch j.failed.store(true, .monotonic);
+            thinFinish(j.gpa, j.t, j.region, j.sink, lo, @min(j.t.h, lo + THIN_BH), true) catch j.failed.store(true, .monotonic);
         }
     };
     var fin = Fin{ .gpa = @import("../heap.zig").gpa, .t = &base, .region = region, .sink = sink };
@@ -1645,8 +1645,9 @@ pub fn thinWalk(t: *ThinAcc, path: *const Path, m: Matrix, st: ThinChunk, end: u
     return .{ .v0 = end, .pi = pi, .cur = cur, .start = start, .has_seg = has_seg, .saw_zero = saw_zero };
 }
 
-/// Filas [y_lo, y_hi) (locales): cobertura 1 - exp(-tinta) y composición.
-pub fn thinFinish(gpa: std.mem.Allocator, t: *const ThinAcc, region: IRect, sink: anytype, y_lo: usize, y_hi: usize) !void {
+/// Filas [y_lo, y_hi) (locales): cobertura y composición. `crowded`: es una estimación, 1 - exp(-tinta),
+/// la de muchos tramos finos cruzados al azar; si no, la tinta tal cual (hasta 1).
+pub fn thinFinish(gpa: std.mem.Allocator, t: *const ThinAcc, region: IRect, sink: anytype, y_lo: usize, y_hi: usize, crowded: bool) !void {
     const w = t.w;
     const cov = try gpa.alloc(f32, w);
     defer gpa.free(cov);
@@ -1658,7 +1659,11 @@ pub fn thinFinish(gpa: std.mem.Allocator, t: *const ThinAcc, region: IRect, sink
         var x1 = w;
         while (x1 > x0 and row[x1 - 1] == 0) x1 -= 1;
         if (x1 <= x0) continue;
-        for (row[x0..x1], 0..) |v, i| cov[i] = 1 - @exp(-v);
+        if (crowded) {
+            for (row[x0..x1], 0..) |v, i| cov[i] = 1 - @exp(-v);
+        } else {
+            for (row[x0..x1], 0..) |v, i| cov[i] = @min(1, v);
+        }
         sink.span(region.y0 + @as(i32, @intCast(y)), region.x0 + @as(i32, @intCast(x0)), cov[0 .. x1 - x0]);
     }
 }
@@ -1885,4 +1890,21 @@ test "raster: un relleno de muchas aristas sale igual por bandas que de una vez"
     }
     try std.testing.expect(cov[350 * W + 350] == 1);
     try std.testing.expectEqualSlices(f32, cov[0 .. W * W], cov[W * W ..]);
+}
+
+test "raster: un trazo fino suelto deja justo la tinta de su área" {
+    const gpa = std.testing.allocator;
+    var p = Path{};
+    defer p.deinit(gpa);
+    try p.moveTo(gpa, 0, 10.5);
+    try p.lineTo(gpa, 40, 10.5);
+    const Sink = struct {
+        sum: *f64,
+        pub fn span(s: *const @This(), _: i32, _: i32, c: []const f32) void {
+            for (c) |v| s.sum.* += v;
+        }
+    };
+    var sum: f64 = 0;
+    try thinStroke(gpa, &p, .{}, 0.24, .butt, .{ .x1 = 40, .y1 = 20 }, &Sink{ .sum = &sum });
+    try std.testing.expectApproxEqRel(@as(f64, 40 * 0.24), sum, 0.01);
 }

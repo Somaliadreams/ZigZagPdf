@@ -1223,7 +1223,7 @@ pub const Big = struct {
             fn run(j: *@This(), bi: usize) void {
                 const bb = j.b;
                 const lo = bi * BH;
-                raster.thinFinish(@import("../heap.zig").gpa, &bb.thin.?.base, bb.p.region, j.sink, lo, @min(bb.h, lo + BH)) catch j.failed.store(true, .monotonic);
+                raster.thinFinish(@import("../heap.zig").gpa, &bb.thin.?.base, bb.p.region, j.sink, lo, @min(bb.h, lo + BH), true) catch j.failed.store(true, .monotonic);
             }
         };
         var fin = Fin{ .b = b, .sink = sink };
