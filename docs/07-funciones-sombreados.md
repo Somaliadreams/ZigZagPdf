@@ -36,7 +36,7 @@ resultado bit a bit**. Casi todas las decisiones de diseño de `psc.zig`, `jit.z
 | `src/render/trig.zig` | 62 | `sin`/`cos` en grados con un polinomio común al escalar, al vectorial y a los dos JIT |
 | `src/render/jit.zig` | 1460 | Ensamblador y generador x86-64 AVX/AVX2 (solo Windows); fachada común que despacha a AArch64 |
 | `src/render/jit_a64.zig` | 1626 | Generador AArch64 NEON (macOS y Linux), memoria ejecutable (W^X, `MAP_JIT`, caché de instrucciones) |
-| `src/render/shading.zig` | 1968 | Sombreados tipo 1–7: carga, LUT, evaluación por píxel, mallas, retículas grandes leídas al vuelo |
+| `src/render/shading.zig` | 1975 | Sombreados tipo 1–7: carga, LUT, evaluación por píxel, mallas, retículas grandes leídas al vuelo |
 | `src/render/pattern.zig` | 190 | Patrón de mosaico: carga, alcance de copias vecinas, textura de un periodo y su caché |
 | `src/render/interp.zig` (parte) | ~1000 de 9000 | Estrategias de dibujo del mosaico (`fillTiling`, `fillTilingSS`, `tileAverage`…) y `paintShading` |
 | `src/platform.zig` (parte) | 15 | Memoria ejecutable en Windows (`VirtualAlloc`/`VirtualProtect`) |
@@ -60,7 +60,7 @@ resultado bit a bit**. Casi todas las decisiones de diseño de `psc.zig`, `jit.z
   raíz** a `MAX_FNS = 65536` (`:166`). `loadN` no memoriza subfunciones repetidas, así que un
   DAG de tipo 3 que reutiliza la misma función en cada nivel se expandiría exponencialmente; el
   tope lo corta (commit 7cd9e57, "Robustez: topes y comprobaciones con ficheros malintencionados").
-- La caché está fuera, en el `Renderer`: `getFunction` (`src/render/interp.zig:1568`) indexa por
+- La caché está fuera, en el `Renderer`: `getFunction` (`src/render/interp.zig:1570`) indexa por
   número de objeto, marca con `null` antes de cargar (corta ciclos) y reserva en la arena del
   `Renderer`, que vive lo que el documento. Los espacios Separation/DeviceN cargan su función con
   su propio asignador (`src/render/color.zig:424`).
@@ -600,7 +600,7 @@ sustituye por su espacio base), `/BBox`, `/Background` (convertido a RGB si tien
 componentes) y `/Function` (una o un array, a través de la caché `getFunction`). Valida que las
 funciones tengan 2 entradas en el tipo 1 y 1 en los demás; si no, el sombreado no pinta nada
 (commit 3338ac4, ISO 32000 8.7.4.5). Los sombreados se cachean por número de objeto en
-`Renderer.shadings` (`interp.zig:1581`).
+`Renderer.shadings` (`interp.zig:1583`).
 
 Para los tipos 2, 3 y las mallas con función se construye una **LUT de 1024 colores RGB**
 (`buildLut`, `:184`) muestreando la función (o funciones) en el dominio de `t` y convirtiendo a
@@ -615,10 +615,10 @@ precalculado opcional y dos banderas:
 
 Uso de `/BBox` (commit 3338ac4):
 
-- Con `sh` (`paintShading`, `interp.zig:7194`): la región se interseca con la caja de dispositivo
+- Con `sh` (`paintShading`, `interp.zig:7209`): la región se interseca con la caja de dispositivo
   de la `/BBox`; el recorte fino por píxel solo se activa si la matriz tiene giro (si no, la
   intersección ya es exacta).
-- Como patrón (`resolvePaint`, `interp.zig:5012`): siempre se recorta por píxel. Fuera de la caja
+- Como patrón (`resolvePaint`, `interp.zig:5000`): siempre se recorta por píxel. Fuera de la caja
   se pinta el fondo si hay `/Background` o nada (`setBg`, `:571`). Ver "Límites conocidos" sobre
   esta elección.
 
@@ -629,11 +629,11 @@ El contorno que se rellena con `sh` es el dominio transformado (tipo 1) o la reg
 Por cada centro de píxel se aplica la inversa de `Matrix · CTM`; los puntos dentro de `/Domain`
 se evalúan y los de fuera toman el fondo (o transparente).
 
-- Bajo demanda (`compute`, `:579`): por trozos de 128 puntos con `evalPoints` (`:782`), que usa
+- Bajo demanda (`compute`, `:579`): por trozos de 128 puntos con `evalPoints` (`:793`), que usa
   `evalMany` si hay una función.
-- **Precalculado en paralelo** (`precompute`, `:899`) si no es patrón y la región tiene ≥ 4096
+- **Precalculado en paralelo** (`precompute`, `:908`) si no es patrón y la región tiene ≥ 4096
   píxeles (`Inst.init`, `:517`): a un búfer RGBA8.
-  - Con una función tipo 4 compilada `streamable()`: un `SJob` (`:833`) por hilo llama a
+  - Con una función tipo 4 compilada `streamable()`: un `SJob` (`:843`) por hilo llama a
     `evalStream`, que pide píxeles a un contador atómico común de 256 en 256. Así los motores por
     lotes nunca se quedan con pocos carriles ocupados al final de una banda.
   - Si no, bandas de 4 filas, una llamada a `evalMany` por banda (más puntos por llamada reparten
@@ -667,14 +667,14 @@ leer** (con función, `c[0]` guarda `t` y el color sale de la LUT al rasterizar)
 - Tipo 4 (forma libre): flags 0 (triángulo nuevo), 1 (`vb, vc, nuevo`) y 2 (`va, vc, nuevo`).
 - Tipo 5 (reticular): `VerticesPerRow` vértices por fila; la lectura de vértices se hace en
   paralelo por tramos de 65536 (cada vértice ocupa un número fijo de bits). Los triángulos se
-  derivan de la retícula (`triIdx`, `:1014`).
+  derivan de la retícula (`triIdx`, `:1021`).
 - Tipos 6 (Coons) y 7 (tensor): 12 o 16 puntos de control y 4 colores; con flag ≠ 0 se reutilizan
   4 puntos y 2 colores de la arista compartida del parche anterior. En el tipo 6, los 4 puntos
   interiores se calculan con la fórmula de Coons (`tessellatePatch`, `:388`). Cada parche se
   evalúa como superficie de Bézier bicúbica en una **rejilla fija de 8×8** (128 triángulos), con
   el color interpolado **bilinealmente en (u, v)** entre los 4 colores de las esquinas.
 
-**Rasterizado** (`rasterMesh`, `:1034`):
+**Rasterizado** (`rasterMesh`, `:1041`):
 
 1. Vértices a dispositivo una sola vez, en paralelo (recortados a ±1e7 y pasados a `f32`).
 2. Triángulos repartidos en **bandas de 8 filas** conservando el orden del fichero (recuento,
@@ -683,11 +683,11 @@ leer** (con función, `c[0]` guarda `t` y el color sale de la LUT al rasterizar)
    cubiertos con coordenadas baricéntricas (tolerancia `−1e-6` para no dejar grietas entre
    triángulos vecinos). **Gana el último triángulo** que cubre un centro. Resultado RGBA8 opaco.
 
-**Retículas grandes al vuelo** (`LatticeSrc`, `:1210`; `rasterLattice`, `:1291`): un tipo 5 con
+**Retículas grandes al vuelo** (`LatticeSrc`, `:1217`; `rasterLattice`, `:1298`): un tipo 5 con
 flujo comprimido ≥ 1 MB y campos múltiplos de 8 bits no se descodifica a una tabla de vértices
 (20 bytes por vértice, unas 3 veces los datos). Se guarda cómo leerlo y, al rasterizar, el flujo
 se descomprime por olas con `pinflate` (solo Flate sin parámetros, sin cifrado, ≥ 4 MB;
-`canStream`, `:1352`) o por la vía general, y se procesa por tandas de 4 MB (`LatRaster`, `:1372`)
+`canStream`, `:1359`) o por la vía general, y se procesa por tandas de 4 MB (`LatRaster`, `:1379`)
 quedándose solo con la última fila de cada tanda. En cada tanda: en paralelo por filas, vértices a
 dispositivo y colores; en paralelo por franjas del resultado (verticales u horizontales según la
 mayor extensión), triángulos en orden. Cada píxel pertenece a una sola franja, así que "gana el
@@ -710,7 +710,7 @@ usando, y solo si el búfer ocupa ≤ 64 MB.
 | Color | Función exacta (f64), salida 8 bits si precalculado | LUT de 1024 + interpolación lineal | RGB por vértice, interpolación en RGB (f32) |
 | Paralelismo | `evalStream` por hilo o bandas de 4 filas | No (bajo demanda por fila) | Vértices, binning y bandas en paralelo |
 
-Además, `interp.zig:8241` (`shadingMask`) calcula directamente la luminosidad de una máscara suave
+Además, `interp.zig:8264` (`shadingMask`) calcula directamente la luminosidad de una máscara suave
 cuyo grupo solo pinta un sombreado sin giro, sin pixmap intermedio (detalle de [03-interprete.md](03-interprete.md)).
 
 ### 7. Patrones de mosaico
@@ -719,9 +719,9 @@ cuyo grupo solo pinta un sombreado sin giro, sin pixmap intermedio (detalle de [
 
 `Tiling.load` (`src/render/pattern.zig:27`) lee `/BBox`, `/XStep`, `/YStep` (cero o no finitos →
 error), `PaintType` (2 = sin color; cualquier otro valor se trata como coloreado),
-`/Resources` y el contenido. Se cachea por número de objeto (`getTiling`, `interp.zig:3509`), y al
+`/Resources` y el contenido. Se cachea por número de objeto (`getTiling`, `interp.zig:3511`), y al
 cargar un mosaico de la página se **descomprimen en paralelo** los contenidos de los mosaicos
-anidados que alcanza por sus `/Resources /Pattern` (`prefetchTilings`, `interp.zig:3435`; solo Flate
+anidados que alcanza por sus `/Resources /Pattern` (`prefetchTilings`, `interp.zig:3437`; solo Flate
 sin parámetros, < 1 MB, sin cifrado, hasta 4096 objetos).
 
 `reach` (`pattern.zig:50`) dice a cuántas copias de distancia, en cada eje, puede llegar al periodo
@@ -732,24 +732,24 @@ alcance estaba fijado a 4 (media) u 8 (textura) por eje, y con celdas mucho mayo
 faltaba contenido.
 
 Un mosaico no puede pintarse dentro de sí mismo, ni a través de otros: `Renderer.enter`
-(`interp.zig:3141`) lleva la lista de objetos activos (commit f12b135: "cortar solo por
+(`interp.zig:3143`) lleva la lista de objetos activos (commit f12b135: "cortar solo por
 profundidad no basta: con dos llamadas a sí mismo son 2^n dibujos").
 
 #### 7.2 Elección de estrategia
 
-`fillTiling` (`interp.zig:5592`) decide; si devuelve `false`, el relleno usa la **textura**
+`fillTiling` (`interp.zig:5583`) decide; si devuelve `false`, el relleno usa la **textura**
 (§7.6) a través de `resolvePaint`.
 
 ```mermaid
 flowchart TD
-  A[relleno con patrón PatternType 1] --> B{"celda < 1,67 px · ss · avg_k<br/>y no fina en multipasada?"}
+  A[relleno con patrón PatternType 1] --> B{"celda < 1 px · ss · avg_k<br/>y no fina en multipasada?"}
   B -->|sí| AVG["color medio de la celda<br/>tileAverage"]
   B -->|no| C{PaintType 2?}
   C -->|sí| TEX["textura de un periodo<br/>pattern.Inst"]
   C -->|no| D{"rango de copias y ≤ 4096 copias?"}
   D -->|no| TEX
   D -->|sí| E{"ss == 1 y sin ZPDF_NOSS?"}
-  E -->|sí| SS["fillTilingSS<br/>4×4 muestras, 16/4/1 pasadas"]
+  E -->|sí| SS["fillTilingSS<br/>4×4 muestras; 16/4 pasadas si lleva otros mosaicos dentro"]
   E -->|no| F{"alfa 1, Normal, sin SMask?"}
   F -->|no| TEX
   F -->|sí| DIR["copias directas con recorte<br/>drawTileCopies + grabación"]
@@ -760,8 +760,10 @@ flowchart TD
 
 #### 7.3 Color medio de celdas diminutas
 
-Si la celda mide menos de `TILE_AVG_PX = 100/60 ≈ 1,67` píxeles (por `ss` y por el factor
-`ZPDF_AVGK`), se rellena con su color medio (`tileAverage`, `interp.zig:6563`): se dibuja un periodo
+Si la celda mide menos de `TILE_AVG_PX = 1` píxel (por `ss` y por el factor `ZPDF_AVGK`), se rellena
+con su color medio: en cada píxel cabe al menos una celda entera, así que su media es la del mosaico.
+Las mayores se muestrean, con 4 muestras por celda o más. Para la media (`tileAverage`,
+`interp.zig:6556`) se dibuja un periodo
 en un lienzo de 16×16 píxeles con **cobertura exacta** y una copia en coma flotante (para no
 acumular redondeos de 8 bits nivel a nivel en mosaicos anidados, que a su vez usan su media), y se
 promedia. Se cachea por número de objeto (`tile_avg`). Con `PaintType 2`, el color es el de la
@@ -769,30 +771,32 @@ pintura y la media solo aporta el alfa.
 
 #### 7.4 Dibujo directo con grabación
 
-`drawTileCopies` (`interp.zig:5691`) dibuja cada copia que toca el recorte, recortada a su `/BBox`
+`drawTileCopies` (`interp.zig:5682`) dibuja cada copia que toca el recorte, recortada a su `/BBox`
 por centro de píxel (las contiguas no dejan costuras). Para no reinterpretar el contenido miles de
 veces:
 
 - La primera copia **interior** se dibuja grabando sus rellenos (`Recording`); las demás interiores
-  los **repiten desplazados** (`replay`, `:6011`).
+  los **repiten desplazados** (`replay`, `:6002`).
 - La primera copia del borde se graba aparte en un lienzo desechable sin el recorte de `c`
-  (`recordAside`, `:5851`); si lo grabado cabe en la caja de la copia, sirve también para el borde.
+  (`recordAside`, `:5842`); si lo grabado cabe en la caja de la copia, sirve también para el borde.
 - Si el periodo es un número entero de píxeles y `ss > 1`, se dibuja una copia y se **estampa**
-  (`stampTileCopies`, `:6046`).
+  (`stampTileCopies`, `:6037`).
 
-#### 7.5 Mosaicos por muestras en 16 pasadas
+#### 7.5 Mosaicos por muestras, en una o varias pasadas
 
-`fillTilingSS` (`interp.zig:6131`) es la ruta normal en la página. Cada pasada (`fillTilingPass`,
-`:6178`) dibuja la zona a **4×4 muestras por píxel sin suavizado**, cada muestra por su centro: cada
+`fillTilingSS` (`interp.zig:6122`) es la ruta normal en la página. Cada pasada (`fillTilingPass`,
+`:6171`) dibuja la zona a **4×4 muestras por píxel sin suavizado**, cada muestra por su centro: cada
 muestra cae en una sola copia, como en la geometría exacta, y la media de las 16 da el borde
 suavizado **sin las costuras** de componer copias semitransparentes. La zona se procesa por bandas
 de ~1 M píxeles de ancho total, con rellenos aplazados y reducción 4×4 en paralelo. Si el periodo
-es entero y sin giro, `stampTiling1x` (`:6322`) evita el lienzo de muestras.
+es entero y sin giro, `stampTiling1x` (`:6315`) evita el lienzo de muestras.
 
 Commit 39c5f66 ("mosaicos en 16 pasadas con celdas de un píxel"): con 16 muestras por píxel, los
-motivos menores que un píxel (mosaicos dentro de mosaicos) salían con ruido. Ahora la zona se
+motivos menores que un píxel (mosaicos dentro de mosaicos) salían con ruido. Desde entonces la zona se
 dibuja varias veces con las muestras corridas una fracción de muestra (`sample_shift`) y se
-promedia en acumuladores `u16`:
+promedia en acumuladores `u16`. Desde la 0.1.7 (commit b05fad2) solo pasa por ahí un mosaico **con otros
+patrones en sus recursos** (`nested`, `interp.zig:6128`), que son los que tienen motivos menores que una
+muestra; los demás van en una pasada, de 5 a 25 veces más rápidos en PDFs reales:
 
 - Zona ≤ 2^21 píxeles: 16 pasadas (256 muestras distintas por píxel); ≤ 2^23: 4 pasadas; más: 1
   (`TILE_PASS_AREA`, `interp.zig:1033`).
@@ -944,7 +948,7 @@ profundidad de anidamiento se limita a 40.
 ### D12. Memoria de código ligada a la vida del proceso
 
 - **Qué**: las funciones se cargan en la arena del `Renderer`, y `Renderer.deinit`
-  (`interp.zig:1543`) libera el mapa `fns` sin llamar a `psc.deinit`; las páginas ejecutables de
+  (`interp.zig:1545`) libera el mapa `fns` sin llamar a `psc.deinit`; las páginas ejecutables de
   cada núcleo (`mmap`/`VirtualAlloc`) **no se liberan**.
 - **Por qué** (inferido): simplicidad de vidas; normalmente hay pocas funciones tipo 4 por
   documento.
@@ -997,13 +1001,13 @@ profundidad de anidamiento se limita a 40.
   con geometría exacta da bordes fieles; las celdas sub-píxel necesitan muchas muestras o una
   media. Commits 39c5f66 y 3172faf ajustan precisamente fidelidad en estos casos.
 - **Coste**: complejidad alta y tiempo: 16 pasadas son hasta 16 veces el trabajo de dibujo (por eso
-  el límite por trabajo); el corte a 20 s introduce una (rara) dependencia del reloj.
+  el límite por trabajo, y que solo las lleven los mosaicos con otros dentro); el corte a 20 s introduce una (rara) dependencia del reloj.
 
 ### D18. Media de color para celdas diminutas
 
-- **Qué**: por debajo de ~1,67 px por celda, se pinta el color medio.
+- **Qué**: por debajo de 1 px por celda, se pinta el color medio.
 - **Por qué**: evita muaré y ruido, y no hay que dibujar millones de copias.
-- **Coste**: se pierde la textura visual en celdas de 1–1,67 px salvo en multipasada; con
+- **Coste**: se pierde el batido de las celdas de menos de un píxel con la rejilla, salvo en multipasada; con
   `PaintType 2` la media solo da el alfa.
 
 ### D19. Textura limitada a 1024 px y bilineal
@@ -1035,6 +1039,9 @@ profundidad de anidamiento se limita a 40.
 - **JIT**: sin JIT en Linux/macOS x86-64 ni en Windows ARM64; en Windows solo con AVX en tiempo de
   compilación; con hardened runtime en macOS solo el primer núcleo obtiene `MAP_JIT`; las páginas
   de código no se liberan (D12); el núcleo simple no se autocomprueba.
+- **Sombreados dañados**: una malla de parches con los datos cortados acaba ahí (`shading.zig:338`; con
+  `/BitsPerFlag 0` antes no terminaba), y si la función da menos salidas que componentes tiene el color, las
+  que faltan valen 0 (`outRGB`, `shading.zig:784`).
 - **Sombreados**: sin suavizado interno; LUT de 1024 (D13); parches 8×8 fijos; vértices `f32`;
   interpolación de color en RGB.
 - **`/BBox` y `/Background` en patrones de sombreado**: fuera de la `/BBox` se pinta el fondo si
@@ -1085,11 +1092,11 @@ cómo medirla.
 | `ZPDF_NOMOD=1` | `psc.zig:3696` | Sin reconocimiento de cadenas modulares |
 | `ZPDF_DEBUG=1` | varios | Trazas de compilación, bucles, sombreados y mosaicos |
 | `ZPDF_PROF=1` | `interp.zig:833` | Perfiles; imprime el trabajo de la primera pasada de un mosaico |
-| `ZPDF_NOSS=1` | `interp.zig:1496` | Sin mosaicos por muestras (`fillTilingSS`) |
-| `ZPDF_NOREC=1` | `interp.zig:1496` | Sin grabación y repetición de copias de mosaico |
-| `ZPDF_TEX=1` | `interp.zig:1496` | Prefiere la textura para celdas pequeñas con muchas copias cuando `ss > 1` |
-| `ZPDF_AVGK=x` | `interp.zig:1496` | Multiplica el umbral de celda bajo el que se usa el color medio |
-| `ZPDF_NODEFER=1` | `interp.zig:1496` | Sin rellenos aplazados (afecta también a las pasadas de mosaico) |
+| `ZPDF_NOSS=1` | `interp.zig:1498` | Sin mosaicos por muestras (`fillTilingSS`) |
+| `ZPDF_NOREC=1` | `interp.zig:1498` | Sin grabación y repetición de copias de mosaico |
+| `ZPDF_TEX=1` | `interp.zig:1498` | Prefiere la textura para celdas pequeñas con muchas copias cuando `ss > 1` |
+| `ZPDF_AVGK=x` | `interp.zig:1498` | Multiplica el umbral de celda bajo el que se usa el color medio |
+| `ZPDF_NODEFER=1` | `interp.zig:1498` | Sin rellenos aplazados (afecta también a las pasadas de mosaico) |
 
 ## Cómo depurar / puntos de extensión
 

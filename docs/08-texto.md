@@ -571,7 +571,7 @@ Bucle del hilo de trabajo (`Engine.run`, `engine.zig:226-285`), en orden de prio
 
 **Cancelación**: `setWants` sustituye la lista entera; si lo que se está dibujando ya no se pide,
 activa `cancel_flag` (`engine.zig:183-198`). El intérprete de dibujo consulta ese indicador cada
-1024 operadores (`checkCancel`, `src/render/interp.zig:4127-4132`) y devuelve `error.Cancelled`,
+1024 operadores (`checkCancel`, `src/render/interp.zig:4126-4131`) y devuelve `error.Cancelled`,
 que el motor descarta sin publicar nada (`engine.zig:376`). La búsqueda no se cancela a mitad de
 página, pero sí entre páginas (`cancelSearch` o una búsqueda nueva sustituye a la anterior).
 

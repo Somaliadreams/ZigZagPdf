@@ -14,7 +14,7 @@ PDF en [02](02-documento.md); el intérprete en [03](03-interprete.md); la raste
 [04](04-rasterizacion.md); las fuentes en [05](05-fuentes.md); imágenes y color en
 [06](06-imagenes-color.md); el texto en [08](08-texto.md).
 
-Todas las referencias `fichero:línea` son del commit `29be458` (versión 0.1.6). Las cifras de
+Todas las referencias `fichero:línea` son del código de la versión 0.1.7 (commit `0c0f1a5`). Las cifras de
 pruebas y tiempos de compilación de este capítulo se han medido ejecutando `zig build test` con Zig
 0.15.2 en una máquina Linux x86-64 de 4 núcleos; donde algo se deduce y no se ha podido comprobar,
 se dice.
@@ -24,8 +24,8 @@ se dice.
 | Fichero | Líneas | Qué es |
 |---|---:|---|
 | `build.zig` (182-200) | 201 | Paso `test`: dos binarios de prueba (raíz `src/zpdf.zig` y raíz `src/capi.zig`). Opciones `-Dmemtrack`, `-Dtsan`, `-Dstack`, `-Da64jit` |
-| bloques `test` en `src/**` | — | 106 pruebas con nombre + 7 bloques `test {}` que solo arrastran ficheros |
-| `src/test_contenido.zig` | 382 | 16 pruebas de regresión de página completa: en serie contra repartido entre hilos, y colores en puntos concretos |
+| bloques `test` en `src/**` | — | 122 pruebas con nombre + 7 bloques `test {}` que solo arrastran ficheros |
+| `src/test_contenido.zig` | 592 | 28 pruebas de regresión de página completa: en serie contra repartido entre hilos, y colores en puntos concretos |
 | `src/testdata/chunks.{z,bin}` | — | Flujo Deflate de 248 KB y su descompresión (472 KB), incrustados con `@embedFile` en las pruebas de inflate, pinflate, symflate y filters |
 | `src/render/jpx/testdata.zig` | 263 | Vectores JPEG 2000 pequeños «generados con un codificador externo» |
 | `tests/capi_test.c` | 106 | Prueba de la API en C: dos documentos dibujados a la vez desde dos hilos |
@@ -47,6 +47,7 @@ se dice.
 | `ci/m1.sh` | 51 | Arena en Mac: ZigZagPdf con y sin JIT junto a otros dos motores |
 | `ci/camino.sh` | 67 | Camino limpio de pdf-arena: descarga motor y Zig, mide todo y saca la nota |
 | `ci/reales.sh` | 44 | Compila MuPDF, PDFium, Poppler y PDFKit como jueces y mide los PDFs reales |
+| `ci/ovillo.py` | 174 | Banco del ovillo: el de la arena con varias semillas y siete variantes con otras formas de aguja, reglas y transparencia, comparadas con su cobertura calculada. A mano; necesita numpy y Pillow |
 | `ci/contenidos.py` | 107 | Genera PDFs enormes de una página para estresar el reparto entre hilos |
 | `ci/nota.js` | 69 | Calcula la nota de la arena a partir de los `docs/*.js` que escribe pdf-arena |
 | `ci/resumen.py` | 39 | Tabla de tiempos y comprobación «con JIT = sin JIT» |
@@ -67,7 +68,7 @@ se toma por «correcto»):
 ```mermaid
 flowchart TB
   subgraph local["En cualquier máquina"]
-    U["zig build test<br/>150 pruebas (39 + 111)<br/>oráculo: valores esperados,<br/>intérprete de referencia,<br/>serie = paralelo"]
+    U["zig build test<br/>169 pruebas (42 + 127)<br/>oráculo: valores esperados,<br/>intérprete de referencia,<br/>serie = paralelo"]
   end
   subgraph ci["GitHub Actions"]
     M1["M1 (cada push, macOS ARM64)<br/>pruebas ReleaseSafe + ReleaseFast"]
@@ -108,13 +109,13 @@ El paso `test` de `build.zig` crea **dos binarios de prueba** (`build.zig:182-20
 Resultado medido (ReleaseFast, x86-64):
 
 ```
-Build Summary: 6/6 steps succeeded; 150/150 tests passed
+Build Summary: 6/6 steps succeeded; 169/169 tests passed
 +- run test 39 passed 443ms MaxRSS:7M          (raíz zpdf.zig; compilar: 3 min)
 +- run test 111 passed 4s MaxRSS:273M          (raíz capi.zig; compilar: 5 min)
 ```
 
-El binario de `capi.zig` es un **superconjunto**: incluye las 39 del primero. Las 106 pruebas con
-nombre del árbol se ejecutan todas en él (111 = 106 con nombre + 5 bloques anónimos). Los bloques
+El binario de `capi.zig` es un **superconjunto**: incluye las 42 del primero. Las 122 pruebas con
+nombre del árbol se ejecutan todas en él (127 = 122 con nombre + 5 bloques anónimos). Los bloques
 `test {}` de `src/textx.zig:135` y `src/dbg_jpx.zig:54` no se alcanzan desde ninguna raíz, pero no
 arrastran ninguna prueba con nombre (el directorio `src/textx/` no tiene pruebas).
 
@@ -123,12 +124,12 @@ ejecutar una sola prueba se explica en [Cómo reproducir localmente](#cómo-repr
 
 #### 2.2 Inventario
 
-`grep -rn '^test "' src | wc -l` → **106**; `grep -rn '^test ' src | wc -l` → 113 (incluye los 7
+`grep -rn '^test "' src | wc -l` → **122**; `grep -rn '^test ' src | wc -l` → 129 (incluye los 7
 bloques anónimos). Por fichero (solo pruebas con nombre):
 
 | Zona | Fichero | Pruebas | Tipo dominante |
 |---|---|---:|---|
-| Regresión de página | `test_contenido.zig` | 16 | Serie = paralelo; colores en puntos |
+| Regresión de página | `test_contenido.zig` | 28 | Serie = paralelo; colores en puntos |
 | Funciones tipo 4 | `render/psc.zig` | 10 | Diferencial contra el intérprete `ps.run`, bit a bit |
 | | `render/ps.zig` | 3 | Intérprete; anidamiento sin fin acotado |
 | | `render/jit.zig`, `render/jit_a64.zig` | 1 + 2 | JIT = cálculo directo; codificación AArch64 |
@@ -139,23 +140,23 @@ bloques anónimos). Por fichero (solo pruebas con nombre):
 | Fuentes | `render/cff.zig` | 7 | Fuente mínima construida a mano, corruptos, recursión |
 | | `render/type1.zig` | 4 | Operadores, PFB, corruptos |
 | | `render/ttf.zig`, `render/dingbats.zig`, `render/text.zig` | 1 + 2 + 1 | Casos de fallos reales |
-| Rasterizado | `render/raster.zig` | 4 | Norma ISO (trazo de longitud 0), recorte |
+| Rasterizado | `render/raster.zig` | 7 | Norma ISO (trazo de longitud 0), recorte, bandas = de una vez, guiones fuera de la vista |
 | | `render/bigpath.zig`, `render/nube.zig`, `render/solape.zig` | 2 + 2 + 1 | Caminos alternativos = camino de referencia |
 | | `render/recorte.zig` | 2 | `FailingAllocator`: OOM se propaga sin fugas |
 | | `render/interp.zig`, `render/image.zig`, `render/recs.zig` | 3 + 3 + 1 | Medias exactas, rápido = lento |
-| Documento | `doc.zig` | 3 | Árbol de páginas raro, cifrado, reconstrucción |
+| Documento | `doc.zig` | 4 | Árbol de páginas raro, cifrado, reconstrucción, streams sin `endstream` |
 | Compresión | `inflate.zig`, `pinflate.zig`, `symflate.zig`, `filters.zig` | 3 + 2 + 1 + 3 | Paralelo = secuencial sobre `testdata/chunks.z` |
 | Otros | `syntax.zig`, `parallel.zig`, `capi.zig` | 1 + 1 + 1 | Números; `forEach` anidado; API en C |
 
-Ficheros grandes **sin ninguna prueba propia**: `render/shading.zig` (1968 líneas),
+Ficheros grandes **sin ninguna prueba propia**: `render/shading.zig` (1975 líneas),
 `render/ppar.zig` (1324), `render/jpx/cs.zig` (1317), `textx/*` (unas 2600 en total),
-`render/canvas.zig` (803), `render/jpeg.zig` (694), `render/cstream.zig` (536),
-`render/color.zig` (446), `render/knockout.zig` (435), `crypt.zig` (435), `viewer*`. Algunos se
+`render/canvas.zig` (808), `render/jpeg.zig` (694), `render/cstream.zig` (536),
+`render/color.zig` (446), `render/knockout.zig` (435), `crypt.zig` (436), `viewer*`. Algunos se
 ejercitan indirectamente (`cstream` y `ppar` en `test_contenido.zig`; `crypt` en
-`doc.zig:2509`; sombreados y patrones en dos casos de `test_contenido.zig`), otros no se ejercitan
+`doc.zig:2528`; sombreados y patrones en dos casos de `test_contenido.zig`), otros no se ejercitan
 en absoluto en `zig build test` (JPEG, extracción de texto, visor).
 
-`render/interp.zig`, con 9051 líneas, tiene 3 pruebas; la mayor parte del intérprete solo se
+`render/interp.zig`, con 9074 líneas, tiene 3 pruebas; la mayor parte del intérprete solo se
 comprueba de forma indirecta (`test_contenido.zig`, la arena).
 
 #### 2.3 Patrones de prueba que se repiten
@@ -177,9 +178,9 @@ comprueba de forma indirecta (`test_contenido.zig`, la arena).
   En ReleaseSafe, cualquier desbordamiento de índice o aritmético es pánico, por eso M1 y Camino
   ejecutan también las pruebas en ese modo.
 - **Fugas y OOM.** `std.testing.allocator` falla la prueba si queda memoria sin liberar.
-  `recorte.zig:1141-1195` usa `std.testing.FailingAllocator` para forzar un `OutOfMemory` en una
+  `recorte.zig:1145-1199` usa `std.testing.FailingAllocator` para forzar un `OutOfMemory` en una
   reserva concreta y comprobar que se propaga sin fugas.
-- **Tiempo como aserción.** `test_contenido.zig:337-350` exige que un mosaico que se contiene a sí
+- **Tiempo como aserción.** `test_contenido.zig:338-351` exige que un mosaico que se contiene a sí
   mismo termine en menos de 20 s: el fallo original era una recursión exponencial.
 
 ### 3. `src/test_contenido.zig`: regresiones de página completa
@@ -187,7 +188,7 @@ comprueba de forma indirecta (`test_contenido.zig`, la arena).
 Cabecera (`src/test_contenido.zig:1-2`): *«Contenidos grandes dibujados repartiendo el trabajo entre
 hilos (cstream, ppar) y en serie: tiene que salir lo mismo. Cada caso es un fallo que hubo.»*
 
-Mecánica (`Doc`, `src/test_contenido.zig:10-73`):
+Mecánica (`Doc`, `src/test_contenido.zig:11-74`):
 
 1. El caso escribe el **flujo de contenido** con `d.add(fmt, args)` (a menudo con bucles de
    100 000–150 000 operaciones, para que el contenido supere los cortes de bloque del lector
@@ -198,22 +199,25 @@ Mecánica (`Doc`, `src/test_contenido.zig:10-73`):
 3. `d.check(...)` abre el PDF **por la API en C** (`capi.zpdf_open_memory`) y lo dibuja a 200×200
    RGB:
    - primero con `interp.env_noppar = true` (sin repartir el contenido entre hilos,
-     `src/test_contenido.zig:55-62`; la variable es la misma que activa `ZPDF_NOPPAR`,
+     `src/test_contenido.zig:56-63`; la variable es la misma que activa `ZPDF_NOPPAR`,
      `src/render/interp.zig:828-838`);
-   - después tres veces con reparto (`:65-70`), porque *«qué se adelanta depende de los hilos»*, y
+   - después tres veces con reparto (`:66-71`), porque *«qué se adelanta depende de los hilos»*, y
      cada pasada tiene que ser **idéntica byte a byte** a la de serie.
-   - Con `.cached = true` (`:257`) las pasadas posteriores salen de la caché de grupos repetidos,
+   - Con `.cached = true` (`:258`) las pasadas posteriores salen de la caché de grupos repetidos,
      cuyos bordes no son idénticos; entonces no se comparan y se devuelve la última imagen.
 4. El caso puede además mirar colores concretos: `at(img, x, y)` en coordenadas de página
-   (`:153-156`) o `expectRgb(img, x, y, rgb)` en píxeles de la imagen de 200×200, fila 0 arriba, con
-   tolerancia de ±2 por canal (`:212-218`).
+   (`:154-157`) o `expectRgb(img, x, y, rgb)` en píxeles de la imagen de 200×200, fila 0 arriba, con
+   tolerancia de ±2 por canal (`:213-219`).
 
-Los 16 casos corresponden a commits concretos (`git log -- src/test_contenido.zig`): relleno
+Los casos corresponden a commits concretos (`git log -- src/test_contenido.zig`): relleno
 heredado del mismo color que el trazo y capas ocultas que cruzan bloques (01af06f, «Fallos de la
 0.1.2: dibujo, carreras y memoria»), máscaras pintadas con patrón (6925da2), recortes anidados con
 el fondo pintándose (6892104), espacios CalRGB y `/BBox` de degradados (3338ac4), grupos repetidos
 que heredan estado (b233f66), mosaicos con celda mayor que el paso y predictor TIFF (3172faf),
-mosaicos que se contienen a sí mismos (f12b135), la página como grupo aislado (ae08f2b)…
+mosaicos que se contienen a sí mismos (f12b135), la página como grupo aislado (ae08f2b)… Los de la
+0.1.7: ficheros dañados y mosaicos en una pasada (b05fad2), recortes anidados con 1, 2, 3 y todos los
+hilos (0b0064d, con `parallel.limit`), aciertos de la caché de imágenes (d8c537e), recorte a la página
+entera (31822cf), y líneas de ida y vuelta, listas de `/BM` y página aparte = página normal (e294287).
 
 ### 4. `tests/capi_test.c`: la API en C con hilos
 
@@ -249,7 +253,7 @@ zpdf-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 - Emite una línea JSON por paso (`:54-57`, `:69`, `:129`):
 
 ```json
-{"paso":"motor","nombre":"zpdf","version":"0.1.6"}
+{"paso":"motor","nombre":"zpdf","version":"0.1.7"}
 {"paso":"abrir","s":0.000053,"paginas":1}
 {"paso":"pagina","n":1,"s":0.049745,"pt":[600.000,600.000],"px":[500,500]}
 {"paso":"pagina","n":2,"error":"la página no existe"}
@@ -267,8 +271,8 @@ zpdf-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
   que es el que contabiliza `-Dmemtrack`.
 - `ZPDF_PROF=1` imprime en stderr, tras cada página, los tiempos por categoría del intérprete, las
   cuentas de la cola de tinta y del rasterizador (`:120-128`). Otras partes del motor imprimen sus
-  propias líneas con la misma variable (`initPages`, `xref`, `descenso` en `src/doc.zig:203`,
-  `:448`, `:1009`; `cstream:` en `src/render/cstream.zig:420`). Ejemplo real:
+  propias líneas con la misma variable (`initPages`, `xref`, `descenso` en `src/doc.zig:204`,
+  `:450`, `:1028`; `cstream:` en `src/render/cstream.zig:420`). Ejemplo real:
 
 ```
 initPages 0 ms
@@ -428,7 +432,7 @@ módulo de pruebas no recibe `sanitize_thread`).
 
 **Qué mide.** «Camino» es el *camino real* por el que pdf-arena obtiene y compila el motor: el
 `CMakeLists.txt` del adaptador descarga el motor de GitHub **en la etiqueta fijada**
-(`ZPDF_REF v0.1.6`, `adaptador/zigzagpdf/CMakeLists.txt:15`) y Zig 0.15.2 de `ziglang.org` con
+(`ZPDF_REF v0.1.7`, `adaptador/zigzagpdf/CMakeLists.txt:16`) y Zig 0.15.2 de `ziglang.org` con
 SHA-256 fijado (`:70-108`), sin copia local y sin Zig en el PATH. Las demás comprobaciones usan la
 copia local (`-DZPDF_FUENTE`); esta es la única que prueba exactamente lo que verá pdf-arena:
 etiqueta publicada, descarga, compilación con `-Dcpu=native` (`:118`), y después todas las
@@ -686,7 +690,7 @@ al depurar:
 | `ZPDF_NOPPAR` | Sin repartir el contenido entre hilos (la «serie» de `test_contenido`) | `src/render/interp.zig:828-838` |
 | `ZPDF_NOJIT`, `ZPDF_NOREGJIT` | Sin JIT; sin el JIT con registros | `src/render/psc.zig:709-736` |
 | `ZPDF_NOMASK`, `ZPDF_NOBATCH`, `ZPDF_NOMOD` | Desactivan caminos rápidos del compilador tipo 4 | `src/render/psc.zig:1904`, `:3696-3769` |
-| `ZPDF_NOCACHE`, `ZPDF_NOSS`, `ZPDF_NODEFER`, `ZPDF_NOREC`, `ZPDF_LEXONLY`, `ZPDF_TEX`, `ZPDF_AVGK` | Caché de grupos, sobremuestreo, aplazamiento, grabación de mosaicos, solo análisis léxico… | `src/render/interp.zig:1496` |
+| `ZPDF_NOCACHE`, `ZPDF_NOSS`, `ZPDF_NODEFER`, `ZPDF_NOREC`, `ZPDF_LEXONLY`, `ZPDF_TEX`, `ZPDF_AVGK` | Caché de grupos, sobremuestreo, aplazamiento, grabación de mosaicos, solo análisis léxico… | `src/render/interp.zig:1498` |
 | `ZPDF_DEBUG=1` | Imprime los errores que el motor se traga | `src/render/interp.zig:855-859` |
 | `ZPDF_PROF=1` | Tiempos por categoría (§5) | varios |
 
@@ -712,7 +716,7 @@ pocos píxeles). Además elimina cualquier discusión sobre umbrales.
 de tinta donde en serie para que *«el redondeo ya no dependa de los hilos»*, y el JIT debe
 reproducir bit a bit el núcleo vectorial (incluidos ceros con signo y NaN, ver
 [07](07-funciones-sombreados.md)). Hay excepciones documentadas que rompen la regla (la caché de
-grupos repetidos, `cached`, `test_contenido.zig:11-14`). Y en `verificar.sh` cualquier mejora
+grupos repetidos, `cached`, `test_contenido.zig:12-15`). Y en `verificar.sh` cualquier mejora
 intencionada sale como fallo y hay que juzgarla a mano.
 
 ### D2. La base es otro commit, no un conjunto de imágenes guardadas
@@ -807,7 +811,7 @@ motor en la etiqueta publicada, y mide con los scripts de la arena.
 un fichero que no está en el commit etiquetado solo se ven así.
 
 **Qué cuesta.** Hasta 150 minutos de macOS por ejecución, y por eso solo a mano. La etiqueta
-(`v0.1.6`) debe actualizarse en `CMakeLists.txt` en cada versión.
+(`v0.1.7`) debe actualizarse en `CMakeLists.txt` en cada versión.
 
 ### D8. La nota como puerta: «una parte que no se mide no se da por buena»
 
@@ -877,13 +881,13 @@ ninguna CI los compila. Sus `fuzz` no se ejecutan en CI.
 
 - **Cobertura desigual.** Sin pruebas propias: decodificador JPEG, sombreados, espacios de color,
   `canvas`, `knockout`, cifrado (salvo un caso), extracción de texto y búsqueda (`textx/*`), visor
-  de Windows, CLI (`main.zig`). `interp.zig` (9051 líneas) tiene 3 pruebas.
+  de Windows, CLI (`main.zig`). `interp.zig` (9074 líneas) tiene 3 pruebas.
 - **No hay medida de cobertura de código** ni fuzzing guiado (los `fuzz` de `dbg-cff`/`dbg-t1` son
   manuales y con semilla fija; los casos «basura» de las pruebas son pocos y fijos).
 - **Plataformas sin CI de cada push:** Linux x86-64, Linux ARM64 y Windows. Windows no aparece en
   ningún workflow. La compilación cruzada de Verificar no ejecuta nada.
 - **Paso redundante en M1:** «Pruebas con el JIT AArch64» repite la configuración por defecto.
-- **El binario de `capi.zig` vuelve a ejecutar las 39 pruebas del de `zpdf.zig`**: este último no
+- **El binario de `capi.zig` vuelve a ejecutar las 42 pruebas del de `zpdf.zig`**: este último no
   añade cobertura (solo una señal algo más temprana si falla algo básico) y cuesta su compilación.
 - **No se puede filtrar** desde `zig build test`.
 - **Verificar no sube las imágenes** distintas; hay que reproducir en local para verlas.
@@ -1036,7 +1040,7 @@ test "contenido: <qué fallaba, en una frase>" {
 `check` ya garantiza que serie y paralelo coinciden; las aserciones de color comprueban además que
 la imagen es la correcta. Si el caso usa grupos repetidos (cuyos bordes cambian al salir de la
 caché), usar `Doc{ .cached = true }`. Si el fallo era un bucle sin fin o exponencial, medir con
-`std.time.Timer` y acotar (`:337-350`). Si el fallo solo aparece con contenidos de decenas de MB,
+`std.time.Timer` y acotar (`:338-351`). Si el fallo solo aparece con contenidos de decenas de MB,
 añadir además un generador en `ci/contenidos.py` para que lo recorra Carreras.
 
 **Robustez ante datos malos.** Seguir el patrón «datos basura no revientan» de `ccitt.zig:580`,

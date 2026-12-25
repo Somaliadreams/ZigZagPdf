@@ -27,7 +27,7 @@ El rasterizador entrega coberturas en coma flotante (`f32`) a un *sumidero* (`si
 
 | Fichero | Líneas | Responsabilidad |
 |---|---:|---|
-| `src/render/raster.zig` | ~1850 | Aristas (`Edges`, `EdgeBuilder`), aplanado de Bézier, acumulador de área exacta (`accLine`, `fillBand`, `fillRows`), muestreo por centro (`fillCenter`), reglas de relleno, trazos (`strokePath`, `Stroker`), trazos subpíxel (`thinStroke`), recorte por semiplanos (`clipHalfPlanes`), descomposición en trapecios (`toTrapezoids`). |
+| `src/render/raster.zig` | ~1980 | Aristas (`Edges`, `EdgeBuilder`), aplanado de Bézier, acumulador de área exacta (`accLine`, `fillBand`, `fillRows`), muestreo por centro (`fillCenter`), reglas de relleno, trazos (`strokePath`, `Stroker`), trazos subpíxel (`thinStroke`), recorte por semiplanos (`clipHalfPlanes`), descomposición en trapecios (`toTrapezoids`). |
 | `src/render/geom.zig` | ~300 | `Matrix` (afín, `f64`), `Rect`, `IRect` (píxeles enteros), `Path` (verbos + puntos en espacio de usuario), detección de rectángulos y de cúbicas rectas. |
 | `src/render/trig.zig` | ~60 | `sin`/`cos` en grados para las funciones PostScript (tipo 4) y sus núcleos JIT. **No lo usa el rasterizador** (ver nota más abajo). |
 | `src/render/bigpath.zig` | ~1750 | Trazados gigantes en flujo: a partir de 32 768 puntos el trazado sale por bloques hacia acumuladores del tamaño de la región (o a un almacén), procesados en un hilo propio por rondas. |
@@ -77,9 +77,9 @@ flowchart TD
     NB --> SK
 ```
 
-El despacho real está en `Ctx.paint` (`src/render/interp.zig:5043-5198`); `fillEdges`
-(`src/render/interp.zig:5530`) resuelve patrones y llama a `fillWith`
-(`src/render/interp.zig:6648-6792`), que elige el modo de cobertura y si se reparte por bandas.
+El despacho real está en `Ctx.paint` (`src/render/interp.zig:5031-5188`); `fillEdges`
+(`src/render/interp.zig:5520`) resuelve patrones y llama a `fillWith`
+(`src/render/interp.zig:6641-6785`), que elige el modo de cobertura y si se reparte por bandas.
 
 ### 2. Geometría: matrices, trazados y rectángulos (`geom.zig`)
 
@@ -118,18 +118,18 @@ n  = ceil( sqrt( 0,75 · dd / tol ) ),   1 ≤ n ≤ 500
 ```
 
 (`cubicSegments`, `src/render/raster.zig:359-366`; la misma fórmula en `flattenCubicUser`,
-`src/render/raster.zig:1315-1343`). Si `dd` no es finito, `n = 1`.
+`src/render/raster.zig:1353-1381`). Si `dd` no es finito, `n = 1`.
 
 Tolerancias que se usan en el código:
 
 | Uso | Tolerancia | Dónde |
 |---|---|---|
 | Rellenos (dispositivo) | `FLAT_TOL = 0,2` px | `src/render/raster.zig:356` |
-| Trazos (usuario) | `FLAT_TOL / maxScale` → 0,2 px en el peor eje | `src/render/raster.zig:1015` |
-| Círculos de uniones/remates redondos | `n = ceil(π / acos(1 − 0,2/r))`, entre 4 y 128; 4 si r < 0,5 px | `src/render/raster.zig:1270-1282` |
+| Trazos (usuario) | `FLAT_TOL / maxScale` → 0,2 px en el peor eje | `src/render/raster.zig:1018` |
+| Círculos de uniones/remates redondos | `n = ceil(π / acos(1 − 0,2/r))`, entre 4 y 128; 4 si r < 0,5 px | `src/render/raster.zig:1308-1320` |
 | Recortes 4×4 de `Onion` | `ONION_FLAT_TOL = 0,05` px (< 1/5 de subpíxel) | `src/render/recorte.zig:41` |
 | Curvas dentro de una nube de agujas | `0,02 / maxScale` (usuario) | `src/render/nube.zig:85` |
-| Curvas en trazos subpíxel | `ceil(longitud del polígono de control / 2)` tramos, 1..256 | `src/render/raster.zig:1607-1610` |
+| Curvas en trazos subpíxel | `ceil(longitud del polígono de control / 2)` tramos, 1..256 | `src/render/raster.zig:1646-1649` |
 
 El tope de 500 tramos limita el coste de una curva con controles absurdos (p. ej. a 1e30), a
 cambio de un aplanado grosero en ese caso extremo.
@@ -199,15 +199,15 @@ cobertura(x) = Σ_{k ≤ x} acc[k]
 - El acumulador es una matriz `f32` de filas con `stride = w + 2` (dos celdas de margen para
   `c + 1`). `rmin`/`rmax` por fila delimitan dónde hay aristas; fuera de `[rmin, rmax)` no se
   emite nada (en un trazado cerrado la suma vuelve a 0 tras la última arista)
-  (`src/render/raster.zig:714-733`).
-- `fillBand` (`src/render/raster.zig:677-734`) reserva la memoria de trabajo **por hilo y
-  reutilizada** (`threadlocal tl_scratch`, hasta 4 M valores; `src/render/raster.zig:673-675`).
+  (`src/render/raster.zig:715-734`).
+- `fillBand` (`src/render/raster.zig:678-735`) reserva la memoria de trabajo **por hilo y
+  reutilizada** (`threadlocal tl_scratch`, hasta 4 M valores; `src/render/raster.zig:674-676`).
   El comentario recoge la motivación: pedir un búfer nuevo por banda costaba los fallos de
   página (~45 MB en 125 bandas en un fondo de página a 4000 px).
-- `emitRow` (`src/render/raster.zig:739-763`) detecta tramos de **cobertura total de 16 píxeles
+- `emitRow` (`src/render/raster.zig:740-764`) detecta tramos de **cobertura total de 16 píxeles
   o más** y, si el sumidero lo admite (`canFull`: color liso, alfa 1, sin recorte ni máscara,
   modo Normal), los escribe con `spanFull`, que es un `memset` de palabras RGBA
-  (`src/render/canvas.zig:605-640`). El interior de los rellenos opacos grandes no pasa por la
+  (`src/render/canvas.zig:610-645`). El interior de los rellenos opacos grandes no pasa por la
   composición píxel a píxel.
 
 #### 5.3 Reglas de relleno
@@ -224,26 +224,26 @@ muestra a muestra: ver "Límites conocidos".
 #### 5.4 Precisión numérica
 
 - Coordenadas fijas: **no**. Todo es coma flotante. Las aristas son `f32` en dispositivo; antes
-  de acumular se restan al origen de la región (`l.x0 - ox`, `src/render/raster.zig:712`), en
+  de acumular se restan al origen de la región (`l.x0 - ox`, `src/render/raster.zig:713`), en
   `f32`. Con coordenadas de página típicas (< 10⁵ px) el ulp de `f32` está por debajo de 0,01 px;
   cerca de 10⁶ px es ~0,06–0,12 px; en el tope de 10⁷ px, ~1 px. Las cuentas que necesitan más
   (decidir si un rectángulo cubre una zona, semiplanos de recorte) se hacen en `f64` y en
-  espacio de usuario (`rectCoverage`, `src/render/interp.zig:7027-7055`; `rectPlanes`,
+  espacio de usuario (`rectCoverage`, `src/render/interp.zig:7039-7070`; `rectPlanes`,
   `src/render/interp.zig:163-179`).
 - La cobertura acumulada puede no volver exactamente a 0 tras la última arista por redondeo; por
-  eso no se emite más allá de `rmax` (`src/render/raster.zig:724-732`).
+  eso no se emite más allá de `rmax` (`src/render/raster.zig:725-733`).
 - `rectCoverage` usa una millonésima de píxel de margen: un fondo de 0 a 1000 en una página de
   992 px acaba en el borde justo y la vuelta a usuario da 1000,0000000001
-  (`src/render/interp.zig:7034-7037`, prueba en `src/render/interp.zig:9028-9041`).
+  (`src/render/interp.zig:7049-7052`, prueba en `src/render/interp.zig:9051-9064`).
 
 #### 5.5 Relleno por bandas sin cambiar el resultado
 
 Hay dos variantes paralelas del modo normal:
 
-1. `raster.fill` con más de 20 000 aristas, altura ≥ 64 y más de un hilo: bandas de 32 filas;
-   cada hilo recorre **todas** las aristas y se queda con las de su banda
-   (`src/render/raster.zig:565-590`). Cada banda recorta las aristas a sus filas en `f32`.
-2. `fillRows` (`src/render/raster.zig:593-671`): cada arista se recorre **entera** con las mismas
+1. `raster.fill` con más de 20 000 aristas, altura ≥ 64 y más de un hilo: bandas de 32 filas
+   dibujadas con `fillRows` (`src/render/raster.zig:565-591`), así que salen los mismos píxeles que
+   con un hilo (prueba en `src/render/raster.zig:1898`).
+2. `fillRows` (`src/render/raster.zig:594-672`): cada arista se recorre **entera** con las mismas
    cuentas y en el mismo orden que en el relleno completo (`accLineT` con un "tracker" que solo
    guarda las filas `[start, end)`), así que "varias llamadas que se repartan las filas dejan
    exactamente los mismos píxeles que una sola" (commit `a530792`). Lo usa `fillWith` para
@@ -251,7 +251,7 @@ Hay dos variantes paralelas del modo normal:
 
 ### 6. Muestreo por centro (modo `center`)
 
-`fillCenter` / `fillCenterSmall` (`src/render/raster.zig:770-990`) es un escáner clásico de lista
+`fillCenter` / `fillCenterSmall` (`src/render/raster.zig:771-991`) es un escáner clásico de lista
 de aristas activas: en cada fila se calculan los cruces en `y + 0,5`, se ordenan (inserción si son
 ≤ 24) y cada tramo entre cruces con giro "dentro" pinta los píxeles cuyo **centro** cae dentro
 (cobertura 0 o 1, sin suavizado). `fillCenterSmall` (≤ 64 aristas) trabaja todo en la pila.
@@ -262,49 +262,51 @@ Se usa cuando el suavizado de bordes estropearía el resultado:
   ver [07-funciones-sombreados.md](07-funciones-sombreados.md));
 - guiones más pequeños que un píxel cuyo tono ya es la media (`center_mode`, sección 7.4);
 - recortes de copias de mosaico contiguas (`clip_center`), para que no haya costuras
-  (`src/render/interp.zig:3874-3875`).
+  (`src/render/interp.zig:3873-3874`).
 
 ### 7. Trazos
 
 #### 7.1 Despacho
 
-En `paint` (`src/render/interp.zig:5131-5192`), en este orden:
+En `paint` (`src/render/interp.zig:5119-5182`), en este orden:
 
 1. **`dotSplat`**: subtrayecto único de longitud cero (`m x y l x y S` o `m h S`) con trazo
    menor que un píxel. Según ISO 32000-1 §8.4.3.3 solo el remate redondo pinta un punto; el
-   disco se reparte con pesos bilineales en 4 píxeles (`src/render/interp.zig:8921-8973`).
+   disco se reparte con pesos bilineales en 4 píxeles (`src/render/interp.zig:8944-8996`).
 2. **`strokeTiny`**: trazo de 2–8 puntos cuya caja (más el ancho) cabe en un píxel. Su área
    (rectángulo + remates, multiplicada por |det|) se manda a la **cola de tinta con acumulador de
-   16 bits** (`src/render/interp.zig:5453-5508`). Esto es lo que el commit `ae08f2b` llama
+   16 bits** (`src/render/interp.zig:5443-5498`). Esto es lo que el commit `ae08f2b` llama
    "trazos menores que un píxel en 16 bits": "de uno en uno, miles de trazos de milésimas de
    píxel se redondearían todos a nada en un lienzo de 8 bits". El acumulador está en
-   `compositeSplatHi` (`src/render/interp.zig:3333`) y se activa con `queueSplatDirect`
-   (`src/render/interp.zig:3111-3123`).
+   `compositeSplatHi` (`src/render/interp.zig:3335`) y se activa con `queueSplatDirect`
+   (`src/render/interp.zig:3113-3125`).
 3. **`thinStroke`**: ancho de dispositivo menor que `thinLimit()` = 0,25 px
-   (hasta un texel en texturas sobremuestreadas, `src/render/interp.zig:5206-5210`), color liso,
+   (hasta un texel en texturas sobremuestreadas, `src/render/interp.zig:5196-5200`), color liso,
    sin guiones (sección 7.5).
 4. **`strokePath`** + relleno no cero de los polígonos resultantes.
 
 El ancho no tiene mínimo: `strokeWidth()` devuelve `lw` tal cual
-(`src/render/interp.zig:5200-5204`), porque "engordarlo (aunque sea a 1/25 de píxel) oscurece el
+(`src/render/interp.zig:5190-5194`), porque "engordarlo (aunque sea a 1/25 de píxel) oscurece el
 contenido muy reducido, donde se suman muchos". El ancho 0 de PDF ("la línea más fina posible")
-se traduce a 1 píxel de dispositivo (`src/render/raster.zig:1013-1014`).
+se traduce a 1 píxel de dispositivo (`src/render/raster.zig:1016-1017`).
 
 #### 7.2 Construcción de polígonos (`Stroker`)
 
-`strokePath` (`src/render/raster.zig:1009-1052`) trabaja **en espacio de usuario** y transforma
+`strokePath` (`src/render/raster.zig:1012-1055`) trabaja **en espacio de usuario** y transforma
 al emitir. Así el ancho del trazo es correcto con CTM anisótropas o con cizalla (la pluma de PDF
 es un círculo en espacio de usuario, que en dispositivo es una elipse).
 
-Por cada subtrayecto (`src/render/raster.zig:1106-1126`): quita puntos repetidos, decide si es
+Por cada subtrayecto (`src/render/raster.zig:1109-1127`): quita puntos repetidos, decide si es
 cerrado, y genera piezas **independientes y solapadas**, todas cerradas:
 
-- un cuadrilátero por segmento (`segQuad`, `src/render/raster.zig:1223-1230`);
+- un cuadrilátero por segmento (una línea cerrada de dos puntos vuelve por donde fue: uno solo;
+  `segQuad`, `src/render/raster.zig:1261-1268`);
 - en cada vértice interior, la cuña del **lado exterior** de la unión
-  (`join`, `src/render/raster.zig:1232-1261`); el lado interior ya lo tapan los cuadriláteros;
-- en los extremos de un subtrayecto abierto, los remates.
+  (`join`, `src/render/raster.zig:1270-1299`); el lado interior ya lo tapan los cuadriláteros;
+- en los extremos de un subtrayecto abierto, los remates. Uno cerrado no los lleva nunca, tampoco si
+  solo tiene dos puntos: en las puntas van uniones (prueba en `src/test_contenido.zig:545`).
 
-`emitPoly` (`src/render/raster.zig:1284-1300`) orienta cada pieza en sentido positivo en
+`emitPoly` (`src/render/raster.zig:1322-1338`) orienta cada pieza en sentido positivo en
 **dispositivo** (tiene en cuenta el signo del determinante), de modo que la unión se obtiene
 rellenando todo con la regla no cero.
 
@@ -312,57 +314,63 @@ rellenando todo con la regla no cero.
 
 - **Inglete** (`miter`): se acepta si `1 / sin(θ/2) ≤ miter_limit`, con θ el ángulo entre
   segmentos; el vértice del inglete está a `hw / sin(θ/2)` a lo largo de la bisectriz exterior.
-  Si se supera el límite, se emite el bisel (`src/render/raster.zig:1245-1260`).
-- **Redondeada**: un círculo completo en el vértice (`src/render/raster.zig:1238`).
-- **Bisel**: el triángulo `p, a, b` (`src/render/raster.zig:1260`).
-- Segmentos colineales en el mismo sentido: sin unión (`src/render/raster.zig:1237`).
+  Si se supera el límite, se emite el bisel (`src/render/raster.zig:1283-1298`).
+- **Redondeada**: un círculo completo en el vértice (`src/render/raster.zig:1276`).
+- **Bisel**: el triángulo `p, a, b` (`src/render/raster.zig:1298`).
+- Segmentos colineales en el mismo sentido: sin unión (`src/render/raster.zig:1275`).
 - **Remates**: `butt` nada; `square` alarga el primer y el último segmento medio ancho
-  (`src/render/raster.zig:1199-1203`); `round` añade un círculo en cada extremo
-  (`src/render/raster.zig:1217-1220`).
+  (`src/render/raster.zig:1237-1241`); `round` añade un círculo en cada extremo
+  (`src/render/raster.zig:1255-1258`).
 - Subtrayecto de un solo punto: solo con remate redondo se dibuja un disco
-  (`dotCap`, `src/render/raster.zig:1263-1268`); con `butt` o `square` nada, porque la orientación
-  del remate es indeterminada (ISO 32000-1 §8.4.3.3; prueba en `src/render/raster.zig:1787-1819`).
+  (`dotCap`, `src/render/raster.zig:1301-1306`); con `butt` o `square` nada, porque la orientación
+  del remate es indeterminada (ISO 32000-1 §8.4.3.3; prueba en `src/render/raster.zig:1831-1863`).
 - Trazo "fino" (`hw · escala < 0,1` px): sin uniones ni remates redondos; su área es ~ancho² y no
-  se ve (`src/render/raster.zig:1049`, `1064-1065`, `1206`).
+  se ve (`src/render/raster.zig:1052`, `1064-1065`, `1206`).
 
 #### 7.4 Guiones
 
-`dashed` (`src/render/raster.zig:1128-1184`) recorre la polilínea consumiendo el patrón. Detalles:
+`dashed` (`src/render/raster.zig:1129-1200`) recorre la polilínea consumiendo el patrón. Detalles:
 
 - Patrón impar: se repite dos veces (periodo doble). Valores negativos, periodo ≤ 0 o no finito:
-  trazo continuo (`src/render/raster.zig:1019-1032`).
-- Más de 2 000 000 de cortes: se abandona como patrón degenerado (`src/render/raster.zig:1178`).
+  trazo continuo (`src/render/raster.zig:1022-1035`).
+- **Guiones que no se ven** (`StrokeStyle.view`, `hidden`, `src/render/raster.zig:1203`): `paint` pasa
+  la zona visible y, estando en un hueco, se saltan de una vez los periodos enteros que faltan para
+  entrar en ella (con margen para remates e ingletes). Una línea que se va a mil millones de puntos
+  cuesta lo que su parte visible. No se usa al grabar (`r.rec`), porque lo grabado se repite en otros
+  sitios.
+- Más de 2 000 000 de cortes: se abandona como patrón degenerado (`src/render/raster.zig:1194`).
 - **Guiones de longitud 0** (commit `3172faf`): un guion de longitud 0 justo al empezar también
-  se pinta (`src/render/raster.zig:1139-1140`). Con remate redondo da un punto (vía `polyline` de
+  se pinta (`src/render/raster.zig:1140-1141`). Con remate redondo da un punto (vía `polyline` de
   un punto → `dotCap`); con remate **cuadrado**, a diferencia del punto aislado, la dirección sí
   está definida (la de la línea) y se emite un cuadrado girado con ella
-  (`src/render/raster.zig:1161-1166`).
+  (`src/render/raster.zig:1177-1182`).
 - **Guiones diminutos** (periodo × escala < 1 px): no se generan polígonos. Se dibuja el trazo
-  continuo y `strokePath` devuelve un **factor de tinta** < 1 (`src/render/raster.zig:1033-1047`):
+  continuo y `strokePath` devuelve un **factor de tinta** < 1 (`src/render/raster.zig:1036-1050`):
   - remate `butt`: `on / periodo`;
   - con remate redondo o cuadrado, cada guion invade medio ancho cada hueco vecino, así que solo
     queda sin tinta `Σ max(0, hueco − 2·hw)`: `ink = 1 − Σ … / periodo`. Puede dar 1 (macizo).
   El llamante multiplica el alfa por `ink`, activa `center_mode` (muestreo por centro, "sin
   suavizar bordes, que mezclaría tiras contiguas") y, en la página, aplaza la composición a coma
   flotante para que las capas semitransparentes no se redondeen una a una
-  (`src/render/interp.zig:5179-5191`). Pruebas: `src/render/raster.zig:1821-1852`.
+  (`src/render/interp.zig:5169-5181`). Pruebas: `src/render/raster.zig:1865-1896`.
 
 #### 7.5 Trazos más finos que un píxel (`thinStroke`)
 
-`thinStroke` (`src/render/raster.zig:1370-1452`) no construye polígonos. Cada tramo deposita en
+`thinStroke` (`src/render/raster.zig:1408-1491`) no construye polígonos. Cada tramo deposita en
 los píxeles que cruza **tinta = ancho × longitud**, repartida en muestras cada medio píxel
-(`ThinAcc.seg`, `src/render/raster.zig:1526-1558`). Los puntos de longitud cero con remate
+(`ThinAcc.seg`, `src/render/raster.zig:1565-1597`). Los puntos de longitud cero con remate
 redondo depositan el área del disco repartida por solape de su caja (`dotIn`,
-`src/render/raster.zig:1488-1525`). Al terminar, `thinFinish` convierte la tinta en cobertura con
-**`1 − exp(−tinta)`** (`src/render/raster.zig:1647-1663`).
+`src/render/raster.zig:1527-1564`). Al terminar, `thinFinish` convierte la tinta en cobertura
+(`src/render/raster.zig:1686-1707`) de dos maneras:
 
-> Discrepancia: el comentario de cabecera de `thinStroke` dice que "la cobertura se satura a 1",
-> pero el código usa `1 − exp(−v)` (modelo de solapes al azar). Es la conducta efectiva.
+- trazados corrientes: **la tinta tal cual**, hasta 1. Es el área exacta mientras el trazado no se pise;
+- trazados enormes (≥ 16 384 verbos, y siempre en `bigpath`; parámetro `crowded`):
+  **`1 − exp(−tinta)`**, una estimación que supone muchos tramos cruzados al azar.
 
 Para trazados de ≥ 16 384 verbos se reparte en bandas de 16 filas: el trazado se corta en trozos
 de 512 verbos con su estado inicial y su extensión vertical, y cada banda recorre los trozos que
 la tocan **en el mismo orden**, sumando solo en sus filas: cada píxel acumula exactamente lo
-mismo (`src/render/raster.zig:1400-1451`, constantes en `1454-1457`).
+mismo (`src/render/raster.zig:1439-1490`, constantes en `1454-1457`).
 
 ### 8. Recortes
 
@@ -373,7 +381,7 @@ Un recorte en el estado gráfico (`GState`, `src/render/interp.zig:124-155`) tie
 | Capa | Tipo | Qué es |
 |---|---|---|
 | `clip_box` | `IRect` | Caja entera que contiene todo lo visible. Siempre presente; todo relleno se intersecta con ella. |
-| `clip` | `?*Clip` → `Mask` de 8 bits | Máscara de cobertura de la región `clip_box`, con contador de referencias (`src/render/interp.zig:41-44`); `q/Q` comparten la máscara (`retainState`/`releaseClip`, `src/render/interp.zig:3963-4032`). |
+| `clip` | `?*Clip` → `Mask` de 8 bits | Máscara de cobertura de la región `clip_box`, con contador de referencias (`src/render/interp.zig:41-44`); `q/Q` comparten la máscara (`retainState`/`releaseClip`, `src/render/interp.zig:3962-4031`). |
 | `cvx` | `?*const Cvx` | Recorte convexo **pendiente**: hasta 32 semiplanos `a·x + b·y + c ≥ 0` en dispositivo (`src/render/interp.zig:157-161`), que se aplican a las aristas al rellenar. |
 
 La máscara (`canvas.Mask`, `src/render/canvas.zig:48-96`) tiene un valor `outside` para lo que
@@ -382,38 +390,42 @@ cae fuera de su rectángulo. El sumidero multiplica la cobertura por la máscara
 
 #### 8.2 Aplicación (`W n`)
 
-`W`/`W*` solo anotan `pending_clip` (`src/render/interp.zig:4796-4797`); el recorte se aplica
-**después** de pintar el trazado (`src/render/interp.zig:5194-5197`), como manda PDF.
-`clipPath` (`src/render/interp.zig:6899-7025`) prueba, en orden:
+`W`/`W*` solo anotan `pending_clip` (`src/render/interp.zig:4795-4796`); el recorte se aplica
+**después** de pintar el trazado (`src/render/interp.zig:5184-5187`), como manda PDF.
+`clipPath` (`src/render/interp.zig:6892-7019`) prueba, en orden:
 
-1. Rectángulo que cubre entera la zona: nada que hacer; que no la toca: `clip_box` vacío.
+1. Rectángulo que cubre entera la zona, o que contiene toda la página que se ve en ella: nada que
+   hacer; que no la toca: `clip_box` vacío. Lo segundo (`coversPage`, `src/render/interp.zig:7025`)
+   importa porque la página no se estira al redondear: su lado menor puede acabar a mitad del último
+   píxel (2827,87 de 2828), y por esa fracción el `/BBox` de un formulario a página completa costaba
+   una máscara de todo el lienzo (commit 31822cf).
 2. Rectángulo con CTM sin giro y bordes en **píxeles enteros**: basta intersectar `clip_box`
    (sin máscara).
 3. Trazado pequeño (≤ 128 verbos) dentro de un recorte nuestro ya existente: al `Onion`
    (sección 8.4) sin aplanar (`clipRaw`).
-4. En otro caso, aplanar y `clipEdges` (`src/render/interp.zig:7057-7100`):
+4. En otro caso, aplanar y `clipEdges` (`src/render/interp.zig:7072-7115`):
    - `regionCoverage` (`src/render/raster.zig:23-55`): con ≤ 64 aristas, si ninguna entra en la
      zona (recorte de Liang-Barsky, `segHitsRect`), el recorte la cubre entera o nada según el
      giro en su centro;
-   - si no, se rasteriza a una `Mask` nueva (`MaskSink`, `src/render/canvas.zig:790-803`) con el
+   - si no, se rasteriza a una `Mask` nueva (`MaskSink`, `src/render/canvas.zig:795-808`) con el
      mismo modo que un relleno (normal, solape o centro);
    - **intersección con el recorte anterior** por multiplicación de máscaras de 8 bits:
-     `(v·o + 127) / 255` (`src/render/interp.zig:7082-7094`).
+     `(v·o + 127) / 255` (`src/render/interp.zig:7097-7109`).
 
 #### 8.3 Recorte convexo pendiente (semiplanos)
 
 Las cajas de formularios y de celdas de mosaico se recortan como semiplanos en lugar de máscara
-(`pushCvxRect`, `src/render/interp.zig:7104-7150`). Los semiplanos se calculan con la **inversa**
+(`pushCvxRect`, `src/render/interp.zig:7119-7165`). Los semiplanos se calculan con la **inversa**
 de la matriz (`rectPlanes`), "precisos aunque la escala sea enorme". Se descartan los redundantes
 para la caja actual; si se pasan de 32, se materializa todo como máscara (`flushCvx`,
-`src/render/interp.zig:7153-7172`, que usa muestreo por centro).
+`src/render/interp.zig:7168-7187`, que usa muestreo por centro).
 
 Al rellenar, `fillWith` mira la caja de las aristas contra cada semiplano: entera fuera de uno →
 nada; entera dentro de todos → no recorta; si no, `clipHalfPlanes`
-(`src/render/interp.zig:6665-6693`). `clipHalfPlanes` (`src/render/raster.zig:1665-1748`) recorta
+(`src/render/interp.zig:6658-6686`). `clipHalfPlanes` (`src/render/raster.zig:1709-1792`) recorta
 las aristas **sin cambiar el giro dentro**: lo que queda fuera de un semiplano no horizontal se
 lleva en horizontal hasta la recta del borde (cada fila conserva sus cruces a un lado); con una
-recta horizontal, simplemente se corta. Prueba: `src/render/raster.zig:1750-1785`.
+recta horizontal, simplemente se corta. Prueba: `src/render/raster.zig:1794-1829`.
 
 #### 8.4 Recortes anidados que solo encogen (`recorte.zig`, `Onion`)
 
@@ -426,33 +438,34 @@ relleno compone sobre la máscara entera.
 
 - `sub: u16`, máscara exacta de **4×4 subpíxeles** vivos (bit `sr·4 + sc` = subpíxel
   `(x + (sc+0,5)/4, y + (sr+0,5)/4)` dentro de la intersección de todos los recortes);
-- `acc: [3]u16`, suma RGB de los subpíxeles ya **muertos** (máx. 16·255 = 4080);
+- `acc: [4]u16`, suma del color premultiplicado y el alfa de los subpíxeles ya **muertos** (máx.
+  16·255 = 4080); con el alfa vale también sobre el lienzo transparente de una página aislada;
 - por fila, el rango vivo `[nl, nr)`.
 
 Operaciones:
 
 - Un relleno opaco que cubre el recorte entero solo cambia el "color vigente"
-  (`fill`, `src/render/recorte.zig:709-718`); no recorre píxeles.
+  (`fill`, `src/render/recorte.zig:713-722`); no recorre píxeles.
 - Un recorte nuevo solo recorre los tramos de subfila que quedan **fuera** del recorte nuevo dentro
   del rango vivo; cada subpíxel muere como mucho una vez, sumando el color vigente a `acc`
-  (`clipRows`, `src/render/recorte.zig:896-1019`; `killSpan`/`killPixel`, `147-205`). Aristas
+  (`clipRows`, `src/render/recorte.zig:900-1023`; `killSpan`/`killPixel`, `147-205`). Aristas
   estrictamente a la izquierda de todo lo vivo de la banda solo aportan giro inicial en O(1)
-  (`w_diff`, `src/render/recorte.zig:330-335`).
+  (`w_diff`, `src/render/recorte.zig:331-336`).
 - Las operaciones se agrupan en lotes (≤ 1024 ops, ≤ 65 536 aristas o verbos) con doble búfer:
   mientras el intérprete llena uno, el otro se aplana (fase A, en paralelo) y se aplica por
   bandas de filas (fase B, `forEachWorker`) en un `parallel.Async`
-  (`kick`/`run`/`band`, `src/render/recorte.zig:720-871`).
-- Al terminar (`destroy`, `src/render/recorte.zig:623-659`) se vuelca la media de los 16
+  (`kick`/`run`/`band`, `src/render/recorte.zig:724-875`).
+- Al terminar (`destroy`, `src/render/recorte.zig:626-663`) se vuelca la media de los 16
   subpíxeles al lienzo y la cobertura nueva a la máscara.
 
 Para empezar con una máscara exacta, el primer recorte (≤ 128 verbos) se recuerda (`first_clip`,
-`src/render/interp.zig:7010-7024`) junto con el primer relleno opaco que lo cubrió; `create`
+`src/render/interp.zig:7004-7018`) junto con el primer relleno opaco que lo cubrió; `create`
 rehace sus subpíxeles y **deshace la composición** de ese relleno en los píxeles de borde para
-recuperar el fondo: `bg = (d − α·fill) / (1 − α)` (`src/render/recorte.zig:457-559`). Sin esa
+recuperar el fondo: `bg = (d − α·fill) / (1 − α)` (`src/render/recorte.zig:460-562`). Sin esa
 información, aproxima los subpíxeles a partir del valor de 8 bits con una tabla ordenada por la
 matriz de Bayer 4×4 (`MASK16`, `src/render/recorte.zig:57-73`, `560-583`).
 
-Condiciones de uso (`onionOk`/`onionPaintOk`, `src/render/interp.zig:6796-6809`): máscara no
+Condiciones de uso (`onionOk`/`onionPaintOk`, `src/render/interp.zig:6789-6802`): máscara no
 compartida (`rc == 1`) salvo para pintar, `outside == 0`, ≤ 16 M píxeles, lienzo de la página,
 sin sobremuestreo, sin muestreo por centro, sin recorte convexo pendiente, sin grabación ni
 aplazamiento, sin `fdata` ni dither; recortes en modo normal con ≤ 20 000 aristas
@@ -518,7 +531,7 @@ Falla en dos situaciones:
   (con su regla) en trapecios disjuntos de la misma orientación, cortando en todos los extremos y
   cruces. Con ellos el acumulador es exacto también donde piezas de sentido contrario se tocan o
   piezas del mismo sentido se solapan. Hoy solo se usa al calcular el color medio de una celda de
-  mosaico (`avg_all`, `src/render/interp.zig:6695-6705`).
+  mosaico (`avg_all`, `src/render/interp.zig:6688-6698`).
 
 #### 9.3 Respuestas entre rellenos
 
@@ -584,7 +597,7 @@ bloques (`addTile`). La comprobación de NaN usa `chk += v − v` en un `@Vector
 (`src/render/bigpath.zig:602-616`). Si un bloque de la ronda no puede ir así, ese y los
 siguientes se rehacen por bandas (`src/render/bigpath.zig:1129-1140`).
 
-**Al pintar** (`paintBig`, `src/render/interp.zig:5256-5318`): relleno desde el acumulador de área
+**Al pintar** (`paintBig`, `src/render/interp.zig:5246-5308`): relleno desde el acumulador de área
 (`emitArea`), trazo desde la tinta (`emitThin`), agujas desde sus bits (`emitNeedles`), recorte a
 máscara desde el acumulador de área (`clipBig`). Si el estado cambió a mitad del trazado
 (contenido anómalo), se pinta con el del principio y se avisa con `ZPDF_DEBUG`.
@@ -592,7 +605,7 @@ máscara desde el acumulador de área (`clipBig`). Si el estado cambió a mitad 
 **Transparencia** (commit `3172faf`): `B/b` con transparencia de un solo objeto (knockout)
 necesita el trazado entero. Si se eligió `store`, `wholePath` lo rehace; por eso el modo
 acumuladores no se elige cuando `knockout.oneObject` ya es cierto al empezar el trazado
-(`src/render/interp.zig:5229-5254`).
+(`src/render/interp.zig:5219-5244`).
 
 #### 10.2 Nubes de agujas (`nube.zig`)
 
@@ -644,7 +657,7 @@ el índice de giro **de verdad** en cada muestra.
 
 `nube.fill` (`src/render/nube.zig:418-452`) solo se intenta con ≥ 4000 verbos, regla no cero, sin
 sobremuestreo, sin recorte convexo, color liso y región ≤ 4 M px (`MAX_AREA`)
-(`src/render/interp.zig:5109`). Reparte en bandas de 16 filas con un búfer `u64` por banda.
+(`src/render/interp.zig:5097`). Reparte en bandas de 16 filas con un búfer `u64` por banda.
 
 ## Decisiones de diseño y tradeoffs
 
@@ -688,7 +701,7 @@ sobremuestreo, sin recorte convexo, color liso y región ≤ 4 M px (`MAX_AREA`)
   sobreestima ligeramente la cobertura en esos bordes (el acumulador "confunde" piezas del mismo
   sentido que se solapan, `src/render/raster.zig:129-132`). Más aristas que un contorno limpio. El
   propio `strokeTiny` reconoce el problema al acotar el área por la caja
-  (`src/render/interp.zig:5492-5493`).
+  (`src/render/interp.zig:5482-5483`).
 
 ### D4. Guiones diminutos como tono medio y no como geometría
 
@@ -703,15 +716,16 @@ sobremuestreo, sin recorte convexo, color liso y región ≤ 4 M px (`MAX_AREA`)
 
 ### D5. Trazos subpíxel por tinta en vez de por polígonos
 
-- **Qué**: `thinStroke` deposita ancho × longitud por muestras cada medio píxel y convierte con
-  `1 − exp(−tinta)`; `strokeTiny` manda el área a una cola de 16 bits.
+- **Qué**: `thinStroke` deposita ancho × longitud por muestras cada medio píxel; esa tinta es la
+  cobertura, salvo en los trazados enormes, donde se estima con `1 − exp(−tinta)`; `strokeTiny` manda
+  el área a una cola de 16 bits.
 - **Alternativas**: engordar el trazo a un mínimo (p. ej. 1 px, lo que hacen muchos visores);
   rasterizar el polígono del trazo con área exacta.
 - **Por qué**: lo primero oscurece los dibujos muy reducidos (miles de líneas finas sumadas); lo
   segundo es caro y, en 8 bits, cada trazo de milésimas de píxel se redondea a 0.
-- **Coste**: `1 − exp(−v)` supone solapes al azar: dos trazos finos exactamente superpuestos dan
-  más tinta que uno; un trazo fino que se cruza consigo mismo también. Las muestras cada medio
-  píxel introducen un pequeño error de reparto entre píxeles vecinos.
+- **Coste**: donde el trazado se pisa, la tinta se cuenta dos veces: un trazo fino que se repite a sí
+  mismo sale más oscuro. En los enormes, `1 − exp(−v)` supone solapes al azar y aclara un poco lo que no
+  se pisa. Las muestras cada medio píxel introducen un pequeño error de reparto entre píxeles vecinos.
 
 ### D6. Recortes: caja + semiplanos + máscara u8, y `Onion` como caso especial
 
@@ -740,13 +754,12 @@ sobremuestreo, sin recorte convexo, color liso y región ≤ 4 M px (`MAX_AREA`)
   la CI y la comparación en la arena; commits `3d15d7b`, `a530792`, `d7b9076`: "el resultado ya no
   depende del número de hilos").
 - **Coste**: trabajo repetido (cada banda recorre todas las aristas, o se construyen índices por
-  banda), y reglas sutiles que cualquier cambio debe respetar. Hay un punto que **no parece**
-  cumplirlo del todo: `raster.fill` con > 20 000 aristas solo reparte en bandas de 32 filas si hay
-  más de un hilo (`src/render/raster.zig:565`), y `fillBand` recorta cada arista a su banda en
-  `f32`, de modo que con un hilo y con varios las cuentas difieren en los últimos bits (raramente
-  visible tras cuantizar a 8 bits). Tampoco son idénticos los bloques con acumuladores propios de
-  `bigpath` y la suma por bandas: la prueba los compara con tolerancia 1e-4
-  (`src/render/bigpath.zig:1700`), aunque cada modo, por separado, es determinista.
+  banda), y reglas sutiles que cualquier cambio debe respetar. Dos ejemplos corregidos en la 0.1.7
+  (commit 0b0064d): las bandas de `raster.fill` recortaban cada arista a sus filas en `f32`, y el alto
+  de las del `Onion` dependía de los hilos (ahora, solo del de la máscara, `src/render/recorte.zig:439`).
+  Los bloques con acumuladores propios de `bigpath` y la suma por bandas no son idénticos entre sí (la
+  prueba los compara con tolerancia 1e-4, `src/render/bigpath.zig:1700`), aunque cada modo, por
+  separado, es determinista.
 
 ### D8. Trazados gigantes en flujo con decisión temprana
 
@@ -799,17 +812,17 @@ sobremuestreo, sin recorte convexo, color liso y región ≤ 4 M px (`MAX_AREA`)
 - **Coordenadas**: no finitas → tramo descartado (`src/render/raster.zig:257`), y si falta un tramo
   de un polígono la fila se rellena hasta la última arista tocada; enormes → recorte a ±1e7 con
   giro conservado; `IRect` saturado a ±2²⁴; `thinStroke` limita a 10⁶ muestras por tramo
-  (`src/render/raster.zig:1541`); `nube` rechaza piezas fuera de ±1e7
+  (`src/render/raster.zig:1580`); `nube` rechaza piezas fuera de ±1e7
   (`src/render/nube.zig:140`, `180`); `bigpath` solo usa acumuladores propios dentro de ±1e7.
-- **Matriz singular o no finita**: `strokePath` no dibuja nada (`src/render/raster.zig:1010-1011`);
+- **Matriz singular o no finita**: `strokePath` no dibuja nada (`src/render/raster.zig:1013-1014`);
   `rectPlanes` devuelve `null` y se recurre a máscara; `rectCoverage` devuelve `partial`.
 - **Curvas extremas**: tope de 500 tramos por cúbica; los trazos subpíxel, 256.
 - **Patrones de guiones degenerados**: > 2 000 000 cortes se abandonan (el resto del trazo no se
-  dibuja).
-- **Memoria**: `nube` en `bigpath` puede reservar ~300 MB; `Onion` 8 bytes por píxel de la máscara
+  dibuja). Los periodos que caen fuera de la vista se saltan y no cuentan.
+- **Memoria**: `nube` en `bigpath` puede reservar ~300 MB; `Onion` 10 bytes por píxel de la máscara
   (≤ 16 M px); el acumulador de área, 4·(w+2)·h bytes por relleno (por bandas si es grande).
 - **OOM**: los caminos paralelos marcan un `failed` atómico y devuelven `error.OutOfMemory`;
-  `Onion` tiene pruebas específicas de propagación sin fugas (`src/render/recorte.zig:1141-1195`).
+  `Onion` tiene pruebas específicas de propagación sin fugas (`src/render/recorte.zig:1145-1199`).
 
 ## Rendimiento
 
@@ -817,7 +830,7 @@ Resumen de dónde se reparte trabajo y con qué granularidad:
 
 | Camino | Condición | Reparto |
 |---|---|---|
-| `raster.fill` normal | > 20 000 aristas, h ≥ 64, > 1 hilo | bandas de 32 filas, todas las aristas por banda |
+| `raster.fill` normal | > 20 000 aristas, h ≥ 64, > 1 hilo | bandas de 32 filas con `fillRows` (exacto) |
 | `fillWith` `par_big` | zona ≥ 2¹⁷ px, ≤ 256 aristas, área real grande | bandas de 32 filas (`raster.fill` por banda) |
 | `fillWith` `par_many` | > 256 aristas, zona ≥ 2¹⁶ px y ≥ 64 px por arista | bandas de 16 filas con `fillRows` (exacto) |
 | `solape.fill` | `isThinCloud` | bandas de 16 filas, aristas indexadas por banda |
@@ -826,8 +839,8 @@ Resumen de dónde se reparte trabajo y con qué granularidad:
 | `bigpath` | ≥ 32 768 puntos | hilo propio + rondas: bandas de 8 (trazo), 32 (área/agujas) |
 | `Onion` | recortes encadenados | lotes en `Async`, aplanado en paralelo, bandas `forEachWorker` |
 
-(`src/render/raster.zig:565`, `src/render/interp.zig:6751-6785`, `src/render/solape.zig:43-85`,
-`src/render/nube.zig:428-451`, `src/render/raster.zig:1393`, `src/render/recorte.zig:747-763`.)
+(`src/render/raster.zig:565`, `src/render/interp.zig:6744-6778`, `src/render/solape.zig:43-85`,
+`src/render/nube.zig:428-451`, `src/render/raster.zig:1432`, `src/render/recorte.zig:751-767`.)
 
 Otras claves de rendimiento:
 
@@ -856,8 +869,8 @@ No hay opciones específicas del rasterizador; influyen estas variables generale
 |---|---|
 | `ZPDF_THREADS=n` | Número de hilos del pool (`src/platform.zig:218-226`). Con 1 se desactivan todos los repartos por bandas (y, ver D7, `raster.fill` grande cambia de camino). |
 | `ZPDF_PROF` | Activa `raster.stat_on` (contadores de `fillCenter`), los tiempos por categoría (`profAdd`: 4 relleno, 5 máscara, 6 trazo, 8 cvx) y la línea "bigpath …: espera / preparar / bandas" al pintar un trazado gigante (`src/render/interp.zig:832-848`, `5261`). |
-| `ZPDF_DEBUG` | Mensajes `dbg`: "fill lento N ms: aristas, región, modo" (> 2 ms, `src/render/interp.zig:6791`), "path gigante: el estado gráfico cambió al construirlo". |
-| `ZPDF_NODEFER` | Desactiva el aplazamiento de rellenos y, con él, el reparto `par_big`/`par_many` de `fillWith` (`src/render/interp.zig:6757`). |
+| `ZPDF_DEBUG` | Mensajes `dbg`: "fill lento N ms: aristas, región, modo" (> 2 ms, `src/render/interp.zig:6784`), "path gigante: el estado gráfico cambió al construirlo". |
+| `ZPDF_NODEFER` | Desactiva el aplazamiento de rellenos y, con él, el reparto `par_big`/`par_many` de `fillWith` (`src/render/interp.zig:6750`). |
 | `ZPDF_NOSS` | Sin sobremuestreo de mosaicos (menos uso del modo `center`). |
 | `ZPDF_NOREC`, `ZPDF_AVGK` | Grabación de copias de mosaico y umbral de color medio de celda (afectan a si se llega a `toTrapezoids`). Ver [07-funciones-sombreados.md](07-funciones-sombreados.md). |
 
@@ -869,7 +882,7 @@ Constantes ajustables en el código (no expuestas): `FLAT_TOL`, `SPILL_PTS`, `CH
 **Depurar un relleno mal pintado**
 
 1. Con `ZPDF_DEBUG` se ve el modo elegido para los rellenos lentos. Para los demás, el modo lo
-   decide `fillWith` en una línea (`src/render/interp.zig:6694`): `center` si hay sobremuestreo o
+   decide `fillWith` en una línea (`src/render/interp.zig:6687`): `center` si hay sobremuestreo o
    guiones subpíxel, `solape` si `isThinCloud`, `normal` en otro caso.
 2. Comparar con un hilo (`ZPDF_THREADS=1`): si cambia, el problema está en un reparto por bandas
    (estado que cruza bandas o bloques, orden de sumas).
@@ -877,7 +890,8 @@ Constantes ajustables en el código (no expuestas): `FLAT_TOL`, `SPILL_PTS`, `CH
    de `bigpath` comparan acumuladores propios contra bandas (`no_tiles`,
    `src/render/bigpath.zig:1653-1756`): es la plantilla para reproducir un fallo.
 4. Las pruebas unitarias son la mejor documentación ejecutable de los casos límite:
-   `zig build test` cubre longitud cero (ISO 8.4.3.3), guiones de longitud 0 y diminutos,
+   `zig build test` cubre longitud cero (ISO 8.4.3.3), guiones de longitud 0, diminutos y fuera de la
+   vista, un relleno de 30 000 aristas igual por bandas que de una vez, la tinta de un trazo fino suelto,
    `clipHalfPlanes`, solape exacto sin solapes, nubes con figuras, agujeros y puentes, y OOM en
    `Onion`.
 

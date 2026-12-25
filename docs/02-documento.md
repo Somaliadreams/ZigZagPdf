@@ -20,7 +20,7 @@ visor solo ven `Obj`, `Dict`, `Stream` y `PageInfo`, y piden bytes decodificados
 1. **Abrir casi cualquier cosa.** Un PDF con la xref rota, desplazamientos contados desde otro
    origen, miles de `trailer` corruptos, un `/Pages` que apunta a una página o un Deflate sin
    bloque final debe abrirse y dar lo que se pueda. Casi ninguna función de lectura devuelve error:
-   `resolve` "nunca falla" y da `.null` (`src/doc.zig:697`).
+   `resolve` "nunca falla" y da `.null` (`src/doc.zig:699`).
 2. **Ficheros gigantes con memoria acotada.** Xref de decenas de millones de objetos, árboles de
    páginas degenerados con millones de nodos, streams de cientos de MB. De ahí la tabla xref de
    32 bits, la xref en flujo, el índice de páginas en paralelo y el inflate paralelo con memoria en
@@ -40,9 +40,9 @@ decodifican las imágenes (06) y la API pública y el modelo de hilos en general
 
 | Fichero | Líneas | Responsabilidad |
 |---|---:|---|
-| `src/syntax.zig` | 577 | Modelo de objetos (`Obj`, `Dict`, `Ref`, `Stream`), clases de caracteres, números, analizador léxico (`Lexer`), decodificación de cadenas/nombres y analizador de objetos (`Parser`). |
-| `src/doc.zig` | 2554 | `Doc`: apertura, `startxref`, xref clásica y por streams (también en flujo y en paralelo), cadenas `/Prev`, ficheros híbridos, object streams, caché de objetos, reparación (`reconstruct`), preparación del cifrado, cadena de filtros, árbol de páginas (descenso por `/Count` e índice plano paralelo), herencia de atributos. |
-| `src/crypt.zig` | 435 | Manejador de seguridad estándar: RC4 40–128 bits, AES-128 (AESV2), AES-256 (AESV3, R5/R6), filtros de cifrado con nombre (`/CF`), adjuntos (`/EFF`), modo "bloqueado". |
+| `src/syntax.zig` | 581 | Modelo de objetos (`Obj`, `Dict`, `Ref`, `Stream`), clases de caracteres, números, analizador léxico (`Lexer`), decodificación de cadenas/nombres y analizador de objetos (`Parser`). |
+| `src/doc.zig` | 2583 | `Doc`: apertura, `startxref`, xref clásica y por streams (también en flujo y en paralelo), cadenas `/Prev`, ficheros híbridos, object streams, caché de objetos, reparación (`reconstruct`), preparación del cifrado, cadena de filtros, árbol de páginas (descenso por `/Count` e índice plano paralelo), herencia de atributos. |
+| `src/crypt.zig` | 436 | Manejador de seguridad estándar: RC4 40–128 bits, AES-128 (AESV2), AES-256 (AESV3, R5/R6), filtros de cifrado con nombre (`/CF`), adjuntos (`/EFF`), modo "bloqueado". |
 | `src/filters.zig` | 375 | Filtros no gráficos: ASCII85, ASCIIHex, RunLength, LZW, predictores TIFF y PNG, y la puerta de entrada a Flate (secuencial o paralelo). |
 | `src/inflate.zig` | 1362 | Inflate (RFC 1951) propio: tablas de Huffman de consulta directa con pares de literales, camino rápido sin comprobaciones, salida genérica `u8`/`u16`, reanudable; descodificación de símbolos sin aplicar (base de `symflate`). |
 | `src/pinflate.zig` | 1055 | Inflate paralelo para flujos enormes: búsqueda de inicios de bloque, descompresión especulativa con marcadores, anillo de casillas, encadenado de ventanas, entrega ordenada o desordenada. |
@@ -77,13 +77,13 @@ flowchart TD
     I --> J[Doc listo; opening=false]
 ```
 
-Código: `Doc.load` (`src/doc.zig:181-204`). Puntos finos:
+Código: `Doc.load` (`src/doc.zig:182-205`). Puntos finos:
 
 - `base` es la posición de `%PDF-` si está en los primeros 1024 bytes; de ahí se copia la versión
   (`"1.7"` por omisión). Si `%PDF-` no aparece en el primer KB pero sí en el primer MB, el fichero
   se acepta con `base = 0` y versión por omisión; si no aparece en el primer MB → `Error.NotPdf`
-  (`src/doc.zig:184-190`).
-- El cifrado se prepara **antes** de comprobar el catálogo (`src/doc.zig:195-196`): el catálogo o
+  (`src/doc.zig:185-191`).
+- El cifrado se prepara **antes** de comprobar el catálogo (`src/doc.zig:196-197`): el catálogo o
   el árbol de páginas pueden ir en object streams cifrados (commit 496564e).
 - `initPages` puede fallar con `Error.Damaged` si no hay `/Pages`; eso aborta la apertura.
 
@@ -109,7 +109,7 @@ Características:
   ("una clave con valor null equivale a no tenerla").
 - **`Stream` va por puntero** (`*const Stream`) para que `Obj` no crezca: el `Stream` (diccionario
   + datos crudos + `Ref`) se reserva en la arena del documento.
-- **`raw` es copia cero:** apunta a la proyección del fichero (`src/doc.zig:801`). El `ref` se
+- **`raw` es copia cero:** apunta a la proyección del fichero (`src/doc.zig:803`). El `ref` se
   guarda porque el descifrado por objeto necesita número y generación.
 - **Nombres:** el léxico devuelve el nombre crudo; `decodeName` solo reserva memoria si contiene
   `#` (`src/syntax.zig:411-433`). Casi todos los nombres son *slices* de la proyección.
@@ -176,7 +176,7 @@ inline fn xStm(stm: u64) u64 { return (stm + 1) << 1; }      // doc.zig:29
 ```
 
 `XrefTab` guarda `[]u32` si el fichero mide menos de 2 GiB y `[]u64` si no (`wide`,
-`src/doc.zig:234`). **No se guardan** ni la generación (se lee del propio objeto) ni el índice
+`src/doc.zig:235`). **No se guardan** ni la generación (se lee del propio objeto) ni el índice
 dentro del object stream (se busca el número en la cabecera del stream ya descomprimida,
 `ObjStm.find`, `src/doc.zig:73-75`). El comentario de `src/doc.zig:23-25` lo justifica: así cabe
 en 32 bits y ocupa la mitad que antes en ficheros con millones de objetos.
@@ -184,15 +184,15 @@ en 32 bits y ocupa la mitad que antes en ficheros con millones de objetos.
 Salvaguardas de codificación:
 
 - `fileEntry` satura desplazamientos imposibles al final del fichero: caben en la tabla y fallan
-  igual al leerlos (`src/doc.zig:250-252`).
+  igual al leerlos (`src/doc.zig:251-253`).
 - `stmEntry` satura el número de stream a `2^31 - 2` para que `(stm+1) << 1` quepa en `u32`
-  (`src/doc.zig:253-256`).
-- `ensureXrefSize` rechaza más de 50 millones de objetos (`Error.Damaged`, `src/doc.zig:232`).
+  (`src/doc.zig:254-257`).
+- `ensureXrefSize` rechaza más de 50 millones de objetos (`Error.Damaged`, `src/doc.zig:233`).
 - Las tablas de ≥ 65 536 entradas se piden directamente al sistema (`heap.page`): llegan a cero
   sin `memset` y sus páginas solo cuentan en memoria cuando se escriben (`src/doc.zig:51-63`).
 
 **Regla de precedencia: gana la primera escritura.** `setEntry` solo escribe donde la tabla está a
-cero (`src/doc.zig:258-261`), igual que `XrefCore.applySubT` (`src/doc.zig:1455`). Como la cadena
+cero (`src/doc.zig:259-262`), igual que `XrefCore.applySubT` (`src/doc.zig:1474`). Como la cadena
 se recorre de la sección más nueva a la más antigua, la más nueva manda. En la reconstrucción la
 regla se invierte (gana la última aparición en el fichero; ver 3.6).
 
@@ -200,13 +200,13 @@ regla se invierte (gana la última aparición en el fichero; ver 3.6).
 
 #### `startxref`
 
-`findStartxref` (`src/doc.zig:214-228`) busca la **última** aparición de `startxref` en ventanas
+`findStartxref` (`src/doc.zig:215-229`) busca la **última** aparición de `startxref` en ventanas
 crecientes desde el final: 2 KiB, 16 KiB, 128 KiB y 1 MiB. Más allá de 1 MiB desiste (y la
 apertura pasa a reconstruir).
 
 #### Cadena de secciones
 
-`loadXrefChain` (`src/doc.zig:263-298`):
+`loadXrefChain` (`src/doc.zig:264-299`):
 
 1. Carga la sección en el desplazamiento dado; el trailer de la **primera** (la más nueva) se
    convierte en `Doc.trailer`.
@@ -218,13 +218,13 @@ apertura pasa a reconstruir).
 4. Si la primera sección no se puede leer devuelve `false` (→ reconstrucción); si falla una
    posterior, se queda con lo leído.
 
-`loadXrefSection` (`src/doc.zig:301-322`) prueba el desplazamiento tal cual y, si `base > 0`,
+`loadXrefSection` (`src/doc.zig:302-323`) prueba el desplazamiento tal cual y, si `base > 0`,
 también `off + base` ("algunos ficheros cuentan los desplazamientos desde `%PDF` y no desde el
 principio"). Distingue tabla clásica (`xref`) de xref stream (`n g obj`).
 
 #### Tabla clásica
 
-`loadXrefTable` (`src/doc.zig:324-391`): por cada subsección `inicio cuenta` (cuenta ≤ 50 M) lee
+`loadXrefTable` (`src/doc.zig:325-393`): por cada subsección `inicio cuenta` (cuenta ≤ 50 M) lee
 las filas con un **camino rápido** de posiciones fijas (`oooooooooo ggggg n`: dígitos en 0..9 y
 11..15, espacios en 10 y 16, tipo en 17) y, si la fila no tiene esa forma, con el léxico general.
 Solo las filas `n` con desplazamiento > 0 se escriben. Tras la tabla viene el `trailer`. Si la
@@ -233,14 +233,14 @@ no se volverá a leer.
 
 #### Xref stream
 
-`loadXrefStream` (`src/doc.zig:393-450`) lee `/Size`, `/W` (cada campo de 0 a 8 bytes),
+`loadXrefStream` (`src/doc.zig:395-452`) lee `/Size`, `/W` (cada campo de 0 a 8 bytes),
 `/Index` (subsecciones; por omisión `[0 Size]`). El tercer campo (generación o índice) no se
 guarda. Campo 1 ausente (`W[0] = 0`) significa tipo 1. Tipo 0 y tipos desconocidos se saltan;
-tipo 1 con desplazamiento 0 también. `XrefCore` (`src/doc.zig:1386-1476`) es el reparto común
+tipo 1 con desplazamiento 0 también. `XrefCore` (`src/doc.zig:1405-1495`) es el reparto común
 de entradas; lee el segundo campo con una lectura big-endian de 8 bytes y un desplazamiento
-cuando hay margen (`src/doc.zig:1447`).
+cuando hay margen (`src/doc.zig:1466`).
 
-Hay tres planes (`xrefStreamPlan`, `src/doc.zig:456-493`):
+Hay tres planes (`xrefStreamPlan`, `src/doc.zig:458-495`):
 
 | Plan | Cuándo | Cómo |
 |---|---|---|
@@ -248,19 +248,19 @@ Hay tres planes (`xrefStreamPlan`, `src/doc.zig:456-493`):
 | `.raw` | sin filtro y ≥ 64 KiB | `applyBuffer` directamente sobre la proyección |
 | `.flate` | Flate (con o sin predictor PNG) y crudo ≥ 256 KiB o ≥ 1 MiB de entradas | en flujo, sin búfer del stream entero (`xrefStreamFlate`) |
 
-`xrefStreamFlate` (`src/doc.zig:497-540`):
+`xrefStreamFlate` (`src/doc.zig:499-542`):
 
 - **< 4 MiB comprimidos:** `Inflater(u8)` secuencial con una ventana deslizante de 32 KiB más
   256 KiB de salida; cada entrega va a `XrefOrdered`, que recompone entradas partidas entre
   entregas (`part`, hasta 24 bytes) y deshace el predictor PNG fila a fila
-  (`src/doc.zig:1479-1577`). Un error de inflate se trata como fin: "dañado: vale lo leído".
+  (`src/doc.zig:1498-1596`). Un error de inflate se trata como fin: "dañado: vale lo leído".
 - **≥ 4 MiB:** `pinflate` (3.10). Con predictor o con subsecciones solapadas (o más de 64
   subsecciones, que se asumen solapadas) se usa el modo **ordenado**; si no, el modo
   **desordenado**: `XrefUnordered.consumeAt` aplica las entradas enteras desde cualquier hilo y
   guarda los trozos de entradas partidas en un mapa protegido por un mutex hasta completarlas
-  (`src/doc.zig:1581-1628`). Es seguro sin atómicas porque cada número de objeto aparece una sola
+  (`src/doc.zig:1600-1647`). Es seguro sin atómicas porque cada número de objeto aparece una sola
   vez si las subsecciones no se solapan. Trozo de entrada dimensionado para dar ~256 KiB de salida
-  (32 KiB–2 MiB) y como mucho 8 MiB en vuelo (`src/doc.zig:528-529`).
+  (32 KiB–2 MiB) y como mucho 8 MiB en vuelo (`src/doc.zig:530-531`).
 
 ### 3.5 Objetos indirectos, object streams y la caché
 
@@ -274,29 +274,30 @@ flowchart LR
     P -->|"Damaged y !reconstructed"| RC[reconstruct + reintento]
 ```
 
-- `resolve` (`src/doc.zig:698-706`) sigue referencias hasta 32 saltos; si se pasa, `.null`.
-- `getObj` (`src/doc.zig:708-724`) consulta la caché `AutoHashMapUnmanaged(u32, Obj)`; si falla,
+- `resolve` (`src/doc.zig:700-708`) sigue referencias hasta 32 saltos; si se pasa, `.null`.
+- `getObj` (`src/doc.zig:710-726`) consulta la caché `AutoHashMapUnmanaged(u32, Obj)`; si falla,
   carga con un contador de profundidad (máx. 64: `/Length` indirecto, object streams que
   apuntan a object streams…). Un error que no sea falta de memoria dispara **una única**
   reconstrucción y reintenta. Cualquier fallo final se cachea como `.null`.
-- `loadObj` (`src/doc.zig:726-740`) rechaza un objeto que diga estar en su propio object stream.
-- `parseIndirectAt` (`src/doc.zig:743-803`) comprueba `n g obj` y, si se pide, que `n` sea el
+- `loadObj` (`src/doc.zig:728-742`) rechaza un objeto que diga estar en su propio object stream.
+- `parseIndirectAt` (`src/doc.zig:745-822`) comprueba `n g obj` y, si se pide, que `n` sea el
   esperado; activa el descifrado de cadenas salvo para el diccionario `/Encrypt`. Para un stream:
   salta `\r\n`/`\n` tras `stream`, usa `/Length` (directo o indirecto) **solo si** tras los datos
   viene `endstream`; si no, busca `endstream` y recorta el salto de línea previo; si no lo hay,
-  hasta el final del fichero.
+  hasta el final del fichero. La búsqueda (`findEndstream`, `src/doc.zig:807-822`) recuerda la última
+  (desde dónde buscó y dónde lo encontró, o que no había): con decenas de miles de streams sin
+  `endstream`, buscarlos cada vez hasta el final del fichero era cuadrático (39 s; ahora, 1 s).
 
-**Object streams.** `getObjStm` (`src/doc.zig:805-816`) decodifica el stream una vez y lo guarda
+**Object streams.** `getObjStm` (`src/doc.zig:824-835`) decodifica el stream una vez y lo guarda
 en `Doc.objstms` (asignador general, vive hasta `close`). `decodeObjStmWith`
-(`src/doc.zig:2429-2454`) acota `/N` a 10 M y `/First` a 1 GiB, decodifica con tope de 1 GiB y lee
+(`src/doc.zig:2448-2473`) acota `/N` a 10 M y `/First` a 1 GiB, decodifica con tope de 1 GiB y lee
 la cabecera `num off …` con `headerFast` (solo dígitos y espacios, sin reservar) o, si aparece
 cualquier otra cosa, con el léxico. Los objetos de un object stream se analizan **sin**
 descifrado de cadenas: el stream entero ya se descifró.
 
 **La caché y la concurrencia.** `Doc` **no es seguro entre hilos**: la caché es un `HashMap` sin
 cerrojo, la arena no admite hilos, `depth` es un contador compartido, y cualquier `getObj` puede
-disparar una reconstrucción que vacía la tabla y la caché. El campo `Doc.mutex`
-(`src/doc.zig:137`) está declarado pero **no se usa en ningún sitio** del código. El contrato es
+disparar una reconstrucción que vacía la tabla y la caché. El contrato es
 el de `src/capi.zig:3-5` y el README: un mismo documento admite una llamada a la vez; documentos
 distintos, a la vez desde hilos distintos. Los visores y la extracción de texto lo respetan
 explícitamente (`src/viewer/engine.zig:1-2`, `src/textx.zig:5`).
@@ -305,18 +306,18 @@ El paralelismo interno de esta capa evita tocar el `Doc` desde los hilos:
 
 - `pinflate`/`symflate` solo leen bytes ya en memoria.
 - `buildPageIndex` carga en el hilo principal los diccionarios de todos los object streams
-  **antes** de lanzar los hilos (`src/doc.zig:1123-1131`).
+  **antes** de lanzar los hilos (`src/doc.zig:1142-1150`).
 - `Crypt.streamMethod` no resuelve referencias precisamente porque se llama desde varios hilos
-  (`src/crypt.zig:280`).
+  (`src/crypt.zig:281`).
 - Duda abierta: `decodeObjStmWith` se declara "seguro entre hilos si `doc` no necesita resolver
-  nada (N y First directos)" (`src/doc.zig:2427-2428`), pero `decodeStreamHint` también resuelve
+  nada (N y First directos)" (`src/doc.zig:2446-2447`), pero `decodeStreamHint` también resuelve
   `/Filter` y `/DecodeParms`; si en un object stream fueran referencias indirectas no cacheadas,
   `buildPageIndex` llamaría a `getObj` desde varios hilos. No se ha encontrado protección para ese
   caso (es raro en la práctica).
 
 ### 3.6 Reparación de ficheros rotos
 
-`reconstruct` (`src/doc.zig:566-660`) se ejecuta como mucho una vez (`reconstructed`). Se llama
+`reconstruct` (`src/doc.zig:568-662`) se ejecuta como mucho una vez (`reconstructed`). Se llama
 desde `load` (sin `startxref`, cadena ilegible o raíz inválida) o, más tarde, desde `getObj`
 cuando un desplazamiento resulta erróneo.
 
@@ -327,9 +328,9 @@ cuando un desplazamiento resulta erróneo.
    incrementales, la versión más nueva está más al final. En los 200 bytes siguientes mira si
    aparece `/ObjStm` o `/XRef` para apuntar object streams y xref streams.
 3. **Trailer.** Vale el último `trailer` con `/Root`, buscado **desde el final** y con un tope de
-   intentos `16 + 128 MiB / tamaño` (`src/doc.zig:608`). Motivo (commit 3172faf): un trailer
+   intentos `16 + 128 MiB / tamaño` (`src/doc.zig:610`). Motivo (commit 3172faf): un trailer
    roto como `trailer(` hace que el analizador lea una cadena hasta el final del fichero; con
-   miles de ellos el coste sería cuadrático. La prueba `src/doc.zig:2537-2554` añade 200 000
+   miles de ellos el coste sería cuadrático. La prueba `src/doc.zig:2556-2573` añade 200 000
    `trailer(` y exige que abra en menos de 20 s. Si no hay trailer, vale el último xref stream con
    `/Root`, con el mismo tope.
 4. Con trailer, **se prepara el cifrado ya**: los object streams pueden ir cifrados.
@@ -345,50 +346,50 @@ El análisis real se hace después, en `getObj`, y si falla da `.null`.
 ### 3.7 Cifrado (`src/crypt.zig`)
 
 Solo el manejador **estándar** (`/Filter /Standard`); cualquier otro (`/Adobe.PubSec`, etc.)
-→ `Error.Encrypted` (`src/crypt.zig:66`, `src/doc.zig:672-676`).
+→ `Error.Encrypted` (`src/crypt.zig:66`, `src/doc.zig:674-678`).
 
 | `/V` | `/R` | Método | Clave |
 |---|---|---|---|
 | 1, 2 | 2, 3 | RC4 | 40 bits (R2) o `/Length` (5–16 bytes) |
 | 4 | 4 | RC4 (`/CFM /V2`) o AES-128 (`/CFM /AESV2`) por filtro con nombre | MD5 + 50 rondas (R ≥ 3) |
 | 5 | 5 | AES-256 (`/AESV3`) | SHA-256 simple (extensión de Adobe, obsoleta) |
-| 5 | 6 | AES-256 (`/AESV3`) | algoritmo 2.B de ISO 32000-2 (`hash2B`, `src/crypt.zig:372-435`) |
+| 5 | 6 | AES-256 (`/AESV3`) | algoritmo 2.B de ISO 32000-2 (`hash2B`, `src/crypt.zig:373-436`) |
 
 - **Contraseña:** solo la vacía o la de la variable `ZPDF_PASSWORD`, leída una vez
-  (`std.once`) y truncada a 128 bytes (`src/crypt.zig:171-184`). No hay API para pasar otra, ni
+  (`std.once`) y truncada a 128 bytes (`src/crypt.zig:172-185`). No hay API para pasar otra, ni
   normalización SASLprep para R6. Se prueba como contraseña de usuario y luego como de propietario
   (R ≤ 4: se recupera la de usuario descifrando `/O`; R ≥ 5: con `/O`, `/OE`).
 - **Permisos (`/P`):** solo intervienen en el cálculo de la clave; no se aplican.
 - **Clave por objeto** (RC4 y AESV2): MD5(clave ‖ num[3] ‖ gen[2] ‖ `"sAlT"` si AES), longitud
-  `min(n + 5, 16)` (`src/crypt.zig:235-245`). AESV3 usa directamente la clave del fichero.
-- **AES-CBC** (`src/crypt.zig:326-349`): los 16 primeros bytes son el IV; el relleno PKCS#7 se
+  `min(n + 5, 16)` (`src/crypt.zig:236-246`). AESV3 usa directamente la clave del fichero.
+- **AES-CBC** (`src/crypt.zig:327-350`): los 16 primeros bytes son el IV; el relleno PKCS#7 se
   quita si es plausible; un bloque final incompleto se ignora; menos de 16 bytes → vacío.
 - **Qué se descifra:** cadenas de objetos indirectos leídos del fichero (en el analizador), salvo
-  las del propio diccionario `/Encrypt`; streams según `streamMethod` (`src/crypt.zig:281-301`):
+  las del propio diccionario `/Encrypt`; streams según `streamMethod` (`src/crypt.zig:282-302`):
   nunca `/Type /XRef`; `/Metadata` solo si `EncryptMetadata`; `/EmbeddedFile` con `/EFF`; un
   stream con `/Filter /Crypt` (o primer filtro `/Crypt`) usa el filtro de `/CF` que diga su
   `/DecodeParms /Name` (sin nombre, `/Identity`). En la cadena de filtros, `/Crypt` se salta
-  porque el descifrado ya se hizo (`src/doc.zig:887-888`).
+  porque el descifrado ya se hizo (`src/doc.zig:906-907`).
 - **Cifrado y object streams.** Los objetos de un object stream no se descifran uno a uno (el
   stream ya va descifrado). Como `setupCrypt` puede ocurrir cuando ya se han decodificado object
   streams **sin** descifrar (por ejemplo, porque el propio `/Encrypt` o el `/ID` están en uno),
   al activar el cifrado se vacía la caché y, mientras se abre (`opening`), se tiran los object
-  streams ya decodificados (`src/doc.zig:683-689`). Por la misma razón, `Crypt` copia los nombres
+  streams ya decodificados (`src/doc.zig:685-691`). Por la misma razón, `Crypt` copia los nombres
   de los filtros de `/CF` (`gpa.dupe`, `src/crypt.zig:86-87`): podían apuntar a datos de un
   object stream que se acaba de liberar (commit 3172faf). Tras la apertura los object streams ya
   no se liberan, porque otros pueden guardar punteros a ellos.
 - **Modo bloqueado** (`locked`, `src/crypt.zig:53-55`): si la contraseña no vale pero `/StmF` y
   `/StrF` son `/Identity`, el documento se abre; solo quedan cerrados los streams con filtro
   propio (típicamente adjuntos). `decryptStream` devuelve `error.Encrypted` y `getPage` rechaza la
-  página si su `/Contents` necesita descifrado (`src/doc.zig:989-1003`). Prueba:
-  `src/doc.zig:2509-2535`.
+  página si su `/Contents` necesita descifrado (`src/doc.zig:1008-1022`). Prueba:
+  `src/doc.zig:2528-2554`.
 - `setupCrypt` es reentrante: resolver el diccionario `/Encrypt` puede disparar una
   reconstrucción que a su vez prepara el cifrado; en ese caso se descarta el segundo `Crypt`
-  (`src/doc.zig:677-681`).
+  (`src/doc.zig:679-683`).
 
 ### 3.8 Cadena de filtros y predictores
 
-`decodeStreamHint` (`src/doc.zig:833-906`) devuelve un `Decoded { data, image_filter,
+`decodeStreamHint` (`src/doc.zig:852-925`) devuelve un `Decoded { data, image_filter,
 image_parms }`:
 
 ```mermaid
@@ -406,8 +407,8 @@ flowchart LR
 - **Flate y LZW** aplican el predictor de sus `DecodeParms`; el resto, no.
 - **Cualquier otro nombre** (DCT, JPX, CCITTFax, JBIG2… **o un nombre desconocido**) corta la
   cadena: se devuelve lo decodificado hasta ahí con `image_filter` puesto. Los decodificadores de
-  imagen de [06-imagenes-color.md](06-imagenes-color.md) continúan desde ahí (`src/render/image.zig:483-484`).
-- `decodeStreamRaw` (`src/doc.zig:909-912`) devuelve `r.data` **sin comprobar** `image_filter`
+  imagen de [06-imagenes-color.md](06-imagenes-color.md) continúan desde ahí (`src/render/image.zig:495-496`).
+- `decodeStreamRaw` (`src/doc.zig:928-931`) devuelve `r.data` **sin comprobar** `image_filter`
   pese a su comentario ("exige que no quede filtro de imagen"): con un filtro desconocido, el
   llamador recibe datos aún codificados sin aviso. Ver §5.
 - **`max_out`** limita la salida de Flate, LZW y RunLength (protección contra bombas, commit
@@ -428,7 +429,7 @@ Filtros (`src/filters.zig`):
 | Predictores PNG 10–15 (`:210`) | Byte de tipo por fila (None/Sub/Up/Average/Paeth; tipo desconocido = copia); el valor concreto de `/Predictor` ≥ 10 no importa, manda el byte de cada fila. Una fila final incompleta se descarta. |
 | Flate (`:282`) | ≥ 4 MiB comprimidos: `flateParallel` (pinflate); si falla por algo que no sea falta de memoria, cae al secuencial `inflateAlloc`, "más tolerante". |
 
-`applyPredictor` (`src/doc.zig:914-923`) acota `Colors` a 1..32, `BitsPerComponent` a 1..16 y
+`applyPredictor` (`src/doc.zig:933-942`) acota `Colors` a 1..32, `BitsPerComponent` a 1..16 y
 `Columns` a 1..2^24; si el predictor falla devuelve los datos sin tocar.
 
 ### 3.9 Inflate secuencial (`src/inflate.zig`)
@@ -626,8 +627,8 @@ admite hilos) y la pasaba a pinflate, de modo que dos hilos podían recibir la m
 
 | Función | Entrega | Uso |
 |---|---|---|
-| `run`, `runHint`, `runChunked`, `runOpts` | `sink.consume(bytes)` en orden | `filters.flateParallel`, xref con predictor, sombreados (`src/render/shading.zig:1327`) |
-| `runUnordered*`, `runUnorderedOpts` | `sink.consumeAt(w, offset, bytes)` desde varios hilos, cada byte una vez | xref sin predictor, imágenes enormes (`src/render/image.zig:970`) |
+| `run`, `runHint`, `runChunked`, `runOpts` | `sink.consume(bytes)` en orden | `filters.flateParallel`, xref con predictor, sombreados (`src/render/shading.zig:1334`) |
+| `runUnordered*`, `runUnorderedOpts` | `sink.consumeAt(w, offset, bytes)` desde varios hilos, cada byte una vez | xref sin predictor, imágenes enormes (`src/render/image.zig:982`) |
 
 ### 3.11 Inflate en dos etapas (`src/symflate.zig`)
 
@@ -657,11 +658,11 @@ de ≥ 16 MiB comprimidos (`PAR_MIN`, `src/render/cstream.zig:36`; ver [03-inter
 
 #### Recuento y casos especiales
 
-`initPages` (`src/doc.zig:943-956`):
+`initPages` (`src/doc.zig:962-975`):
 
 - Si `/Pages` es una referencia a un diccionario sin `/Kids` y con `/Type /Page`, el documento es
-  esa página (`singlePage`, `src/doc.zig:960-978`); lo que no traiga lo hereda de sus `/Parent`
-  (hasta 64 niveles). Prueba en `src/doc.zig:2497-2507`.
+  esa página (`singlePage`, `src/doc.zig:979-997`); lo que no traiga lo hereda de sus `/Parent`
+  (hasta 64 niveles). Prueba en `src/doc.zig:2516-2526`.
 - Si el `/Count` de la raíz está en (0, 10^8), **se confía en él** sin recorrer nada: abrir es
   O(1) en el número de páginas.
 - Si no (falta, 0, negativo o enorme), se construye el índice plano (`buildPageIndex`) y el
@@ -669,7 +670,7 @@ de ≥ 16 MiB comprimidos (`PAR_MIN`, `src/render/cstream.zig:36`; ver [03-inter
 
 #### Acceso a una página: descenso por `/Count`
 
-`findPage` → `descend` (`src/doc.zig:1044-1078`): baja desde la raíz restando el `/Count` de cada
+`findPage` → `descend` (`src/doc.zig:1063-1097`): baja desde la raíz restando el `/Count` de cada
 subárbol hermano que se salta, acumulando atributos heredables. Un nodo es `/Pages` por `/Type` o,
 si falta, por tener `/Kids`; una hoja vale como página aunque no diga `/Type /Page`. Si el descenso
 recorre más de 64 hijos o descomprime más de 16 object streams, devuelve `TooDeep` y se construye
@@ -678,16 +679,16 @@ descomprimir muchos, el índice, en paralelo, sale más barato").
 
 #### Índice plano en paralelo
 
-`buildPageIndex` (`src/doc.zig:1111-1168`) está pensado para árboles con millones de nodos:
+`buildPageIndex` (`src/doc.zig:1130-1187`) está pensado para árboles con millones de nodos:
 
-1. `objStmList` (`src/doc.zig:1172-1263`): mapa de bits de los object streams que usa la xref
+1. `objStmList` (`src/doc.zig:1191-1282`): mapa de bits de los object streams que usa la xref
    (en paralelo, con atómicas y "leer antes de escribir" para que la línea de caché no salte entre
    núcleos), su rango y, por stream, cuántas entradas de la xref apuntan a él (`xcount`) y la suma
    de `splitmix64(número)` de esas entradas (`xsum`).
 2. Se cargan en el hilo principal los diccionarios de todos esos streams.
-3. `scanObjStm` en paralelo (`src/doc.zig:2285-2413`), cada hilo con una arena propia que se
+3. `scanObjStm` en paralelo (`src/doc.zig:2304-2432`), cada hilo con una arena propia que se
    reinicia por stream (y suelta del conjunto de trabajo los datos comprimidos):
-   - **Prefiltro vectorial** (`markCandidates`, `src/doc.zig:2230-2266`): solo los objetos con
+   - **Prefiltro vectorial** (`markCandidates`, `src/doc.zig:2249-2285`): solo los objetos con
      `/Ki…`, `/Pages` o `#` pueden ser nodos; el resto, si es un diccionario corriente, es hoja.
    - **Comparación de conjuntos por hash**: si el número de objetos distintos y la suma de
      `mix(num)` coinciden con `xcount`/`xsum`, todos los números del stream son suyos según la
@@ -698,22 +699,22 @@ descomprimir muchos, el índice, en paralelo, sale más barato").
    - Registros compactos por hilo en un `[]u32`: cabecera (4 bits de atributos heredables
      `MediaBox/CropBox/Rotate/Resources`, bit de visitado, nº de hijos `<< 5`), número de objeto
      solo si hereda algo, e hijos.
-4. `finish` (`src/doc.zig:1744-1821`): descarta los streams que no cuadran con la xref, construye
+4. `finish` (`src/doc.zig:1763-1840`): descarta los streams que no cuadran con la xref, construye
    los mapas de bits por tramos de palabras (cada hilo escribe solo el suyo, sin atómicas), rangos
    cada 512 bits y traduce cada hijo a `T_PAGE | num`, `T_NODE | (hilo << shift | posición)` o
    `T_SLOW | num`.
-5. `walkIndex` (`src/doc.zig:1265-1370`): recorrido en profundidad **sin recursión**, con pila
+5. `walkIndex` (`src/doc.zig:1284-1389`): recorrido en profundidad **sin recursión**, con pila
    explícita, eliminación de recursión de cola (árboles degenerados sin pila) y marca de visitado
    (ciclos). Produce `pages: []u32` y **tramos de atributos** (`AttrRun`): como los nodos de los
    que se hereda casi nunca cambian de una página a la siguiente, se guarda un tramo por cambio y
    se busca por bisección (`PageIndex.runOf`, `src/doc.zig:101-110`).
 
 Lo que el índice dice coincide con lo que daría `resolve`: solo cuenta el object stream al que
-apunta la xref y la primera copia de cada número (`src/doc.zig:1676-1679`).
+apunta la xref y la primera copia de cada número (`src/doc.zig:1695-1698`).
 
 #### Herencia y cajas
 
-`makePage` (`src/doc.zig:1089-1106`):
+`makePage` (`src/doc.zig:1108-1125`):
 
 - Heredables: `MediaBox`, `CropBox`, `Rotate`, `Resources`; lo de la página manda sobre lo
   heredado.
@@ -855,7 +856,7 @@ apunta la xref y la primera copia de cada número (`src/doc.zig:1676-1679`).
 ### 4.11 `Doc` no es seguro entre hilos
 
 - **Qué:** sin cerrojos en caché, arena ni xref; el paralelismo interno opera sobre bytes.
-- **Alternativas:** mutex global (el campo `mutex` existe, sin uso), caché concurrente.
+- **Alternativas:** mutex global, caché concurrente.
 - **Por qué:** el dibujo de una página ya reparte el trabajo pesado (rasterización, inflate,
   imágenes) entre hilos sobre datos propios; poner un cerrojo en cada `resolve` penalizaría el
   camino más caliente del intérprete.
@@ -937,26 +938,26 @@ apunta la xref y la primera copia de cada número (`src/doc.zig:1676-1679`).
 
 | Límite | Valor | Dónde |
 |---|---|---|
-| Objetos en la xref | 50 000 000 | `src/doc.zig:232`, `335`, `400`, `597` |
-| Secciones en la cadena `/Prev` | 2000 | `src/doc.zig:271` |
-| Búsqueda de `startxref` | último 1 MiB | `src/doc.zig:214-228` |
-| `%PDF-` | 1 KiB (base y versión) / 1 MiB (aceptación) | `src/doc.zig:184-190` |
-| Saltos de referencia en `resolve` | 32 | `src/doc.zig:702` |
-| Profundidad de `getObj` | 64 | `src/doc.zig:710` |
+| Objetos en la xref | 50 000 000 | `src/doc.zig:233`, `335`, `400`, `597` |
+| Secciones en la cadena `/Prev` | 2000 | `src/doc.zig:272` |
+| Búsqueda de `startxref` | último 1 MiB | `src/doc.zig:215-229` |
+| `%PDF-` | 1 KiB (base y versión) / 1 MiB (aceptación) | `src/doc.zig:185-191` |
+| Saltos de referencia en `resolve` | 32 | `src/doc.zig:704` |
+| Profundidad de `getObj` | 64 | `src/doc.zig:712` |
 | Anidamiento de arrays/diccionarios | 200 | `src/syntax.zig:493`, `515` |
-| Objetos por object stream (`/N`) | 10 000 000 | `src/doc.zig:2432` |
-| Salida de object stream / xref stream decodificado | 1 GiB | `src/doc.zig:2434`, `435` |
-| Campos `/W` | 0..8 bytes | `src/doc.zig:405` |
-| Filtros encadenados | 8 | `src/doc.zig:846-857` |
-| Descenso de páginas | 64 hijos o 16 object streams | `src/doc.zig:1058` |
-| `/Count` aceptado | (0, 10^8) | `src/doc.zig:951` |
-| Cadena `/Parent` de `singlePage` | 64 | `src/doc.zig:963` |
-| Hijos por nodo en el índice | < 2^26 | `src/doc.zig:2397` |
-| Trailers probados al reconstruir | `16 + 128 MiB / tamaño` | `src/doc.zig:608` |
+| Objetos por object stream (`/N`) | 10 000 000 | `src/doc.zig:2451` |
+| Salida de object stream / xref stream decodificado | 1 GiB | `src/doc.zig:2453`, `435` |
+| Campos `/W` | 0..8 bytes | `src/doc.zig:407` |
+| Filtros encadenados | 8 | `src/doc.zig:865-876` |
+| Descenso de páginas | 64 hijos o 16 object streams | `src/doc.zig:1077` |
+| `/Count` aceptado | (0, 10^8) | `src/doc.zig:970` |
+| Cadena `/Parent` de `singlePage` | 64 | `src/doc.zig:982` |
+| Hijos por nodo en el índice | < 2^26 | `src/doc.zig:2416` |
+| Trailers probados al reconstruir | `16 + 128 MiB / tamaño` | `src/doc.zig:610` |
 | Filtros de cifrado con nombre (`/CF`) | 8 | `src/crypt.zig:48` |
-| Contraseña | 128 bytes (127 en R6) | `src/crypt.zig:173`, `373` |
+| Contraseña | 128 bytes (127 en R6) | `src/crypt.zig:174`, `373` |
 | Inflate paralelo | ≥ 4 MiB comprimidos (Flate genérico); ≥ 16 MiB (contenidos, symflate) | `src/filters.zig:284`, `src/render/cstream.zig:36` |
-| Salida en vuelo de pinflate | 32 MiB (8 MiB en la xref) | `src/pinflate.zig:419`, `src/doc.zig:529` |
+| Salida en vuelo de pinflate | 32 MiB (8 MiB en la xref) | `src/pinflate.zig:419`, `src/doc.zig:531` |
 | Listas de símbolos de symflate | 40 MiB | `src/symflate.zig:33` |
 
 ### No soportado o con semántica simplificada
@@ -969,14 +970,18 @@ apunta la xref y la primera copia de cada número (`src/doc.zig:1676-1679`).
 - `decodeStreamRaw` no avisa si queda un filtro sin aplicar (imagen o desconocido).
 - `BleedBox`/`TrimBox`/`ArtBox` no se calculan en `PageInfo`.
 - Raíz de páginas como diccionario directo (no referencia) en el catálogo: si hace falta el índice
-  plano, `walkIndex` devuelve `Error.Damaged` (`src/doc.zig:1273-1276`); el descenso por `/Count`
+  plano, `walkIndex` devuelve `Error.Damaged` (`src/doc.zig:1292-1295`); el descenso por `/Count`
   sí funciona.
 
 ### Tolerancias explícitas (resumen)
 
 - Desplazamientos contados desde `%PDF-`; desplazamientos imposibles saturados; filas de xref con
   formato irregular.
-- `/Length` erróneo o indirecto roto: se busca `endstream`.
+- `/Length` erróneo o indirecto roto: se busca `endstream`; miles de streams sin él, sin repetir la
+  búsqueda.
+- Números de 19 cifras o más que no caben en un `i64`: se leen como reales (`src/syntax.zig:171`).
+- Subsección de xref cuyo inicio más su cuenta desborda un entero: se descarta esa tabla
+  (`src/doc.zig:337`).
 - Números con signos repetidos o sueltos; cadenas y arrays sin cerrar; claves basura.
 - `/Pages` que apunta a una página; `MediaBox` ausente o degenerada; `Rotate` no múltiplo de 90.
 - Deflate cortado o sin bloque final, LZW con códigos imposibles, ASCII85 con basura: se conserva
@@ -984,7 +989,7 @@ apunta la xref y la primera copia de cada número (`src/doc.zig:1676-1679`).
 - Miles de `trailer` rotos (tope de intentos); trailers sin `/Root` (xref streams, luego
   `/Catalog`).
 - Ficheros mal intencionados (commit 7cd9e57): topes de salida en LZW/RunLength, `/Length` de
-  cifrado negativo o cero.
+  cifrado negativo o cero; `/O` de menos de 32 bytes, completada con ceros.
 
 ### Errores (`Error` de `src/doc.zig:17`)
 
@@ -1070,7 +1075,7 @@ Flate paralelo 4 MiB (`src/filters.zig:284`), `CHUNK`, `OUT_TARGET`, `CHUNK_MIN`
   `src/testdata/chunks.z`.
 - **Pruebas de esta capa:** `src/syntax.zig:565` (números), `src/inflate.zig:1319-1362`,
   `src/pinflate.zig:474`, `1033`, `src/symflate.zig:238`, `src/filters.zig:313-375` y las de
-  `src/doc.zig:2497-2554` (`/Pages` a página, cifrado solo de adjuntos, miles de trailers rotos).
+  `src/doc.zig:2516-2573` (`/Pages` a página, cifrado solo de adjuntos, miles de trailers rotos).
   Duda abierta: el bloque `test` de `src/zpdf.zig` enumera `syntax`, `inflate`, `pinflate`,
   `symflate` y `filters`, no `doc`; no se ha comprobado aquí (sin compilador disponible) si las
   pruebas de `doc.zig` entran en `zig build test` por estar el fichero importado desde otros
@@ -1079,14 +1084,14 @@ Flate paralelo 4 MiB (`src/filters.zig:284`), `CHUNK`, `OUT_TARGET`, `CHUNK_MIN`
 ### Extender
 
 - **Nuevo filtro no gráfico:** añadir la función en `filters.zig` (respetando `max_out` si puede
-  expandir) y una rama en `decodeStreamHint` (`src/doc.zig:871-895`), antes del `else` que trata
+  expandir) y una rama en `decodeStreamHint` (`src/doc.zig:890-914`), antes del `else` que trata
   todo lo desconocido como filtro de imagen pendiente.
 - **Nuevo filtro de imagen:** no se toca esta capa: llega como `image_filter` (ver
   [06-imagenes-color.md](06-imagenes-color.md)).
 - **Otro manejador de seguridad o contraseña por API:** `Crypt.init`/`authenticate` y
-  `password()` (`src/crypt.zig:64-184`); `setupCrypt` (`src/doc.zig:662-693`) traduce sus errores.
+  `password()` (`src/crypt.zig:64-185`); `setupCrypt` (`src/doc.zig:664-695`) traduce sus errores.
   Una API de contraseña requeriría pasarla desde `openFile`/`openMemory` hasta `Crypt.init`.
-- **Atributos heredables adicionales:** `Inherited`/`takeInherited` (`src/doc.zig:1034-1041`),
+- **Atributos heredables adicionales:** `Inherited`/`takeInherited` (`src/doc.zig:1053-1060`),
   `AttrRun`, los bits `F_*` y los tres lectores del índice (`fastRec`, `quickRec`,
   `recFromDict`), que deben mantenerse coherentes.
 - **Consumidor de inflate paralelo:** implementar `consume(bytes)` (ordenado) o
