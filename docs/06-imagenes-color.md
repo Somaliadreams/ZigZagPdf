@@ -126,14 +126,16 @@ Las tres ideas que vertebran el diseño:
 
 ### Fuentes de filas (`RowSource` y `openSource`)
 
-`openSource` (`src/render/image.zig:448`) decide de dónde salen las filas:
+`openSource` (`src/render/image.zig:460`) decide de dónde salen las filas:
 
-1. **Flate en streaming** (`:471-492`). Si el único filtro es `FlateDecode` y el documento no está
+1. **Flate en streaming** (`:483-499`). Si el único filtro es `FlateDecode` y el documento no está
    cifrado, no se descomprime todo: `RowSource` mantiene un búfer de `WIN + CHUNK` = 32 KiB de
    ventana + 4 MiB (`:350-351`) e infla bajo demanda (`readBytes`, `:362`). Los predictores PNG
    (`/Predictor ≥ 10`) se deshacen fila a fila (`next`, `:400`; Paeth en `:426`), y el TIFF 2 en
    8 bits también (`:427-433`; desde `3172faf`, `/Colors` mayor que la fila ya no se sale).
-   La memoria usada no depende del tamaño de la imagen.
+   La memoria usada no depende del tamaño de la imagen. Solo vale si las filas del predictor miden lo
+   mismo que las de la imagen (`rowPredictor`): con otro `/Columns`, o con el TIFF 2 en otra
+   profundidad que 8 bits, se va a la descompresión completa, donde `unpredict` sabe hacerlo todo.
 2. **Descompresión completa** (`:494-495`) en el resto de casos, con un tope de salida
    `min(max(2·row_bytes·h, 64 MiB), 8 GiB)`: la cadena de filtros genéricos de `doc.decodeStream`
    (ver [02-documento.md](02-documento.md)) se aplica hasta el primer **filtro de imagen**, que queda pendiente
@@ -796,11 +798,7 @@ Estas no son fallos confirmados con un PDF, sino consecuencias que se siguen de 
    función con `function.load` (no con la caché `r.getFunction`), y una función PostScript se
    vuelve a compilar (ver [07-funciones-sombreados.md](07-funciones-sombreados.md)). En documentos largos con muchos cambios de
    espacio el arena crece durante toda la vida del renderizador.
-2. **Predictor PNG con `/Columns` distinto de `Width`** en la vía de streaming: se pone
-   `pred = 1` ("sin streaming fino", `image.zig:483`), con lo que los bytes de tipo de filtro PNG
-   se leerían como muestras. No está claro si la intención era caer a la vía completa
-   (`decodeStream` + `applyPredictor`); en la práctica el caso parece raro.
-3. **CMYK con `adobe_inverted`**: el decodificador lo informa y nadie lo usa; es deliberado
+2. **CMYK con `adobe_inverted`**: el decodificador lo informa y nadie lo usa; es deliberado
    (decisión 10), pero el campo puede confundir.
 
 ## Rendimiento

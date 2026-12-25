@@ -445,6 +445,18 @@ fn paeth(a: u32, b: u32, c: u32) u32 {
     return c;
 }
 
+/// ¿Se puede deshacer el predictor (si lo hay) fila a fila de la imagen? Sus filas pueden medir otra
+/// cosa (/Columns distinto de /Width), y `next` solo sabe el TIFF de 8 bits.
+fn rowPredictor(doc: anytype, parms: ?Dict, row_bytes: usize) bool {
+    const p = parms orelse return true;
+    const pred = doc.getInt(p, "Predictor", 1);
+    if (pred != 2 and pred < 10) return true;
+    const colors: usize = @intCast(std.math.clamp(doc.getInt(p, "Colors", 1), 1, 32));
+    const bpc: usize = @intCast(std.math.clamp(doc.getInt(p, "BitsPerComponent", 8), 1, 16));
+    const cols: usize = @intCast(std.math.clamp(doc.getInt(p, "Columns", 1), 1, 1 << 24));
+    return (cols * colors * bpc + 7) / 8 == row_bytes and (pred != 2 or bpc == 8);
+}
+
 fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hint: u8) !?RowSource {
     const r = c.r;
     const doc = r.doc;
@@ -468,7 +480,7 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
             parms = if (pa.getArray()) |pp| (if (pp.len > 0) doc.resolve(pp[0]).getDict() else null) else pa.getDict();
         }
     }
-    if (flate_only and doc.crypt == null) {
+    if (flate_only and doc.crypt == null and rowPredictor(doc, parms, row_bytes)) {
         rs.streaming = true;
         const start = inflate.skipZlibHeader(s.raw);
         rs.inf = inflate.Inflater(u8).init(s.raw[start..]);
@@ -477,11 +489,6 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
             rs.pred = doc.getInt(p, "Predictor", 1);
             rs.colors = @intCast(std.math.clamp(doc.getInt(p, "Colors", 1), 1, 32));
             rs.bpc = @intCast(std.math.clamp(doc.getInt(p, "BitsPerComponent", 8), 1, 16));
-            const cols: usize = @intCast(std.math.clamp(doc.getInt(p, "Columns", 1), 1, 1 << 24));
-            if (rs.pred >= 10) {
-                const prb = (cols * rs.colors * rs.bpc + 7) / 8;
-                if (prb != row_bytes) rs.pred = 1; // filas del predictor distintas: sin streaming fino
-            }
         }
         if (rs.pred >= 10) {
             rs.prev = try gpa.alloc(u8, row_bytes);

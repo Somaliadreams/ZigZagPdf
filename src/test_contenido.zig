@@ -334,6 +334,34 @@ test "imagen: /Predictor 2 con más /Colors que bytes tiene la fila" {
     gpa.free(try d.check("/XObject<</I 5 0 R>>", "", &.{o}));
 }
 
+test "imagen: predictores cuyas filas no son las de la imagen, y el TIFF de 4 y 16 bits" {
+    // rojo y verde arriba, azul y amarillo abajo (Flate sin comprimir): bits, /DecodeParms y datos
+    const cases = [_][3][]const u8{
+        .{ "8", "/Predictor 15/Colors 3/Columns 4", "7801010d00f2ff01ff000001ff000001ffffff011d0c0500" },
+        .{ "8", "/Predictor 15/Colors 3/Columns 1", "7801011000efff00ff00000201ff00020001ff02ffff01232f0505" },
+        .{ "8", "/Predictor 12", "7801011800e7ff02ff02010200020002ff02010200020002ff0200020002012e460319" },
+        .{ "8", "/Predictor 2/Colors 3/Columns 4", "7801010c00f3ffff000001ff000001ffffff011cfe04ff" },
+        .{ "16", "/Predictor 2/Colors 3/Columns 2/BitsPerComponent 16", "7801011800e7ffffff000000000001ffff000000000000ffffffffffff00016ebb09f9" },
+        .{ "4", "/Predictor 2/Colors 3/Columns 2/BitsPerComponent 4", "7801010600f9fff001f000fff10c5a03d2" },
+    };
+    for (cases) |k| {
+        var d = Doc{};
+        try d.add("600 0 0 600 0 0 cm /I Do\n", .{});
+        var b: [500]u8 = undefined;
+        var raw: [100]u8 = undefined;
+        const z = try std.fmt.hexToBytes(&raw, k[2]);
+        const o = try std.fmt.bufPrint(&b, "<</Type/XObject/Subtype/Image/Width 2/Height 2/BitsPerComponent {s}/ColorSpace/DeviceRGB/Filter/FlateDecode" ++
+            "/DecodeParms<<{s}>>/Length {d}>>\nstream\n{s}\nendstream", .{ k[0], k[1], z.len, z });
+        const img = try d.check("/XObject<</I 5 0 R>>", "", &.{o});
+        defer gpa.free(img);
+        errdefer std.debug.print("{s} bits, {s}\n", .{ k[0], k[1] });
+        try expectRgb(img, 50, 50, .{ 255, 0, 0 });
+        try expectRgb(img, 150, 50, .{ 0, 255, 0 });
+        try expectRgb(img, 50, 150, .{ 0, 0, 255 });
+        try expectRgb(img, 150, 150, .{ 255, 255, 0 });
+    }
+}
+
 test "contenido: un mosaico o un formulario dentro de sí mismo no se repite sin fin" {
     var t = try std.time.Timer.start();
     var d = Doc{};

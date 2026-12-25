@@ -160,20 +160,21 @@ Una selección de las decisiones más importantes de cada capítulo. La explicac
 ## Hallazgos durante la documentación
 
 Al leer el código para documentarlo han aparecido posibles fallos, código muerto y textos
-desactualizados. **Ninguno se ha confirmado con un PDF.** Son conclusiones de leer el código y
-conviene revisarlos uno a uno. El detalle está en el capítulo indicado.
+desactualizados. **Ninguno de los que quedan se ha confirmado con un PDF.** Son conclusiones de leer
+el código y conviene revisarlos uno a uno. El detalle está en el capítulo indicado.
 
 La 0.1.7 resolvió cinco de los que había aquí: la imagen distinta según el número de hilos, la caché de
 imágenes con Indexed, Lab y Separation, la lista de modos en `/BM`, `Doc.mutex` y los textos de `zpdf.h`
 y del README principal.
+
+Después se confirmaron con PDFs, y se arreglaron, el predictor con `/Columns` distinto de `/Width` y la
+carrera del índice de páginas. De paso salió otro: un object stream vacío tiraba el índice.
 
 ### Posibles fallos o comportamientos dudosos
 
 | Hallazgo | Dónde |
 |---|---|
 | Los espacios de color y sus funciones de tinta no se memorizan, y la arena del `Renderer` crece durante toda su vida | [06 · Observaciones](06-imagenes-color.md) |
-| Predictor PNG con `/Columns` distinto de `Width` en la vía de streaming: se pone `pred = 1` y los bytes de filtro se leerían como muestras | [06 · Observaciones](06-imagenes-color.md), `src/render/image.zig:483` |
-| Posible carrera: el índice de páginas descomprime object streams en paralelo, y si `/Filter` o `/DecodeParms` fueran indirectos se resolverían desde varios hilos | [02](02-documento.md) |
 | `decodeStreamRaw` no comprueba `image_filter`, aunque su comentario dice que sí | [02](02-documento.md) |
 | Los búferes `threadlocal` quizá no se liberan cuando `runWithStack` crea un hilo por llamada (posible fuga) | [01](01-arquitectura.md) |
 | El seno del JIT solo coincide bit a bit con el de referencia si \|a\| < 2^45; el paso por lotes nativo no excluye `sin`/`cos` | [07](07-funciones-sombreados.md) |

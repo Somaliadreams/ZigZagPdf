@@ -209,6 +209,7 @@ pub fn unpredict(gpa: std.mem.Allocator, data: []const u8, predictor: i64, color
     }
     // PNG: cada fila lleva un byte de tipo de filtro.
     const nrows = data.len / (row + 1);
+    if (nrows == 0) return gpa.alloc(u8, 0); // (/Columns puede pedir filas de un giga)
     var out = try gpa.alloc(u8, nrows * row);
     const zero = try gpa.alloc(u8, row);
     defer gpa.free(zero);
