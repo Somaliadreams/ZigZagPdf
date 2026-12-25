@@ -13,6 +13,8 @@ desactivarlo). El dibujo de cada página se reparte entre todos los núcleos.
 
 Funciona en Windows, Linux y macOS, en x86-64 y ARM64 (ver «Plataformas»).
 
+Documentación técnica (cómo funciona cada parte y sus tradeoffs): [`docs/`](docs/README.md).
+
 ## Compilar
 
 Hace falta Zig 0.15.2 (https://ziglang.org/download/).
