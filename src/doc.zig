@@ -134,6 +134,8 @@ pub const Doc = struct {
     page_count: usize = 0,
     page_index: ?PageIndex = null,
     pages_root: ?Ref = null,
+    /// última búsqueda de un `endstream` (findEndstream): desde dónde << 32 | dónde (o el final, si no hay)
+    endstream_hint: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     version: [3]u8 = "1.7".*,
 
     pub fn arena(self: *Doc) Allocator {
@@ -790,7 +792,7 @@ pub const Doc = struct {
             if (!(q + 9 <= d.len and std.mem.eql(u8, d[q .. q + 9], "endstream"))) len = null;
         }
         if (len == null) {
-            if (std.mem.indexOfPos(u8, d, start, "endstream")) |q| {
+            if (self.findEndstream(start)) |q| {
                 var e = q;
                 if (e > start and d[e - 1] == '\n') e -= 1;
                 if (e > start and d[e - 1] == '\r') e -= 1;
@@ -800,6 +802,23 @@ pub const Doc = struct {
         const s = try self.arena().create(Stream);
         s.* = .{ .dict = dict, .raw = d[start .. start + len.?], .ref = ref };
         return .{ .stream = s };
+    }
+
+    /// Primer `endstream` desde `from`. Recuerda la última búsqueda: en un fichero sin ellos, buscarlos hasta el
+    /// final por cada stream sería cuadrático.
+    fn findEndstream(self: *Doc, from: usize) ?usize {
+        const d = self.data;
+        const small = d.len < std.math.maxInt(u32);
+        if (small) {
+            const h = self.endstream_hint.load(.monotonic);
+            const a: usize = @intCast(h >> 32);
+            const q: usize = @intCast(h & std.math.maxInt(u32));
+            // (entre `a` y `q` no hay ninguno)
+            if (a <= from and from <= q) return if (q < d.len) q else null;
+        }
+        const q = std.mem.indexOfPos(u8, d, from, "endstream");
+        if (small) self.endstream_hint.store(@as(u64, from) << 32 | (q orelse d.len), .monotonic);
+        return q;
     }
 
     pub fn getObjStm(self: *Doc, num: u32) !*ObjStm {
@@ -2551,4 +2570,14 @@ test "reconstrucción: miles de trailer rotos no se leen todos, y vale el últim
     defer d.close();
     try std.testing.expectEqual(@as(usize, 1), d.page_count);
     try std.testing.expect(t.read() < 20 * std.time.ns_per_s);
+}
+
+test "streams sin endstream: la búsqueda recordada da lo mismo que buscar cada vez" {
+    const d = try testDoc(&.{ "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[]/Count 0>>", "<<>>stream\nuno\nendstream", "<<>>stream\ndos\nendstream" }, "");
+    defer d.close();
+    // hacia delante, hacia atrás, repetidos y hasta donde ya no hay
+    const n = d.data.len;
+    for ([_]usize{ 1, 5, n / 2, 9, n - 1, n / 2, n - 3, n, 1, n - 20, n / 3 }) |from| {
+        try std.testing.expectEqual(std.mem.indexOfPos(u8, d.data, from, "endstream"), d.findEndstream(from));
+    }
 }

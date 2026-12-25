@@ -1002,6 +1002,8 @@ pub const StrokeStyle = struct {
     miter_limit: f64 = 10,
     dash: []const f64 = &.{},
     dash_phase: f64 = 0,
+    /// lo que se ve, en dispositivo: los guiones que caen fuera se saltan (null: todos)
+    view: ?IRect = null,
 };
 
 /// Convierte el trazo de un path en polígonos cerrados (en dispositivo), todos con la misma
@@ -1146,6 +1148,12 @@ const Stroker = struct {
         defer cur.deinit(s.gpa);
         const n = if (closed) pts.len + 1 else pts.len;
         if (on) try cur.append(s.gpa, pts[0]);
+        // zona donde un guion, con sus remates y uniones, puede dejar tinta
+        const view: ?geom.Rect = if (s.style.view) |v| blk: {
+            const g = s.hw * s.m.maxScale() * @max(2, s.style.miter_limit) + 1;
+            const r = v.toRect();
+            break :blk .{ .x0 = r.x0 - g, .y0 = r.y0 - g, .x1 = r.x1 + g, .y1 = r.y1 + g };
+        } else null;
         var count: usize = 0;
         var i: usize = 1;
         while (i < n) : (i += 1) {
@@ -1153,6 +1161,15 @@ const Stroker = struct {
             const b = pts[i % pts.len];
             var len = dist(a, b);
             while (len > remain) {
+                if (!on and len > 4 * total) if (view) |v| {
+                    const skip = @floor(s.hidden(a, b, v) * len / total - 2) * total;
+                    if (skip > 0) {
+                        const t = skip / len;
+                        a = .{ a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t };
+                        len -= skip;
+                        continue;
+                    }
+                };
                 const t = remain / len;
                 const q = [2]f64{ a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t };
                 if (on) {
@@ -1180,6 +1197,27 @@ const Stroker = struct {
             if (on) try cur.append(s.gpa, b);
         }
         if (on and cur.items.len >= 2) try s.polyline(cur.items, false);
+    }
+
+    /// Qué parte del segmento, desde `a`, queda fuera de `v` antes de entrar (1: no entra).
+    fn hidden(s: *const Stroker, a: [2]f64, b: [2]f64, v: geom.Rect) f64 {
+        const p = s.m.apply(a[0], a[1]);
+        const q = s.m.apply(b[0], b[1]);
+        var t0: f64 = 0;
+        var t1: f64 = 1;
+        inline for (.{ .{ p[0], q[0], v.x0, v.x1 }, .{ p[1], q[1], v.y0, v.y1 } }) |e| {
+            const dd = e[1] - e[0];
+            if (dd == 0) {
+                if (e[0] < e[2] or e[0] > e[3]) return 1;
+            } else {
+                const u = (e[2] - e[0]) / dd;
+                const w = (e[3] - e[0]) / dd;
+                t0 = @max(t0, @min(u, w));
+                t1 = @min(t1, @max(u, w));
+            }
+        }
+        if (!std.math.isFinite(t0) or !std.math.isFinite(t1)) return 0;
+        return if (t0 > t1) 1 else t0;
     }
 
     fn polyline(s: *Stroker, pts: []const [2]f64, closed: bool) !void {
@@ -1907,4 +1945,39 @@ test "raster: un trazo fino suelto deja justo la tinta de su área" {
     var sum: f64 = 0;
     try thinStroke(gpa, &p, .{}, 0.24, .butt, .{ .x1 = 40, .y1 = 20 }, &Sink{ .sum = &sum });
     try std.testing.expectApproxEqRel(@as(f64, 40 * 0.24), sum, 0.01);
+}
+
+test "raster: los guiones que no se ven se saltan y los demás quedan donde estaban" {
+    const gpa = std.testing.allocator;
+    var p = Path{};
+    defer p.deinit(gpa);
+    // cruza la zona, se va muy lejos, vuelve y la cruza otra vez
+    try p.moveTo(gpa, -3000, -400);
+    try p.lineTo(gpa, 40000, 6000);
+    try p.lineTo(gpa, -2000, 90);
+    const W = 100;
+    const Sink = struct {
+        c: []f32,
+        pub fn span(k: *const @This(), y: i32, x0: i32, cov: []const f32) void {
+            @memcpy(k.c[@as(usize, @intCast(y)) * W + @as(usize, @intCast(x0)) ..][0..cov.len], cov);
+        }
+    };
+    var c = [_][W * W]f32{.{0} ** (W * W)} ** 2;
+    var lines: [2]usize = undefined;
+    for ([_]?IRect{ null, .{ .x1 = W, .y1 = W } }, 0..) |view, i| {
+        var e = Edges{};
+        defer e.deinit(gpa);
+        _ = try strokePath(gpa, &p, .{}, .{ .width = 3, .cap = .square, .dash = &.{ 7, 4, 2 }, .dash_phase = 3, .view = view }, &e);
+        lines[i] = e.lines.items.len;
+        try fill(gpa, &e, .nonzero, .center, .{ .x1 = W, .y1 = W }, &Sink{ .c = &c[i] });
+    }
+    var sum: f64 = 0;
+    var dif: f64 = 0;
+    for (c[0], c[1]) |a, b| {
+        sum += a;
+        dif += @abs(a - b);
+    }
+    try std.testing.expect(sum > 200);
+    try std.testing.expect(dif <= 2); // (algún centro justo en un borde)
+    try std.testing.expect(lines[1] * 20 < lines[0]);
 }

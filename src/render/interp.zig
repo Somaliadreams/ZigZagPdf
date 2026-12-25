@@ -5162,6 +5162,8 @@ pub const Ctx = struct {
                     .miter_limit = c.gs.miter,
                     .dash = c.gs.dash,
                     .dash_phase = c.gs.dash_phase,
+                    // (lo que se graba se repite en otros sitios: entero)
+                    .view = if (r.rec == null) c.gs.clip_box.intersect(c.dst.r) else null,
                 };
                 const tps = tnow();
                 const ink = try raster.strokePath(r.gpa, &r.path, c.gs.ctm, style, &r.edges);
