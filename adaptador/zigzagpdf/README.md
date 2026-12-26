@@ -47,9 +47,9 @@ geometría y el dibujo; el PPM se escribe fuera.
   vectores los que la repiten con otros números; lo que no encaja va por el lector normal. No hay
   formas fijadas de antemano ni se omite nada: se dibujan todos los registros.
 - **Lo que se aproxima**: en los trazados enormes (más de 16.000 tramos) de líneas de menos de un cuarto
-  de píxel, la cobertura es una estimación, `1 - exp(-tinta)`; en los demás trazos finos, su área. Los
-  mosaicos con celdas de hasta un píxel se pintan con su color medio. Los polígonos y textos de menos de
-  un píxel dejan su área en los píxeles que tocan.
+  de píxel cruzadas en múltiples ángulos, la cobertura es una estimación, `1 - exp(-tinta)`; en tramas
+  ordenadas y en los demás trazos finos, su área. Los mosaicos con celdas de hasta un píxel se pintan con
+  su color medio. Los polígonos y textos de menos de un píxel dejan su área en los píxeles que tocan.
 - **Fuentes sin incrustar** (los rótulos de Helvetica del abismo y fuentes CJK con CMap Unicode):
   usa las del sistema (Times, Helvetica, Courier, Arial, Times New Roman, Courier New y fuentes
   TrueType CJK como PingFang/Songti/Arial Unicode en macOS; `msttcorefonts`/Liberation/Noto en
