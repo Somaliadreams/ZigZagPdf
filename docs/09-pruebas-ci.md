@@ -25,7 +25,7 @@ se dice.
 |---|---:|---|
 | `build.zig` (182-200) | 201 | Paso `test`: dos binarios de prueba (raíz `src/zpdf.zig` y raíz `src/capi.zig`). Opciones `-Dmemtrack`, `-Dtsan`, `-Dstack`, `-Da64jit` |
 | bloques `test` en `src/**` | — | 122 pruebas con nombre + 7 bloques `test {}` que solo arrastran ficheros |
-| `src/test_contenido.zig` | 592 | 28 pruebas de regresión de página completa: en serie contra repartido entre hilos, y colores en puntos concretos |
+| `src/test_contenido.zig` | 620 | 29 pruebas de regresión de página completa: en serie contra repartido entre hilos, y colores en puntos concretos |
 | `src/testdata/chunks.{z,bin}` | — | Flujo Deflate de 248 KB y su descompresión (472 KB), incrustados con `@embedFile` en las pruebas de inflate, pinflate, symflate y filters |
 | `src/render/jpx/testdata.zig` | 263 | Vectores JPEG 2000 pequeños «generados con un codificador externo» |
 | `tests/capi_test.c` | 106 | Prueba de la API en C: dos documentos dibujados a la vez desde dos hilos |
@@ -129,7 +129,7 @@ bloques anónimos). Por fichero (solo pruebas con nombre):
 
 | Zona | Fichero | Pruebas | Tipo dominante |
 |---|---|---:|---|
-| Regresión de página | `test_contenido.zig` | 28 | Serie = paralelo; colores en puntos |
+| Regresión de página | `test_contenido.zig` | 29 | Serie = paralelo; colores en puntos |
 | Funciones tipo 4 | `render/psc.zig` | 10 | Diferencial contra el intérprete `ps.run`, bit a bit |
 | | `render/ps.zig` | 3 | Intérprete; anidamiento sin fin acotado |
 | | `render/jit.zig`, `render/jit_a64.zig` | 1 + 2 | JIT = cálculo directo; codificación AArch64 |
@@ -144,7 +144,7 @@ bloques anónimos). Por fichero (solo pruebas con nombre):
 | | `render/bigpath.zig`, `render/nube.zig`, `render/solape.zig` | 2 + 2 + 1 | Caminos alternativos = camino de referencia |
 | | `render/recorte.zig` | 2 | `FailingAllocator`: OOM se propaga sin fugas |
 | | `render/interp.zig`, `render/image.zig`, `render/recs.zig` | 3 + 3 + 1 | Medias exactas, rápido = lento |
-| Documento | `doc.zig` | 4 | Árbol de páginas raro, cifrado, reconstrucción, streams sin `endstream` |
+| Documento | `doc.zig` | 6 | Árbol de páginas raro, índice de páginas con object streams raros, cifrado, reconstrucción, streams sin `endstream` |
 | Compresión | `inflate.zig`, `pinflate.zig`, `symflate.zig`, `filters.zig` | 3 + 2 + 1 + 3 | Paralelo = secuencial sobre `testdata/chunks.z` |
 | Otros | `syntax.zig`, `parallel.zig`, `capi.zig` | 1 + 1 + 1 | Números; `forEach` anidado; API en C |
 

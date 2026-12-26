@@ -309,11 +309,10 @@ El paralelismo interno de esta capa evita tocar el `Doc` desde los hilos:
   **antes** de lanzar los hilos (`src/doc.zig:1142-1150`).
 - `Crypt.streamMethod` no resuelve referencias precisamente porque se llama desde varios hilos
   (`src/crypt.zig:281`).
-- Duda abierta: `decodeObjStmWith` se declara "seguro entre hilos si `doc` no necesita resolver
-  nada (N y First directos)" (`src/doc.zig:2446-2447`), pero `decodeStreamHint` también resuelve
-  `/Filter` y `/DecodeParms`; si en un object stream fueran referencias indirectas no cacheadas,
-  `buildPageIndex` llamaría a `getObj` desde varios hilos. No se ha encontrado protección para ese
-  caso (es raro en la práctica).
+- `decodeObjStmWith` solo es seguro entre hilos si no tiene que resolver nada. Un object stream con
+  `/N`, `/First`, `/Filter` o `/DecodeParms` indirectos (válido, aunque raro) no se reparte:
+  `objStmHasRefs` lo detecta y `buildPageIndex` lo analiza después, en el hilo que llama. Antes se
+  resolvían desde varios hilos a la vez, `getObj` rompía la caché de objetos y el proceso se caía.
 
 ### 3.6 Reparación de ficheros rotos
 
@@ -685,7 +684,8 @@ descomprimir muchos, el índice, en paralelo, sale más barato").
    (en paralelo, con atómicas y "leer antes de escribir" para que la línea de caché no salte entre
    núcleos), su rango y, por stream, cuántas entradas de la xref apuntan a él (`xcount`) y la suma
    de `splitmix64(número)` de esas entradas (`xsum`).
-2. Se cargan en el hilo principal los diccionarios de todos esos streams.
+2. Se cargan en el hilo principal los diccionarios de todos esos streams. Los que necesitan resolver
+   alguna referencia para descomprimirse se apartan y se analizan al final, sin repartir.
 3. `scanObjStm` en paralelo (`src/doc.zig:2304-2432`), cada hilo con una arena propia que se
    reinicia por stream (y suelta del conjunto de trabajo los datos comprimidos):
    - **Prefiltro vectorial** (`markCandidates`, `src/doc.zig:2249-2285`): solo los objetos con

@@ -1148,6 +1148,16 @@ pub const Doc = struct {
                 else => null,
             };
         }
+        // Los que tienen que resolver algo para descomprimirse (/Filter indirecto...), tampoco: van
+        // después, en este hilo.
+        var serial: std.ArrayList(struct { i: usize, s: *const Stream }) = .empty;
+        defer serial.deinit(gpa);
+        for (streams, 0..) |so, i| {
+            const s = so orelse continue;
+            if (!objStmHasRefs(s.dict)) continue;
+            try serial.append(gpa, .{ .i = i, .s = s });
+            streams[i] = null;
+        }
         const ok = try gpa.alloc(bool, stm_list.len);
         defer gpa.free(ok);
         @memset(ok, false);
@@ -1178,6 +1188,7 @@ pub const Doc = struct {
             };
             const ctx = Ctx{ .doc = self, .ix = &ix, .nums = stm_list, .streams = streams, .ok = ok };
             parallel.forEachWorker(streams.len, &ctx, Ctx.run);
+            for (serial.items) |x| ix.scanObjStm(self, x.i, stm_list[x.i], x.s, &locals[0], &ok[x.i]);
         }
         const t1 = std.time.nanoTimestamp();
         try ix.finish(self, gpa, ok, stm_list);
@@ -2320,7 +2331,7 @@ const NodeIndex = struct {
         // con desplazamientos crecientes cada objeto acaba donde empieza el siguiente y basta el
         // prefiltro; si no, todo por el análisis exacto
         var mono = n > 0 and os.first + os.offs[n - 1] < data.len;
-        for (1..n) |k| {
+        for (1..@max(1, n)) |k| {
             if (os.offs[k] <= os.offs[k - 1]) {
                 mono = false;
                 break;
@@ -2443,13 +2454,37 @@ fn decodeObjStm(gpa: Allocator, doc: *Doc, s: *const Stream) !*ObjStm {
     return decodeObjStmWith(gpa, gpa, doc, s);
 }
 
+/// ¿Hay que resolver alguna referencia para descomprimir este object stream? Lo normal es que no.
+fn objStmHasRefs(d: Dict) bool {
+    for (d.entries) |e| {
+        inline for (.{ "N", "First", "Filter", "F", "DecodeParms", "DP" }) |k| {
+            if (eq(e.key, k) and hasRefs(e.val)) return true;
+        }
+    }
+    return false;
+}
+
+fn hasRefs(o: Obj) bool {
+    switch (o) {
+        .ref => return true,
+        .array => |a| for (a) |x| {
+            if (hasRefs(x)) return true;
+        },
+        .dict => |d| for (d.entries) |e| {
+            if (hasRefs(e.val)) return true;
+        },
+        else => {},
+    }
+    return false;
+}
+
 /// Decodifica un object stream. Seguro entre hilos si `doc` no necesita resolver nada
-/// (N y First directos, como es lo normal).
+/// (objStmHasRefs).
 fn decodeObjStmWith(gpa: Allocator, data_alloc: Allocator, doc: *Doc, s: *const Stream) !*ObjStm {
     const n_o = s.dict.get("N") orelse return Error.Damaged;
     const f_o = s.dict.get("First") orelse return Error.Damaged;
-    const n: usize = @intCast(std.math.clamp(n_o.asInt() orelse 0, 0, 10_000_000));
-    const first: usize = @intCast(std.math.clamp(f_o.asInt() orelse 0, 0, 1 << 30));
+    const n: usize = @intCast(std.math.clamp(doc.resolve(n_o).asInt() orelse 0, 0, 10_000_000));
+    const first: usize = @intCast(std.math.clamp(doc.resolve(f_o).asInt() orelse 0, 0, 1 << 30));
     const data = try doc.decodeStreamRaw(s, data_alloc, 1 << 30);
     const nums = try gpa.alloc(u32, n);
     const offs = try gpa.alloc(u32, n);
@@ -2579,5 +2614,79 @@ test "streams sin endstream: la búsqueda recordada da lo mismo que buscar cada 
     const n = d.data.len;
     for ([_]usize{ 1, 5, n / 2, 9, n - 1, n / 2, n - 3, n, 1, n - 20, n / 3 }) |from| {
         try std.testing.expectEqual(std.mem.indexOfPos(u8, d.data, from, "endstream"), d.findEndstream(from));
+    }
+}
+
+test "índice de páginas: un object stream vacío" {
+    // (la xref dice que el objeto 3 va en el 4, que no tiene ninguno)
+    const f = "%PDF-1.7\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n2 0 obj\n<</Type/Pages/Count 1/Kids[3 0 R]>>\nendobj\n" ++
+        "4 0 obj\n<</Type/ObjStm/N 0/First 0/Length 0>>\nstream\n\nendstream\nendobj\n" ++
+        "5 0 obj\n<</Type/XRef/Size 6/W[1 2 1]/Root 1 0 R/Filter/ASCIIHexDecode/Length 54>>\nstream\n" ++
+        "00000000 01000900 01003600 02000400 01006900 0100B000>" ++ "\nendstream\nendobj\nstartxref\n176\n%%EOF\n";
+    const d = try Doc.openMemory(std.testing.allocator, f);
+    defer d.close();
+    try d.buildPageIndex();
+    try std.testing.expect(!d.reconstructed);
+    try std.testing.expectEqual(@as(usize, 0), d.page_count);
+}
+
+test "índice de páginas: object streams con /N, /First, /Filter y /DecodeParms indirectos" {
+    // cada uno con los suyos: si se resuelven desde varios hilos a la vez, la caché se rompe
+    const gpa = std.testing.allocator;
+    const K = 300;
+    var f: std.ArrayList(u8) = .empty;
+    defer f.deinit(gpa);
+    var x: std.ArrayList(u8) = .empty; // xref stream sin comprimir, /W [1 4 1]
+    defer x.deinit(gpa);
+    const X = struct {
+        fn put(l: *std.ArrayList(u8), t: u8, v: usize) !void {
+            try l.append(gpa, t);
+            try l.writer(gpa).writeInt(u32, @intCast(v), .big);
+            try l.append(gpa, 0);
+        }
+    };
+    try f.appendSlice(gpa, "%PDF-1.7\n");
+    try X.put(&x, 0, 0);
+    try X.put(&x, 1, f.items.len);
+    try f.appendSlice(gpa, "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n");
+    try X.put(&x, 1, f.items.len);
+    try f.print(gpa, "2 0 obj\n<</Type/Pages/Count {d}/Kids[", .{K});
+    for (0..K) |k| try f.print(gpa, "{d} 0 R ", .{3 + 6 * k});
+    try f.appendSlice(gpa, "]>>\nendobj\n");
+    for (0..K) |k| {
+        // la página 3+6k, en el object stream siguiente; detrás, sus cuatro objetos sueltos
+        const n = 3 + 6 * k;
+        var b: [160]u8 = undefined;
+        const head = try std.fmt.bufPrint(&b, "{d} 0 ", .{n});
+        const first = head.len;
+        const all = try std.fmt.bufPrint(&b, "{d} 0 <</Type/Page/Parent 2 0 R/MediaBox[0 0 {d} 9]>>", .{ n, k + 1 });
+        try X.put(&x, 2, n + 1);
+        try X.put(&x, 1, f.items.len);
+        try f.print(gpa, "{d} 0 obj\n<</Type/ObjStm/N {d} 0 R/First {d} 0 R/Filter {d} 0 R/DecodeParms {d} 0 R/Length {d}>>\nstream\n{x}>\nendstream\nendobj\n", .{ n + 1, n + 2, n + 3, n + 4, n + 5, 2 * all.len + 1, all });
+        try X.put(&x, 1, f.items.len);
+        try f.print(gpa, "{d} 0 obj\n1\nendobj\n", .{n + 2});
+        try X.put(&x, 1, f.items.len);
+        try f.print(gpa, "{d} 0 obj\n{d}\nendobj\n", .{ n + 3, first });
+        try X.put(&x, 1, f.items.len);
+        try f.print(gpa, "{d} 0 obj\n/ASCIIHexDecode\nendobj\n", .{n + 4});
+        try X.put(&x, 1, f.items.len);
+        try f.print(gpa, "{d} 0 obj\nnull\nendobj\n", .{n + 5});
+    }
+    const at = f.items.len;
+    const num = 3 + 6 * K;
+    try X.put(&x, 1, at);
+    try f.print(gpa, "{d} 0 obj\n<</Type/XRef/Size {d}/W[1 4 1]/Root 1 0 R/Length {d}>>\nstream\n", .{ num, num + 1, x.items.len });
+    try f.appendSlice(gpa, x.items);
+    try f.print(gpa, "\nendstream\nendobj\nstartxref\n{d}\n%%EOF\n", .{at});
+    for (0..8) |_| {
+        const d = try Doc.openMemory(gpa, f.items);
+        defer d.close();
+        try d.buildPageIndex();
+        try std.testing.expect(!d.reconstructed);
+        try std.testing.expectEqual(@as(usize, K), d.page_count);
+        for ([_]usize{ 0, 1, K / 2, K - 1 }) |k| {
+            const p = try d.getPage(k);
+            try std.testing.expectEqual(@as(f64, @floatFromInt(k + 1)), p.media[2]);
+        }
     }
 }
