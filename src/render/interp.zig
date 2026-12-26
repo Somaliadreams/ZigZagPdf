@@ -6835,9 +6835,10 @@ pub const Ctx = struct {
     }
 
     /// Mosaico alineado con los ejes, sin solape entre copias y de periodo no entero: se dibuja
-    /// una sola celda (4x siempre que quepa; 2x o 1x con filtrado bilineal periódico en celdas
-    /// muy grandes) y se muestrea por bandas en paralelo a través de fillWith, evitando el lienzo
-    /// 4x4 de toda la página cuando hay muchas copias o una región grande.
+    /// una sola celda (4x siempre que quepa; 2x o 1x en celdas enormes) y se muestrea con
+    /// filtrado bilineal periódico por bandas en paralelo, evitando el lienzo 4x4 de toda la
+    /// página solo cuando `fillTilingPass` sería costoso (regiones >= 2 M px, celdas enormes
+    /// en regiones >= 1 M px, o >= 256 copias).
     fn stampTilingFast(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule, tl: *const pattern.Tiling, m: Matrix, region: IRect, alpha: f64) !bool {
         const r = c.r;
         const gpa = r.gpa;
@@ -6860,13 +6861,19 @@ pub const Ctx = struct {
         if (cell_w > sx_dev + 1e-3 or cell_h > sy_dev + 1e-3) return false;
         const cr = tileCopyRange(tl, m, region) orelse return false;
         const ncopies = cr.count();
-        if (ncopies > TILE_DIRECT_MAX * 4) return false;
-        // En zonas pequeñas o con pocas copias, fillTilingPass (4x4 exacto en posición de página)
-        // ya es rápido y evita el reescalado de la celda.
-        if (ncopies < 4 and !(area >= (1 << 18) and ncopies >= 2 and sx_dev * sy_dev >= 65536.0)) return false;
-        if (area < (1 << 18) and ncopies < 16) return false;
-        // Preferir 4x (16 muestras/px, igual que fillTilingPass) siempre que la textura quepa;
-        // solo bajar a 2x o 1x (con muestreo bilineal periódico) en celdas enormes.
+        if (ncopies < 2 or ncopies > TILE_DIRECT_MAX * 4) return false;
+        // Los mosaicos de solo vectores ya van en ~10 ms y con 4x4 exacto vía fillTilingPass
+        // (Recording + defer_virtual); stampTilingFast solo entra cuando la celda contiene
+        // imágenes, sombreados, texto o flujos grandes que Recording no puede repetir.
+        const non_recordable = tl.res.get("XObject") != null or tl.res.get("Shading") != null or
+            tl.res.get("Font") != null or tl.content.len > 4096 or
+            std.mem.indexOf(u8, tl.content, "BI") != null;
+        if (!non_recordable) return false;
+        const huge_cell = area >= (1 << 20) and sx_dev * sy_dev >= 65536.0;
+        const huge_region = area >= (1 << 21) and ncopies >= 4;
+        const many_copies = area >= (1 << 18) and ncopies >= 16;
+        if (!huge_cell and !huge_region and !many_copies) return false;
+        // Preferir 4x (16 muestras/px) siempre que la textura quepa; bajar a 2x o 1x en celdas enormes.
         const S: usize = blk: {
             if (sx_dev * 4.0 <= 4096.0 and sy_dev * 4.0 <= 4096.0 and (sx_dev * 4.0) * (sy_dev * 4.0) <= @as(f64, 4 << 20)) break :blk 4;
             if (sx_dev * 2.0 <= 4096.0 and sy_dev * 2.0 <= 4096.0 and (sx_dev * 2.0) * (sy_dev * 2.0) <= @as(f64, 4 << 20)) break :blk 2;
@@ -6878,6 +6885,8 @@ pub const Ctx = struct {
         if (cw > 4096 or ch > 4096 or cw * ch > (4 << 20)) return false;
         const kx = @as(f64, @floatFromInt(cw)) / sx_dev;
         const ky = @as(f64, @floatFromInt(ch)) / sy_dev;
+        const exact_step = @abs(sx_dev * Sf - @as(f64, @floatFromInt(cw))) < 1e-4 and
+            @abs(sy_dev * Sf - @as(f64, @floatFromInt(ch))) < 1e-4;
         const ox = cell.x0;
         const oy = cell.y0;
         const to_tex = Matrix.translate(-ox, -oy).mul(Matrix.scaling(kx, ky));
@@ -6890,12 +6899,16 @@ pub const Ctx = struct {
             var sub = Ctx.init(r, &tex, tl.res, m.mul(to_tex));
             defer sub.finish();
             sub.t3_depth = c.t3_depth;
+            // Si el paso escalado no es entero, rasterizar la celda con antialiasing analítico
+            // (r.ss = 1) y muestrear con bilineal evita el desplazamiento de 1 subpíxel (64/255)
+            // que producía el doble redondeo (fillCenter + vecino más cercano).
+            const use_ss = S == 4 and exact_step;
             const old_ss = r.ss;
-            r.ss = Sf;
+            r.ss = if (use_ss) Sf else 1.0;
             defer r.ss = old_ss;
             r.depth += 1;
             defer r.depth -= 1;
-            sub.clip_center = S > 1;
+            sub.clip_center = use_ss;
             try sub.clipRect(tl.bbox);
             sub.clip_center = false;
             _ = copies_drawn.fetchAdd(1, .monotonic);
@@ -6922,6 +6935,7 @@ pub const Ctx = struct {
             kx: f64,
             ky: f64,
             S: usize,
+            exact_step: bool,
             inline fn bilinSample(r0: []const u8, r1: []const u8, px: f64, cwi: i64, wy0: f32, wy1: f32) [4]f32 {
                 const fx0 = @floor(px);
                 const tx: f32 = @floatCast(px - fx0);
@@ -7012,7 +7026,7 @@ pub const Ctx = struct {
                             @min(1.0, sa * inv_a),
                         };
                     }
-                } else {
+                } else if (sh.exact_step) {
                     var rows: [4][]const u8 = undefined;
                     inline for (0..4) |sy| {
                         const py = (yf + (@as(f64, @floatFromInt(sy)) + 0.5) * 0.25 - sh.oy) * sh.ky;
@@ -7048,10 +7062,51 @@ pub const Ctx = struct {
                         const ia: f32 = 1.0 / @as(f32, @floatFromInt(sa));
                         o.* = .{ @as(f32, @floatFromInt(sr)) * ia, @as(f32, @floatFromInt(sg)) * ia, @as(f32, @floatFromInt(sb)) * ia, @as(f32, @floatFromInt(sa)) * inv_a };
                     }
+                } else {
+                    var r0s: [4][]const u8 = undefined;
+                    var r1s: [4][]const u8 = undefined;
+                    var wy0s: [4]f32 = undefined;
+                    var wy1s: [4]f32 = undefined;
+                    inline for (0..4) |sy| {
+                        const py = (yf + (@as(f64, @floatFromInt(sy)) + 0.5) * 0.25 - sh.oy) * sh.ky - 0.5;
+                        const fy0 = @floor(py);
+                        const ty: f32 = @floatCast(py - fy0);
+                        wy0s[sy] = 1.0 - ty;
+                        wy1s[sy] = ty;
+                        const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(fy0)), chi));
+                        const iy1: usize = if (iy0 + 1 == sh.ch) 0 else iy0 + 1;
+                        r0s[sy] = sh.tex.data[iy0 * stride ..][0..stride];
+                        r1s[sy] = sh.tex.data[iy1 * stride ..][0..stride];
+                    }
+                    const inv_a: f32 = 1.0 / (16.0 * 255.0);
+                    for (out, 0..) |*o, k| {
+                        const xf: f64 = @floatFromInt(x0 + @as(i32, @intCast(k)));
+                        var pxs: [4]f64 = undefined;
+                        inline for (0..4) |sx| pxs[sx] = (xf + (@as(f64, @floatFromInt(sx)) + 0.5) * 0.25 - sh.ox) * sh.kx - 0.5;
+                        var sr: f32 = 0;
+                        var sg: f32 = 0;
+                        var sb: f32 = 0;
+                        var sa: f32 = 0;
+                        inline for (0..4) |sy| {
+                            inline for (0..4) |sx| {
+                                const s = bilinSample(r0s[sy], r1s[sy], pxs[sx], cwi, wy0s[sy], wy1s[sy]);
+                                sr += s[0];
+                                sg += s[1];
+                                sb += s[2];
+                                sa += s[3];
+                            }
+                        }
+                        if (!(sa > 0)) {
+                            o.* = .{ 0, 0, 0, 0 };
+                            continue;
+                        }
+                        const ia: f32 = 1.0 / sa;
+                        o.* = .{ @min(1.0, sr * ia), @min(1.0, sg * ia), @min(1.0, sb * ia), @min(1.0, sa * inv_a) };
+                    }
                 }
             }
         };
-        const shd = Sh{ .tex = &tex, .cw = cw, .ch = ch, .ox = ox, .oy = oy, .kx = kx, .ky = ky, .S = S };
+        const shd = Sh{ .tex = &tex, .cw = cw, .ch = ch, .ox = ox, .oy = oy, .kx = kx, .ky = ky, .S = S, .exact_step = exact_step };
         try c.fillWith(edges, rule, .{ .shader = .{ .ctx = &shd, .rowFn = Sh.row } }, alpha);
         return true;
     }
