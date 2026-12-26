@@ -283,6 +283,7 @@ const Piece = struct {
     b8: std.ArrayList(*Block) = .empty,
     end_bit: u64 = 0,
     ok: bool = false,
+    too_big: bool = false,
     reached_stop: bool = false,
     finished: bool = false, // llegó al bloque final
 
@@ -310,21 +311,23 @@ const Piece = struct {
 var n16_total = std.atomic.Value(usize).init(0);
 var n8_total = std.atomic.Value(usize).init(0);
 
-fn decodePiece(pools: *Pools, data: []const u8, p: *Piece) void {
+fn decodePiece(pools: *Pools, data: []const u8, p: *Piece, max_out: usize) void {
     p.drop(pools);
+    p.too_big = false;
     const b = pools.b16.get() orelse return;
     for (0..WIN) |i| b.buf[i] = @intCast(256 + i);
     p.b16.append(pools.gpa, b) catch {
         pools.b16.put(b);
         return;
     };
-    decodeFrom(pools, data, p, p.start);
+    decodeFrom(pools, data, p, p.start, max_out);
 }
 
 /// Sigue descomprimiendo el trozo desde `bit` (inicio de bloque), a continuación de su salida.
-fn decodeFrom(pools: *Pools, data: []const u8, p: *Piece, bit: u64) void {
+fn decodeFrom(pools: *Pools, data: []const u8, p: *Piece, bit: u64, max_out: usize) void {
     p.ok = false;
     p.reached_stop = false;
+    var out_len = p.len();
     var inf = inflate.Inflater(u16).init(data);
     var u8mode = p.b8.items.len > 0;
     var inf8: inflate.Inflater(u8) = undefined;
@@ -366,8 +369,14 @@ fn decodeFrom(pools: *Pools, data: []const u8, p: *Piece, bit: u64) void {
         const r = if (u8mode) blk: {
             const b = p.b8.items[p.b8.items.len - 1];
             const r = inf8.run(&b.buf, WIN + b.len, p.stop, true) catch return;
-            if (prof) _ = n8_total.fetchAdd(r.o - WIN - b.len, .monotonic);
+            const got = r.o - WIN - b.len;
+            if (prof) _ = n8_total.fetchAdd(got, .monotonic);
+            out_len += got;
             b.len = r.o - WIN;
+            if (out_len > max_out) {
+                p.too_big = true;
+                return;
+            }
             if (r.status == .out_full) {
                 const nb = pools.b8.get() orelse return;
                 @memcpy(nb.buf[0..WIN], b.tail());
@@ -380,9 +389,15 @@ fn decodeFrom(pools: *Pools, data: []const u8, p: *Piece, bit: u64) void {
         } else blk: {
             const b = p.b16.items[p.b16.items.len - 1];
             const r = inf.run(&b.buf, WIN + b.len, p.stop, true) catch return;
-            if (prof) _ = n16_total.fetchAdd(r.o - WIN - b.len, .monotonic);
-            since_check += r.o - WIN - b.len;
+            const got = r.o - WIN - b.len;
+            if (prof) _ = n16_total.fetchAdd(got, .monotonic);
+            since_check += got;
+            out_len += got;
             b.len = r.o - WIN;
+            if (out_len > max_out) {
+                p.too_big = true;
+                return;
+            }
             if (r.status == .out_full) {
                 const nb = pools.b16.get() orelse return;
                 @memcpy(nb.buf[0..WIN], b.tail());
@@ -457,6 +472,8 @@ pub const Opts = struct {
     workers: usize = 0,
     /// hilo de lectura anticipada en flujos enormes (con él, la entrada no se suelta por trozos)
     prefetch: bool = true,
+    /// tope de salida total: si un trozo o la cadena pasan de aquí, para con error.TooBig
+    max_out: usize = std.math.maxInt(usize),
 };
 
 fn optChunk(data: []const u8, o: Opts) usize {
@@ -592,6 +609,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
         pools: *Pools,
         pf: *Prefetch,
         inflight_max: usize,
+        max_out: usize,
         /// sacar del conjunto de trabajo la entrada ya encadenada (sin hilo de lectura anticipada)
         release_input: bool,
         released: usize = 0,
@@ -686,15 +704,16 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                 p.start = st;
                 p.stop = if (nx) |n| n.bit else null;
                 p.ok = false;
+                p.too_big = false;
                 p.reached_stop = false;
                 p.finished = false;
-                decodePiece(u.pools, u.data, p);
+                decodePiece(u.pools, u.data, p, u.max_out);
                 // se pasó del inicio siguiente (era falso): se sigue hasta el próximo, y los
                 // trozos de en medio los salta la cadena
-                while (p.ok and !p.finished and !p.reached_stop) {
+                while (p.ok and !p.finished and !p.reached_stop and !p.too_big) {
                     nx = u.nextStart(nx.?.k + 1);
                     p.stop = if (nx) |n| n.bit else null;
-                    decodeFrom(u.pools, u.data, p, p.end_bit);
+                    decodeFrom(u.pools, u.data, p, p.end_bit, u.max_out);
                 }
                 _ = u.t_dec.fetchAdd(@intCast(std.time.nanoTimestamp() - t0), .monotonic);
             } else sl.empty = true;
@@ -752,6 +771,10 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                     },
                     .block_end => {},
                     .out_full => {
+                        if (u.offset +| p.len() > u.max_out) {
+                            p.too_big = true;
+                            break;
+                        }
                         const nb = u.pools.b8.get() orelse {
                             u.oom.store(true, .release);
                             return;
@@ -795,13 +818,40 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                 }
                 const p = &sl.piece;
                 u.skip_until = sl.stop_k;
+                if (p.too_big) {
+                    if (u.sink_err == null) u.sink_err = error.TooBig;
+                    u.limit.store(0, .release);
+                    u.chain_done.store(true, .release);
+                    u.release(sl);
+                    u.free(sl);
+                    u.wake();
+                    return true;
+                }
                 if (!(p.ok and (p.finished or p.reached_stop))) {
                     u.fallback(pos, sl);
                     const nb = p.bytes();
                     u.addInflight(nb);
                     _ = u.inflight.fetchSub(sl.bytes, .acq_rel);
                     sl.bytes = nb;
+                    if (p.too_big) {
+                        if (u.sink_err == null) u.sink_err = error.TooBig;
+                        u.limit.store(0, .release);
+                        u.chain_done.store(true, .release);
+                        u.release(sl);
+                        u.free(sl);
+                        u.wake();
+                        return true;
+                    }
                     if (u.oom.load(.acquire)) continue;
+                }
+                if (u.offset +| p.len() > u.max_out) {
+                    if (u.sink_err == null) u.sink_err = error.TooBig;
+                    u.limit.store(0, .release);
+                    u.chain_done.store(true, .release);
+                    u.release(sl);
+                    u.free(sl);
+                    u.wake();
+                    return true;
                 }
                 sl.offset = u.offset;
                 sl.seq = u.ready_seq;
@@ -1014,6 +1064,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
         .pools = &pools,
         .pf = &pf,
         .inflight_max = opts.inflight_max,
+        .max_out = opts.max_out,
         .cap_backlog = opts.slots != 0,
         .release_input = opts.release_input and pf_thread == null,
         .limit = .init(nchunks),

@@ -66,6 +66,8 @@ int main(int argc, char **argv) {
     evento_abrir(dt_abrir, paginas);
 
     int errores = 0;
+    unsigned char *rgba = NULL;
+    size_t rgba_cap = 0;
     for (int i = 4; i < argc; i++) {
         char *pfin = NULL;
         long pedida = strtol(argv[i], &pfin, 10);
@@ -87,17 +89,21 @@ int main(int argc, char **argv) {
         // info.width/height: tamaño visible en puntos, con UserUnit y Rotate (612x792 si no vale)
         int wpx = 0, hpx = 0;
         encajar(info.width, info.height, (int)lado, &wpx, &hpx);
-        unsigned char *rgba = (unsigned char *)malloc((size_t)wpx * (size_t)hpx * 4u);
-        if (!rgba) {
-            evento_error("pagina", n, "sin memoria");
-            errores++;
-            continue;
+        size_t need = (size_t)wpx * (size_t)hpx * 4u;
+        if (need > rgba_cap) {
+            unsigned char *nb = (unsigned char *)realloc(rgba, need);
+            if (!nb) {
+                evento_error("pagina", n, "sin memoria");
+                errores++;
+                continue;
+            }
+            rgba = nb;
+            rgba_cap = need;
         }
         // RGBA sin relleno entre filas: el motor dibuja directamente aquí
         rc = zpdf_render_page(doc, n - 1, wpx, hpx, ZPDF_RGBA, rgba, 0);
         double dt = ahora() - tp;
         if (rc != ZPDF_OK) {
-            free(rgba);
             evento_error("pagina", n, zpdf_error_string(rc));
             errores++;
             continue;
@@ -116,9 +122,9 @@ int main(int argc, char **argv) {
                 errores++;
             }
         }
-        free(rgba);
     }
 
+    free(rgba);
     zpdf_close(doc);
     return errores ? 1 : 0;
 }

@@ -282,7 +282,11 @@ pub fn shrink(gpa: std.mem.Allocator, buf: []u8, n: usize) Error![]u8 {
 pub fn flate(gpa: std.mem.Allocator, in: []const u8, hint: usize, max_out: usize) Error![]u8 {
     // flujos grandes: en paralelo (si algo falla, el camino secuencial, más tolerante)
     if (in.len >= (4 << 20)) {
-        if (flateParallel(gpa, in, hint, max_out)) |out| return out else |e| if (e == error.OutOfMemory) return Error.OutOfMemory;
+        if (flateParallel(gpa, in, hint, max_out)) |out| return out else |e| switch (e) {
+            error.OutOfMemory => return Error.OutOfMemory,
+            error.TooBig => return Error.BadData,
+            else => {},
+        }
     }
     return inflate.inflateAlloc(gpa, in, hint, max_out) catch |e| switch (e) {
         error.OutOfMemory => Error.OutOfMemory,
@@ -306,7 +310,7 @@ fn flateParallel(gpa: std.mem.Allocator, in: []const u8, hint: usize, max_out: u
     const start = inflate.skipZlibHeader(in);
     // (`gpa` puede ser una arena, que no admite varios hilos: solo para la salida, que se entrega
     // de uno en uno; los bloques, que piden todos a la vez, del asignador general)
-    _ = try pinflate.runHint(heap.gpa, in[start..], &sk, hint);
+    _ = try pinflate.runOpts(heap.gpa, in[start..], &sk, .{ .expect = hint, .max_out = max_out });
     return sk.out.toOwnedSlice(gpa);
 }
 

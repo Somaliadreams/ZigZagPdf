@@ -188,6 +188,9 @@ fn renderNow(job: *Job) c_int {
     var pix = r.renderPage(page, job.w, job.h) catch |e| return if (e == error.OutOfMemory) ERR_MEM else ERR_RENDER;
     const in_place = direct and pix.data.ptr == job.buf;
     defer if (!in_place) pix.deinit(gpa);
+    // renderPage parte siempre de papel blanco opaco (alpha=255) y todas las composiciones
+    // preservan alpha=255: en modo RGBA directo no hace falta recorrer los 48 MB del lienzo.
+    if (in_place) return OK;
     // composición sobre blanco (el lienzo es RGBA premultiplicado), por bandas en paralelo
     const Conv = struct {
         src: []const u8,

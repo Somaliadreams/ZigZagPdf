@@ -564,6 +564,18 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
     const h = region.h();
     const big = edges.lines.items.len > 20_000 and h >= 64 and parallel.threadCount() > 1;
     if (!big) {
+        // Evitar reservas enormes de `acc` (p. ej. 50 MB a 4000 px): se trocea en franjas que caben
+        // en tl_scratch y en caché L2, manteniendo exactamente las mismas cuentas por fila (fillRows).
+        const stride = w + 2;
+        const need = stride * h + h * 2 + w + 1;
+        if (need > TL_MAX and h > 64) {
+            const sh: i32 = @intCast(@max(@as(usize, 16), @min(h, (TL_MAX / 2) / @max(stride + 2, 1))));
+            var y = region.y0;
+            while (y < region.y1) : (y += sh) {
+                try fillRows(gpa, edges, rule, .normal, region, y, @min(region.y1, y + sh), sink);
+            }
+            return;
+        }
         try fillBand(gpa, edges, rule, region, region.y0, region.y1, sink);
         return;
     }
@@ -585,7 +597,6 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
             fillRows(c.gpa, c.edges, c.rule, .normal, c.region, y0, y1, c.sink) catch c.failed.store(true, .monotonic);
         }
     };
-    _ = w;
     var ctx = Ctx{ .gpa = @import("../heap.zig").gpa, .edges = edges, .rule = rule, .region = region, .band_h = band_h, .sink = sink };
     parallel.forEach(nb, &ctx, Ctx.run);
     if (ctx.failed.load(.monotonic)) return error.OutOfMemory;

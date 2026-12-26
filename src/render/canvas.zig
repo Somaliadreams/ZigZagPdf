@@ -580,6 +580,76 @@ pub const Paint = union(enum) {
     shader: Shader,
 };
 
+/// Cobertura exacta de un rectángulo alineado con los ejes `cr` sobre un píxel `(x, y)`.
+pub inline fn rectCovAt(cr: geom.Rect, center: bool, x: i32, y: i32) f32 {
+    if (center) {
+        const cx = @as(f64, @floatFromInt(x)) + 0.5;
+        const cy = @as(f64, @floatFromInt(y)) + 0.5;
+        return if (cx >= cr.x0 and cx < cr.x1 and cy >= cr.y0 and cy < cr.y1) 1.0 else 0.0;
+    }
+    const fx: f64 = @floatFromInt(x);
+    const fy: f64 = @floatFromInt(y);
+    const cx = std.math.clamp(@min(fx + 1.0, cr.x1) - @max(fx, cr.x0), 0.0, 1.0);
+    const cy = std.math.clamp(@min(fy + 1.0, cr.y1) - @max(fy, cr.y0), 0.0, 1.0);
+    return @floatCast(cx * cy);
+}
+
+/// Multiplica `alpha[0..n]` (fila `y`, columnas `x0..x0+n`) por la cobertura exacta de `cr`.
+pub fn applyRectClip(cr: geom.Rect, center: bool, y: i32, x0: i32, alpha: []f32) void {
+    const n: i32 = @intCast(alpha.len);
+    const x1 = x0 + n;
+    if (center) {
+        const cy = @as(f64, @floatFromInt(y)) + 0.5;
+        if (!(cy >= cr.y0 and cy < cr.y1)) {
+            @memset(alpha, 0);
+            return;
+        }
+        const lx: i32 = @intFromFloat(@ceil(cr.x0 - 0.5));
+        const rx: i32 = @intFromFloat(@ceil(cr.x1 - 0.5));
+        if (lx >= x1 or rx <= x0) {
+            @memset(alpha, 0);
+            return;
+        }
+        if (lx > x0) @memset(alpha[0..@intCast(lx - x0)], 0);
+        if (rx < x1) @memset(alpha[@intCast(rx - x0)..], 0);
+        return;
+    }
+    const fy: f64 = @floatFromInt(y);
+    const cy_f = std.math.clamp(@min(fy + 1.0, cr.y1) - @max(fy, cr.y0), 0.0, 1.0);
+    if (!(cy_f > 0.0)) {
+        @memset(alpha, 0);
+        return;
+    }
+    const cy: f32 = @floatCast(cy_f);
+    if (cy < 1.0) {
+        for (alpha) |*a| a.* *= cy;
+    }
+    const xa_f = @floor(cr.x0);
+    const xb_f = @ceil(cr.x1);
+    if (@as(f64, @floatFromInt(x0)) >= cr.x0 and @as(f64, @floatFromInt(x1)) <= cr.x1) return;
+    if (!(xb_f > xa_f)) {
+        @memset(alpha, 0);
+        return;
+    }
+    const xa: i32 = if (xa_f <= @as(f64, @floatFromInt(x0))) x0 else if (xa_f >= @as(f64, @floatFromInt(x1))) x1 else @intFromFloat(xa_f);
+    const xb: i32 = if (xb_f <= @as(f64, @floatFromInt(x0))) x0 else if (xb_f >= @as(f64, @floatFromInt(x1))) x1 else @intFromFloat(xb_f);
+    if (xa > x0) @memset(alpha[0..@intCast(xa - x0)], 0);
+    if (xb < x1) @memset(alpha[@intCast(xb - x0)..], 0);
+    if (xa_f >= @as(f64, @floatFromInt(x0)) and xa_f < @as(f64, @floatFromInt(x1))) {
+        const px: i32 = @intFromFloat(xa_f);
+        const fx: f64 = @floatFromInt(px);
+        const cx: f32 = @floatCast(std.math.clamp(@min(fx + 1.0, cr.x1) - @max(fx, cr.x0), 0.0, 1.0));
+        alpha[@intCast(px - x0)] *= cx;
+    }
+    const rx_f = xb_f - 1.0;
+    if (rx_f != xa_f and rx_f >= @as(f64, @floatFromInt(x0)) and rx_f < @as(f64, @floatFromInt(x1))) {
+        const px: i32 = @intFromFloat(rx_f);
+        const fx: f64 = @floatFromInt(px);
+        const cx: f32 = @floatCast(std.math.clamp(@min(fx + 1.0, cr.x1) - @max(fx, cr.x0), 0.0, 1.0));
+        alpha[@intCast(px - x0)] *= cx;
+    }
+}
+
 /// Destino de cobertura del rasterizador: compone en el pixmap con recorte, máscara suave,
 /// alfa constante y modo de fusión.
 pub const FillSink = struct {
@@ -587,6 +657,8 @@ pub const FillSink = struct {
     paint: Paint,
     alpha: f32 = 1,
     clip: ?*const Mask = null,
+    clip_rect: ?geom.Rect = null,
+    clip_rect_center: bool = false,
     smask: ?*const Mask = null,
     blend: Blend = .normal,
     /// colores ya umbralizados de `paint.solid` por posición (y & 3, x & 3) en un lienzo de
@@ -608,7 +680,7 @@ pub const FillSink = struct {
 
     /// Tramo de cobertura 1. Devuelve false si no hay camino rápido (usar span).
     pub fn canFull(self: *const FillSink) bool {
-        return self.paint == .solid and self.alpha >= 1 and self.clip == null and self.smask == null and self.blend == .normal and self.dst.fdata == null;
+        return self.paint == .solid and self.alpha >= 1 and self.clip == null and self.clip_rect == null and self.smask == null and self.blend == .normal and self.dst.fdata == null;
     }
     pub fn spanFull(self: *const FillSink, y: i32, x0_in: i32, n_in: usize) bool {
         if (!self.canFull()) return false;
@@ -664,6 +736,7 @@ pub const FillSink = struct {
             const xs = x0 + @as(i32, @intCast(i));
             for (0..n) |k| a[k] = cov[i + k] * self.alpha;
             if (self.clip) |m| m.apply(y, xs, a[0..n]);
+            if (self.clip_rect) |cr| applyRectClip(cr, self.clip_rect_center, y, xs, a[0..n]);
             if (self.smask) |m| m.apply(y, xs, a[0..n]);
             const off: usize = @intCast((xs - self.dst.r.x0) * 4);
             const drow = self.dst.row(y)[off .. off + n * 4];

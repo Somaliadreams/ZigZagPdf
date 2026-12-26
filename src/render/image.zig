@@ -45,20 +45,18 @@ pub const Reduced = struct {
     }
 };
 
-/// Imágenes grandes ya reducidas, para las páginas que ponen la misma muchas veces al mismo tamaño
-/// (descomprimir y reducir cada vez una de 150 megapíxeles son segundos).
+/// Imágenes ya reducidas, reutilizadas entre páginas y repeticiones dentro de la misma página.
 pub const Cache = struct {
     /// `cs`: el de los recursos al que se refiere la imagen por su nombre (csKey); 0 si va en ella
-    const Key = struct { num: u32, kind: Kind, cs: usize, fx: usize, fy: usize };
+    const Key = struct { num: u32, kind: Kind, cs: usize, fx: usize, fy: usize, dhash: u64 };
     const Entry = struct { img: Reduced, w: usize, h: usize };
     /// píxeles a partir de los que se guardan, y memoria como mucho
-    const MIN_PX: usize = 1 << 20;
-    const MAX_BYTES: usize = 256 << 20;
+    pub const MIN_PX: usize = 64 << 10;
+    pub const MAX_BYTES: usize = 64 << 20;
 
     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
     bytes: usize = 0,
 
-    /// Se vacía al empezar cada página.
     pub fn clear(k: *Cache, gpa: Allocator) void {
         var it = k.map.valueIterator();
         while (it.next()) |e| gpa.free(e.img.px);
@@ -71,6 +69,21 @@ pub const Cache = struct {
         k.map.deinit(gpa);
     }
 };
+
+fn decodeHash(info: *const Info) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (0..2 * info.nc) |i| {
+        const bits: u64 = @bitCast(info.decode[i]);
+        h = (h ^ bits) *% 0x100000001b3;
+    }
+    if (info.key) |kv| {
+        for (0..2 * info.nc) |i| {
+            const bits: u64 = @bitCast(kv[i]);
+            h = (h ^ bits) *% 0x100000001b3;
+        }
+    }
+    return h;
+}
 
 /// Qué espacio de color de los recursos usa la imagen, para la clave de la caché. Si va escrito en ella,
 /// con su número de objeto basta; un nombre puede ser otro con otros recursos. (El *CS no vale: color.load
@@ -88,7 +101,7 @@ fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]u
     const gpa = c.r.gpa;
     const k = &c.r.img_cache;
     if (s.ref.num == 0 or info.w *| info.h < Cache.MIN_PX) return decodeReduced(c, d, s, info, f[0], f[1]);
-    const key = Cache.Key{ .num = s.ref.num, .kind = info.kind, .cs = csKey(c, d), .fx = f[0], .fy = f[1] };
+    const key = Cache.Key{ .num = s.ref.num, .kind = info.kind, .cs = csKey(c, d), .fx = f[0], .fy = f[1], .dhash = decodeHash(info) };
     if (k.map.get(key)) |e| {
         info.w = e.w;
         info.h = e.h;
@@ -204,6 +217,7 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
 /// Máscara de imagen pintada con un patrón: la máscara hace de recorte y el cuadrado de la
 /// imagen (`edges`) se rellena con el mosaico o el degradado, como cualquier otro path.
 fn fillStencil(c: *interp.Ctx, sh: *const ImgShader, dev: IRect, edges: *raster.Edges) !void {
+    try c.materializeClips();
     const gpa = c.r.gpa;
     const m = try canvas.Mask.init(gpa, dev, 0);
     const k = gpa.create(interp.Clip) catch |e| {
@@ -405,21 +419,46 @@ const RowSource = struct {
             const bpp = @max(1, (rs.colors * rs.bpc + 7) / 8);
             const tag = rs.praw[0];
             const cur = rs.praw[1..];
-            for (0..rs.row_bytes) |i| {
-                const a: u32 = if (i >= bpp) rs.row[i - bpp] else 0;
-                const b: u32 = rs.prev[i];
-                const cc: u32 = if (i >= bpp) rs.prev[i - bpp] else 0;
-                const x: u32 = cur[i];
-                rs.row[i] = @truncate(switch (tag) {
-                    1 => x + a,
-                    2 => x + b,
-                    3 => x + (a + b) / 2,
-                    4 => x + paeth(a, b, cc),
-                    else => x,
-                });
+            const row = rs.row;
+            const prev = rs.prev;
+            const rb = rs.row_bytes;
+            switch (tag) {
+                0 => @memcpy(row, cur[0..rb]),
+                1 => {
+                    const m = @min(bpp, rb);
+                    @memcpy(row[0..m], cur[0..m]);
+                    var i: usize = m;
+                    while (i < rb) : (i += 1) row[i] = cur[i] +% row[i - bpp];
+                },
+                2 => {
+                    var i: usize = 0;
+                    while (i + 32 <= rb) : (i += 32) {
+                        const a: @Vector(32, u8) = cur[i..][0..32].*;
+                        const b: @Vector(32, u8) = prev[i..][0..32].*;
+                        row[i..][0..32].* = a +% b;
+                    }
+                    while (i < rb) : (i += 1) row[i] = cur[i] +% prev[i];
+                },
+                3 => {
+                    const m = @min(bpp, rb);
+                    for (0..m) |i| row[i] = cur[i] +% (prev[i] >> 1);
+                    var i: usize = m;
+                    while (i < rb) : (i += 1) {
+                        row[i] = cur[i] +% @as(u8, @truncate((@as(u16, row[i - bpp]) + @as(u16, prev[i])) >> 1));
+                    }
+                },
+                4 => {
+                    const m = @min(bpp, rb);
+                    for (0..m) |i| row[i] = cur[i] +% prev[i];
+                    var i: usize = m;
+                    while (i < rb) : (i += 1) {
+                        row[i] = cur[i] +% @as(u8, @truncate(paeth(row[i - bpp], prev[i], prev[i - bpp])));
+                    }
+                },
+                else => @memcpy(row, cur[0..rb]),
             }
-            @memcpy(rs.prev, rs.row);
-            return rs.row;
+            @memcpy(prev, row);
+            return row;
         }
         const n = rs.readBytes(rs.row);
         if (n == 0) return null;
@@ -472,7 +511,9 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
         rs.streaming = true;
         const start = inflate.skipZlibHeader(s.raw);
         rs.inf = inflate.Inflater(u8).init(s.raw[start..]);
-        rs.buf = try gpa.alloc(u8, RowSource.WIN + RowSource.CHUNK);
+        const est = (row_bytes +| 1) *| info.h +| 1024;
+        const chunk = @min(RowSource.CHUNK, @max(@as(usize, 4096), est));
+        rs.buf = try gpa.alloc(u8, RowSource.WIN + chunk);
         if (parms) |p| {
             rs.pred = doc.getInt(p, "Predictor", 1);
             rs.colors = @intCast(std.math.clamp(doc.getInt(p, "Colors", 1), 1, 32));
@@ -782,6 +823,8 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
     const w2 = (w + fx - 1) / fx;
     const h2 = (h + fy - 1) / fy;
     const row_bytes = (w * info.nc * info.bpc + 7) / 8;
+    const total_bytes = h *| row_bytes;
+    if (total_bytes < (16 << 20)) return null;
     var conv = try Converter.init(gpa, info);
     defer conv.deinit(gpa);
     const acc = try gpa.alloc(u32, w2 * h2 * 4);
@@ -979,7 +1022,7 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         sink.partials.deinit(gpa);
     }
     const start = inflate.skipZlibHeader(s.raw);
-    _ = try pinflate.runUnorderedHint(gpa, s.raw[start..], &sink, row_bytes, h * row_bytes);
+    _ = try pinflate.runUnorderedOpts(gpa, s.raw[start..], &sink, row_bytes, .{ .expect = total_bytes, .max_out = total_bytes +| (1 << 20) });
     for (workers) |*wk| sink.flushWorker(wk);
     if (sink.failed) return error.OutOfMemory;
     if (conv.fast == .rgb8) {
@@ -1308,10 +1351,134 @@ const ImgShader = struct {
         }
     }
 
+    /// Una fila de color con `area` y sin giro ni máscara aparte: filas y pesos verticales una vez por fila.
+    fn areaRowColor(s: *const ImgShader, b: [2]f64, py: f64, x0: i32, out: [][4]f32) void {
+        const V = @Vector(4, f32);
+        const img = s.img;
+        const wf, const hf = img.size();
+        const v_norm = 1.0 - (s.inv.d * py + s.inv.f);
+        const ys = boxSpan(v_norm * hf, b[1], hf);
+        var rows: [8][]const u8 = undefined;
+        var wts: [8]f32 = undefined;
+        var n: usize = 0;
+        var y: usize = @intFromFloat(@min(ys[0], @ceil(hf) - 1));
+        const y1: usize = @min(img.h, @as(usize, @intFromFloat(@ceil(ys[1]))));
+        const inv_yh: f64 = 1.0 / ((ys[1] - ys[0]) * 255.0);
+        while (n < rows.len and y < y1) : (y += 1) {
+            const fy: f64 = @floatFromInt(y);
+            rows[n] = img.px[y * img.w * 4 ..][0 .. img.w * 4];
+            wts[n] = @floatCast((@min(ys[1], fy + 1.0) - @max(ys[0], fy)) * inv_yh);
+            n += 1;
+        }
+        const half_x = b[0] * 0.5;
+        const max_x_idx = @ceil(wf) - 1.0;
+        const u_step = s.inv.a * wf;
+        var uc = (s.inv.a * (@as(f64, @floatFromInt(x0)) + 0.5) + s.inv.e) * wf;
+        for (out) |*o| {
+            const xs = boxSpan(uc, b[0], wf);
+            uc += u_step;
+            const xi0: usize = @intFromFloat(@min(xs[0], max_x_idx));
+            const xi1: usize = @min(img.w, @as(usize, @intFromFloat(@ceil(xs[1]))));
+            _ = half_x;
+            var sum: V = @splat(0);
+            for (xi0..xi1) |x| {
+                var wx: f32 = 1.0;
+                if (x == xi0 or x + 1 == xi1) {
+                    const fx: f64 = @floatFromInt(x);
+                    wx = @floatCast(@min(xs[1], fx + 1.0) - @max(xs[0], fx));
+                }
+                var col_v: V = @splat(0);
+                for (rows[0..n], wts[0..n]) |r, wy| {
+                    col_v += @as(V, @floatFromInt(@as(@Vector(4, u8), r[x * 4 ..][0..4].*))) * @as(V, @splat(wy));
+                }
+                sum += col_v * @as(V, @splat(wx));
+            }
+            const inv_xw: f32 = @floatCast(1.0 / (xs[1] - xs[0]));
+            const p = @min(sum * @as(V, @splat(inv_xw)), @as(V, @splat(1.0)));
+            if (p[3] > 0) {
+                const k = 1.0 / p[3];
+                o.* = .{ p[0] * k, p[1] * k, p[2] * k, p[3] };
+            } else o.* = .{ 0, 0, 0, 0 };
+        }
+    }
+
+    /// Fila sin giro ni `area` ni máscara aparte: `y` y sus pesos se calculan una sola vez por fila.
+    fn sampleRowFast(s: *const ImgShader, py: f64, x0: i32, out: [][4]f32) void {
+        const V = @Vector(4, f32);
+        const img = s.img;
+        const wf, const hf = img.size();
+        const v = std.math.clamp(1.0 - (s.inv.d * py + s.inv.f), 0.0, 1.0);
+        const inv255: V = @splat(1.0 / 255.0);
+        const max_xi = @ceil(wf) - 1.0;
+        const u_step = s.inv.a;
+        var u_raw = s.inv.a * (@as(f64, @floatFromInt(x0)) + 0.5) + s.inv.e;
+        if (!s.smooth) {
+            const yi: usize = @intFromFloat(@min(@ceil(hf) - 1.0, @floor(v * hf)));
+            const row = img.px[yi * img.w * 4 ..][0 .. img.w * 4];
+            for (out) |*o| {
+                const u = std.math.clamp(u_raw, 0.0, 1.0);
+                u_raw += u_step;
+                const xi: usize = @intFromFloat(@min(max_xi, @floor(u * wf)));
+                const p = @as(V, @floatFromInt(@as(@Vector(4, u8), row[xi * 4 ..][0..4].*))) * inv255;
+                if (s.stencil) |col| {
+                    o.* = .{ col[0], col[1], col[2], p[3] };
+                } else if (p[3] > 0) {
+                    if (p[3] >= 1.0) {
+                        o.* = .{ p[0], p[1], p[2], 1.0 };
+                    } else {
+                        const k = 1.0 / p[3];
+                        o.* = .{ p[0] * k, p[1] * k, p[2] * k, p[3] };
+                    }
+                } else o.* = .{ 0, 0, 0, 0 };
+            }
+            return;
+        }
+        const fy = std.math.clamp(v * hf - 0.5, 0.0, @ceil(hf) - 1.0);
+        const y0: usize = @intFromFloat(@floor(fy));
+        const y1 = @min(y0 + 1, img.h - 1);
+        const ty: f32 = @floatCast(fy - @floor(fy));
+        const omy = 1.0 - ty;
+        const row0 = img.px[y0 * img.w * 4 ..][0 .. img.w * 4];
+        const row1 = img.px[y1 * img.w * 4 ..][0 .. img.w * 4];
+        for (out) |*o| {
+            const u = std.math.clamp(u_raw, 0.0, 1.0);
+            u_raw += u_step;
+            const fx = std.math.clamp(u * wf - 0.5, 0.0, max_xi);
+            const xi0: usize = @intFromFloat(@floor(fx));
+            const xi1 = @min(xi0 + 1, img.w - 1);
+            const tx: f32 = @floatCast(fx - @floor(fx));
+            const omx = 1.0 - tx;
+            const p00: V = @floatFromInt(@as(@Vector(4, u8), row0[xi0 * 4 ..][0..4].*));
+            const p10: V = @floatFromInt(@as(@Vector(4, u8), row0[xi1 * 4 ..][0..4].*));
+            const p01: V = @floatFromInt(@as(@Vector(4, u8), row1[xi0 * 4 ..][0..4].*));
+            const p11: V = @floatFromInt(@as(@Vector(4, u8), row1[xi1 * 4 ..][0..4].*));
+            const top = p00 * @as(V, @splat(omx)) + p10 * @as(V, @splat(tx));
+            const bot = p01 * @as(V, @splat(omx)) + p11 * @as(V, @splat(tx));
+            const p = (top * @as(V, @splat(omy)) + bot * @as(V, @splat(ty))) * inv255;
+            if (s.stencil) |col| {
+                o.* = .{ col[0], col[1], col[2], p[3] };
+            } else if (p[3] > 0) {
+                if (p[3] >= 1.0) {
+                    o.* = .{ p[0], p[1], p[2], 1.0 };
+                } else {
+                    const k = 1.0 / p[3];
+                    o.* = .{ p[0] * k, p[1] * k, p[2] * k, p[3] };
+                }
+            } else o.* = .{ 0, 0, 0, 0 };
+        }
+    }
+
     fn rowThunk(ctx: *const anyopaque, y: i32, x0: i32, out: [][4]f32) void {
         const s: *const ImgShader = @ptrCast(@alignCast(ctx));
         const py = @as(f64, @floatFromInt(y)) + 0.5;
-        if (s.area) |b| if (s.stencil != null and s.alpha == null and s.inv.b == 0 and s.inv.c == 0 and @max(b[0], b[1]) < 4 and @min(b[0], b[1]) >= 1) return s.areaRow(b, py, x0, out);
+        if (s.alpha == null and s.inv.b == 0 and s.inv.c == 0) {
+            if (s.area) |b| {
+                if (s.stencil != null and @max(b[0], b[1]) < 4 and @min(b[0], b[1]) >= 1) return s.areaRow(b, py, x0, out);
+                if (s.stencil == null and b[1] <= 6.5) return s.areaRowColor(b, py, x0, out);
+            } else {
+                return s.sampleRowFast(py, x0, out);
+            }
+        }
         for (out, 0..) |*o, i| {
             const px = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
             const uv = s.inv.apply(px, py);

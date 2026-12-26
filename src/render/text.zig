@@ -72,6 +72,9 @@ pub const Font = struct {
     ding: bool = false,
     /// compuesta sin incrustar: código -> Unicode, de /ToUnicode
     uni: ?*tounicode.UniMap = null,
+    /// /Encoding es un CMap predefinido Unicode (UniJIS-UTF16-H, UniGB-UCS2-H, etc.): el código
+    /// ya es el punto de código Unicode (UTF-16BE).
+    uni_direct: bool = false,
     code_gid: [256]u32 = [_]u32{0} ** 256,
     glyphs: std.AutoHashMapUnmanaged(u32, *GlyphInfo) = .empty,
     // Type3
@@ -346,12 +349,18 @@ pub const Font = struct {
         }
     }
 
+    fn isUnicodeCMap(n: []const u8) bool {
+        if (!std.mem.startsWith(u8, n, "Uni")) return false;
+        return std.mem.indexOf(u8, n, "UTF16") != null or std.mem.indexOf(u8, n, "UCS2") != null;
+    }
+
     fn loadType0(f: *Font, r: *interp.Renderer, d: Dict) !void {
         const doc = r.doc;
         const e = doc.getDictKey(d, "Encoding");
         if (e.getName()) |n| {
             f.vertical = vmetrics.verticalName(n);
             f.identity = true;
+            f.uni_direct = isUnicodeCMap(n);
         } else if (e == .stream) {
             try f.parseCMap(r, e.stream);
         }
@@ -413,7 +422,7 @@ pub const Font = struct {
     }
 
     /// Compuesta sin programa utilizable: fuente del sistema, con los caracteres que da /ToUnicode
-    /// (los CID de Identity no dicen nada fuera de la fuente original).
+    /// o directamente el código Unicode si /Encoding es Uni*-UTF16/UCS2.
     fn substituteType0(f: *Font, r: *interp.Renderer, d: Dict, cd: Dict) !void {
         const doc = r.doc;
         const tu = doc.getDictKey(d, "ToUnicode");
@@ -424,29 +433,42 @@ pub const Font = struct {
             defer tmp.deinit();
             tounicode.parseToUnicode(m, r.arena(), tmp.allocator(), doc, tu.stream, 0) catch {};
         }
-        // sin /ToUnicode solo queda el orden de glifos habitual de TrueType (gidOf)
-        if (m.isEmpty() and !(f.identity and doc.getDictKey(cd, "Subtype").isName("CIDFontType2"))) return;
+        // sin /ToUnicode ni CMap Unicode, solo queda el orden de glifos habitual de TrueType (gidOf)
+        if (m.isEmpty() and !f.uni_direct and !(f.identity and doc.getDictKey(cd, "Subtype").isName("CIDFontType2"))) return;
         const base = doc.getDictKey(cd, "BaseFont").getName() orelse doc.getDictKey(d, "BaseFont").getName() orelse "";
         var flags: i64 = 0;
         if (doc.getDictKey(cd, "FontDescriptor").getDict()) |fd| flags = doc.getInt(fd, "Flags", 0);
-        f.tt = systemFont(base, flags);
+        const ord = if (doc.getDictKey(cd, "CIDSystemInfo").getDict()) |csi| doc.getDictKey(csi, "Ordering").getString() orelse "" else "";
+        const enc_name = doc.getDictKey(d, "Encoding").getName() orelse "";
+        if (cjkSystemFont(ord, enc_name, base, flags)) |cjk| {
+            f.tt = cjk;
+        } else {
+            f.tt = systemFont(base, flags);
+        }
         f.substitute = f.tt != null;
         f.uni = m;
     }
 
     fn substituteGid(f: *const Font, code: u32, cid: u32) u32 {
         const tt = &(f.tt orelse return 0);
-        const m = f.uni orelse return 0;
         var u: u32 = 0;
-        if (m.isEmpty()) {
-            // orden estándar de Macintosh (tabla post 1.0 de OpenType): 3 es el espacio
-            if (cid >= 3 and cid <= 97) u = cid + 29;
-        } else {
-            var buf: [8]u21 = undefined;
-            const s = m.get(code, &buf) orelse return 0;
-            if (s.len == 1) u = s[0];
+        if (f.uni) |m| {
+            if (!m.isEmpty()) {
+                var buf: [8]u21 = undefined;
+                if (m.get(code, &buf)) |s| {
+                    if (s.len == 1) u = s[0];
+                }
+            }
         }
-        if (u <= ' ') return 0;
+        if (u == 0) {
+            if (f.uni_direct) {
+                u = code;
+            } else if (f.uni == null or f.uni.?.isEmpty()) {
+                // orden estándar de Macintosh (tabla post 1.0 de OpenType): 3 es el espacio
+                if (cid >= 3 and cid <= 97) u = cid + 29;
+            }
+        }
+        if (u <= ' ' or u == 0x3000) return 0;
         const gid = tt.glyphForUnicode(u);
         return if (f.vertical) gid else narrowed(tt, gid, f.width(code, cid));
     }
@@ -563,7 +585,16 @@ pub const Font = struct {
                 }
             }
         }
-        if (i + 2 <= s.len) return .{ (@as(u32, s[i]) << 8) | s[i + 1], 2 };
+        if (i + 2 <= s.len) {
+            const hi: u32 = (@as(u32, s[i]) << 8) | s[i + 1];
+            if (f.uni_direct and hi >= 0xD800 and hi <= 0xDBFF and i + 4 <= s.len) {
+                const lo: u32 = (@as(u32, s[i + 2]) << 8) | s[i + 3];
+                if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                    return .{ 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00), 4 };
+                }
+            }
+            return .{ hi, 2 };
+        }
         return .{ s[i], 1 };
     }
 
@@ -581,7 +612,25 @@ pub const Font = struct {
 
     /// Avance en milésimas de em.
     pub fn width(f: *const Font, code: u32, cid: u32) f64 {
-        if (f.kind == .type0) return f.wmap.get(cid) orelse f.dw;
+        if (f.kind == .type0) {
+            if (f.uni_direct) {
+                // En CMap Unicode predefinido (UniJIS/GB/CNS/KS-UTF16/UCS2), /W está indexado por
+                // CID de Adobe: ASCII 0x20..0x7E corresponde a CID 1..95.
+                if (code >= 0x20 and code <= 0x7E) {
+                    if (f.wmap.get(code - 31)) |w| return w;
+                }
+                if (code >= 0xFF61 and code <= 0xFF9F) return 500;
+                if (f.tt) |*tt| {
+                    const g = tt.glyphForUnicode(code);
+                    if (g != 0) {
+                        const adv = tt.advance(g);
+                        if (adv > 0) return adv;
+                    }
+                }
+                return if (code < 0x80) 500 else f.dw;
+            }
+            return f.wmap.get(cid) orelse f.dw;
+        }
         if (code < 256 and f.has_width[code]) return f.widths[code];
         return f.missing_width;
     }
@@ -814,6 +863,58 @@ fn sysAltNames(file: []const u8) [2][]const u8 {
     return .{ "", "" };
 }
 
+/// Fuente TrueType CJK del sistema cuando el diccionario pide una colección CJK (o un nombre
+/// CJK conocido). Solo acepta ficheros con contornos TrueType (`glyf.len > 0`).
+fn cjkSystemFont(ordering: []const u8, enc_name: []const u8, base: []const u8, flags: i64) ?ttf.Font {
+    const is_jp = std.mem.eql(u8, ordering, "Japan1") or std.mem.startsWith(u8, enc_name, "UniJIS") or
+        std.mem.indexOf(u8, base, "Mincho") != null or std.mem.indexOf(u8, base, "Gothic") != null or
+        std.mem.indexOf(u8, base, "Meiryo") != null or std.mem.indexOf(u8, base, "Hiragino") != null or
+        std.mem.indexOf(u8, base, "KozMin") != null or std.mem.indexOf(u8, base, "KozGo") != null or
+        std.mem.indexOf(u8, base, "Ryumin") != null or std.mem.indexOf(u8, base, "Heisei") != null;
+    const is_sc = std.mem.eql(u8, ordering, "GB1") or std.mem.startsWith(u8, enc_name, "UniGB") or
+        std.mem.indexOf(u8, base, "SimSun") != null or std.mem.indexOf(u8, base, "SimHei") != null or
+        std.mem.indexOf(u8, base, "STSong") != null or std.mem.indexOf(u8, base, "STHeiti") != null or
+        std.mem.indexOf(u8, base, "Songti") != null or std.mem.indexOf(u8, base, "PingFang") != null;
+    const is_tc = std.mem.eql(u8, ordering, "CNS1") or std.mem.startsWith(u8, enc_name, "UniCNS") or
+        std.mem.indexOf(u8, base, "MingLiU") != null or std.mem.indexOf(u8, base, "PMingLiU") != null or
+        std.mem.indexOf(u8, base, "Kai") != null;
+    const is_kr = std.mem.eql(u8, ordering, "Korea1") or std.mem.startsWith(u8, enc_name, "UniKS") or
+        std.mem.indexOf(u8, base, "Batang") != null or std.mem.indexOf(u8, base, "Dotum") != null or
+        std.mem.indexOf(u8, base, "Gulim") != null or std.mem.indexOf(u8, base, "Malgun") != null;
+    if (!is_jp and !is_sc and !is_tc and !is_kr) return null;
+    const serif = (flags & 2 != 0) or std.mem.indexOf(u8, base, "Mincho") != null or
+        std.mem.indexOf(u8, base, "Min") != null or std.mem.indexOf(u8, base, "Song") != null or
+        std.mem.indexOf(u8, base, "Ming") != null or std.mem.indexOf(u8, base, "Ryumin") != null or
+        std.mem.indexOf(u8, base, "Batang") != null or std.mem.indexOf(u8, base, "Serif") != null;
+    const bold = std.mem.indexOf(u8, base, "Bold") != null or std.mem.indexOf(u8, base, "Heavy") != null or
+        std.mem.indexOf(u8, base, "W6") != null or (flags & (1 << 18) != 0);
+    const style: u2 = @intFromBool(bold);
+    const list: []const []const u8 = switch (@import("builtin").os.tag) {
+        .windows => if (is_kr)
+            (if (serif) &.{ "batang.ttc", "malgun.ttf", "gulim.ttc" } else &.{ "malgun.ttf", "gulim.ttc", "batang.ttc" })
+        else if (is_tc)
+            (if (serif) &.{ "mingliub.ttc", "msjh.ttc", "msmincho.ttc" } else &.{ "msjh.ttc", "mingliub.ttc", "msgothic.ttc" })
+        else if (is_sc)
+            (if (serif) &.{ "simsun.ttc", "msyh.ttc", "msmincho.ttc" } else &.{ "msyh.ttc", "simhei.ttf", "simsun.ttc" })
+        else
+            (if (serif) &.{ "msmincho.ttc", "yumin.ttf", "YuGothR.ttc", "msgothic.ttc" } else &.{ "msgothic.ttc", "YuGothR.ttc", "meiryo.ttc", "msmincho.ttc" }),
+        .macos => if (is_kr)
+            &.{ "AppleSDGothicNeo.ttc", "Arial Unicode.ttf", "PingFang.ttc" }
+        else if (serif)
+            &.{ "Songti.ttc", "Arial Unicode.ttf", "PingFang.ttc", "STHeiti Light.ttc", "AppleSDGothicNeo.ttc" }
+        else
+            &.{ "PingFang.ttc", "Arial Unicode.ttf", "STHeiti Light.ttc", "STHeiti Medium.ttc", "Songti.ttc", "AppleSDGothicNeo.ttc" },
+        else => if (serif)
+            &.{ "NotoSerifCJK-Regular.ttc", "ipam.ttf", "NotoSansCJK-Regular.ttc", "ipag.ttf", "wqy-zenhei.ttc", "DroidSansFallbackFull.ttf" }
+        else
+            &.{ "NotoSansCJK-Regular.ttc", "ipag.ttf", "wqy-zenhei.ttc", "NotoSerifCJK-Regular.ttc", "DroidSansFallbackFull.ttf" },
+    };
+    for (list) |name| {
+        if (loadSys(name, style)) |t| return t;
+    }
+    return null;
+}
+
 fn loadSys(file: []const u8, style: u2) ?ttf.Font {
     sys_mutex.lock();
     defer sys_mutex.unlock();
@@ -827,7 +928,7 @@ fn loadSys(file: []const u8, style: u2) ?ttf.Font {
     const dirs: []const []const u8 = switch (@import("builtin").os.tag) {
         .windows => &.{"C:\\Windows\\Fonts\\"},
         .macos => &.{ "/System/Library/Fonts/Supplemental/", "/Library/Fonts/", "/System/Library/Fonts/" },
-        else => &.{ "/usr/share/fonts/truetype/msttcorefonts/", "/usr/share/fonts/truetype/liberation/", "/usr/share/fonts/truetype/liberation2/", "/usr/share/fonts/liberation-sans/", "/usr/share/fonts/liberation-serif/", "/usr/share/fonts/liberation-mono/", "/usr/share/fonts/TTF/" },
+        else => &.{ "/usr/share/fonts/truetype/msttcorefonts/", "/usr/share/fonts/truetype/liberation/", "/usr/share/fonts/truetype/liberation2/", "/usr/share/fonts/liberation-sans/", "/usr/share/fonts/liberation-serif/", "/usr/share/fonts/liberation-mono/", "/usr/share/fonts/opentype/noto/", "/usr/share/fonts/truetype/noto/", "/usr/share/fonts/truetype/ipafont/", "/usr/share/fonts/truetype/wqy/", "/usr/share/fonts/TTF/" },
     };
     search: for (names) |name| {
         if (name.len == 0) continue;
@@ -835,8 +936,12 @@ fn loadSys(file: []const u8, style: u2) ?ttf.Font {
             var buf: [512]u8 = undefined;
             const path = std.fmt.bufPrint(&buf, "{s}{s}", .{ dir, name }) catch continue;
             const mf = platform.MappedFile.open(@import("../heap.zig").page, path) catch continue;
-            font = ttf.Font.parseStyle(mf.data, style) catch null;
-            if (font != null) break :search;
+            if (ttf.Font.parseStyle(mf.data, style)) |parsed| {
+                if (parsed.glyf.len > 0) {
+                    font = parsed;
+                    break :search;
+                }
+            } else |_| {}
         }
     }
     if (sys_n < sys_cache.len) {
@@ -1110,19 +1215,27 @@ pub fn splat(c: *interp.Ctx, x: f64, y: f64, area: f64, rgb: [3]f32, alpha: f64)
     const ws = g.ws;
     const box = c.gs.clip_box.intersect(c.dst.r);
     c.recBad();
-    if (c.canQueueSplat()) {
+    const can_q = c.canQueueSplat() or (c.r.splat_dst == c.dst and c.gs.clip == null and c.gs.clip_pend == null and
+        c.clipRectCovers(.{ .x0 = x0, .y0 = y0, .x1 = x0 + 2, .y1 = y0 + 2 }) and
+        !c.hasSmask() and c.gs.blend == .normal and c.r.rec == null and c.r.defer_dst != c.dst);
+    if (can_q) {
         // a la cola: las mismas alfas que abajo (sin recorte ni máscara), 0 fuera de la zona
         const aq = splatAlphas(g, area, alpha, box) orelse return;
         if (c.r.queueSplat(x0, y0, aq, rgb)) return;
     }
     c.flushSplats();
+    const cl_res = c.clipMaskFor(.{ .x0 = x0, .y0 = y0, .x1 = x0 + 2, .y1 = y0 + 2 }) catch return;
+    if (cl_res == .none) return;
+    const cl_mask: ?*const canvas.Mask = if (cl_res == .mask) cl_res.mask else null;
     for (0..4) |k| {
         const px = x0 + @as(i32, @intCast(k % 2));
         const py = y0 + @as(i32, @intCast(k / 2));
         if (px < box.x0 or px >= box.x1 or py < box.y0 or py >= box.y1) continue;
         var a: [1]f32 = .{@floatCast(@min(1.0, area * ws[k]) * alpha)};
         if (!(a[0] > 0)) continue;
-        if (c.gs.clip) |cl| cl.mask.apply(py, px, &a);
+        if (cl_mask) |mk| mk.apply(py, px, &a);
+        if (c.gs.clip_rect) |cr| a[0] *= canvas.rectCovAt(cr, c.gs.clip_rect_center, px, py);
+        if (!(a[0] > 0)) continue;
         if (c.smaskFor(.{ .x0 = px, .y0 = py, .x1 = px + 1, .y1 = py + 1 })) |sm| sm.apply(py, px, &a);
         const off: usize = @intCast((px - c.dst.r.x0) * 4);
         canvas.compositeSolid(c.dst.row(py)[off .. off + 4], rgb, &a, c.gs.blend);

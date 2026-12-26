@@ -71,6 +71,18 @@ const Bits = struct {
     marker: bool = false,
 
     inline fn fill(b: *Bits) void {
+        if (b.n <= 56 and !b.marker and b.pos + 8 <= b.d.len) {
+            const w = std.mem.readInt(u64, b.d[b.pos..][0..8], .big);
+            const has_ff = ((~w -% 0x0101010101010101) & w & 0x8080808080808080) != 0;
+            if (!has_ff) {
+                const take_bytes: u32 = (64 - b.n) >> 3;
+                const take_bits: u32 = take_bytes << 3;
+                b.acc |= (w >> @intCast(64 - take_bits)) << @intCast(64 - b.n - take_bits);
+                b.n += take_bits;
+                b.pos += take_bytes;
+                return;
+            }
+        }
         while (b.n <= 56) {
             var byte: u8 = 0;
             if (!b.marker and b.pos < b.d.len) {

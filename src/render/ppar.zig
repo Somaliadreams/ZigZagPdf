@@ -923,6 +923,7 @@ fn eligibleState(c: *Ctx) bool {
     return r.cancel == null and !r.lex_only and r.rec == null and r.defer_dst == null and r.splat_dst == c.dst and
         !c.ocHidden() and c.onion == null and r.ss == 1 and r.os == 1 and !c.center_mode and
         c.gs.cvx == null and c.gs.smask == null and c.gs.smask_pend == null and c.gs.blend == .normal and
+        c.gs.clip_rect == null and c.gs.clip_pend == null and
         c.t3_depth == 0 and c.text_clip == null;
 }
 
@@ -1175,7 +1176,7 @@ pub const Pred = struct {
         const gs = &c.gs;
         // (sin recorte ni nada que otro hilo tuviera que mirar mientras el intérprete lo suelta)
         // (y con la tabla de la fuente ya hecha: los lectores solo la leen)
-        const ok = !noppar() and eligibleState(c) and gs.clip == null and staticCS(gs.fill.cs) and staticCS(gs.stroke.cs) and gs.fill.pat == .null and gs.stroke.pat == .null and fontReady(gs.font);
+        const ok = !noppar() and eligibleState(c) and gs.clip == null and gs.clip_rect == null and gs.clip_pend == null and staticCS(gs.fill.cs) and staticCS(gs.stroke.cs) and gs.fill.pat == .null and gs.stroke.pat == .null and fontReady(gs.font);
         p.mu.lock();
         defer p.mu.unlock();
         for (par.memo.items) |m| {
@@ -1270,7 +1271,7 @@ pub const Spec = struct {
     /// y el estado final. false: no vale (nada cambiado).
     pub fn adopt(sp: *Spec, c: *Ctx) !bool {
         const w = &sp.w;
-        if (!eligible(c) or !c.r.path.isEmpty() or c.gs.clip != null) return false;
+        if (!eligible(c) or !c.r.path.isEmpty() or c.gs.clip != null or c.gs.clip_rect != null or c.gs.clip_pend != null) return false;
         if (!std.meta.eql(sp.env.dst_r, c.dst.r)) return false;
         var g0 = sp.gs0;
         g0.fill = c.gs.fill;
