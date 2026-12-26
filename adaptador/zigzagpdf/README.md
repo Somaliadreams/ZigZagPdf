@@ -50,7 +50,8 @@ geometría y el dibujo; el PPM se escribe fuera.
   de píxel, la cobertura es una estimación, `1 - exp(-tinta)`; en los demás trazos finos, su área. Los
   mosaicos con celdas de hasta un píxel se pintan con su color medio. Los polígonos y textos de menos de
   un píxel dejan su área en los píxeles que tocan.
-- **Fuentes sin incrustar** (los rótulos de Helvetica del abismo): usa las del sistema (Arial,
-  Times New Roman y Courier New de `/System/Library/Fonts/Supplemental` en macOS; en Linux, las de
-  `msttcorefonts` o Liberation).
+- **Fuentes sin incrustar** (los rótulos de Helvetica del abismo y fuentes CJK con CMap Unicode):
+  usa las del sistema (Times, Helvetica, Courier, Arial, Times New Roman, Courier New y fuentes
+  TrueType CJK como PingFang/Songti/Arial Unicode en macOS; `msttcorefonts`/Liberation/Noto en
+  Linux).
 - Variables de entorno: `ZPDF_THREADS=N` fija el número de hilos; `ZPDF_NOJIT=1` desactiva el JIT.
