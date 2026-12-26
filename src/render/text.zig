@@ -867,20 +867,34 @@ fn sysAltNames(file: []const u8) [2][]const u8 {
 /// CJK conocido). Solo acepta ficheros con contornos TrueType (`glyf.len > 0`).
 fn cjkSystemFont(ordering: []const u8, enc_name: []const u8, base: []const u8, flags: i64) ?ttf.Font {
     const is_jp = std.mem.eql(u8, ordering, "Japan1") or std.mem.startsWith(u8, enc_name, "UniJIS") or
-        std.mem.indexOf(u8, base, "Mincho") != null or std.mem.indexOf(u8, base, "Gothic") != null or
+        std.mem.indexOf(u8, base, "Mincho") != null or std.mem.indexOf(u8, base, "MSGothic") != null or
+        std.mem.indexOf(u8, base, "MS-Gothic") != null or std.mem.indexOf(u8, base, "MS-PGothic") != null or
+        std.mem.indexOf(u8, base, "MSPGothic") != null or std.mem.indexOf(u8, base, "MS-UIGothic") != null or
+        std.mem.indexOf(u8, base, "YuGothic") != null or std.mem.indexOf(u8, base, "YuGo") != null or
+        std.mem.indexOf(u8, base, "GothicBBB") != null or std.mem.indexOf(u8, base, "IPAGothic") != null or
+        std.mem.indexOf(u8, base, "IPAPGothic") != null or std.mem.indexOf(u8, base, "NotoSansJP") != null or
+        std.mem.indexOf(u8, base, "NotoSerifJP") != null or std.mem.indexOf(u8, base, "NotoSansCJK") != null or
         std.mem.indexOf(u8, base, "Meiryo") != null or std.mem.indexOf(u8, base, "Hiragino") != null or
         std.mem.indexOf(u8, base, "KozMin") != null or std.mem.indexOf(u8, base, "KozGo") != null or
         std.mem.indexOf(u8, base, "Ryumin") != null or std.mem.indexOf(u8, base, "Heisei") != null;
     const is_sc = std.mem.eql(u8, ordering, "GB1") or std.mem.startsWith(u8, enc_name, "UniGB") or
         std.mem.indexOf(u8, base, "SimSun") != null or std.mem.indexOf(u8, base, "SimHei") != null or
         std.mem.indexOf(u8, base, "STSong") != null or std.mem.indexOf(u8, base, "STHeiti") != null or
-        std.mem.indexOf(u8, base, "Songti") != null or std.mem.indexOf(u8, base, "PingFang") != null;
+        std.mem.indexOf(u8, base, "Songti") != null or std.mem.indexOf(u8, base, "PingFang") != null or
+        std.mem.indexOf(u8, base, "YaHei") != null or std.mem.indexOf(u8, base, "FangSong") != null or
+        std.mem.indexOf(u8, base, "KaiTi") != null or std.mem.indexOf(u8, base, "STKaiti") != null or
+        std.mem.indexOf(u8, base, "NotoSansSC") != null or std.mem.indexOf(u8, base, "NotoSerifSC") != null;
     const is_tc = std.mem.eql(u8, ordering, "CNS1") or std.mem.startsWith(u8, enc_name, "UniCNS") or
         std.mem.indexOf(u8, base, "MingLiU") != null or std.mem.indexOf(u8, base, "PMingLiU") != null or
-        std.mem.indexOf(u8, base, "Kai") != null;
+        std.mem.indexOf(u8, base, "DFKai") != null or std.mem.indexOf(u8, base, "BiauKai") != null or
+        std.mem.indexOf(u8, base, "JhengHei") != null or std.mem.indexOf(u8, base, "NotoSansTC") != null or
+        std.mem.indexOf(u8, base, "NotoSerifTC") != null;
     const is_kr = std.mem.eql(u8, ordering, "Korea1") or std.mem.startsWith(u8, enc_name, "UniKS") or
         std.mem.indexOf(u8, base, "Batang") != null or std.mem.indexOf(u8, base, "Dotum") != null or
-        std.mem.indexOf(u8, base, "Gulim") != null or std.mem.indexOf(u8, base, "Malgun") != null;
+        std.mem.indexOf(u8, base, "Gulim") != null or std.mem.indexOf(u8, base, "Malgun") != null or
+        std.mem.indexOf(u8, base, "AppleSDGothic") != null or std.mem.indexOf(u8, base, "AppleGothic") != null or
+        std.mem.indexOf(u8, base, "NanumGothic") != null or std.mem.indexOf(u8, base, "NotoSansKR") != null or
+        std.mem.indexOf(u8, base, "NotoSerifKR") != null;
     if (!is_jp and !is_sc and !is_tc and !is_kr) return null;
     const serif = (flags & 2 != 0) or std.mem.indexOf(u8, base, "Mincho") != null or
         std.mem.indexOf(u8, base, "Min") != null or std.mem.indexOf(u8, base, "Song") != null or
@@ -1318,6 +1332,14 @@ fn dropColors(a: Allocator, data: []const u8) ![]const u8 {
     if (done == 0) return data;
     try out.appendSlice(a, data[done..]);
     return out.items;
+}
+
+test "cjkSystemFont: no confunde fuentes latinas con Gothic o Kai" {
+    try std.testing.expect(cjkSystemFont("", "", "CenturyGothic", 0) == null);
+    try std.testing.expect(cjkSystemFont("", "", "CenturyGothic-Bold", 0) == null);
+    try std.testing.expect(cjkSystemFont("", "", "FranklinGothic-Medium", 0) == null);
+    try std.testing.expect(cjkSystemFont("", "", "TradeGothicLTStd", 0) == null);
+    try std.testing.expect(cjkSystemFont("", "", "Kairo-Regular", 0) == null);
 }
 
 test "Type 3: tras d1 no cuentan los colores" {

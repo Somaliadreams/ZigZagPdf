@@ -17,6 +17,9 @@ pub const Pixmap = struct {
     /// cada muestra con un umbral ordenado según su sitio dentro del píxel, y no redondeando; así
     /// la media de las 16 no arrastra el redondeo de cada una.
     dither: bool = false,
+    /// Marca por fila (1 byte/fila) en lienzos de grupo reutilizados: cualquier escritura vía
+    /// `row(y)` enciende su fila para componer y limpiar solo las filas tocadas.
+    dirty: ?[]u8 = null,
 
     pub fn init(gpa: std.mem.Allocator, r: IRect) !Pixmap {
         const n = r.area() * 4;
@@ -33,14 +36,19 @@ pub const Pixmap = struct {
         p.* = undefined;
     }
     pub fn fill(p: *Pixmap, rgba: [4]u8) void {
+        if (p.dirty) |d| @memset(d, 1);
         // un solo valor (el blanco de cada página): memset, que va a lo ancho de la memoria
         if (rgba[0] == rgba[1] and rgba[1] == rgba[2] and rgba[2] == rgba[3]) return @memset(p.data, rgba[0]);
         var i: usize = 0;
         while (i < p.data.len) : (i += 4) @memcpy(p.data[i .. i + 4], &rgba);
     }
     pub inline fn row(p: *const Pixmap, y: i32) []u8 {
+        const yi: usize = @intCast(y - p.r.y0);
+        if (p.dirty) |d| {
+            if (@atomicLoad(u8, &d[yi], .monotonic) == 0) @atomicStore(u8, &d[yi], 1, .monotonic);
+        }
         const w = p.r.w();
-        const off = @as(usize, @intCast(y - p.r.y0)) * w * 4;
+        const off = yi * w * 4;
         return p.data[off .. off + w * 4];
     }
 };

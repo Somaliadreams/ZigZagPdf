@@ -590,3 +590,219 @@ test "contenido: con mezclas en los recursos la página sale igual, también con
     // (cada capa redondea a 8 bits en un lienzo y en el otro)
     try std.testing.expect(max <= 4);
 }
+
+test "contenido: recorte exterior no rectangular con 1600 q...W n...Q dentro reutiliza la máscara" {
+    var d = Doc{};
+    // recorte exterior triangular (no rectangular)
+    try d.add("50 50 m 550 50 l 300 550 l h W n\n", .{});
+    // 1600 recortes interiores no rectangulares dentro de q…Q
+    for (0..1600) |i| {
+        const x = @as(f64, @floatFromInt(120 + (i % 40) * 9));
+        const y = @as(f64, @floatFromInt(80 + (i / 40) * 9));
+        try d.add("q {d:.1} {d:.1} m {d:.1} {d:.1} l {d:.1} {d:.1} l h W n 1 0 0 rg {d:.1} {d:.1} 12 12 re f Q\n", .{
+            x, y, x + 12, y, x + 6, y + 12, x, y,
+        });
+    }
+    const t0 = std.time.nanoTimestamp();
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    const elapsed_ms = @divTrunc(std.time.nanoTimestamp() - t0, std.time.ns_per_ms);
+    // antes de reutilizar ClipPend.full_clip tardaba ~16 s; ahora debe ir en milisegundos
+    try std.testing.expect(elapsed_ms < 5000);
+    // dentro del triángulo exterior hay rojo sólido (base de triángulo en x=300..312, y=143..155 -> píxel 102, 151);
+    // fuera del triángulo exterior (esquina superior izquierda) sigue blanco
+    try expectRgb(img, 102, 151, .{ 255, 0, 0 });
+    try expectRgb(img, 10, 10, .{ 255, 255, 255 });
+}
+
+test "imagen: >16 MB con >1 MB de datos sobrantes en Flate se dibuja bien" {
+    // Flujo zlib válido (Huffman fijo): 3 bytes [255, 0, 0] + 75000 copias de 258 bytes (dist=3)
+    // = 19.350.003 bytes (> 2400*2400*3 = 17.280.000 por más de 2 MB).
+    var z: Out = .empty;
+    defer z.deinit(gpa);
+    try z.appendSlice(gpa, &.{ 0x78, 0x01 }); // zlib header
+    var bits: u64 = 0;
+    var nbits: u6 = 0;
+    const put = struct {
+        fn f(out: *Out, b: *u64, nb: *u6, val: u64, n: u6) !void {
+            b.* |= val << nb.*;
+            nb.* += n;
+            while (nb.* >= 8) {
+                try out.append(gpa, @truncate(b.*));
+                b.* >>= 8;
+                nb.* -= 8;
+            }
+        }
+    }.f;
+    try put(&z, &bits, &nbits, 0b011, 3); // BFINAL=1, BTYPE=01 (fixed Huffman)
+    try put(&z, &bits, &nbits, 0b111111111, 9); // literal 255
+    try put(&z, &bits, &nbits, 0b00001100, 8); // literal 0
+    try put(&z, &bits, &nbits, 0b00001100, 8); // literal 0
+    for (0..75000) |_| {
+        try put(&z, &bits, &nbits, 0b10100011, 8); // sym 285 (len=258)
+        try put(&z, &bits, &nbits, 0b01000, 5); // dist code 2 (dist=3)
+    }
+    try put(&z, &bits, &nbits, 0, 7); // EOB 256
+    if (nbits > 0) try z.append(gpa, @truncate(bits));
+    try z.appendSlice(gpa, &.{ 0, 0, 0, 0 }); // adler32 placeholder
+
+    var im: Out = .empty;
+    defer im.deinit(gpa);
+    try im.print(gpa, "<</Type/XObject/Subtype/Image/Width 2400/Height 2400/BitsPerComponent 8/ColorSpace/DeviceRGB/Filter/FlateDecode/Length {d}>>\nstream\n", .{z.items.len});
+    try im.appendSlice(gpa, z.items);
+    try im.appendSlice(gpa, "\nendstream");
+
+    var d = Doc{};
+    defer d.c.deinit(gpa);
+    try d.add("600 0 0 600 0 0 cm /I Do\n", .{});
+    var p = try d.pdf("/XObject<</I 5 0 R>>", "", &.{im.items});
+    defer p.deinit(gpa);
+    var err: [128]u8 = undefined;
+    const h = capi.zpdf_open_memory(p.items.ptr, p.items.len, &err, err.len) orelse return error.OpenFailed;
+    defer capi.zpdf_close(h);
+    const L = 200;
+    const img = try gpa.alloc(u8, L * L * 3);
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, L, L, capi.FMT_RGB, img.ptr, 0));
+    try expectRgb(img, 100, 100, .{ 255, 0, 0 });
+}
+
+test "contenido: segundo dibujo de la misma página es idéntico bit a bit con caché de grupos" {
+    const grp = "<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/I true>>/Length 44>>\nstream\n0.2 0.5 0.8 rg 10 10 m 90 25 l 50 90 l h f\nendstream";
+    var d = Doc{};
+    defer d.c.deinit(gpa);
+    for (0..4) |i| {
+        try d.add("q 1 0 0 1 {d} 100 cm /G Do Q\n", .{i * 120 + 20});
+    }
+    var p = try d.pdf("/XObject<</G 5 0 R>>", "", &.{grp});
+    defer p.deinit(gpa);
+    var err: [128]u8 = undefined;
+    const h = capi.zpdf_open_memory(p.items.ptr, p.items.len, &err, err.len) orelse return error.OpenFailed;
+    defer capi.zpdf_close(h);
+    const L = 200;
+    const a = try gpa.alloc(u8, L * L * 3);
+    defer gpa.free(a);
+    const b = try gpa.alloc(u8, L * L * 3);
+    defer gpa.free(b);
+    try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, L, L, capi.FMT_RGB, a.ptr, 0));
+    try std.testing.expectEqual(@as(c_int, 0), capi.zpdf_render_page(h, 0, L, L, capi.FMT_RGB, b.ptr, 0));
+    try std.testing.expect(std.mem.eql(u8, a, b));
+}
+
+test "contenido: mosaico dentro de otro con celda menor de 1 px sale rojo y no morado" {
+    // P2 (obj 5): mitad izquierda roja, mitad derecha azul, periodo 1x1
+    const p2_s = "1 0 0 rg 0 0 0.5 1 re f 0 0 1 rg 0.5 0 0.5 1 re f";
+    const p2 = std.fmt.comptimePrint(
+        "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 1 1]/XStep 1/YStep 1/Length {d}>>\nstream\n{s}\nendstream",
+        .{ p2_s.len, p2_s },
+    );
+    // P1 (obj 6): periodo 1x1 (a 200 px sobre 600 pt -> 0.33 px < 1 px!), pinta solo la mitad
+    // izquierda [0, 0.5] con P2 (donde P2 es rojo) y nada/rojo en la otra mitad: resultado rojo
+    const p1_s = "/Pattern cs /P2 scn 0 0 0.5 1 re f 1 0 0 rg 0.5 0 0.5 1 re f";
+    const p1 = std.fmt.comptimePrint(
+        "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 1 1]/XStep 1/YStep 1/Resources<</Pattern<</P2 5 0 R>>>>/Length {d}>>\nstream\n{s}\nendstream",
+        .{ p1_s.len, p1_s },
+    );
+    var d = Doc{};
+    try d.add("/Pattern cs /P1 scn 0 0 600 600 re f\n", .{});
+    const img = try d.check("/Pattern<</P1 6 0 R>>", "", &.{ p2, p1 });
+    defer gpa.free(img);
+    // debe ser rojo puro (255, 0, 0), no morado (~191, 0, 64)
+    try expectRgb(img, 100, 100, .{ 255, 0, 0 });
+}
+
+test "contenido: rendijas finas como segundo recorte no desaparecen" {
+    var d = Doc{};
+    // primer recorte no rectangular (triángulo grande)
+    try d.add("q 30 30 m 570 30 l 300 570 l h W n\n", .{});
+    // segundo recorte: rendija fina no rectangular de 0.6 pt (0.2 px a 200/600) horizontal
+    try d.add("q 100 150.3 m 500 150.3 l 500 150.9 l 100 150.9 l h W n 0 0 0 rg 0 0 600 600 re f Q\n", .{});
+    // y una rendija diagonal fina (0.6 pt = 0.2 px de grosor, caja grande)
+    try d.add("q 200 100 m 400 300 l 399.5 300.5 l 199.5 100.5 l h W n 0 0 0 rg 0 0 600 600 re f Q Q\n", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    // en y = 200 - 150/3 = 150, debe haber tinta (no todo blanco 255)
+    var min_h: u8 = 255;
+    for (148..153) |y| {
+        const px = img[(y * 200 + 100) * 3];
+        if (px < min_h) min_h = px;
+    }
+    try std.testing.expect(min_h < 245);
+    // en la diagonal alrededor de (300, 200) -> píxel (100, 133), también debe haber tinta
+    var min_d: u8 = 255;
+    for (131..136) |y| {
+        for (98..103) |x| {
+            const px = img[(y * 200 + x) * 3];
+            if (px < min_d) min_d = px;
+        }
+    }
+    try std.testing.expect(min_d < 245);
+}
+
+test "contenido: tramas finas en un solo path salen negras y no grises" {
+    var d = Doc{};
+    // 10000 líneas paralelas horizontales en un solo path (20000 verbos >= THIN_PAR_MIN):
+    // en 200/600 px/pt, 0.03 pt = 0.01 px de grosor, paso 0.03 pt = 0.01 px -> tinta exacta 1.0 (negro)
+    try d.add("0 0 0 RG 0.03 w\n", .{});
+    for (0..1000) |i| {
+        for (0..10) |j| {
+            const y = 100.0 + @as(f64, @floatFromInt(i * 10 + j)) * 0.03;
+            try d.add("100 {d:.3} m 500 {d:.3} l\n", .{ y, y });
+        }
+    }
+    try d.add("S\n", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    // y = 250 pt -> fila 200 - 83 = 117; con 1-exp(-1) saldría gris (~94); debe ser negro (<= 15)
+    const p = img[(117 * 200 + 100) * 3];
+    try std.testing.expect(p <= 15);
+}
+
+test "contenido: muchos grupos de transparencia (elisión directa y pool) salen exactos" {
+    // 200 grupos distintos con BBox de página entera: 100 con ca=1 (elididos) y 100 con ca=0.5 (pool)
+    const g1 = "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/I true>>/Length 31>>\nstream\n1 0 0 rg 100 100 120 120 re f\nendstream";
+    const g2 = "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/I true>>/Length 31>>\nstream\n0 0 1 rg 350 100 120 120 re f\nendstream";
+    var d = Doc{};
+    try d.add("/G1 Do /A gs /G2 Do\n", .{});
+    const img = try d.check("/ExtGState<</A<</ca 0.5>>>>/XObject<</G1 5 0 R/G2 6 0 R>>", "", &.{ g1, g2 });
+    defer gpa.free(img);
+    // G1 rojo sólido en (150, 150) -> píxel (50, 150)
+    try expectRgb(img, 50, 150, .{ 255, 0, 0 });
+    // G2 azul al 50% sobre blanco en (410, 150) -> píxel (136, 150) -> (128, 128, 255)
+    try expectRgb(img, 136, 150, .{ 128, 128, 255 });
+}
+
+test "contenido: guiones cortos en muchos subpaths no salen demasiado claros" {
+    // 1) Muchos subpaths cortos (longitud 1.0 pt <= primer guion 1.0 pt) con periodo 2.0 pt (< 1 px a 200/600):
+    // cada subpath reinicia la fase del guion a 0, así que todos se pintan enteros (no al 50 %).
+    var d = Doc{};
+    try d.add("0 0 0 RG 3 w [1 1] 0 d\n", .{});
+    for (0..200) |row| {
+        const y = 150.0 + @as(f64, @floatFromInt(row)) * 1.5;
+        for (0..100) |col| {
+            const x = 150.0 + @as(f64, @floatFromInt(col)) * 1.0;
+            try d.add("{d:.1} {d:.1} m {d:.1} {d:.1} l\n", .{ x, y, x + 1.0, y });
+        }
+    }
+    try d.add("S\n", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    // zona interior completamente negra (<= 20), no gris al 50% (~128)
+    try std.testing.expect(img[(100 * 200 + 66) * 3] <= 20);
+
+    // 2) Trazos finos (< 1 px) con guiones subpíxel en coordenadas enteras: no deben desaparecer por center_mode
+    var d2 = Doc{};
+    try d2.add("0 0 0 RG 1.5 w [0.6 0.6] 0 d\n", .{}); // 1.5 pt = 0.5 px; periodo 1.2 pt = 0.4 px
+    for (0..60) |i| {
+        const y = 150.0 + @as(f64, @floatFromInt(i)) * 3.0; // exact integer device y
+        try d2.add("60 {d:.1} m 540 {d:.1} l\n", .{ y, y });
+    }
+    try d2.add("S\n", .{});
+    const img2 = try d2.check("", "", &.{});
+    defer gpa.free(img2);
+    // suma de tinta en la columna central x=100 sobre las 60 filas: ~25% por fila (0.5 px * 0.5 ink) -> media ~191, no 255!
+    var sum: usize = 0;
+    for (90..150) |y| sum += img2[(y * 200 + 100) * 3];
+    const avg = sum / 60;
+    try std.testing.expect(avg < 220 and avg > 150);
+}

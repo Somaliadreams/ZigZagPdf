@@ -858,6 +858,7 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         workers: []Worker,
         mu: std.Thread.Mutex = .{},
         partials: std.ArrayList(Partial) = .empty,
+        received: std.atomic.Value(usize) = .init(0),
         failed: bool = false,
 
         const Partial = struct { y: usize, buf: []u8, filled: usize };
@@ -867,6 +868,7 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
             const total = sk.h * rb;
             if (offset >= total) return;
             var b = bytes_in[0..@min(bytes_in.len, total - offset)];
+            _ = sk.received.fetchAdd(b.len, .monotonic);
             var off = offset;
             if (sk.conv.fast == .rgb8) {
                 const st = sk.state(wi) orelse return;
@@ -1022,7 +1024,10 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         sink.partials.deinit(gpa);
     }
     const start = inflate.skipZlibHeader(s.raw);
-    _ = try pinflate.runUnorderedOpts(gpa, s.raw[start..], &sink, row_bytes, .{ .expect = total_bytes, .max_out = total_bytes +| (1 << 20) });
+    const max_out = @min(@max(total_bytes *| 2, 64 << 20), 1 << 33);
+    _ = pinflate.runUnorderedOpts(gpa, s.raw[start..], &sink, row_bytes, .{ .expect = total_bytes, .max_out = max_out }) catch |e| {
+        if (e != error.TooBig or sink.received.load(.monotonic) < total_bytes) return e;
+    };
     for (workers) |*wk| sink.flushWorker(wk);
     if (sink.failed) return error.OutOfMemory;
     if (conv.fast == .rgb8) {

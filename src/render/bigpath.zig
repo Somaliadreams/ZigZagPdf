@@ -235,6 +235,7 @@ pub const Big = struct {
     /// bloques guardados (modo almacén)
     store: std.ArrayList(Path) = .empty,
     nverbs: usize = 0,
+    dir_stats: raster.DirStats = .{},
     // cola de bloques para el hilo: los primeros `nprep`, ya preparados, suman sus bandas en la
     // ronda siguiente; a la vez (como tareas del mismo reparto) se preparan los que les siguen
     mu: std.Thread.Mutex = .{},
@@ -365,6 +366,7 @@ pub const Big = struct {
         path.verbs.items.len = sv;
         path.pts.items.len = sp;
         const blk = Path{ .verbs = path.verbs, .pts = path.pts };
+        if (b.p.thin_ok) b.dir_stats.addPath(&blk, b.p.m);
         // el path sigue con el resto (punto actual e inicio no cambian)
         path.verbs = nxt.verbs;
         path.pts = nxt.pts;
@@ -473,6 +475,7 @@ pub const Big = struct {
         defer last.deinitData(b.gpa);
         const one = [1]*Prep{&last};
         if (path.verbs.items.len > 0) {
+            if (b.p.thin_ok) b.dir_stats.addPath(path, b.p.m);
             last.blk = path.*;
             defer last.blk = .{};
             try b.runRound(&.{}, &one);
@@ -1216,17 +1219,19 @@ pub const Big = struct {
 
     /// Tinta del trazo fino, como thinStroke.
     pub fn emitThin(b: *Big, sink: anytype) !void {
+        const crowded = !b.dir_stats.isHatch();
         const Fin = struct {
             b: *Big,
             sink: @TypeOf(sink),
+            crowded: bool,
             failed: std.atomic.Value(bool) = .init(false),
             fn run(j: *@This(), bi: usize) void {
                 const bb = j.b;
                 const lo = bi * BH;
-                raster.thinFinish(@import("../heap.zig").gpa, &bb.thin.?.base, bb.p.region, j.sink, lo, @min(bb.h, lo + BH), true) catch j.failed.store(true, .monotonic);
+                raster.thinFinish(@import("../heap.zig").gpa, &bb.thin.?.base, bb.p.region, j.sink, lo, @min(bb.h, lo + BH), j.crowded) catch j.failed.store(true, .monotonic);
             }
         };
-        var fin = Fin{ .b = b, .sink = sink };
+        var fin = Fin{ .b = b, .sink = sink, .crowded = crowded };
         parallel.forEach(b.nb, &fin, Fin.run);
         if (fin.failed.load(.monotonic)) return error.OutOfMemory;
     }

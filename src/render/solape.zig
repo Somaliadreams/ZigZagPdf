@@ -155,8 +155,9 @@ fn band(edges: *const Edges, rule: FillRule, region: IRect, y0: i32, y1: i32, si
     defer act.deinit(gpa);
     var xs: std.ArrayList(Cross) = .empty;
     defer xs.deinit(gpa);
-    // ordenar n cruces cuesta más que recorrer las casillas a partir de unos w cruces
-    const many = @max(64, w);
+    // ordenar los cruces exactos evita la cuantización de BINS=16 en tramas muy finas;
+    // solo se pasa a casillas en filas patológicas con decenas de miles de cruces
+    const many = @max(16384, w * 16);
 
     var next: usize = 0;
     for (0..h) |y| {

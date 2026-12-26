@@ -54,6 +54,9 @@ pub const ClipPend = struct {
     region: IRect,
     mask: ?*Mask = null,
     full: bool = false,
+    /// Máscara completa compartida cuando un recorte exterior diferido se materializa dentro de q…Q.
+    full_clip: ?*Clip = null,
+    mat_count: u32 = 0,
 };
 
 pub const PaintState = struct {
@@ -1448,6 +1451,17 @@ pub const Renderer = struct {
     img_cache: image.Cache = .{},
     /// recursos ya mirados por pageBlends
     blend_seen: std.AutoHashMapUnmanaged(usize, bool) = .empty,
+    /// recursos ya mirados por anyBlend (ExtGState con modo distinto de Normal)
+    res_blend: std.AutoHashMapUnmanaged(usize, bool) = .empty,
+    /// Búferes pre-puestos a cero para grupos de transparencia y máscaras alfa, reutilizados
+    /// entre grupos de la página para evitar reservas del SO y borrados repetidos.
+    group_pool: [8]GroupBuf = undefined,
+    group_pool_n: usize = 0,
+    group_pool_bytes: usize = 0,
+    /// Búferes sin inicializar para copias de fondo en drawGroupBackdrop (evita faltas de página).
+    backdrop_pool: [4]GroupBuf = undefined,
+    backdrop_pool_n: usize = 0,
+    backdrop_pool_bytes: usize = 0,
     /// texturas de celda ya dibujadas
     tile_tex: std.AutoHashMapUnmanaged(pattern.TexKey, *Pixmap) = .empty,
     tile_tex_bytes: usize = 0,
@@ -1521,9 +1535,117 @@ pub const Renderer = struct {
         return .{ .gpa = gpa, .arena_state = std.heap.ArenaAllocator.init(gpa), .doc = doc, .group_cache = !std.process.hasEnvVarConstant("ZPDF_NOCACHE"), .lex_only = std.process.hasEnvVarConstant("ZPDF_LEXONLY"), .tex_small = std.process.hasEnvVarConstant("ZPDF_TEX"), .no_ss = std.process.hasEnvVarConstant("ZPDF_NOSS"), .no_defer = std.process.hasEnvVarConstant("ZPDF_NODEFER"), .no_rec = std.process.hasEnvVarConstant("ZPDF_NOREC"), .avg_k = if (std.process.getEnvVarOwned(@import("../heap.zig").page, "ZPDF_AVGK")) |v| (std.fmt.parseFloat(f64, v) catch 1) else |_| 1 };
     }
 
+    const GroupBuf = struct { data: []u8, dirty: []u8 };
+    const GROUP_POOL_MAX_BYTES: usize = 64 << 20;
+
+    fn borrowGroupPix(r: *Renderer, dev: IRect) !struct { pix: Pixmap, slot: GroupBuf } {
+        const need = dev.area() * 4;
+        const h = dev.h();
+        var best: ?usize = null;
+        for (0..r.group_pool_n) |i| {
+            const len = r.group_pool[i].data.len;
+            if (len >= need) {
+                if (best == null or len < r.group_pool[best.?].data.len) best = i;
+            }
+        }
+        var slot: GroupBuf = undefined;
+        if (best) |bi| {
+            slot = r.group_pool[bi];
+            r.group_pool_n -= 1;
+            r.group_pool[bi] = r.group_pool[r.group_pool_n];
+            r.group_pool_bytes -= slot.data.len;
+            if (slot.dirty.len < h) {
+                const nd = try r.gpa.alloc(u8, h);
+                r.gpa.free(slot.dirty);
+                slot.dirty = nd;
+            }
+        } else {
+            const d = try r.gpa.alloc(u8, need);
+            errdefer r.gpa.free(d);
+            if (!@import("../heap.zig").freshZero(r.gpa, need)) @memset(d, 0);
+            const dirty = try r.gpa.alloc(u8, h);
+            slot = .{ .data = d, .dirty = dirty };
+        }
+        @memset(slot.dirty[0..h], 0);
+        return .{ .pix = .{ .r = dev, .data = slot.data[0..need], .dirty = slot.dirty[0..h] }, .slot = slot };
+    }
+
+    fn returnGroupPix(r: *Renderer, pix: *Pixmap, slot: GroupBuf) void {
+        if (r.group_pool_n < r.group_pool.len and r.group_pool_bytes + slot.data.len <= GROUP_POOL_MAX_BYTES) {
+            const wb = pix.r.w() * 4;
+            const h = pix.r.h();
+            const d = slot.dirty[0..h];
+            for (0..h) |yi| {
+                if (d[yi] != 0) @memset(slot.data[yi * wb ..][0..wb], 0);
+            }
+            r.group_pool[r.group_pool_n] = slot;
+            r.group_pool_n += 1;
+            r.group_pool_bytes += slot.data.len;
+        } else {
+            r.gpa.free(slot.data);
+            r.gpa.free(slot.dirty);
+        }
+        pix.* = undefined;
+    }
+
+    fn borrowBackdropPix(r: *Renderer, dev: IRect) !struct { pix: Pixmap, slot: GroupBuf } {
+        const need = dev.area() * 4;
+        const h = dev.h();
+        var best: ?usize = null;
+        for (0..r.backdrop_pool_n) |i| {
+            const len = r.backdrop_pool[i].data.len;
+            if (len >= need) {
+                if (best == null or len < r.backdrop_pool[best.?].data.len) best = i;
+            }
+        }
+        var slot: GroupBuf = undefined;
+        if (best) |bi| {
+            slot = r.backdrop_pool[bi];
+            r.backdrop_pool_n -= 1;
+            r.backdrop_pool[bi] = r.backdrop_pool[r.backdrop_pool_n];
+            r.backdrop_pool_bytes -= slot.data.len;
+            if (slot.dirty.len < h) {
+                const nd = try r.gpa.alloc(u8, h);
+                r.gpa.free(slot.dirty);
+                slot.dirty = nd;
+            }
+        } else {
+            const d = try r.gpa.alloc(u8, need);
+            errdefer r.gpa.free(d);
+            const dirty = try r.gpa.alloc(u8, h);
+            slot = .{ .data = d, .dirty = dirty };
+        }
+        return .{ .pix = .{ .r = dev, .data = slot.data[0..need] }, .slot = slot };
+    }
+
+    fn returnBackdropPix(r: *Renderer, pix: *Pixmap, slot: GroupBuf) void {
+        if (r.backdrop_pool_n < r.backdrop_pool.len and r.backdrop_pool_bytes + slot.data.len <= GROUP_POOL_MAX_BYTES) {
+            r.backdrop_pool[r.backdrop_pool_n] = slot;
+            r.backdrop_pool_n += 1;
+            r.backdrop_pool_bytes += slot.data.len;
+        } else {
+            r.gpa.free(slot.data);
+            r.gpa.free(slot.dirty);
+        }
+        pix.* = undefined;
+    }
+
     pub fn deinit(r: *Renderer) void {
         r.img_cache.deinit(r.gpa);
         r.blend_seen.deinit(r.gpa);
+        r.res_blend.deinit(r.gpa);
+        for (0..r.group_pool_n) |i| {
+            r.gpa.free(r.group_pool[i].data);
+            r.gpa.free(r.group_pool[i].dirty);
+        }
+        r.group_pool_n = 0;
+        r.group_pool_bytes = 0;
+        for (0..r.backdrop_pool_n) |i| {
+            r.gpa.free(r.backdrop_pool[i].data);
+            r.gpa.free(r.backdrop_pool[i].dirty);
+        }
+        r.backdrop_pool_n = 0;
+        r.backdrop_pool_bytes = 0;
         for (&r.mesh_cache) |*mc| if (mc.buf) |b| r.gpa.free(b);
         r.waitDeferred() catch {};
         r.dfills.deinit(r.gpa);
@@ -3644,6 +3766,11 @@ pub const Renderer = struct {
     pub fn renderRect(r: *Renderer, page: docm.PageInfo, wpx: u32, hpx: u32, rect: geom.IRect) !Pixmap {
         r.ops_count = 0;
         r.forms_left = MAX_FORMS;
+        // Reiniciar los contadores de uso de la caché de grupos por página: así un segundo dibujo
+        // de la misma página con el documento abierto toma exactamente el mismo camino (1.ª vez
+        // directa, 2.ª+ en textura) mientras conserva las texturas ya construidas.
+        var git = r.groups.valueIterator();
+        while (git.next()) |ge| ge.count = 0;
         if (r.img_cache.bytes > image.Cache.MAX_BYTES) r.img_cache.clear(r.gpa);
         const in_target = if (r.target) |t| t.len == rect.area() * 4 else false;
         // (sin el borrado a cero de Pixmap.init: se pinta de blanco entero justo después)
@@ -3998,6 +4125,7 @@ pub const Ctx = struct {
         if (cp.rc == 0) {
             cp.edges.deinit(c.r.gpa);
             if (cp.mask) |m| m.deinit(c.r.gpa);
+            c.releaseClip(cp.full_clip);
             c.r.gpa.destroy(cp);
         }
     }
@@ -5244,9 +5372,10 @@ pub const Ctx = struct {
                 const tps = tnow();
                 const ink = try raster.strokePath(r.gpa, &r.path, c.gs.ctm, style, &r.edges);
                 profAdd(6, tnow() - tps);
-                // guiones menores que un píxel: el tono ya es la media, así que se muestrea el
-                // centro de cada píxel (sin suavizar bordes, que mezclaría tiras contiguas)
-                c.center_mode = ink < 1;
+                // guiones menores que un píxel: el tono ya es la media. El muestreo por centro
+                // evita costuras entre tiras contiguas gruesas, pero en trazos finos (< 1,5 px)
+                // saltaría centros de píxel y los dejaría demasiado claros o invisibles.
+                c.center_mode = ink < 1 and wdev >= 1.5;
                 defer c.center_mode = false;
                 // guiones de la página: aplazados y compuestos en coma flotante (las capas
                 // semitransparentes de tinta se suman sin redondeos intermedios)
@@ -5744,7 +5873,13 @@ pub const Ctx = struct {
         // (al dibujar en varias pasadas hay muestras de sobra para celdas de un píxel o menos)
         const fine = r.tile_multi and @max(lx, ly) >= TILE_AVG_MULTI_PX * r.ss and
             (if (tileCopyRange(tl, m, region)) |n| n.count() <= TILE_DIRECT_MAX else false);
-        if (r.avg_all or (@max(lx, ly) < TILE_AVG_PX * r.ss * r.avg_k and !fine)) {
+        // Dentro de tileAverage (`r.avg_all`), un mosaico anidado cuya celda en el lienzo de la
+        // media (16×16) mide >= 1 texel NO se promedia ciegamente: puede cubrir solo una parte
+        // de su celda (p. ej. la mitad roja) y promediarlo mezclaría lo que no cae en la zona.
+        const avg_inner_draw = r.avg_all and under == null and @max(lx, ly) >= TILE_AVG_PX and r.depth <= 24 and
+            alpha >= 1 and c.gs.blend == .normal and !c.hasSmask() and
+            (if (tileCopyRange(tl, m, region)) |nc| nc.count() <= 64 else false);
+        if ((r.avg_all and !avg_inner_draw) or (!r.avg_all and @max(lx, ly) < TILE_AVG_PX * r.ss * r.avg_k and !fine)) {
             const avg = c.tileAverage(po.ref.num, tl) orelse return r.avg_all;
             if (!(avg[3] > 0)) return true;
             const rgb: [3]f32 = under orelse .{ avg[0] / avg[3], avg[1] / avg[3], avg[2] / avg[3] };
@@ -5761,10 +5896,10 @@ pub const Ctx = struct {
         if (n.count() > TILE_DIRECT_MAX) return false;
         if (r.ss > 1 and tex_small and @max(lx, ly) <= 64 and n.count() > 8) return false;
         if (r.depth > 40) return true;
-        if (r.ss == 1 and !r.no_ss and n.count() == 1 and !hasNestedTiling(r.doc, tl.res)) {
+        if (!r.avg_all and r.ss == 1 and !r.no_ss and n.count() == 1 and !hasNestedTiling(r.doc, tl.res)) {
             if (try c.fillTilingSingle(edges, rule, tl, m, region, alpha)) return true;
         }
-        if (r.ss == 1 and !r.no_ss) return try c.fillTilingSS(edges, rule, tl, m, region, alpha);
+        if (!r.avg_all and r.ss == 1 and !r.no_ss) return try c.fillTilingSS(edges, rule, tl, m, region, alpha);
         r.canvasReady(c.dst);
         if (alpha < 1 or c.gs.blend != .normal or c.hasSmask()) return false;
         try c.pushState();
@@ -5839,7 +5974,7 @@ pub const Ctx = struct {
         var rec = Recording{ .dst = c.dst, .clip = c.gs.clip, .clip_rect = c.gs.clip_rect, .clip_rect_center = c.gs.clip_rect_center };
         defer rec.deinit(r.gpa);
         // (la repetición usa el estado de `c`: debe pintar como el de una copia recién creada)
-        const can_rec = !r.no_rec and cr.count() >= 4 and !c.center_mode and c.gs.blend == .normal and !c.hasSmask();
+        const can_rec = !r.no_rec and !r.avg_all and cr.count() >= 4 and !c.center_mode and c.gs.blend == .normal and !c.hasSmask();
         var rec_state: enum { none, ok, bad } = .none;
         var rec_ij = [2]i64{ 0, 0 };
         var rec_edge = false;
@@ -6700,14 +6835,16 @@ pub const Ctx = struct {
     }
 
     /// Mosaico alineado con los ejes, sin solape entre copias y de periodo no entero: se dibuja
-    /// una sola celda sobremuestreada (2x o 4x) y se muestrea por bandas en paralelo a través de
-    /// fillWith, evitando el lienzo 4x4 de toda la página.
+    /// una sola celda (4x siempre que quepa; 2x o 1x con filtrado bilineal periódico en celdas
+    /// muy grandes) y se muestrea por bandas en paralelo a través de fillWith, evitando el lienzo
+    /// 4x4 de toda la página cuando hay muchas copias o una región grande.
     fn stampTilingFast(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule, tl: *const pattern.Tiling, m: Matrix, region: IRect, alpha: f64) !bool {
         const r = c.r;
         const gpa = r.gpa;
         // los mosaicos potencialmente anidados siguen en fillTilingPass
         if (hasNestedTiling(r.doc, tl.res)) return false;
-        if (region.area() < 16384) return false;
+        const area = region.area();
+        if (area < 65536) return false;
         const vx = m.applyVec(tl.xstep, 0);
         const vy = m.applyVec(0, tl.ystep);
         if (!(@abs(vx[1]) < 1e-6 and @abs(vy[0]) < 1e-6)) return false;
@@ -6722,9 +6859,19 @@ pub const Ctx = struct {
         // solo sin solape entre copias adyacentes
         if (cell_w > sx_dev + 1e-3 or cell_h > sy_dev + 1e-3) return false;
         const cr = tileCopyRange(tl, m, region) orelse return false;
-        if (cr.count() < 2 or cr.count() > TILE_DIRECT_MAX * 4) return false;
-        const min_s = @min(sx_dev, sy_dev);
-        const S: usize = if (min_s < 12.0) 4 else if (min_s >= 64.0 and sx_dev * sy_dev >= 131072.0) 1 else 2;
+        const ncopies = cr.count();
+        if (ncopies > TILE_DIRECT_MAX * 4) return false;
+        // En zonas pequeñas o con pocas copias, fillTilingPass (4x4 exacto en posición de página)
+        // ya es rápido y evita el reescalado de la celda.
+        if (ncopies < 4 and !(area >= (1 << 18) and ncopies >= 2 and sx_dev * sy_dev >= 65536.0)) return false;
+        if (area < (1 << 18) and ncopies < 16) return false;
+        // Preferir 4x (16 muestras/px, igual que fillTilingPass) siempre que la textura quepa;
+        // solo bajar a 2x o 1x (con muestreo bilineal periódico) en celdas enormes.
+        const S: usize = blk: {
+            if (sx_dev * 4.0 <= 4096.0 and sy_dev * 4.0 <= 4096.0 and (sx_dev * 4.0) * (sy_dev * 4.0) <= @as(f64, 4 << 20)) break :blk 4;
+            if (sx_dev * 2.0 <= 4096.0 and sy_dev * 2.0 <= 4096.0 and (sx_dev * 2.0) * (sy_dev * 2.0) <= @as(f64, 4 << 20)) break :blk 2;
+            break :blk 1;
+        };
         const Sf: f64 = @floatFromInt(S);
         const cw: usize = @intFromFloat(@max(2.0, @round(sx_dev * Sf)));
         const ch: usize = @intFromFloat(@max(2.0, @round(sy_dev * Sf)));
@@ -6775,6 +6922,28 @@ pub const Ctx = struct {
             kx: f64,
             ky: f64,
             S: usize,
+            inline fn bilinSample(r0: []const u8, r1: []const u8, px: f64, cwi: i64, wy0: f32, wy1: f32) [4]f32 {
+                const fx0 = @floor(px);
+                const tx: f32 = @floatCast(px - fx0);
+                const wx0: f32 = 1.0 - tx;
+                const wx1: f32 = tx;
+                const ix0: usize = @intCast(@mod(@as(i64, @intFromFloat(fx0)), cwi));
+                const ix1: usize = if (ix0 + 1 == @as(usize, @intCast(cwi))) 0 else ix0 + 1;
+                const p00 = r0[ix0 * 4 ..][0..4];
+                const p10 = r0[ix1 * 4 ..][0..4];
+                const p01 = r1[ix0 * 4 ..][0..4];
+                const p11 = r1[ix1 * 4 ..][0..4];
+                const w00 = wx0 * wy0;
+                const w10 = wx1 * wy0;
+                const w01 = wx0 * wy1;
+                const w11 = wx1 * wy1;
+                return .{
+                    @as(f32, @floatFromInt(p00[0])) * w00 + @as(f32, @floatFromInt(p10[0])) * w10 + @as(f32, @floatFromInt(p01[0])) * w01 + @as(f32, @floatFromInt(p11[0])) * w11,
+                    @as(f32, @floatFromInt(p00[1])) * w00 + @as(f32, @floatFromInt(p10[1])) * w10 + @as(f32, @floatFromInt(p01[1])) * w01 + @as(f32, @floatFromInt(p11[1])) * w11,
+                    @as(f32, @floatFromInt(p00[2])) * w00 + @as(f32, @floatFromInt(p10[2])) * w10 + @as(f32, @floatFromInt(p01[2])) * w01 + @as(f32, @floatFromInt(p11[2])) * w11,
+                    @as(f32, @floatFromInt(p00[3])) * w00 + @as(f32, @floatFromInt(p10[3])) * w10 + @as(f32, @floatFromInt(p01[3])) * w01 + @as(f32, @floatFromInt(p11[3])) * w11,
+                };
+            }
             fn row(ctx: *const anyopaque, y: i32, x0: i32, out: [][4]f32) void {
                 const sh: *const @This() = @ptrCast(@alignCast(ctx));
                 const cwi: i64 = @intCast(sh.cw);
@@ -6782,53 +6951,66 @@ pub const Ctx = struct {
                 const stride = sh.cw * 4;
                 const yf: f64 = @floatFromInt(y);
                 if (sh.S == 1) {
-                    const py = (yf + 0.5 - sh.oy) * sh.ky;
-                    const iy: usize = @intCast(@mod(@as(i64, @intFromFloat(@floor(py))), chi));
-                    const rw = sh.tex.data[iy * stride ..][0..stride];
+                    const py = (yf + 0.5 - sh.oy) * sh.ky - 0.5;
+                    const fy0 = @floor(py);
+                    const ty: f32 = @floatCast(py - fy0);
+                    const wy0: f32 = 1.0 - ty;
+                    const wy1: f32 = ty;
+                    const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(fy0)), chi));
+                    const iy1: usize = if (iy0 + 1 == sh.ch) 0 else iy0 + 1;
+                    const r0 = sh.tex.data[iy0 * stride ..][0..stride];
+                    const r1 = sh.tex.data[iy1 * stride ..][0..stride];
                     const inv255: f32 = 1.0 / 255.0;
                     for (out, 0..) |*o, k| {
                         const xf: f64 = @floatFromInt(x0 + @as(i32, @intCast(k)));
-                        const ix: usize = @intCast(@mod(@as(i64, @intFromFloat(@floor((xf + 0.5 - sh.ox) * sh.kx))), cwi));
-                        const p = rw[ix * 4 ..][0..4];
-                        if (p[3] == 0) {
+                        const px = (xf + 0.5 - sh.ox) * sh.kx - 0.5;
+                        const s = bilinSample(r0, r1, px, cwi, wy0, wy1);
+                        if (!(s[3] > 0)) {
                             o.* = .{ 0, 0, 0, 0 };
                             continue;
                         }
-                        if (p[3] == 255) {
-                            o.* = .{ @as(f32, @floatFromInt(p[0])) * inv255, @as(f32, @floatFromInt(p[1])) * inv255, @as(f32, @floatFromInt(p[2])) * inv255, 1.0 };
-                            continue;
-                        }
-                        const ia: f32 = 1.0 / @as(f32, @floatFromInt(p[3]));
-                        o.* = .{ @as(f32, @floatFromInt(p[0])) * ia, @as(f32, @floatFromInt(p[1])) * ia, @as(f32, @floatFromInt(p[2])) * ia, @as(f32, @floatFromInt(p[3])) * inv255 };
+                        const ia: f32 = 1.0 / s[3];
+                        o.* = .{ @min(1.0, s[0] * ia), @min(1.0, s[1] * ia), @min(1.0, s[2] * ia), @min(1.0, s[3] * inv255) };
                     }
                     return;
                 }
                 if (sh.S == 2) {
-                    const y0_f = (yf + 0.25 - sh.oy) * sh.ky;
-                    const y1_f = (yf + 0.75 - sh.oy) * sh.ky;
-                    const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(@floor(y0_f))), chi));
-                    const iy1: usize = @intCast(@mod(@as(i64, @intFromFloat(@floor(y1_f))), chi));
-                    const r0 = sh.tex.data[iy0 * stride ..][0..stride];
-                    const r1 = sh.tex.data[iy1 * stride ..][0..stride];
+                    var r0s: [2][]const u8 = undefined;
+                    var r1s: [2][]const u8 = undefined;
+                    var wy0s: [2]f32 = undefined;
+                    var wy1s: [2]f32 = undefined;
+                    inline for (0..2) |sy| {
+                        const py = (yf + (@as(f64, @floatFromInt(sy)) + 0.5) * 0.5 - sh.oy) * sh.ky - 0.5;
+                        const fy0 = @floor(py);
+                        const ty: f32 = @floatCast(py - fy0);
+                        wy0s[sy] = 1.0 - ty;
+                        wy1s[sy] = ty;
+                        const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(fy0)), chi));
+                        const iy1: usize = if (iy0 + 1 == sh.ch) 0 else iy0 + 1;
+                        r0s[sy] = sh.tex.data[iy0 * stride ..][0..stride];
+                        r1s[sy] = sh.tex.data[iy1 * stride ..][0..stride];
+                    }
                     const inv_a: f32 = 1.0 / (4.0 * 255.0);
                     for (out, 0..) |*o, k| {
                         const xf: f64 = @floatFromInt(x0 + @as(i32, @intCast(k)));
-                        const ix0: usize = @intCast(@mod(@as(i64, @intFromFloat(@floor((xf + 0.25 - sh.ox) * sh.kx))), cwi));
-                        const ix1: usize = @intCast(@mod(@as(i64, @intFromFloat(@floor((xf + 0.75 - sh.ox) * sh.kx))), cwi));
-                        const p00 = r0[ix0 * 4 ..][0..4];
-                        const p10 = r0[ix1 * 4 ..][0..4];
-                        const p01 = r1[ix0 * 4 ..][0..4];
-                        const p11 = r1[ix1 * 4 ..][0..4];
-                        const sa: u32 = @as(u32, p00[3]) + p10[3] + p01[3] + p11[3];
-                        if (sa == 0) {
+                        const px0 = (xf + 0.25 - sh.ox) * sh.kx - 0.5;
+                        const px1 = (xf + 0.75 - sh.ox) * sh.kx - 0.5;
+                        const s00 = bilinSample(r0s[0], r1s[0], px0, cwi, wy0s[0], wy1s[0]);
+                        const s10 = bilinSample(r0s[0], r1s[0], px1, cwi, wy0s[0], wy1s[0]);
+                        const s01 = bilinSample(r0s[1], r1s[1], px0, cwi, wy0s[1], wy1s[1]);
+                        const s11 = bilinSample(r0s[1], r1s[1], px1, cwi, wy0s[1], wy1s[1]);
+                        const sa = s00[3] + s10[3] + s01[3] + s11[3];
+                        if (!(sa > 0)) {
                             o.* = .{ 0, 0, 0, 0 };
                             continue;
                         }
-                        const sr: u32 = @as(u32, p00[0]) + p10[0] + p01[0] + p11[0];
-                        const sg: u32 = @as(u32, p00[1]) + p10[1] + p01[1] + p11[1];
-                        const sb: u32 = @as(u32, p00[2]) + p10[2] + p01[2] + p11[2];
-                        const ia: f32 = 1.0 / @as(f32, @floatFromInt(sa));
-                        o.* = .{ @as(f32, @floatFromInt(sr)) * ia, @as(f32, @floatFromInt(sg)) * ia, @as(f32, @floatFromInt(sb)) * ia, @as(f32, @floatFromInt(sa)) * inv_a };
+                        const ia: f32 = 1.0 / sa;
+                        o.* = .{
+                            @min(1.0, (s00[0] + s10[0] + s01[0] + s11[0]) * ia),
+                            @min(1.0, (s00[1] + s10[1] + s01[1] + s11[1]) * ia),
+                            @min(1.0, (s00[2] + s10[2] + s01[2] + s11[2]) * ia),
+                            @min(1.0, sa * inv_a),
+                        };
                     }
                 } else {
                     var rows: [4][]const u8 = undefined;
@@ -7311,7 +7493,11 @@ pub const Ctx = struct {
     /// (recorte.zig). false: se hace como siempre.
     fn onionClip(c: *Ctx, edges: *const raster.Edges, rule: raster.FillRule, region: IRect, mode: raster.CovMode) !bool {
         // (raster.fill reparte por bandas a partir de 20000 aristas: otras cuentas)
-        const ok = mode == .normal and edges.lines.items.len <= recorte.MAX_CLIP_EDGES;
+        // Rendijas finas (< 1 px de grosor): la rejilla 4×4 de Onion (paso 0,25 px) puede
+        // saltarlas y hacerlas desaparecer; se resuelven con cobertura exacta por área.
+        const thin_slit = (edges.maxx - edges.minx < 1.5) or (edges.maxy - edges.miny < 1.5) or
+            (edges.perim > 0 and 2.0 * edges.abs_area < edges.perim);
+        const ok = mode == .normal and !thin_slit and edges.lines.items.len <= recorte.MAX_CLIP_EDGES;
         if (c.onion) |o| {
             if (!ok or !c.onionSame(o)) {
                 try c.onionEnd();
@@ -7444,23 +7630,39 @@ pub const Ctx = struct {
                     maxx = @max(maxx, p[0]);
                     maxy = @max(maxy, p[1]);
                 }
-                if (finite and maxx >= minx and maxy >= miny) {
-                    // Cota superior exacta de aristas tras aplanar con ONION_FLAT_TOL.
+                if (finite and maxx >= minx and maxy >= miny and maxx - minx >= 1.5 and maxy - miny >= 1.5) {
+                    // Cota superior exacta de aristas tras aplanar con ONION_FLAT_TOL, más
+                    // comprobación de rendija fina (incluso diagonal) para no perderla en 4×4.
                     var est_edges: usize = 0;
                     var pi: usize = 0;
                     var cur: [2]f64 = .{ 0, 0 };
                     var start: [2]f64 = .{ 0, 0 };
+                    var sub_area2: f64 = 0;
+                    var abs_area2: f64 = 0;
+                    var perim: f64 = 0;
+                    var has_curve = false;
+                    var has_sub = false;
                     const pts = path.pts.items;
                     for (path.verbs.items) |v| {
                         switch (v) {
                             .move => {
+                                if (has_sub) {
+                                    sub_area2 += cur[0] * start[1] - start[0] * cur[1];
+                                    perim += std.math.hypot(start[0] - cur[0], start[1] - cur[1]);
+                                    abs_area2 += @abs(sub_area2);
+                                }
                                 cur = c.gs.ctm.apply(pts[pi][0], pts[pi][1]);
                                 start = cur;
+                                sub_area2 = 0;
+                                has_sub = true;
                                 pi += 1;
                             },
                             .line => {
-                                cur = c.gs.ctm.apply(pts[pi][0], pts[pi][1]);
+                                const q = c.gs.ctm.apply(pts[pi][0], pts[pi][1]);
                                 pi += 1;
+                                sub_area2 += cur[0] * q[1] - q[0] * cur[1];
+                                perim += std.math.hypot(q[0] - cur[0], q[1] - cur[1]);
+                                cur = q;
                                 est_edges += 1;
                             },
                             .curve => {
@@ -7468,17 +7670,31 @@ pub const Ctx = struct {
                                 const p2 = c.gs.ctm.apply(pts[pi + 1][0], pts[pi + 1][1]);
                                 const p3 = c.gs.ctm.apply(pts[pi + 2][0], pts[pi + 2][1]);
                                 pi += 3;
+                                has_curve = true;
                                 est_edges += raster.cubicSegments(cur[0], cur[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], recorte.ONION_FLAT_TOL);
                                 cur = p3;
                             },
                             .close => {
+                                if (has_sub) {
+                                    sub_area2 += cur[0] * start[1] - start[0] * cur[1];
+                                    perim += std.math.hypot(start[0] - cur[0], start[1] - cur[1]);
+                                    abs_area2 += @abs(sub_area2);
+                                    sub_area2 = 0;
+                                    has_sub = false;
+                                }
                                 cur = start;
                                 est_edges += 1;
                             },
                         }
                         if (est_edges > recorte.MAX_CLIP_EDGES) break;
                     }
-                    if (est_edges <= recorte.MAX_CLIP_EDGES) {
+                    if (has_sub) {
+                        sub_area2 += cur[0] * start[1] - start[0] * cur[1];
+                        perim += std.math.hypot(start[0] - cur[0], start[1] - cur[1]);
+                        abs_area2 += @abs(sub_area2);
+                    }
+                    const thin_slit = !has_curve and perim > 0 and abs_area2 < perim;
+                    if (!thin_slit and est_edges <= recorte.MAX_CLIP_EDGES) {
                         const bb = IRect.fromRect(.{ .x0 = minx, .y0 = miny, .x1 = maxx, .y1 = maxy });
                         const region = c.gs.clip_box.intersect(c.dst.r).intersect(bb.outset(1));
                         if (region.isEmpty()) {
@@ -7666,6 +7882,7 @@ pub const Ctx = struct {
         const cp = c.gs.clip_pend orelse return .full;
         const need = need_in.intersect(cp.region);
         if (need.isEmpty()) return .none;
+        if (cp.full_clip) |fc| return .{ .mask = fc.mask };
         if (cp.mask) |m| {
             if (m.r.containsRect(need)) return .{ .mask = m };
         }
@@ -7700,25 +7917,45 @@ pub const Ctx = struct {
             if (r.first_clip.valid and r.first_clip.pend == cp) r.first_clip.valid = false;
             return;
         }
+        if (c.gs.clip == null) {
+            if (cp.full_clip) |fc| {
+                if (fc.mask.r.containsRect(region)) {
+                    fc.rc += 1;
+                    c.gs.clip = fc;
+                    c.gs.clip_box = region;
+                    if (r.first_clip.valid and r.first_clip.pend == cp) {
+                        r.first_clip.mask = fc.mask;
+                        r.first_clip.pend = null;
+                    }
+                    return;
+                }
+            }
+        }
+        cp.mat_count +|= 1;
+        // Si el recorte diferido está compartido (p. ej. un recorte exterior con muchos q…W n…Q dentro),
+        // se rasteriza una sola vez sobre su región entera y se guarda en `cp.full_clip` para reutilizarlo
+        // en O(1) en los siguientes q…Q.
+        const cache_full = c.gs.clip == null and cp.rc > 1 and (region.eql(cp.region) or cp.mat_count >= 2);
+        const build_reg = if (cache_full) cp.region else region;
         var m: *Mask = undefined;
-        if (cp.rc == 1 and cp.full and cp.mask != null and cp.mask.?.r.eql(region) and c.gs.clip == null) {
+        if (cp.rc == 1 and cp.full and cp.mask != null and cp.mask.?.r.eql(build_reg) and c.gs.clip == null) {
             m = cp.mask.?;
             cp.mask = null;
         } else {
             const tp = tnow();
             defer profAdd(5, tnow() - tp);
-            m = try Mask.init(r.gpa, region, 0);
+            m = try Mask.init(r.gpa, build_reg, 0);
             errdefer m.deinit(r.gpa);
             const sink = canvas.MaskSink{ .m = m };
-            try raster.fill(r.gpa, &cp.edges, cp.rule, cp.mode, region, &sink);
+            try raster.fill(r.gpa, &cp.edges, cp.rule, cp.mode, build_reg, &sink);
             if (c.gs.clip) |old| {
-                const w = region.w();
-                var y = region.y0;
-                while (y < region.y1) : (y += 1) {
-                    const row = m.data[@as(usize, @intCast(y - region.y0)) * w ..][0..w];
+                const w = build_reg.w();
+                var y = build_reg.y0;
+                while (y < build_reg.y1) : (y += 1) {
+                    const row = m.data[@as(usize, @intCast(y - build_reg.y0)) * w ..][0..w];
                     for (row, 0..) |*v, i| {
                         if (v.* == 0) continue;
-                        const o = old.mask.at(region.x0 + @as(i32, @intCast(i)), y);
+                        const o = old.mask.at(build_reg.x0 + @as(i32, @intCast(i)), y);
                         v.* = @intCast((@as(u32, v.*) * o + 127) / 255);
                     }
                 }
@@ -7726,6 +7963,14 @@ pub const Ctx = struct {
         }
         const k = try r.gpa.create(Clip);
         k.* = .{ .mask = m };
+        if (cache_full and cp.full_clip == null) {
+            k.rc += 1;
+            cp.full_clip = k;
+            if (cp.mask) |old_m| {
+                old_m.deinit(r.gpa);
+                cp.mask = null;
+            }
+        }
         c.releaseClip(c.gs.clip);
         c.gs.clip = k;
         c.gs.clip_box = region;
@@ -7961,12 +8206,13 @@ pub const Ctx = struct {
         const grp = r.doc.getDictKey(d, "Group").getDict();
         if (grp) |g| {
             if (r.doc.getDictKey(g, "S").isName("Transparency")) {
+                const iso = isolatedGroup(r.doc, g);
                 // no aislado y con mezclas dentro: hace falta el fondo (y no vale la caché)
-                if (!isolatedGroup(r.doc, g) and needsBackdrop(r, s, res, 0)) {
+                if (!iso and needsBackdrop(r, s, res, 0)) {
                     try c.drawGroupBackdrop(m, bbox, res, content, knockout.isKnockout(r.doc, d));
                     return;
                 }
-                try c.drawGroup(s, m, bbox, res, content);
+                try c.drawGroup(s, m, bbox, res, content, iso);
                 return;
             }
         }
@@ -8083,7 +8329,7 @@ pub const Ctx = struct {
         return @intFromFloat(std.math.clamp(@ceil(@log2(s) * 4), -400, 400));
     }
 
-    fn drawGroup(c: *Ctx, s: *const Stream, m: Matrix, bbox: Rect, res: Dict, content: []const u8) !void {
+    fn drawGroup(c: *Ctx, s: *const Stream, m: Matrix, bbox: Rect, res: Dict, content: []const u8, isolated: bool) !void {
         const r = c.r;
         const dev = IRect.fromRect(m.transformRect(bbox)).intersect(c.gs.clip_box).intersect(c.dst.r);
         if (dev.isEmpty()) return;
@@ -8191,16 +8437,40 @@ pub const Ctx = struct {
                 }
             }
         }
+        const is_ko = knockout.isKnockout(r.doc, s.dict);
+        // Elisión de grupo directo (ISO 32000-1 §11.4.5): con Normal, ca=1, sin máscara suave,
+        // sin knockout, sin recorte parcial y sin mezclas dentro (si es aislado), componer el
+        // grupo sobre `c.dst` es matemáticamente idéntico a dibujar directamente en `c.dst`
+        // recortado a `bbox`, ahorrando el lienzo intermedio y su composición.
+        const no_partial_clip = c.gs.clip == null and c.gs.clip_pend == null and c.gs.cvx == null and
+            (c.gs.clip_rect == null or c.clipRectCovers(dev));
+        if (c.gs.ca >= 1.0 and c.gs.blend == .normal and !c.hasSmask() and !is_ko and c.ko == null and
+            no_partial_clip and !r.alpha_only and !r.shape_only and c.dst.fdata == null and
+            r.rec == null and r.defer_dst == null and r.ss == 1 and
+            (!isolated or !needsBackdrop(r, s, res, 0)))
+        {
+            var sub = Ctx.init(r, c.dst, res, m);
+            defer sub.finish();
+            sub.gs = c.childState();
+            c.resetGroupState(&sub);
+            sub.gs.ctm = m;
+            sub.gs.clip_box = dev;
+            sub.t3_depth = c.t3_depth;
+            try sub.clipRect(bbox);
+            try sub.runCached(content);
+            try sub.onionEnd();
+            return;
+        }
         const tpi = tnow();
-        var pix = try Pixmap.init(r.gpa, dev);
+        var gp = try r.borrowGroupPix(dev);
         profAdd(8, tnow() - tpi);
-        defer pix.deinit(r.gpa);
+        defer r.returnGroupPix(&gp.pix, gp.slot);
         {
             var ko = knockout.Ko{};
             defer ko.deinit(r.gpa);
-            var sub = Ctx.init(r, &pix, res, m);
+            var sub = Ctx.init(r, &gp.pix, res, m);
             defer sub.finish();
-            if (knockout.isKnockout(r.doc, s.dict)) sub.ko = &ko;
+            if (is_ko) sub.ko = &ko;
             sub.gs = c.childState();
             c.resetGroupState(&sub);
             sub.gs.ctm = m;
@@ -8211,7 +8481,7 @@ pub const Ctx = struct {
         }
         const tct = tnow();
         defer profAdd(9, tnow() - tct);
-        c.compositeTexture(&pix, Matrix{}, dev, c.gs.ca);
+        c.compositeTexture(&gp.pix, Matrix{}, dev, c.gs.ca);
     }
 
     // ------------------------------------------------------------ grupos no aislados
@@ -8266,16 +8536,26 @@ pub const Ctx = struct {
         return v;
     }
 
+    fn anyBlendCached(r: *Renderer, res: Dict) bool {
+        const k = @intFromPtr(res.entries.ptr);
+        if (k != 0) {
+            if (r.res_blend.get(k)) |v| return v;
+        }
+        const v = anyBlend(r.doc, res);
+        if (k != 0) r.res_blend.put(r.gpa, k, v) catch {};
+        return v;
+    }
+
     fn needsBackdropCalc(r: *Renderer, s: *const Stream, res: Dict, depth: u32) bool {
         const doc = r.doc;
-        const egs = if (anyBlend(doc, res)) doc.getDictKey(res, "ExtGState").getDict() else null;
+        const egs = if (anyBlendCached(r, res)) doc.getDictKey(res, "ExtGState").getDict() else null;
         const xo = doc.getDictKey(res, "XObject").getDict();
         // fuentes Type3 con mezclas en sus recursos (sin mirar qué glifos las usan)
         if (doc.getDictKey(res, "Font").getDict()) |fd| for (fd.entries) |e| {
             const f = doc.resolve(e.val).getDict() orelse continue;
             if (!doc.getDictKey(f, "Subtype").isName("Type3")) continue;
             const fr = doc.getDictKey(f, "Resources").getDict() orelse continue;
-            if (anyBlend(doc, fr)) return true;
+            if (anyBlendCached(r, fr)) return true;
         };
         if (egs == null and xo == null) return false;
         // solo cuenta lo que el contenido usa: los recursos suelen ser compartidos
@@ -8519,10 +8799,34 @@ pub const Ctx = struct {
         const dev = IRect.fromRect(m.transformRect(bbox)).intersect(c.gs.clip_box).intersect(c.dst.r);
         if (dev.isEmpty()) return;
         if (r.alpha_only) {
-            var pix = try Pixmap.init(r.gpa, dev);
-            defer pix.deinit(r.gpa);
-            try c.groupInto(&pix, m, bbox, res, content, pko);
-            c.compositeTexture(&pix, Matrix{}, dev, c.gs.ca);
+            var gp = try r.borrowGroupPix(dev);
+            defer r.returnGroupPix(&gp.pix, gp.slot);
+            try c.groupInto(&gp.pix, m, bbox, res, content, pko);
+            c.compositeTexture(&gp.pix, Matrix{}, dev, c.gs.ca);
+            return;
+        }
+        // Grupo no aislado con Normal, ca=1, sin máscara suave, sin knockout y sin recorte parcial:
+        // k = 1 en toda la caja (1·Pn + 0·P0 = Pn), así que dibujar directamente sobre `c.dst`
+        // (que ya es el fondo P0) da el mismo resultado sin copiar ni recorrer el lienzo.
+        const no_partial_clip = c.gs.clip == null and c.gs.clip_pend == null and c.gs.cvx == null and
+            (c.gs.clip_rect == null or c.clipRectCovers(dev));
+        if (c.gs.blend == .normal and c.gs.ca >= 1.0 and !c.hasSmask() and !is_ko and c.ko == null and
+            no_partial_clip and !r.shape_only and c.dst.fdata == null and r.rec == null and
+            r.defer_dst == null and r.ss == 1)
+        {
+            try c.preDirect();
+            c.recBad();
+            c.dst.fbad = true;
+            var sub = Ctx.init(r, c.dst, res, m);
+            defer sub.finish();
+            sub.gs = c.childState();
+            c.resetGroupState(&sub);
+            sub.gs.ctm = m;
+            sub.gs.clip_box = dev;
+            sub.t3_depth = c.t3_depth;
+            try sub.clipRect(bbox);
+            try sub.runCached(content);
+            try sub.onionEnd();
             return;
         }
         // se lee el lienzo: nada puede quedar aplazado
@@ -8531,15 +8835,17 @@ pub const Ctx = struct {
         c.dst.fbad = true;
         const x0: usize = @intCast((dev.x0 - c.dst.r.x0) * 4);
         const wb = dev.w() * 4;
-        var pix = try Pixmap.initUndef(r.gpa, dev);
-        defer pix.deinit(r.gpa);
+        var bp = try r.borrowBackdropPix(dev);
+        defer r.returnBackdropPix(&bp.pix, bp.slot);
         var y = dev.y0;
-        while (y < dev.y1) : (y += 1) @memcpy(pix.row(y), c.dst.row(y)[x0..][0..wb]);
+        while (y < dev.y1) : (y += 1) @memcpy(bp.pix.row(y), c.dst.row(y)[x0..][0..wb]);
+        @memset(bp.slot.dirty[0..dev.h()], 0);
+        bp.pix.dirty = bp.slot.dirty[0..dev.h()];
         {
             // el lienzo de debajo no cambia hasta componer el grupo: es el fondo inicial
             ko.back = c.dst;
             defer ko.back = null;
-            try c.groupInto(&pix, m, bbox, res, content, pko);
+            try c.groupInto(&bp.pix, m, bbox, res, content, pko);
         }
         if (c.gs.blend == .normal) {
             const cl_mask: ?*const Mask = switch (try c.clipMaskFor(dev)) {
@@ -8557,39 +8863,48 @@ pub const Ctx = struct {
                 smask: ?*const canvas.Mask,
                 x0: usize,
                 fn run(j: *const @This(), yi: usize) void {
+                    if (j.pix.dirty) |d| if (d[yi] == 0) return;
                     const yy = j.pix.r.y0 + @as(i32, @intCast(yi));
-                    const src = j.pix.row(yy);
+                    const w = j.pix.r.w();
+                    const src = j.pix.data[yi * w * 4 ..][0 .. w * 4];
                     const dst = j.c.dst.row(yy)[j.x0..][0..src.len];
                     const n = src.len / 4;
                     var cov: [256]f32 = undefined;
                     var i: usize = 0;
                     while (i < n) : (i += 256) {
                         const k: usize = @min(256, n - i); // (con tipo: @min lo estrecharía a u9)
+                        const dchunk = dst[i * 4 ..][0 .. k * 4];
+                        const schunk = src[i * 4 ..][0 .. k * 4];
+                        if (std.mem.eql(u8, dchunk, schunk)) continue;
                         const x = j.pix.r.x0 + @as(i32, @intCast(i));
                         @memset(cov[0..k], @floatCast(j.c.gs.ca));
                         if (j.clip_mask) |cl| cl.apply(yy, x, cov[0..k]);
                         if (j.clip_rect) |cr| canvas.applyRectClip(cr, j.clip_rect_center, yy, x, cov[0..k]);
                         if (j.smask) |sm| sm.apply(yy, x, cov[0..k]);
-                        canvas.lerpPremul(dst[i * 4 ..][0 .. k * 4], src[i * 4 ..][0 .. k * 4], cov[0..k]);
+                        canvas.lerpPremul(dchunk, schunk, cov[0..k]);
                     }
                 }
             };
-            const job = Job{ .c = c, .pix = &pix, .clip_mask = cl_mask, .clip_rect = cr_active, .clip_rect_center = c.gs.clip_rect_center, .smask = c.smaskFor(dev), .x0 = x0 };
+            const job = Job{ .c = c, .pix = &bp.pix, .clip_mask = cl_mask, .clip_rect = cr_active, .clip_rect_center = c.gs.clip_rect_center, .smask = c.smaskFor(dev), .x0 = x0 };
             if (dev.area() > 8192 and parallel.threadCount() > 1) {
                 parallel.forEach(dev.h(), &job, Job.run);
             } else for (0..dev.h()) |yi| Job.run(&job, yi);
             return;
         }
-        var own = try Pixmap.init(r.gpa, dev);
-        defer own.deinit(r.gpa);
+        var ogp = try r.borrowGroupPix(dev);
+        defer r.returnGroupPix(&ogp.pix, ogp.slot);
         {
             r.alpha_only = true;
             defer r.alpha_only = false;
-            try c.groupInto(&own, m, bbox, res, content, pko);
+            try c.groupInto(&ogp.pix, m, bbox, res, content, pko);
         }
-        y = dev.y0;
-        while (y < dev.y1) : (y += 1) canvas.removeBackdrop(own.row(y), pix.row(y), c.dst.row(y)[x0..][0..wb]);
-        c.compositeTexture(&own, Matrix{}, dev, c.gs.ca);
+        const dw = dev.w();
+        for (0..dev.h()) |yi| {
+            if (ogp.pix.dirty) |d| if (d[yi] == 0) continue;
+            const yy = dev.y0 + @as(i32, @intCast(yi));
+            canvas.removeBackdrop(ogp.pix.data[yi * dw * 4 ..][0 .. dw * 4], bp.pix.data[yi * dw * 4 ..][0 .. dw * 4], c.dst.row(yy)[x0..][0..wb]);
+        }
+        c.compositeTexture(&ogp.pix, Matrix{}, dev, c.gs.ca);
     }
 
     fn resetGroupState(c: *Ctx, sub: *Ctx) void {
@@ -8670,6 +8985,13 @@ pub const Ctx = struct {
             smask: ?*const canvas.Mask,
             fn rowJob(j: *const @This(), yi: usize) void {
                 const y = j.dev.y0 + @as(i32, @intCast(yi));
+                if (j.exact) {
+                    const ty = y - j.tex.r.y0;
+                    if (ty < 0 or ty >= j.tex.r.h()) return;
+                    if (j.tex.dirty) |d| {
+                        if (d[@intCast(ty)] == 0) return;
+                    }
+                }
                 const CH = 256;
                 var pl: [4][CH]f32 align(32) = undefined;
                 var cov: [CH]f32 align(32) = undefined;
@@ -8739,6 +9061,30 @@ pub const Ctx = struct {
                     const tx0 = x - t.r.x0;
                     if (ty >= 0 and ty < t.r.h() and tx0 >= 0 and tx0 + @as(i32, @intCast(n)) <= t.r.w()) {
                         const row = t.data[(@as(usize, @intCast(ty)) * t.r.w() + @as(usize, @intCast(tx0))) * 4 ..][0 .. n * 4];
+                        // Salto rápido SIMD de tramos completamente transparentes (64 bytes = 16 píxeles)
+                        var z_any: u64 = 0;
+                        var zi: usize = 0;
+                        while (zi + 64 <= row.len) : (zi += 64) {
+                            const v: @Vector(8, u64) = @bitCast(row[zi..][0..64].*);
+                            const o = @reduce(.Or, v);
+                            if (o != 0) {
+                                z_any = o;
+                                break;
+                            }
+                        }
+                        if (z_any == 0) {
+                            while (zi + 8 <= row.len) : (zi += 8) {
+                                const w8 = std.mem.readInt(u64, row[zi..][0..8], .little);
+                                if (w8 != 0) {
+                                    z_any = w8;
+                                    break;
+                                }
+                            }
+                            if (z_any == 0) {
+                                while (zi < row.len) : (zi += 1) z_any |= row[zi];
+                            }
+                            if (z_any == 0) return false;
+                        }
                         var i: usize = 0;
                         var mx: LF = @splat(0);
                         while (i + 8 <= n) : (i += 8) {
@@ -8894,9 +9240,9 @@ pub const Ctx = struct {
                 return k;
             }
             // (el lienzo, solo si hay que dibujar el grupo: la vía del sombreado no lo usa)
-            var pix = try Pixmap.init(r.gpa, region);
-            defer pix.deinit(r.gpa);
-            if (lum) pix.fill(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]), 255 });
+            var gp = try r.borrowGroupPix(region);
+            defer r.returnGroupPix(&gp.pix, gp.slot);
+            if (lum) gp.pix.fill(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]), 255 });
             {
                 // La máscara se dibuja en mitad de un relleno (smaskFor): el trazado y las aristas
                 // de ese relleno siguen en `r` y no pueden mezclarse con los de la máscara.
@@ -8921,7 +9267,7 @@ pub const Ctx = struct {
                 var ko = knockout.Ko{};
                 defer ko.deinit(r.gpa);
                 if (lum) ko.bg = .{ @floatFromInt(to8(bc[0])), @floatFromInt(to8(bc[1])), @floatFromInt(to8(bc[2])), 255 };
-                var sub = Ctx.init(r, &pix, res, m);
+                var sub = Ctx.init(r, &gp.pix, res, m);
                 defer sub.finish();
                 if (knockout.isKnockout(doc, gs_.dict)) sub.ko = &ko;
                 sub.gs.ctm = m;
@@ -8934,18 +9280,28 @@ pub const Ctx = struct {
                     try sub.onionEnd();
                 }
             }
-            for (mask.data, 0..) |*v, i| {
-                const p = pix.data[i * 4 ..][0..4];
-                var val: f32 = if (lum)
-                    (0.3 * @as(f32, @floatFromInt(p[0])) + 0.59 * @as(f32, @floatFromInt(p[1])) + 0.11 * @as(f32, @floatFromInt(p[2]))) / 255.0
-                else
-                    @as(f32, @floatFromInt(p[3])) / 255.0;
-                if (tr) |f| {
-                    var o: [1]f64 = .{0};
-                    f.eval(&.{val}, &o);
-                    val = @floatCast(o[0]);
+            const mw = region.w();
+            const mh = region.h();
+            const dirty_rows = gp.pix.dirty;
+            for (0..mh) |yi| {
+                if (!lum and tr == null) {
+                    if (dirty_rows) |dr| if (dr[yi] == 0) continue;
                 }
-                v.* = to8(val);
+                const mrow = mask.data[yi * mw ..][0..mw];
+                const prow = gp.pix.data[yi * mw * 4 ..][0 .. mw * 4];
+                for (mrow, 0..) |*v, xi| {
+                    const p = prow[xi * 4 ..][0..4];
+                    var val: f32 = if (lum)
+                        (0.3 * @as(f32, @floatFromInt(p[0])) + 0.59 * @as(f32, @floatFromInt(p[1])) + 0.11 * @as(f32, @floatFromInt(p[2]))) / 255.0
+                    else
+                        @as(f32, @floatFromInt(p[3])) / 255.0;
+                    if (tr) |f| {
+                        var o: [1]f64 = .{0};
+                        f.eval(&.{val}, &o);
+                        val = @floatCast(o[0]);
+                    }
+                    v.* = to8(val);
+                }
             }
         }
         const k = try r.gpa.create(Clip);

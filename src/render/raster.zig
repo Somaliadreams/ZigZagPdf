@@ -1045,22 +1045,81 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
         if (neg or period <= 0 or !std.math.isFinite(period)) {
             dash = &.{};
         } else if (period * m.scale() < 1.0) {
-            // Guiones más pequeños que un píxel: se ve su tono medio. Con remate, cada guion se mete
-            // medio ancho en los huecos de sus lados: solo queda sin tinta lo que no alcanzan.
-            if (style.cap == .butt) {
-                ink = on / period;
-            } else {
-                const reps: usize = if (dash.len % 2 == 1) 2 else 1;
-                var bare: f64 = 0;
-                for (0..dash.len * reps) |i| {
-                    if (i % 2 == 1) bare += @max(0, dash[i % dash.len] - 2 * hw);
+            // Guiones más pequeños que un píxel: en subtrayectos largos se ve su tono medio;
+            // pero si muchos subtrayectos son cortos (< 8 periodos), cada subtrayecto reinicia
+            // la fase del guion (ISO 32000-1 §8.4.3.6) y promediar on/periodo aclara de más
+            // (p. ej. tramos más cortos que el primer guion se pintan enteros, no al 50 %).
+            const avg_ok = blk: {
+                const pts = path.pts.items;
+                var pi: usize = 0;
+                var cur: [2]f64 = .{ 0, 0 };
+                var start: [2]f64 = .{ 0, 0 };
+                var sub_len: f64 = 0;
+                var total_len: f64 = 0;
+                var short_len: f64 = 0;
+                var has_sub = false;
+                const thresh = 8.0 * period;
+                for (path.verbs.items) |v| switch (v) {
+                    .move => {
+                        if (has_sub) {
+                            total_len += sub_len;
+                            if (sub_len < thresh) short_len += sub_len;
+                        }
+                        cur = pts[pi];
+                        start = cur;
+                        sub_len = 0;
+                        has_sub = true;
+                        pi += 1;
+                    },
+                    .line => {
+                        const q = pts[pi];
+                        pi += 1;
+                        sub_len += dist(cur, q);
+                        cur = q;
+                    },
+                    .curve => {
+                        const p1 = pts[pi];
+                        const p2 = pts[pi + 1];
+                        const p3 = pts[pi + 2];
+                        pi += 3;
+                        sub_len += dist(cur, p1) + dist(p1, p2) + dist(p2, p3);
+                        cur = p3;
+                    },
+                    .close => {
+                        if (has_sub) {
+                            sub_len += dist(cur, start);
+                            total_len += sub_len;
+                            if (sub_len < thresh) short_len += sub_len;
+                            sub_len = 0;
+                            has_sub = false;
+                        }
+                        cur = start;
+                    },
+                };
+                if (has_sub) {
+                    total_len += sub_len;
+                    if (sub_len < thresh) short_len += sub_len;
                 }
-                ink = 1 - bare / period;
+                if (!(total_len > 0) or !std.math.isFinite(total_len)) break :blk true;
+                if (short_len > 0.05 * total_len and total_len <= 200_000.0 * period) break :blk false;
+                break :blk true;
+            };
+            if (avg_ok) {
+                if (style.cap == .butt) {
+                    ink = on / period;
+                } else {
+                    const reps: usize = if (dash.len % 2 == 1) 2 else 1;
+                    var bare: f64 = 0;
+                    for (0..dash.len * reps) |i| {
+                        if (i % 2 == 1) bare += @max(0, dash[i % dash.len] - 2 * hw);
+                    }
+                    ink = 1 - bare / period;
+                }
+                dash = &.{};
             }
-            dash = &.{};
         }
     }
-    var st = Stroker{ .gpa = gpa, .m = m, .hw = hw, .style = style, .out = out, .tol = tol, .dash = dash, .thin = hw * sc < 0.1 };
+    var st = Stroker{ .gpa = gpa, .m = m, .hw = hw, .style = style, .out = out, .tol = tol, .dash = dash, .thin = hw * sc < 0.1 and !(dash.len > 0 and style.cap == .round) };
     try st.run(path);
     return ink;
 }
@@ -1422,6 +1481,70 @@ test "fill rect simple" {
 /// enormes, donde los tramos se cruzan en casi cada píxel, la estimada con thinFinish.
 /// Trazados enormes: por bandas de filas en paralelo. Cada banda recorre los tramos en el mismo
 /// orden y solo suma lo que cae en sus filas, así que cada píxel acumula exactamente lo mismo.
+/// Estadísticas de orientación de segmentos (armónicos 2θ y 4θ, sin trigonometría): distingue
+/// tramas ordenadas (líneas paralelas o cuadrículas perpendiculares, que no se cruzan al azar
+/// y deben sumar su tinta hasta 1) de marañas caóticas donde los tramos se pisan en todos los ángulos.
+pub const DirStats = struct {
+    len: f64 = 0,
+    c2: f64 = 0,
+    s2: f64 = 0,
+    c4: f64 = 0,
+    s4: f64 = 0,
+    cur: [2]f64 = .{ 0, 0 },
+    start: [2]f64 = .{ 0, 0 },
+
+    pub inline fn addSeg(d: *DirStats, dx: f64, dy: f64) void {
+        const l2 = dx * dx + dy * dy;
+        if (!(l2 > 0) or !std.math.isFinite(l2)) return;
+        const l = @sqrt(l2);
+        const inv = 1.0 / l2;
+        const cos2 = (dx * dx - dy * dy) * inv;
+        const sin2 = (2.0 * dx * dy) * inv;
+        const cos4 = cos2 * cos2 - sin2 * sin2;
+        const sin4 = 2.0 * cos2 * sin2;
+        d.len += l;
+        d.c2 += l * cos2;
+        d.s2 += l * sin2;
+        d.c4 += l * cos4;
+        d.s4 += l * sin4;
+    }
+
+    pub fn addPath(d: *DirStats, path: *const Path, m: Matrix) void {
+        const pts = path.pts.items;
+        var pi: usize = 0;
+        for (path.verbs.items) |v| switch (v) {
+            .move => {
+                d.cur = m.apply(pts[pi][0], pts[pi][1]);
+                d.start = d.cur;
+                pi += 1;
+            },
+            .line => {
+                const q = m.apply(pts[pi][0], pts[pi][1]);
+                pi += 1;
+                d.addSeg(q[0] - d.cur[0], q[1] - d.cur[1]);
+                d.cur = q;
+            },
+            .curve => {
+                const p3 = m.apply(pts[pi + 2][0], pts[pi + 2][1]);
+                pi += 3;
+                d.addSeg(p3[0] - d.cur[0], p3[1] - d.cur[1]);
+                d.cur = p3;
+            },
+            .close => {
+                d.addSeg(d.start[0] - d.cur[0], d.start[1] - d.cur[1]);
+                d.cur = d.start;
+            },
+        };
+    }
+
+    pub fn isHatch(d: DirStats) bool {
+        if (!(d.len > 0)) return false;
+        const r2 = std.math.hypot(d.c2, d.s2) / d.len;
+        const r4 = std.math.hypot(d.c4, d.s4) / d.len;
+        return r2 >= 0.85 or r4 >= 0.85;
+    }
+};
+
 pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f64, cap: Cap, region_in: IRect, sink: anytype) !void {
     if (path.pts.items.len == 0) return;
     // solo la caja del trazado (con margen): los tramos no salen de ella, y así no se borra ni se
@@ -1440,11 +1563,17 @@ pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f
     @memset(rows, 0);
     const base = ThinAcc{ .acc = acc, .rows = rows, .w = w, .h = h, .x0 = @floatFromInt(region.x0), .y0 = @floatFromInt(region.y0), .wd = w_dev, .cap = cap, .band_lo = 0, .band_hi = @floatFromInt(h) };
     const nverbs = path.verbs.items.len;
+    const crowded = blk: {
+        if (nverbs < THIN_PAR_MIN) break :blk false;
+        var ds = DirStats{};
+        ds.addPath(path, m);
+        break :blk !ds.isHatch();
+    };
     if (nverbs < THIN_PAR_MIN or parallel.threadCount() < 2 or h < 2 * THIN_BH) {
         var t = base;
         const st_end = thinWalk(&t, path, m, .{}, nverbs, null);
         if (st_end.saw_zero and !st_end.has_seg) t.dot(st_end.cur[0], st_end.cur[1]);
-        thinFinish(gpa, &t, region, sink, 0, h, nverbs >= THIN_PAR_MIN) catch |e| return e;
+        thinFinish(gpa, &t, region, sink, 0, h, crowded) catch |e| return e;
         return;
     }
     // trozos del trazado con su estado inicial y su extensión vertical (dispositivo, local)
@@ -1490,13 +1619,14 @@ pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f
         t: *const ThinAcc,
         region: IRect,
         sink: @TypeOf(sink),
+        crowded: bool,
         failed: std.atomic.Value(bool) = .init(false),
         fn run(j: *@This(), bi: usize) void {
             const lo = bi * THIN_BH;
-            thinFinish(j.gpa, j.t, j.region, j.sink, lo, @min(j.t.h, lo + THIN_BH), true) catch j.failed.store(true, .monotonic);
+            thinFinish(j.gpa, j.t, j.region, j.sink, lo, @min(j.t.h, lo + THIN_BH), j.crowded) catch j.failed.store(true, .monotonic);
         }
     };
-    var fin = Fin{ .gpa = @import("../heap.zig").gpa, .t = &base, .region = region, .sink = sink };
+    var fin = Fin{ .gpa = @import("../heap.zig").gpa, .t = &base, .region = region, .sink = sink, .crowded = crowded };
     parallel.forEach(nb, &fin, Fin.run);
     if (fin.failed.load(.monotonic)) return error.OutOfMemory;
 }
