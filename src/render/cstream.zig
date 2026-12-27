@@ -403,6 +403,7 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
     }
     var par = ppar.Par{ .gpa = gpa };
     defer par.deinit();
+    defer sh.pred.deinit(c);
     try sh.pred.begin(c, &par);
     const th = try std.Thread.spawn(.{ .stack_size = parallel.STACK }, produce, .{ &sh, hgpa });
     defer {

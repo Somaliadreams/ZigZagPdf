@@ -8399,7 +8399,7 @@ pub const Ctx = struct {
         return .{ .mask = m };
     }
 
-    fn materializeClipPend(c: *Ctx) !void {
+    pub fn materializeClipPend(c: *Ctx) !void {
         const cp = c.gs.clip_pend orelse return;
         const r = c.r;
         const region = c.gs.clip_box.intersect(c.dst.r).intersect(cp.region);
@@ -10676,6 +10676,39 @@ pub fn dotSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alpha: f
     }
     if (a[0] == 0 and a[1] == 0 and a[2] == 0 and a[3] == 0) return .skip;
     return .{ .ok = .{ .x = x0, .y = y0, .a = a } };
+}
+
+/// Trazo de un único segmento diminuto (< 1 px de caja con grosor): misma fórmula que `strokeTiny`.
+pub fn tinySegSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alpha: f64, box: IRect, clip_mask: ?*const canvas.Mask) DotSplat {
+    const verbs = path.verbs.items;
+    const pts = path.pts.items;
+    if (pts.len != 2 or verbs.len != 2 or verbs[0] != .move or verbs[1] != .line) return .no;
+    const wd = lw * m.maxScale();
+    if (!(lw > 0) or !(wd < 1) or !std.math.isFinite(wd)) return .no;
+    const a = m.apply(pts[0][0], pts[0][1]);
+    const b = m.apply(pts[1][0], pts[1][1]);
+    const lo0 = @min(a[0], b[0]);
+    const hi0 = @max(a[0], b[0]);
+    const lo1 = @min(a[1], b[1]);
+    const hi1 = @max(a[1], b[1]);
+    if (!(hi0 - lo0 + wd < 1) or !(hi1 - lo1 + wd < 1)) return .no;
+    const len = std.math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]);
+    const caps: f64 = switch (cap) {
+        .butt => 0,
+        .round => std.math.pi / 4.0,
+        .square => if (len > 0) 1 else 0,
+    };
+    const area = (len * lw + caps * lw * lw) * @abs(m.det());
+    if (!(area > 0)) return .skip;
+    const g = text.splatGeom((lo0 + hi0) / 2, (lo1 + hi1) / 2, area) orelse return .skip;
+    var al = text.splatAlphas(g, area, alpha, box) orelse return .skip;
+    if (clip_mask) |mk| {
+        for (&al, 0..) |*v, i| {
+            if (v.* > 0) v.* *= @as(f32, @floatFromInt(mk.at(g.x0 + @as(i32, @intCast(i & 1)), g.y0 + @as(i32, @intCast(i >> 1))))) * (1.0 / 255.0);
+        }
+    }
+    if (al[0] == 0 and al[1] == 0 and al[2] == 0 and al[3] == 0) return .skip;
+    return .{ .ok = .{ .x = g.x0, .y = g.y0, .a = al } };
 }
 
 test "interp: 16-bit dot splat accumulation avoids 8-bit stall" {

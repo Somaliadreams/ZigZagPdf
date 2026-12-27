@@ -182,10 +182,20 @@ const W = struct {
     fn emit(w: *W, x: f64, y: f64, area: f64, rgb: [3]f32, alpha: f64) !void {
         const g = text.splatGeom(x, y, area) orelse return;
         const box = w.gs.clip_box.intersect(w.env.dst_r);
-        const aq = text.splatAlphas(g, area, alpha, box) orelse return;
+        var aq = text.splatAlphas(g, area, alpha, box) orelse return;
+        const yy = g.y0;
+        if (w.env.clip_mask) |mk| {
+            inline for (0..4) |q| {
+                if (aq[q] > 0) aq[q] *= @as(f32, @floatFromInt(mk.at(g.x0 + @as(i32, @intCast(q & 1)), yy + @as(i32, @intCast(q >> 1))))) * (1.0 / 255.0);
+            }
+        }
+        if (w.gs.clip_rect) |cr| {
+            inline for (0..4) |q| {
+                if (aq[q] > 0) aq[q] *= canvas.rectCovAt(cr, w.gs.clip_rect_center, g.x0 + @as(i32, @intCast(q & 1)), yy + @as(i32, @intCast(q >> 1)));
+            }
+        }
         // como Renderer.queueSplat: filas dentro del lienzo y con tinta
         const dr = w.env.dst_r;
-        const yy = g.y0;
         const top_ok = yy >= dr.y0 and yy < dr.y1 and (aq[0] > 0 or aq[1] > 0);
         const bot_ok = yy + 1 >= dr.y0 and yy + 1 < dr.y1 and (aq[2] > 0 or aq[3] > 0);
         if (!top_ok and !bot_ok) return;
@@ -196,8 +206,14 @@ const W = struct {
         try w.out.append(w.gpa, e);
     }
 
-    fn emitRaw(w: *W, x: i32, yy: i32, aq: [4]f32, rgb: [3]f32) !void {
+    fn emitRaw(w: *W, x: i32, yy: i32, aq_in: [4]f32, rgb: [3]f32) !void {
         if (w.first_dot == null) w.first_dot = w.out.items.len;
+        var aq = aq_in;
+        if (w.gs.clip_rect) |cr| {
+            inline for (0..4) |q| {
+                if (aq[q] > 0) aq[q] *= canvas.rectCovAt(cr, w.gs.clip_rect_center, x + @as(i32, @intCast(q & 1)), yy + @as(i32, @intCast(q >> 1)));
+            }
+        }
         const dr = w.env.dst_r;
         const top_ok = yy >= dr.y0 and yy < dr.y1 and (aq[0] > 0 or aq[1] > 0);
         const bot_ok = yy + 1 >= dr.y0 and yy + 1 < dr.y1 and (aq[2] > 0 or aq[3] > 0);
@@ -341,7 +357,7 @@ const W = struct {
                 try p.rect(gpa, v[0], v[1], v[2], v[3]);
             },
             K("f"), K("F") => {
-                if (ops.len != 0 or w.env.clip_mask != null) return false;
+                if (ops.len != 0) return false;
                 if (!p.isEmpty()) {
                     const pts = p.pts.items;
                     if (pts.len < 3 or pts.len > 64) return false;
@@ -360,7 +376,11 @@ const W = struct {
                     if (w.gs.dash.len != 0 or !isDevice(w.gs.stroke.cs)) return false;
                     const box = w.gs.clip_box.intersect(w.env.dst_r);
                     switch (interp.dotSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, box, w.env.clip_mask)) {
-                        .no => return false,
+                        .no => switch (interp.tinySegSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, box, w.env.clip_mask)) {
+                            .no => return false,
+                            .skip => {},
+                            .ok => |ds| try w.emitRaw(ds.x, ds.y, ds.a, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),
+                        },
                         .skip => {},
                         .ok => |ds| try w.emitRaw(ds.x, ds.y, ds.a, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),
                     }
@@ -399,11 +419,11 @@ const W = struct {
                 w.textMove(0, -w.gs.tl);
             },
             K("Tj") => {
-                if (ops.len != 1 or !w.t_known or w.env.clip_mask != null) return false;
+                if (ops.len != 1 or !w.t_known) return false;
                 return w.tj(ops[0]);
             },
             K("TJ") => {
-                if (ops.len != 1 or !w.t_known or w.env.clip_mask != null) return false;
+                if (ops.len != 1 or !w.t_known) return false;
                 return w.tjArray(ops[0]);
             },
             K("BMC") => w.mc_rise += 1,
@@ -484,7 +504,7 @@ const W = struct {
     /// Relleno diminuto de un registro con forma de polígono (recs.Templ.poly): lo mismo que
     /// construir su path y f. false: no aplica, nada hecho.
     fn poly(w: *W, t: *const recs.Templ) !bool {
-        if (!w.path.isEmpty() or w.env.clip_mask != null or !isDevice(w.gs.fill.cs)) return false;
+        if (!w.path.isEmpty() or !isDevice(w.gs.fill.cs)) return false;
         const m = w.gs.ctm;
         var dp: [48][2]f64 = undefined;
         var n: usize = 0;
@@ -919,11 +939,14 @@ fn eligible(c: *Ctx) bool {
 
 /// eligible, sin lo que puede estar a medias (path, operandos).
 fn eligibleState(c: *Ctx) bool {
+    return eligibleStateNoClipPend(c) and c.gs.clip_pend == null;
+}
+
+fn eligibleStateNoClipPend(c: *Ctx) bool {
     const r = c.r;
     return r.cancel == null and !r.lex_only and r.rec == null and r.defer_dst == null and r.splat_dst == c.dst and
         !c.ocHidden() and c.onion == null and r.ss == 1 and r.os == 1 and !c.center_mode and
         c.gs.cvx == null and c.gs.smask == null and c.gs.smask_pend == null and c.gs.blend == .normal and
-        c.gs.clip_rect == null and c.gs.clip_pend == null and
         c.t3_depth == 0 and c.text_clip == null;
 }
 
@@ -960,7 +983,16 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
     }
     var total: usize = 0;
     for (slices) |s| total += s.len;
-    if (noppar() or slices.len == 0 or slices.len > MAXC or total < MIN_TOKS or parallel.threadCount() < 2 or !eligible(c)) {
+    if (noppar() or slices.len == 0 or slices.len > MAXC or total < MIN_TOKS or parallel.threadCount() < 2) {
+        for (slices) |s| {
+            if (s.len > 0) try c.execTokens(data, s);
+        }
+        return;
+    }
+    if (c.gs.clip_pend != null and c.r.big == null and c.pending_clip == null and c.nargs == 0 and eligibleStateNoClipPend(c)) {
+        try c.materializeClipPend();
+    }
+    if (!eligible(c)) {
         for (slices) |s| {
             if (s.len > 0) try c.execTokens(data, s);
         }
@@ -1156,6 +1188,14 @@ pub const Pred = struct {
     memo: [8]FontMemo = undefined,
     names: [8][32]u8 = undefined,
     nmemo: usize = 0,
+    /// Máscaras de recorte retenidas mientras dure `cstream.run` (liberadas al final en el hilo principal).
+    held: [4]*interp.Clip = undefined,
+    nheld: usize = 0,
+
+    pub fn deinit(p: *Pred, c: *Ctx) void {
+        for (p.held[0..p.nheld]) |cl| c.releaseClip(cl);
+        p.nheld = 0;
+    }
 
     /// Antes de empezar un contenido grande: el estado inicial y sus fuentes, ya resueltas.
     pub fn begin(p: *Pred, c: *Ctx, par: *Par) !void {
@@ -1173,10 +1213,27 @@ pub const Pred = struct {
     pub fn publish(p: *Pred, c: *Ctx, par: *Par, seq: usize, force: bool) void {
         // los nombres de `memo` están en la ventana del bloque, que ahora vuelve al productor
         defer par.memo.clearRetainingCapacity();
+        if (!noppar() and c.gs.clip_pend != null and c.r.big == null and c.pending_clip == null and c.nargs == 0 and eligibleStateNoClipPend(c)) {
+            c.materializeClipPend() catch {};
+        }
         const gs = &c.gs;
-        // (sin recorte ni nada que otro hilo tuviera que mirar mientras el intérprete lo suelta)
-        // (y con la tabla de la fuente ya hecha: los lectores solo la leen)
-        const ok = !noppar() and eligibleState(c) and gs.clip == null and gs.clip_rect == null and gs.clip_pend == null and staticCS(gs.fill.cs) and staticCS(gs.stroke.cs) and gs.fill.pat == .null and gs.stroke.pat == .null and fontReady(gs.font);
+        var ok = !noppar() and eligibleState(c) and gs.clip_pend == null and staticCS(gs.fill.cs) and staticCS(gs.stroke.cs) and gs.fill.pat == .null and gs.stroke.pat == .null and fontReady(gs.font);
+        if (ok) if (gs.clip) |cl| {
+            var found = false;
+            for (p.held[0..p.nheld]) |h| {
+                if (h == cl) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (p.nheld < p.held.len) {
+                    cl.rc += 1;
+                    p.held[p.nheld] = cl;
+                    p.nheld += 1;
+                } else ok = false;
+            }
+        };
         p.mu.lock();
         defer p.mu.unlock();
         for (par.memo.items) |m| {
@@ -1245,7 +1302,13 @@ pub const Spec = struct {
             // (los nombres viven en `pred` y no cambian una vez puestos)
             const n = pred.nmemo;
             @memcpy(sp.memo[0..n], pred.memo[0..n]);
-            sp.env = .{ .data = data, .lists = &.{}, .dst_r = pred.dst_r, .memo = sp.memo[0..n] };
+            sp.env = .{
+                .data = data,
+                .lists = &.{},
+                .dst_r = pred.dst_r,
+                .memo = sp.memo[0..n],
+                .clip_mask = if (sp.gs0.clip) |k| k.mask else null,
+            };
         }
         sp.out.clearRetainingCapacity();
         sp.cols.clearRetainingCapacity();
@@ -1271,7 +1334,7 @@ pub const Spec = struct {
     /// y el estado final. false: no vale (nada cambiado).
     pub fn adopt(sp: *Spec, c: *Ctx) !bool {
         const w = &sp.w;
-        if (!eligible(c) or !c.r.path.isEmpty() or c.gs.clip != null or c.gs.clip_rect != null or c.gs.clip_pend != null) return false;
+        if (!eligible(c) or !c.r.path.isEmpty() or c.gs.clip_pend != null) return false;
         if (!std.meta.eql(sp.env.dst_r, c.dst.r)) return false;
         var g0 = sp.gs0;
         g0.fill = c.gs.fill;
@@ -1306,7 +1369,7 @@ fn runRecords(w: *W, cache: *recs.Cache, data: []const u8, s0: usize) !usize {
         const nops = if (t.poly != recs.NO_POLY) t.poly else t.nops;
         for (t.ops[0..nops]) |o| {
             const ok = if (o.single or (o.k == K("Tj") and o.b - o.a == 1 and t.toks[o.a].kind == .lit)) blk: {
-                if (!w.t_known or w.env.clip_mask != null) break :blk false;
+                if (!w.t_known) break :blk false;
                 // (en las plantillas las cadenas no llevan escapes: son sus bytes)
                 const q = if (o.single) p + o.soff else @as(usize, @intCast(t.toks[o.a].val));
                 const n = if (o.single) o.slen else t.toks[o.a].len;

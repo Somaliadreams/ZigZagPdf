@@ -1670,12 +1670,26 @@ pub fn splat(c: *interp.Ctx, x: f64, y: f64, area: f64, rgb: [3]f32, alpha: f64)
     const ws = g.ws;
     const box = c.gs.clip_box.intersect(c.dst.r);
     c.recBad();
-    const can_q = c.canQueueSplat() or (c.r.splat_dst == c.dst and c.gs.clip == null and c.gs.clip_pend == null and
-        c.clipRectCovers(.{ .x0 = x0, .y0 = y0, .x1 = x0 + 2, .y1 = y0 + 2 }) and
-        !c.hasSmask() and c.gs.blend == .normal and c.r.rec == null and c.r.defer_dst != c.dst);
+    const can_q = c.r.splat_dst == c.dst and !c.hasSmask() and c.gs.blend == .normal and c.r.rec == null and c.r.defer_dst != c.dst;
     if (can_q) {
-        // a la cola: las mismas alfas que abajo (sin recorte ni máscara), 0 fuera de la zona
-        const aq = splatAlphas(g, area, alpha, box) orelse return;
+        // a la cola: las mismas alfas que abajo, con el recorte ya aplicado (0 fuera de la zona)
+        var aq = splatAlphas(g, area, alpha, box) orelse return;
+        if (c.gs.clip != null or c.gs.clip_pend != null) {
+            const cl_res = c.clipMaskFor(.{ .x0 = x0, .y0 = y0, .x1 = x0 + 2, .y1 = y0 + 2 }) catch return;
+            if (cl_res == .none) return;
+            if (cl_res == .mask) {
+                const mk = cl_res.mask;
+                inline for (0..4) |k| {
+                    if (aq[k] > 0) aq[k] *= @as(f32, @floatFromInt(mk.at(x0 + @as(i32, @intCast(k & 1)), y0 + @as(i32, @intCast(k >> 1))))) * (1.0 / 255.0);
+                }
+            }
+        }
+        if (c.gs.clip_rect) |cr| {
+            inline for (0..4) |k| {
+                if (aq[k] > 0) aq[k] *= canvas.rectCovAt(cr, c.gs.clip_rect_center, x0 + @as(i32, @intCast(k & 1)), y0 + @as(i32, @intCast(k >> 1)));
+            }
+        }
+        if (aq[0] == 0 and aq[1] == 0 and aq[2] == 0 and aq[3] == 0) return;
         if (c.r.queueSplat(x0, y0, aq, rgb)) return;
     }
     c.flushSplats();
