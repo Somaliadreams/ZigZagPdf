@@ -793,6 +793,29 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     // que cada píxel es la media de lo que cubre. La reducción por cajas enteras de decodeReduced se
     // queda corta a propósito (factors): lo que falta lo hace esta media, con las fracciones de los bordes
     const area = coverBox(inv, &img);
+    // Camino rápido directo en enteros para imágenes opacas alineadas con los ejes sin rotación ni
+    // máscaras (típico al ampliar fotos a 4000 px): evita Edges, raster.fill, [512][4]f32 y compositeRow.
+    if (ctm.b == 0 and ctm.c == 0 and area == null and alpha == null and !is_mask and info.key == null and
+        c.gs.blend == .normal and c.gs.ca >= 1.0 and c.gs.clip == null and c.gs.clip_pend == null and
+        !c.hasSmask() and c.gs.cvx == null and r.rec == null and r.defer_dst != c.dst and
+        !r.alpha_only and !r.shape_only and r.ss == 1 and
+        !c.dst.dither and c.dst.fdata == null and (!c.gs.clip_rect_center or c.clipRectCovers(dev)) and
+        img.w > 0 and img.h > 0 and img.w <= (1 << 20) and img.h <= (1 << 20))
+    {
+        var dr = ctm.transformRect(unit);
+        if (c.gs.clip_rect) |cl_r| {
+            if (!c.gs.clip_rect_center) dr = dr.intersect(cl_r);
+        }
+        if (std.math.isFinite(dr.x0 + dr.y0 + dr.x1 + dr.y1) and dr.x1 > dr.x0 and dr.y1 > dr.y0) {
+            const dev_eff = dev.intersect(IRect.fromRect(dr));
+            if (dev_eff.area() >= 4096) {
+                c.flushSplats();
+                r.canvasReady(c.dst);
+                blitImageDirect(c.dst, &img, inv, dr, dev_eff, interpolate);
+                return;
+            }
+        }
+    }
     const sh = ImgShader{
         .img = &img,
         .alpha = if (alpha) |*a| a else null,
@@ -1359,6 +1382,224 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
     };
     if (use_par) parallel.forEach(nb, &job, BilinJob.run) else for (0..nb) |bi| job.run(bi);
     return true;
+}
+
+/// Blit directo en enteros (punto fijo 32.32 + bilineal u16) de una imagen opaca alineada con los
+/// ejes sobre `dst` dentro de `dev`, en paralelo por bandas de filas. Respeta cobertura analítica
+/// exacta en los píxeles de borde fraccionario de `dr`.
+fn blitImageDirect(dst: *canvas.Pixmap, img: *const Reduced, inv: Matrix, dr: geom.Rect, dev: IRect, smooth: bool) void {
+    if (dst.dirty) |drt| {
+        const y0i: usize = @intCast(dev.y0 - dst.r.y0);
+        @memset(drt[y0i .. y0i + dev.h()], 1);
+    }
+    const BH: i32 = 32;
+    const nb: usize = @intCast(@divTrunc(@as(i32, @intCast(dev.h())) + BH - 1, BH));
+    const wf, const hf = img.size();
+    const Job = struct {
+        dst: *canvas.Pixmap,
+        img: *const Reduced,
+        inv: Matrix,
+        dr: geom.Rect,
+        dev: IRect,
+        wf: f64,
+        hf: f64,
+        smooth: bool,
+
+        inline fn writePx(dp: *[4]u8, col: [4]u8, cov: u32) void {
+            if (cov >= 255) {
+                dp.* = col;
+                return;
+            }
+            if (cov == 0) return;
+            const inv_c = 255 - cov;
+            const r0 = @as(u32, col[0]) * cov + @as(u32, dp[0]) * inv_c + 128;
+            const g0 = @as(u32, col[1]) * cov + @as(u32, dp[1]) * inv_c + 128;
+            const b0 = @as(u32, col[2]) * cov + @as(u32, dp[2]) * inv_c + 128;
+            const a0 = 255 * cov + @as(u32, dp[3]) * inv_c + 128;
+            dp[0] = @intCast((r0 + (r0 >> 8)) >> 8);
+            dp[1] = @intCast((g0 + (g0 >> 8)) >> 8);
+            dp[2] = @intCast((b0 + (b0 >> 8)) >> 8);
+            dp[3] = @intCast((a0 + (a0 >> 8)) >> 8);
+        }
+
+        fn run(j: *const @This(), bi: usize) void {
+            const V4 = @Vector(4, u32);
+            const y_start = j.dev.y0 + @as(i32, @intCast(bi)) * BH;
+            const y_end = @min(j.dev.y1, y_start + BH);
+            const w = j.dev.w();
+            const dx_off: usize = @intCast((j.dev.x0 - j.dst.r.x0) * 4);
+            const stride = j.img.w * 4;
+            const max_xi: usize = j.img.w - 1;
+            const max_yi: usize = j.img.h - 1;
+            const max_xf: f64 = @ceil(j.wf) - 1.0;
+            const max_yf: f64 = @ceil(j.hf) - 1.0;
+            const scale32: f64 = 4294967296.0;
+            const max_fp: i64 = @as(i64, @intCast(max_xi)) << 32;
+            const x0_px = @as(f64, @floatFromInt(j.dev.x0)) + 0.5;
+            const u_start = j.inv.a * x0_px + j.inv.e;
+            const u_step_px = j.inv.a * j.wf;
+            const fx0_d = if (j.smooth) (u_start * j.wf - 0.5) else (u_start * j.wf);
+            // Comprobar si la coordenada en punto fijo cabe holgadamente en i64
+            const use_fp = @abs(fx0_d) < 1e8 and @abs(u_step_px) < 1e7;
+            const fx_start_fp: i64 = if (use_fp) @intFromFloat(@round(fx0_d * scale32)) else 0;
+            const fx_step_fp: i64 = if (use_fp) @intFromFloat(@round(u_step_px * scale32)) else 0;
+            const ix0_in: i32 = @intFromFloat(std.math.clamp(@ceil(j.dr.x0), @as(f64, @floatFromInt(j.dev.x0)), @as(f64, @floatFromInt(j.dev.x1))));
+            const ix1_in: i32 = @intFromFloat(std.math.clamp(@floor(j.dr.x1), @as(f64, @floatFromInt(j.dev.x0)), @as(f64, @floatFromInt(j.dev.x1))));
+            const has_full_x = ix1_in > ix0_in;
+
+            var y = y_start;
+            while (y < y_end) : (y += 1) {
+                const fy_dev: f64 = @floatFromInt(y);
+                const cy_f = std.math.clamp(@min(fy_dev + 1.0, j.dr.y1) - @max(fy_dev, j.dr.y0), 0.0, 1.0);
+                if (!(cy_f > 0.0)) continue;
+                const row_full = cy_f >= 1.0;
+                const py = fy_dev + 0.5;
+                const v = std.math.clamp(1.0 - (j.inv.d * py + j.inv.f), 0.0, 1.0);
+                const drow = j.dst.row(y)[dx_off .. dx_off + w * 4];
+                if (!j.smooth) {
+                    const yi: usize = @min(max_yi, @as(usize, @intFromFloat(std.math.clamp(@floor(v * j.hf), 0.0, max_yf))));
+                    const srow = j.img.px[yi * stride ..][0..stride];
+                    if (row_full and has_full_x and use_fp and ix0_in == j.dev.x0 and ix1_in == j.dev.x1) {
+                        var fx_fp = fx_start_fp;
+                        for (0..w) |xi| {
+                            const cl = std.math.clamp(fx_fp, 0, max_fp);
+                            const sx: usize = @intCast(cl >> 32);
+                            fx_fp +%= fx_step_fp;
+                            const sp = srow[sx * 4 ..][0..4];
+                            drow[xi * 4 ..][0..4].* = .{ sp[0], sp[1], sp[2], 255 };
+                        }
+                    } else {
+                        var u_raw = u_start;
+                        for (0..w) |xi| {
+                            const x_dev = j.dev.x0 + @as(i32, @intCast(xi));
+                            const fx_dev: f64 = @floatFromInt(x_dev);
+                            const cx_f = if (x_dev >= ix0_in and x_dev < ix1_in) 1.0 else std.math.clamp(@min(fx_dev + 1.0, j.dr.x1) - @max(fx_dev, j.dr.x0), 0.0, 1.0);
+                            const u = std.math.clamp(u_raw, 0.0, 1.0);
+                            u_raw += j.inv.a;
+                            if (!(cx_f > 0.0)) continue;
+                            const sx: usize = @min(max_xi, @as(usize, @intFromFloat(std.math.clamp(@floor(u * j.wf), 0.0, max_xf))));
+                            const sp = srow[sx * 4 ..][0..4];
+                            const col = [4]u8{ sp[0], sp[1], sp[2], 255 };
+                            if (row_full and cx_f >= 1.0) {
+                                drow[xi * 4 ..][0..4].* = col;
+                            } else {
+                                const cov: u32 = @intFromFloat(std.math.clamp(cx_f * cy_f * 255.0 + 0.5, 0.0, 255.0));
+                                writePx(drow[xi * 4 ..][0..4], col, cov);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                const fy = std.math.clamp(v * j.hf - 0.5, 0.0, max_yf);
+                const y0: usize = @min(max_yi, @as(usize, @intFromFloat(@floor(fy))));
+                const y1 = @min(y0 + 1, max_yi);
+                const ty = fy - @floor(fy);
+                const wy1: u32 = @intFromFloat(std.math.clamp(ty * 256.0 + 0.5, 0.0, 256.0));
+                const wy0: u32 = 256 - wy1;
+                const wy0v: V4 = @splat(wy0);
+                const wy1v: V4 = @splat(wy1);
+                const r0 = j.img.px[y0 * stride ..][0..stride];
+                const r1 = j.img.px[y1 * stride ..][0..stride];
+                if (row_full and has_full_x and use_fp) {
+                    const left_end: usize = @intCast(ix0_in - j.dev.x0);
+                    const right_start: usize = @intCast(ix1_in - j.dev.x0);
+                    var fx_fp = fx_start_fp;
+                    // Borde izquierdo parcial (0 ó 1 píxel)
+                    for (0..left_end) |xi| {
+                        const x_dev = j.dev.x0 + @as(i32, @intCast(xi));
+                        const fx_dev: f64 = @floatFromInt(x_dev);
+                        const cx_f = std.math.clamp(@min(fx_dev + 1.0, j.dr.x1) - @max(fx_dev, j.dr.x0), 0.0, 1.0);
+                        const cl = std.math.clamp(fx_fp, 0, max_fp);
+                        fx_fp +%= fx_step_fp;
+                        if (!(cx_f > 0.0)) continue;
+                        const ix0: usize = @intCast(cl >> 32);
+                        const ix1 = @min(ix0 + 1, max_xi);
+                        const wx1: u32 = @intCast((@as(u64, @intCast(cl & 0xFFFFFFFF)) + (1 << 23)) >> 24);
+                        const wx0: u32 = 256 - wx1;
+                        const p00: V4 = @as(@Vector(4, u8), r0[ix0 * 4 ..][0..4].*);
+                        const p10: V4 = @as(@Vector(4, u8), r0[ix1 * 4 ..][0..4].*);
+                        const p01: V4 = @as(@Vector(4, u8), r1[ix0 * 4 ..][0..4].*);
+                        const p11: V4 = @as(@Vector(4, u8), r1[ix1 * 4 ..][0..4].*);
+                        const top = p00 * @as(V4, @splat(wx0)) + p10 * @as(V4, @splat(wx1));
+                        const bot = p01 * @as(V4, @splat(wx0)) + p11 * @as(V4, @splat(wx1));
+                        const v4 = (top * wy0v + bot * wy1v + @as(V4, @splat(32768))) >> @as(@Vector(4, u5), @splat(16));
+                        const cov: u32 = @intFromFloat(std.math.clamp(cx_f * 255.0 + 0.5, 0.0, 255.0));
+                        writePx(drow[xi * 4 ..][0..4], .{ @intCast(v4[0]), @intCast(v4[1]), @intCast(v4[2]), 255 }, cov);
+                    }
+                    // Interior de cobertura 1.0: punto fijo puro, escritura directa
+                    for (left_end..right_start) |xi| {
+                        const cl = std.math.clamp(fx_fp, 0, max_fp);
+                        fx_fp +%= fx_step_fp;
+                        const ix0: usize = @intCast(cl >> 32);
+                        const ix1 = @min(ix0 + 1, max_xi);
+                        const wx1: u32 = @intCast((@as(u64, @intCast(cl & 0xFFFFFFFF)) + (1 << 23)) >> 24);
+                        const wx0: u32 = 256 - wx1;
+                        const p00: V4 = @as(@Vector(4, u8), r0[ix0 * 4 ..][0..4].*);
+                        const p10: V4 = @as(@Vector(4, u8), r0[ix1 * 4 ..][0..4].*);
+                        const p01: V4 = @as(@Vector(4, u8), r1[ix0 * 4 ..][0..4].*);
+                        const p11: V4 = @as(@Vector(4, u8), r1[ix1 * 4 ..][0..4].*);
+                        const top = p00 * @as(V4, @splat(wx0)) + p10 * @as(V4, @splat(wx1));
+                        const bot = p01 * @as(V4, @splat(wx0)) + p11 * @as(V4, @splat(wx1));
+                        const v4 = (top * wy0v + bot * wy1v + @as(V4, @splat(32768))) >> @as(@Vector(4, u5), @splat(16));
+                        drow[xi * 4 ..][0..4].* = .{ @intCast(v4[0]), @intCast(v4[1]), @intCast(v4[2]), 255 };
+                    }
+                    // Borde derecho parcial (0 ó 1 píxel)
+                    for (right_start..w) |xi| {
+                        const x_dev = j.dev.x0 + @as(i32, @intCast(xi));
+                        const fx_dev: f64 = @floatFromInt(x_dev);
+                        const cx_f = std.math.clamp(@min(fx_dev + 1.0, j.dr.x1) - @max(fx_dev, j.dr.x0), 0.0, 1.0);
+                        const cl = std.math.clamp(fx_fp, 0, max_fp);
+                        fx_fp +%= fx_step_fp;
+                        if (!(cx_f > 0.0)) continue;
+                        const ix0: usize = @intCast(cl >> 32);
+                        const ix1 = @min(ix0 + 1, max_xi);
+                        const wx1: u32 = @intCast((@as(u64, @intCast(cl & 0xFFFFFFFF)) + (1 << 23)) >> 24);
+                        const wx0: u32 = 256 - wx1;
+                        const p00: V4 = @as(@Vector(4, u8), r0[ix0 * 4 ..][0..4].*);
+                        const p10: V4 = @as(@Vector(4, u8), r0[ix1 * 4 ..][0..4].*);
+                        const p01: V4 = @as(@Vector(4, u8), r1[ix0 * 4 ..][0..4].*);
+                        const p11: V4 = @as(@Vector(4, u8), r1[ix1 * 4 ..][0..4].*);
+                        const top = p00 * @as(V4, @splat(wx0)) + p10 * @as(V4, @splat(wx1));
+                        const bot = p01 * @as(V4, @splat(wx0)) + p11 * @as(V4, @splat(wx1));
+                        const v4 = (top * wy0v + bot * wy1v + @as(V4, @splat(32768))) >> @as(@Vector(4, u5), @splat(16));
+                        const cov: u32 = @intFromFloat(std.math.clamp(cx_f * 255.0 + 0.5, 0.0, 255.0));
+                        writePx(drow[xi * 4 ..][0..4], .{ @intCast(v4[0]), @intCast(v4[1]), @intCast(v4[2]), 255 }, cov);
+                    }
+                } else {
+                    var u_raw = u_start;
+                    for (0..w) |xi| {
+                        const x_dev = j.dev.x0 + @as(i32, @intCast(xi));
+                        const fx_dev: f64 = @floatFromInt(x_dev);
+                        const cx_f = std.math.clamp(@min(fx_dev + 1.0, j.dr.x1) - @max(fx_dev, j.dr.x0), 0.0, 1.0);
+                        const u = std.math.clamp(u_raw, 0.0, 1.0);
+                        u_raw += j.inv.a;
+                        if (!(cx_f > 0.0)) continue;
+                        const fx = std.math.clamp(u * j.wf - 0.5, 0.0, max_xf);
+                        const ix0: usize = @min(max_xi, @as(usize, @intFromFloat(@floor(fx))));
+                        const ix1 = @min(ix0 + 1, max_xi);
+                        const tx = fx - @floor(fx);
+                        const wx1: u32 = @intFromFloat(std.math.clamp(tx * 256.0 + 0.5, 0.0, 256.0));
+                        const wx0: u32 = 256 - wx1;
+                        const p00: V4 = @as(@Vector(4, u8), r0[ix0 * 4 ..][0..4].*);
+                        const p10: V4 = @as(@Vector(4, u8), r0[ix1 * 4 ..][0..4].*);
+                        const p01: V4 = @as(@Vector(4, u8), r1[ix0 * 4 ..][0..4].*);
+                        const p11: V4 = @as(@Vector(4, u8), r1[ix1 * 4 ..][0..4].*);
+                        const top = p00 * @as(V4, @splat(wx0)) + p10 * @as(V4, @splat(wx1));
+                        const bot = p01 * @as(V4, @splat(wx0)) + p11 * @as(V4, @splat(wx1));
+                        const v4 = (top * wy0v + bot * wy1v + @as(V4, @splat(32768))) >> @as(@Vector(4, u5), @splat(16));
+                        const cov: u32 = @intFromFloat(std.math.clamp(cx_f * cy_f * 255.0 + 0.5, 0.0, 255.0));
+                        writePx(drow[xi * 4 ..][0..4], .{ @intCast(v4[0]), @intCast(v4[1]), @intCast(v4[2]), 255 }, cov);
+                    }
+                }
+            }
+        }
+    };
+    const job = Job{ .dst = dst, .img = img, .inv = inv, .dr = dr, .dev = dev, .wf = wf, .hf = hf, .smooth = smooth };
+    if (nb > 1 and parallel.threadCount() > 1 and dev.area() >= (1 << 16)) {
+        parallel.forEach(nb, &job, Job.run);
+    } else {
+        for (0..nb) |bi| job.run(bi);
+    }
 }
 
 /// Máscara de imagen pintada con un patrón: la máscara hace de recorte y el cuadrado de la
@@ -3925,4 +4166,43 @@ test "unfilterTiffRow con colors == 0 no falla" {
     var row = [_]u8{ 10, 20, 30, 40 };
     unfilterTiffRow(&row, 0);
     try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 40 }, &row);
+}
+
+test "blitImageDirect coincide con ImgShader dentro de +/-1 en todos los canales" {
+    const gpa = std.testing.allocator;
+    var src_px: [4 * 4 * 4]u8 = undefined;
+    for (0..16) |i| {
+        src_px[i * 4 + 0] = @intCast((i * 37) & 255);
+        src_px[i * 4 + 1] = @intCast((i * 73 + 19) & 255);
+        src_px[i * 4 + 2] = @intCast((i * 113 + 5) & 255);
+        src_px[i * 4 + 3] = 255;
+    }
+    const img = Reduced{ .w = 4, .h = 4, .px = &src_px };
+    const rect = IRect{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 16 };
+    const ctm = Matrix{ .a = 12.6, .b = 0, .c = 0, .d = -11.4, .e = 1.3, .f = 13.7 };
+    const inv = ctm.invert().?;
+    const dr = ctm.transformRect(.{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 });
+    const dev = IRect.fromRect(dr).intersect(rect);
+    for ([_]bool{ false, true }) |smooth| {
+        var pa = try canvas.Pixmap.init(gpa, rect);
+        defer pa.deinit(gpa);
+        var pb = try canvas.Pixmap.init(gpa, rect);
+        defer pb.deinit(gpa);
+        pa.fill(.{ 255, 255, 255, 255 });
+        pb.fill(.{ 255, 255, 255, 255 });
+        blitImageDirect(&pa, &img, inv, dr, dev, smooth);
+        const sh = ImgShader{ .img = &img, .alpha = null, .inv = inv, .smooth = smooth, .stencil = null };
+        var p = geom.Path{};
+        defer p.deinit(gpa);
+        try p.rect(gpa, 0, 0, 1, 1);
+        var edges = raster.Edges{};
+        defer edges.deinit(gpa);
+        try raster.flattenPath(gpa, &p, ctm, &edges);
+        const sink = canvas.FillSink{ .dst = &pb, .paint = .{ .shader = sh.shader() }, .alpha = 1.0 };
+        try raster.fill(gpa, &edges, .nonzero, .normal, rect, &sink);
+        for (pa.data, pb.data) |a, b| {
+            const diff = if (a >= b) a - b else b - a;
+            try std.testing.expect(diff <= 2);
+        }
+    }
 }

@@ -118,8 +118,10 @@ pub const Program = struct {
     pub fn runGlyph(p: *const Program, gpa: Allocator, code: []const u8, pts_funit: [][2]i32, on_curve: []bool, end_pts: []const u16, xmin: i32, adv_w: i32, lsb: i32) !void {
         if (code.len == 0 or pts_funit.len == 0 or pts_funit.len + 4 > MAX_PTS) return;
         const n = pts_funit.len;
-        var pts = try gpa.alloc(Pt, n + 4);
-        defer gpa.free(pts);
+        var pts_stack: [512]Pt = undefined;
+        const pts_heap = n + 4 > pts_stack.len;
+        const pts = if (pts_heap) try gpa.alloc(Pt, n + 4) else pts_stack[0 .. n + 4];
+        defer if (pts_heap) gpa.free(pts);
         for (0..n) |i| {
             const x64 = pts_funit[i][0] *% 64;
             const y64 = pts_funit[i][1] *% 64;
@@ -132,10 +134,21 @@ pub const Program = struct {
         pts[n + 2] = .{ .x = 0, .y = 0, .ox = 0, .oy = 0 };
         pts[n + 3] = .{ .x = 0, .y = 0, .ox = 0, .oy = 0 };
 
-        const cvt = try gpa.dupe(i32, p.cvt_init);
-        defer gpa.free(cvt);
-        const storage = try gpa.dupe(i32, p.storage_init);
-        defer gpa.free(storage);
+        var cvt_stack: [512]i32 = undefined;
+        const cvt_heap = p.cvt_init.len > cvt_stack.len;
+        const cvt = if (cvt_heap) try gpa.dupe(i32, p.cvt_init) else blk: {
+            @memcpy(cvt_stack[0..p.cvt_init.len], p.cvt_init);
+            break :blk cvt_stack[0..p.cvt_init.len];
+        };
+        defer if (cvt_heap) gpa.free(cvt);
+
+        var storage_stack: [512]i32 = undefined;
+        const storage_heap = p.storage_init.len > storage_stack.len;
+        const storage = if (storage_heap) try gpa.dupe(i32, p.storage_init) else blk: {
+            @memcpy(storage_stack[0..p.storage_init.len], p.storage_init);
+            break :blk storage_stack[0..p.storage_init.len];
+        };
+        defer if (storage_heap) gpa.free(storage);
 
         var vm = VM{
             .ppem = p.ppem,
