@@ -3886,27 +3886,31 @@ pub fn deinit(c: *Compiled, gpa: std.mem.Allocator) void {
 }
 
 // ------------------------------------------------------------------ cadenas modulares con clave
-// Reconoce cadenas de R >= 64 pasos (x, y) -> (y, (x + a_i·y^2 + c_i·y + k_i) mod d) con d entero
-// constante en [2, 2^24), sin depender de la forma sintáctica: el valor que entra en cada mod se
-// desarrolla como polinomio en las dos variables, con coeficientes módulo d.
-// Ejecuta en tres niveles generales certificados exhaustivamente al compilar:
-//   - i16_qr: reducción centrada por cociente redondeado (AVX2 4×16 / NEON 6×8 en JIT nativo),
+// Reconoce cadenas de R >= 64 pasos (x, y) -> (y, (x OP (a_i·y^2 + c_i·y + k_i)) mod d) divididas
+// en una o más etapas de módulo entero constante d en [2, 2^24) (con `mod d` o `and (2^b - 1)`,
+// y mezcla `add` o, en potencias de dos, `xor`), sin depender de la forma sintáctica: el cuerpo
+// de cada paso se desarrolla como polinomio en las variables, con coeficientes módulo d.
+// Ejecuta en cuatro niveles generales certificados al compilar:
+//   - i16_qr: reducción centrada por cociente redondeado (AVX2 / NEON en JIT nativo),
 //   - i16_mont: Montgomery i16 para d impar, con a_i en {0, 1} y cualquier c_i (JIT o portátil),
+//   - u16_pow2: aritmética exacta en u16 SIMD para d = 2^b <= 65536 (con `add` y `xor` sin saltos),
 //   - i32_barrett: entero exacto en i64 para cualquier d < 2^24, solo con x + y^2 + k_i.
 
-const ModTier = enum { i16_qr, i16_mont, i32_barrett };
+const ModTier = enum { i16_qr, i16_mont, u16_pow2, i32_barrett };
 
 const QRCert = struct { k: i16, s: u5, r: u5, pow2: bool, bound: i32 };
 /// kred: round(2^15 / d), para reducir con un producto alto redondeado.
 const MontCert = struct { qinv: i16, kred: i16, r: i32, rinv: i32 };
 const MONT_VL = 16;
+const POW2_VL: usize = if (@import("builtin").cpu.arch == .aarch64) 8 else 16;
 
 threadlocal var tl_mod_xy: [64][128]i16 align(32) = undefined;
 
-const ModChain = struct {
+const ModStage = struct {
     d: i32,
     rounds: usize,
     tier: ModTier,
+    small: bool = true,
     qr: QRCert = .{ .k = 0, .s = 0, .r = 0, .pow2 = false, .bound = 0 },
     mont: MontCert = .{ .qinv = 0, .kred = 0, .r = 1, .rinv = 1 },
     /// a_i y c_i de cada ronda, módulo d (vacío: todas x + y^2 + k_i)
@@ -3915,64 +3919,69 @@ const ModChain = struct {
     keys_i16: []align(16) i16 = &.{},
     /// claves de i16_mont, cuatro por ronda: k_i·2^16, máscara de y (a_i), c_i·2^16, nada
     keys_m: []align(16) i16 = &.{},
+    /// claves de u16_pow2, cuatro por ronda: mask_a (o a_i), c_i, k_i, xor_mask (0 o 0xFFFF)
+    keys_p2: []align(16) [4]u16 = &.{},
     consts_16: [48]i16 align(32) = [_]i16{0} ** 48,
-    dom: []f64 = &.{},
-    prefix: Kernel,
-    suffix: Kernel,
     native: ?jit.ModCode = null,
     vec_pix: usize = 0,
 
-    fn deinit(mc: *ModChain, gpa: std.mem.Allocator) void {
-        if (mc.native) |*n| n.deinit();
-        if (mc.keys_i32.len > 0) gpa.free(mc.keys_i32);
-        if (mc.keys_i16.len > 0) gpa.free(mc.keys_i16);
-        if (mc.keys_m.len > 0) gpa.free(mc.keys_m);
-        if (mc.coefs.len > 0) gpa.free(mc.coefs);
-        if (mc.dom.len > 0) gpa.free(mc.dom);
-        mc.prefix.deinit(gpa);
-        mc.suffix.deinit(gpa);
+    fn deinit(st: *ModStage, gpa: std.mem.Allocator) void {
+        if (st.native) |*n| n.deinit();
+        if (st.keys_i32.len > 0) gpa.free(st.keys_i32);
+        if (st.keys_i16.len > 0) gpa.free(st.keys_i16);
+        if (st.keys_m.len > 0) gpa.free(st.keys_m);
+        if (st.keys_p2.len > 0) gpa.free(st.keys_p2);
+        if (st.coefs.len > 0) gpa.free(st.coefs);
     }
 
-    /// x (0..d) como lo llevan las rondas en i16: centrado y, en i16_mont, multiplicado por 2^16.
-    inline fn toState(mc: *const ModChain, x0: i32) i16 {
-        var x = x0;
-        if (mc.tier == .i16_mont) x = @intCast(@mod(@as(i64, x) * mc.mont.r, mc.d));
-        if (x > @divFloor(mc.d, 2)) x -= mc.d;
+    /// x (0..d) como lo llevan las rondas en 16 bits: centrado y, en i16_mont, multiplicado por 2^16.
+    inline fn toState(st: *const ModStage, x0: i32) i16 {
+        if (st.tier == .u16_pow2) {
+            const u: u16 = @intCast(x0 & (st.d - 1));
+            return @bitCast(u);
+        }
+        var x = @mod(x0, st.d);
+        if (st.tier == .i16_mont) x = @intCast(@mod(@as(i64, x) * st.mont.r, st.d));
+        if (x > @divFloor(st.d, 2)) x -= st.d;
         return @intCast(x);
     }
 
-    inline fn fromState(mc: *const ModChain, v: i16) i32 {
-        if (mc.tier == .i16_mont) return @intCast(@mod(@as(i64, v) * mc.mont.rinv, mc.d));
+    inline fn fromState(st: *const ModStage, v: i16) i32 {
+        if (st.tier == .u16_pow2) {
+            const u: u16 = @bitCast(v);
+            return @intCast(u & @as(u16, @intCast(st.d - 1)));
+        }
+        if (st.tier == .i16_mont) return @intCast(@mod(@as(i64, v) * st.mont.rinv, st.d));
         var x: i32 = v;
-        while (x < 0) x += mc.d;
-        while (x >= mc.d) x -= mc.d;
+        while (x < 0) x += st.d;
+        while (x >= st.d) x -= st.d;
         return x;
     }
 
     /// `n` rondas desde la r0 con el código nativo (x: xy[0..step], y: xy[step..2 * step]).
-    fn runNative(mc: *const ModChain, nat: jit.ModCode, xy: [*]align(32) i16, step: usize, r0: usize, n: usize) void {
-        if (mc.tier != .i16_mont) return nat.f(@ptrCast(xy), mc.keys_i16.ptr + r0, n, &mc.consts_16);
+    fn runNative(st: *const ModStage, nat: jit.ModCode, xy: [*]align(32) i16, step: usize, r0: usize, n: usize) void {
+        if (st.tier != .i16_mont) return nat.f(@ptrCast(xy), st.keys_i16.ptr + r0, n, &st.consts_16);
         // el nativo va de cuatro en cuatro
         const n4 = n & ~@as(usize, 3);
-        if (n4 > 0) nat.f(@ptrCast(xy), mc.keys_m.ptr + 4 * r0, n4, &mc.consts_16);
-        if (n4 < n) mc.montRounds(xy, xy + step, step, r0 + n4, n - n4);
+        if (n4 > 0) nat.f(@ptrCast(xy), st.keys_m.ptr + 4 * r0, n4, &st.consts_16);
+        if (n4 < n) st.montRounds(xy, xy + step, step, r0 + n4, n - n4);
     }
 
     /// Rondas de i16_mont en vectores portátiles. Con Y = y·2^16, el producto de Montgomery de Y
     /// por (Y o 0) + c·2^16 es (a·y^2 + c·y)·2^16.
-    fn montRounds(mc: *const ModChain, x: [*]i16, y: [*]i16, cnt: usize, r0: usize, n: usize) void {
+    fn montRounds(st: *const ModStage, x: [*]i16, y: [*]i16, cnt: usize, r0: usize, n: usize) void {
         const V16 = @Vector(MONT_VL, i16);
         const V32 = @Vector(MONT_VL, i32);
         const sh: @Vector(MONT_VL, u5) = @splat(16);
-        const vd: V16 = @splat(@intCast(mc.d));
-        const vq: V16 = @splat(mc.mont.qinv);
-        const vk: V16 = @splat(mc.mont.kred);
+        const vd: V16 = @splat(@intCast(st.d));
+        const vq: V16 = @splat(st.mont.qinv);
+        const vk: V16 = @splat(st.mont.kred);
         var i: usize = 0;
         while (i + MONT_VL <= cnt) : (i += MONT_VL) {
             var a: V16 = x[i..][0..MONT_VL].*;
             var b: V16 = y[i..][0..MONT_VL].*;
             for (r0..r0 + n) |q| {
-                const key = mc.keys_m[4 * q ..][0..4];
+                const key = st.keys_m[4 * q ..][0..4];
                 const m = (b & @as(V16, @splat(key[1]))) +% @as(V16, @splat(key[2]));
                 const hi: V16 = @truncate((@as(V32, b) * @as(V32, m)) >> sh);
                 const u = b *% m *% vq;
@@ -3987,10 +3996,208 @@ const ModChain = struct {
         }
     }
 
+    /// Rondas exactas en u16 SIMD para d = 2^b <= 65536 (sin reducción ni saltos: los bits bajos
+    /// en Z/2^16Z coinciden con Z/2^bZ tanto en suma como en multiplicación y xor).
+    fn pow2Rounds(st: *const ModStage, xy: [*]align(32) i16, step: usize, r0: usize, n: usize) void {
+        const x: [*]u16 = @ptrCast(xy);
+        const y: [*]u16 = @ptrCast(xy + step);
+        const V16 = @Vector(POW2_VL, u16);
+        const keys = st.keys_p2[r0 .. r0 + n];
+        var i: usize = 0;
+        if (st.small) {
+            while (i + 4 * POW2_VL <= step) : (i += 4 * POW2_VL) {
+                var a: [4]V16 = undefined;
+                var b: [4]V16 = undefined;
+                inline for (0..4) |u| {
+                    a[u] = x[i + u * POW2_VL ..][0..POW2_VL].*;
+                    b[u] = y[i + u * POW2_VL ..][0..POW2_VL].*;
+                }
+                for (keys) |kw| {
+                    const ma: V16 = @splat(kw[0]);
+                    const vc: V16 = @splat(kw[1]);
+                    const vk: V16 = @splat(kw[2]);
+                    const xm: V16 = @splat(kw[3]);
+                    const nxm = ~xm;
+                    inline for (0..4) |u| {
+                        const f = (((b[u] & ma) +% vc) *% b[u]) +% vk;
+                        const s = a[u] +% f;
+                        const xv = a[u] ^ f;
+                        const nb = (s & nxm) | (xv & xm);
+                        a[u] = b[u];
+                        b[u] = nb;
+                    }
+                }
+                inline for (0..4) |u| {
+                    x[i + u * POW2_VL ..][0..POW2_VL].* = a[u];
+                    y[i + u * POW2_VL ..][0..POW2_VL].* = b[u];
+                }
+            }
+            while (i + POW2_VL <= step) : (i += POW2_VL) {
+                var a: V16 = x[i..][0..POW2_VL].*;
+                var b: V16 = y[i..][0..POW2_VL].*;
+                for (keys) |kw| {
+                    const ma: V16 = @splat(kw[0]);
+                    const vc: V16 = @splat(kw[1]);
+                    const vk: V16 = @splat(kw[2]);
+                    const xm: V16 = @splat(kw[3]);
+                    const f = (((b & ma) +% vc) *% b) +% vk;
+                    const nb = ((a +% f) & ~xm) | ((a ^ f) & xm);
+                    a = b;
+                    b = nb;
+                }
+                x[i..][0..POW2_VL].* = a;
+                y[i..][0..POW2_VL].* = b;
+            }
+        } else {
+            while (i + 4 * POW2_VL <= step) : (i += 4 * POW2_VL) {
+                var a: [4]V16 = undefined;
+                var b: [4]V16 = undefined;
+                inline for (0..4) |u| {
+                    a[u] = x[i + u * POW2_VL ..][0..POW2_VL].*;
+                    b[u] = y[i + u * POW2_VL ..][0..POW2_VL].*;
+                }
+                for (keys) |kw| {
+                    const va: V16 = @splat(kw[0]);
+                    const vc: V16 = @splat(kw[1]);
+                    const vk: V16 = @splat(kw[2]);
+                    const xm: V16 = @splat(kw[3]);
+                    const nxm = ~xm;
+                    inline for (0..4) |u| {
+                        const f = (((va *% b[u]) +% vc) *% b[u]) +% vk;
+                        const s = a[u] +% f;
+                        const xv = a[u] ^ f;
+                        const nb = (s & nxm) | (xv & xm);
+                        a[u] = b[u];
+                        b[u] = nb;
+                    }
+                }
+                inline for (0..4) |u| {
+                    x[i + u * POW2_VL ..][0..POW2_VL].* = a[u];
+                    y[i + u * POW2_VL ..][0..POW2_VL].* = b[u];
+                }
+            }
+            while (i + POW2_VL <= step) : (i += POW2_VL) {
+                var a: V16 = x[i..][0..POW2_VL].*;
+                var b: V16 = y[i..][0..POW2_VL].*;
+                for (keys) |kw| {
+                    const va: V16 = @splat(kw[0]);
+                    const vc: V16 = @splat(kw[1]);
+                    const vk: V16 = @splat(kw[2]);
+                    const xm: V16 = @splat(kw[3]);
+                    const f = (((va *% b) +% vc) *% b) +% vk;
+                    const nb = ((a +% f) & ~xm) | ((a ^ f) & xm);
+                    a = b;
+                    b = nb;
+                }
+                x[i..][0..POW2_VL].* = a;
+                y[i..][0..POW2_VL].* = b;
+            }
+        }
+    }
+
+    fn runBlock(st: *const ModStage, xy: [*]align(32) i16, step: usize, r0: usize, rn: usize) void {
+        if (st.native) |nat| {
+            st.runNative(nat, xy, step, r0, rn);
+        } else switch (st.tier) {
+            .u16_pow2 => st.pow2Rounds(xy, step, r0, rn),
+            .i16_mont => st.montRounds(xy, xy + step, step, r0, rn),
+            .i16_qr => st.qrRounds(xy, xy + step, step, r0, rn),
+            .i32_barrett => unreachable,
+        }
+    }
+
+    fn qrRounds(st: *const ModStage, x: [*]i16, y: [*]i16, cnt: usize, r0: usize, n: usize) void {
+        const d16: i16 = @intCast(st.d);
+        const k16 = st.qr.k;
+        const shift_s = st.qr.s;
+        const shift_r = st.qr.r;
+        const pow2 = st.qr.pow2;
+        const VL: usize = 8;
+        const V16 = @Vector(VL, i16);
+        const V32 = @Vector(VL, i32);
+        const vd: V16 = @splat(d16);
+        const vk2: V16 = @splat(k16);
+        const half: V16 = if (pow2) @splat(@as(i16, @intCast(@as(i32, 1) << (shift_r - 1)))) else @splat(0);
+        const sh16: @Vector(VL, u5) = @splat(16);
+        var b0: usize = 0;
+        if (pow2) {
+            const sh_s: @Vector(VL, u4) = @splat(@intCast(shift_s));
+            const sh_r: @Vector(VL, u4) = @splat(@intCast(shift_r));
+            while (b0 + VL <= cnt) : (b0 += VL) {
+                var a: V16 = x[b0..][0..VL].*;
+                var b: V16 = y[b0..][0..VL].*;
+                for (st.keys_i16[r0 .. r0 + n]) |kv| {
+                    const t0 = a +% @as(V16, @splat(kv));
+                    const ys_v = b << sh_s;
+                    const p1: V32 = @as(V32, b) * @as(V32, ys_v) * @as(V32, @splat(2)) + @as(V32, @splat(0x8000));
+                    const q1: V16 = @truncate(p1 >> sh16);
+                    const t1 = t0 +% (b *% b) -% (q1 *% vd);
+                    const q2: V16 = (t1 +% half) >> sh_r;
+                    const ny = t1 -% (q2 *% vd);
+                    a = b;
+                    b = ny;
+                }
+                x[b0..][0..VL].* = a;
+                y[b0..][0..VL].* = b;
+            }
+        } else {
+            while (b0 + VL <= cnt) : (b0 += VL) {
+                var a: V16 = x[b0..][0..VL].*;
+                var b: V16 = y[b0..][0..VL].*;
+                for (st.keys_i16[r0 .. r0 + n]) |kv| {
+                    const t0 = a +% @as(V16, @splat(kv));
+                    const ys_v = b *% vk2;
+                    const p1: V32 = @as(V32, b) * @as(V32, ys_v) * @as(V32, @splat(2)) + @as(V32, @splat(0x8000));
+                    const q1: V16 = @truncate(p1 >> sh16);
+                    const t1 = t0 +% (b *% b) -% (q1 *% vd);
+                    const p2: V32 = @as(V32, t1) * @as(V32, vk2) * @as(V32, @splat(2)) + @as(V32, @splat(0x8000));
+                    const q2: V16 = @truncate(p2 >> sh16);
+                    const ny = t1 -% (q2 *% vd);
+                    a = b;
+                    b = ny;
+                }
+                x[b0..][0..VL].* = a;
+                y[b0..][0..VL].* = b;
+            }
+        }
+    }
+
+    fn runI32Portable(st: *const ModStage, xs: []i32, ys: []i32) void {
+        const d: i64 = st.d;
+        for (0..xs.len) |l| {
+            var x: i64 = @mod(@as(i64, xs[l]), d);
+            var y: i64 = @mod(@as(i64, ys[l]), d);
+            for (st.keys_i32) |k| {
+                const ny = @rem(x + y * y + k, d);
+                x = y;
+                y = ny;
+            }
+            xs[l] = @intCast(x);
+            ys[l] = @intCast(y);
+        }
+    }
+};
+
+const ModChain = struct {
+    stages: []ModStage,
+    total_rounds: usize,
+    all_16: bool,
+    step: usize = 64,
+    dom: []f64 = &.{},
+    prefix: Kernel,
+    suffix: Kernel,
+
+    fn deinit(mc: *ModChain, gpa: std.mem.Allocator) void {
+        for (mc.stages) |*st| st.deinit(gpa);
+        gpa.free(mc.stages);
+        if (mc.dom.len > 0) gpa.free(mc.dom);
+        mc.prefix.deinit(gpa);
+        mc.suffix.deinit(gpa);
+    }
+
     fn evalBatch(mc: *const ModChain, in: []const f64, out: []f64, count: usize, dom: ?[]const f64, m: usize, n: usize) void {
         if (count == 0) return;
         const eff_dom: ?[]const f64 = dom orelse if (mc.dom.len > 0) mc.dom else null;
-        const d = mc.d;
         const CH: usize = 64;
         var xs: [CH]i32 = undefined;
         var ys: [CH]i32 = undefined;
@@ -4004,16 +4211,17 @@ const ModChain = struct {
         var xregs: [suf_max]V = undefined;
         mc.prefix.loadConsts(W, pregs[0..mc.prefix.nregs]);
         mc.suffix.loadConsts(W, xregs[0..mc.suffix.nregs]);
-        const step = if (mc.native != null) mc.vec_pix else CH;
-        if (mc.native != null and step <= 64 and count > step and mc.rounds > 4096) {
-            const nat = mc.native.?;
+        const step = mc.step;
+        if (mc.all_16 and step <= 64 and count > step and mc.total_rounds > 4096) {
             const BLK_PIX = (tl_mod_xy.len * step);
             const RBLK: usize = 4096;
+            const st0 = &mc.stages[0];
+            const d0: i64 = st0.d;
             var base: usize = 0;
             while (base < count) : (base += BLK_PIX) {
                 const b_cnt = @min(BLK_PIX, count - base);
                 const nblocks = (b_cnt + step - 1) / step;
-                // 1. Prefijo -> bloques xy centrados en L1D
+                // 1. Prefijo -> bloques xy en el estado de la etapa 0
                 var g_idx: usize = 0;
                 while (g_idx < nblocks) : (g_idx += 1) {
                     const p0_off = base + g_idx * step;
@@ -4036,8 +4244,8 @@ const ModChain = struct {
                             if (g + l >= cnt) break;
                             const fx = pregs[mc.prefix.outs[0]][l];
                             const fy = pregs[mc.prefix.outs[1]][l];
-                            tl_mod_xy[g_idx][g + l] = mc.toState(@intCast(@mod(@as(i64, @intFromFloat(@trunc(fx))), d)));
-                            tl_mod_xy[g_idx][step + g + l] = mc.toState(@intCast(@mod(@as(i64, @intFromFloat(@trunc(fy))), d)));
+                            tl_mod_xy[g_idx][g + l] = st0.toState(@intCast(@mod(@as(i64, @intFromFloat(@trunc(fx))), d0)));
+                            tl_mod_xy[g_idx][step + g + l] = st0.toState(@intCast(@mod(@as(i64, @intFromFloat(@trunc(fy))), d0)));
                         }
                     }
                     for (cnt..step) |l| {
@@ -4045,15 +4253,29 @@ const ModChain = struct {
                         tl_mod_xy[g_idx][step + l] = 0;
                     }
                 }
-                // 2. Rondas bloqueadas en L1D (RBLK par -> vx/vy no cambian de paridad)
-                var r0: usize = 0;
-                while (r0 < mc.rounds) : (r0 += RBLK) {
-                    const rn = @min(RBLK, mc.rounds - r0);
-                    for (0..nblocks) |bi| {
-                        mc.runNative(nat, &tl_mod_xy[bi], step, r0, rn);
+                // 2. Etapas bloqueadas en L1D (RBLK par -> paridad de x/y preservada)
+                for (mc.stages, 0..) |*st, si| {
+                    if (si > 0) {
+                        const prev = &mc.stages[si - 1];
+                        for (0..nblocks) |bi| {
+                            for (0..step) |l| {
+                                const cx = prev.fromState(tl_mod_xy[bi][l]);
+                                const cy = prev.fromState(tl_mod_xy[bi][step + l]);
+                                tl_mod_xy[bi][l] = st.toState(cx);
+                                tl_mod_xy[bi][step + l] = st.toState(cy);
+                            }
+                        }
+                    }
+                    var r0: usize = 0;
+                    while (r0 < st.rounds) : (r0 += RBLK) {
+                        const rn = @min(RBLK, st.rounds - r0);
+                        for (0..nblocks) |bi| {
+                            st.runBlock(&tl_mod_xy[bi], step, r0, rn);
+                        }
                     }
                 }
                 // 3. Sufijo -> salidas
+                const last = &mc.stages[mc.stages.len - 1];
                 g_idx = 0;
                 while (g_idx < nblocks) : (g_idx += 1) {
                     const p0_off = base + g_idx * step;
@@ -4064,8 +4286,8 @@ const ModChain = struct {
                         var vy: V = @splat(0);
                         for (0..W) |l| {
                             if (g + l < cnt) {
-                                vx[l] = @floatFromInt(mc.fromState(tl_mod_xy[g_idx][g + l]));
-                                vy[l] = @floatFromInt(mc.fromState(tl_mod_xy[g_idx][step + g + l]));
+                                vx[l] = @floatFromInt(last.fromState(tl_mod_xy[g_idx][g + l]));
+                                vy[l] = @floatFromInt(last.fromState(tl_mod_xy[g_idx][step + g + l]));
                             }
                         }
                         xregs[0] = vx;
@@ -4082,9 +4304,10 @@ const ModChain = struct {
             return;
         }
         var p0: usize = 0;
+        const d0: i64 = mc.stages[0].d;
         while (p0 < count) : (p0 += step) {
             const cnt = @min(step, count - p0);
-            // 1. Prefijo -> (x0, y0) enteros mod d
+            // 1. Prefijo -> (x0, y0) enteros mod d0
             var g: usize = 0;
             while (g < cnt) : (g += W) {
                 for (0..m) |k| {
@@ -4103,30 +4326,30 @@ const ModChain = struct {
                     if (g + l >= cnt) break;
                     const fx = pregs[mc.prefix.outs[0]][l];
                     const fy = pregs[mc.prefix.outs[1]][l];
-                    xs[g + l] = @intCast(@mod(@as(i64, @intFromFloat(@trunc(fx))), d));
-                    ys[g + l] = @intCast(@mod(@as(i64, @intFromFloat(@trunc(fy))), d));
+                    xs[g + l] = @intCast(@mod(@as(i64, @intFromFloat(@trunc(fx))), d0));
+                    ys[g + l] = @intCast(@mod(@as(i64, @intFromFloat(@trunc(fy))), d0));
                 }
             }
             for (cnt..step) |l| {
                 xs[l] = 0;
                 ys[l] = 0;
             }
-            // 2. Cadena modular
-            if (mc.native) |nat| {
-                var xy: [128]i16 align(32) = [_]i16{0} ** 128;
-                for (0..step) |l| {
-                    xy[l] = mc.toState(xs[l]);
-                    xy[step + l] = mc.toState(ys[l]);
+            // 2. Cadena modular etapa a etapa
+            for (mc.stages) |*st| {
+                if (st.tier == .i32_barrett) {
+                    st.runI32Portable(xs[0..cnt], ys[0..cnt]);
+                } else {
+                    var xy: [128]i16 align(32) = [_]i16{0} ** 128;
+                    for (0..step) |l| {
+                        xy[l] = st.toState(xs[l]);
+                        xy[step + l] = st.toState(ys[l]);
+                    }
+                    st.runBlock(&xy, step, 0, st.rounds);
+                    for (0..cnt) |l| {
+                        xs[l] = st.fromState(xy[l]);
+                        ys[l] = st.fromState(xy[step + l]);
+                    }
                 }
-                mc.runNative(nat, &xy, step, 0, mc.rounds);
-                for (0..cnt) |l| {
-                    xs[l] = mc.fromState(xy[l]);
-                    ys[l] = mc.fromState(xy[step + l]);
-                }
-            } else switch (mc.tier) {
-                .i16_qr => mc.runQRPortable(xs[0..step], ys[0..step]),
-                .i16_mont => mc.runMontPortable(xs[0..step], ys[0..step]),
-                .i32_barrett => mc.runI32Portable(xs[0..cnt], ys[0..cnt]),
             }
             // 3. Sufijo -> n salidas
             g = 0;
@@ -4148,116 +4371,6 @@ const ModChain = struct {
                     for (0..n) |j| o[j] = xregs[mc.suffix.outs[j]][l];
                 }
             }
-        }
-    }
-
-    fn runQRPortable(mc: *const ModChain, xs: []i32, ys: []i32) void {
-        const d16: i16 = @intCast(mc.d);
-        const khalf = @divFloor(mc.d, 2);
-        const k16 = mc.qr.k;
-        const shift_s = mc.qr.s;
-        const shift_r = mc.qr.r;
-        const pow2 = mc.qr.pow2;
-        var vx: [64]i16 = undefined;
-        var vy: [64]i16 = undefined;
-        for (0..xs.len) |l| {
-            const x = if (xs[l] > khalf) xs[l] - mc.d else xs[l];
-            const y = if (ys[l] > khalf) ys[l] - mc.d else ys[l];
-            vx[l] = @intCast(x);
-            vy[l] = @intCast(y);
-        }
-        const VL: usize = 8;
-        const V16 = @Vector(VL, i16);
-        const V32 = @Vector(VL, i32);
-        const vd: V16 = @splat(d16);
-        const vk2: V16 = @splat(k16);
-        const half: V16 = if (pow2) @splat(@as(i16, @intCast(@as(i32, 1) << (shift_r - 1)))) else @splat(0);
-        var b0: usize = 0;
-        if (pow2) {
-            const sh_s: @Vector(VL, u4) = @splat(@intCast(shift_s));
-            const sh_r: @Vector(VL, u4) = @splat(@intCast(shift_r));
-            const sh16: @Vector(VL, u5) = @splat(16);
-            while (b0 < xs.len) : (b0 += VL) {
-                var a: V16 = vx[b0..][0..VL].*;
-                var b: V16 = vy[b0..][0..VL].*;
-                for (mc.keys_i16[0..mc.rounds]) |kv| {
-                    const t0 = a +% @as(V16, @splat(kv));
-                    const ys_v = b << sh_s;
-                    const p1: V32 = @as(V32, b) * @as(V32, ys_v) * @as(V32, @splat(2)) + @as(V32, @splat(0x8000));
-                    const q1: V16 = @truncate(p1 >> sh16);
-                    const t1 = t0 +% (b *% b) -% (q1 *% vd);
-                    const q2: V16 = (t1 +% half) >> sh_r;
-                    const ny = t1 -% (q2 *% vd);
-                    a = b;
-                    b = ny;
-                }
-                for (0..VL) |l| {
-                    var x: i32 = a[l];
-                    var y: i32 = b[l];
-                    while (x < 0) x += mc.d;
-                    while (x >= mc.d) x -= mc.d;
-                    while (y < 0) y += mc.d;
-                    while (y >= mc.d) y -= mc.d;
-                    xs[b0 + l] = x;
-                    ys[b0 + l] = y;
-                }
-            }
-        } else {
-            const sh16: @Vector(VL, u5) = @splat(16);
-            while (b0 < xs.len) : (b0 += VL) {
-                var a: V16 = vx[b0..][0..VL].*;
-                var b: V16 = vy[b0..][0..VL].*;
-                for (mc.keys_i16[0..mc.rounds]) |kv| {
-                    const t0 = a +% @as(V16, @splat(kv));
-                    const ys_v = b *% vk2;
-                    const p1: V32 = @as(V32, b) * @as(V32, ys_v) * @as(V32, @splat(2)) + @as(V32, @splat(0x8000));
-                    const q1: V16 = @truncate(p1 >> sh16);
-                    const t1 = t0 +% (b *% b) -% (q1 *% vd);
-                    const p2: V32 = @as(V32, t1) * @as(V32, vk2) * @as(V32, @splat(2)) + @as(V32, @splat(0x8000));
-                    const q2: V16 = @truncate(p2 >> sh16);
-                    const ny = t1 -% (q2 *% vd);
-                    a = b;
-                    b = ny;
-                }
-                for (0..VL) |l| {
-                    var x: i32 = a[l];
-                    var y: i32 = b[l];
-                    while (x < 0) x += mc.d;
-                    while (x >= mc.d) x -= mc.d;
-                    while (y < 0) y += mc.d;
-                    while (y >= mc.d) y -= mc.d;
-                    xs[b0 + l] = x;
-                    ys[b0 + l] = y;
-                }
-            }
-        }
-    }
-
-    fn runMontPortable(mc: *const ModChain, xs: []i32, ys: []i32) void {
-        var xy: [2][64]i16 = undefined;
-        for (0..xs.len) |l| {
-            xy[0][l] = mc.toState(xs[l]);
-            xy[1][l] = mc.toState(ys[l]);
-        }
-        mc.montRounds(&xy[0], &xy[1], xs.len, 0, mc.rounds);
-        for (0..xs.len) |l| {
-            xs[l] = mc.fromState(xy[0][l]);
-            ys[l] = mc.fromState(xy[1][l]);
-        }
-    }
-
-    fn runI32Portable(mc: *const ModChain, xs: []i32, ys: []i32) void {
-        const d: i64 = mc.d;
-        for (0..xs.len) |l| {
-            var x: i64 = xs[l];
-            var y: i64 = ys[l];
-            for (mc.keys_i32) |k| {
-                const ny = @rem(x + y * y + k, d);
-                x = y;
-                y = ny;
-            }
-            xs[l] = @intCast(x);
-            ys[l] = @intCast(y);
         }
     }
 };
@@ -4434,26 +4547,79 @@ const Expand = struct {
     }
 };
 
-const StepMatch = struct { x_id: u32, y_id: u32, d: i32, k: i32, a: i32, c: i32 };
+const StepMatch = struct { x_id: u32, y_id: u32, d: i32, k: i32, a: i32, c: i32, is_xor: bool = false };
+
+fn constPow2Mask(n: Node) ?i32 {
+    if (n.kind != .konst or !std.math.isFinite(n.val) or n.val != @trunc(n.val)) return null;
+    if (n.val < 1 or n.val > 65535) return null;
+    const mask: i32 = @intFromFloat(n.val);
+    if ((mask & (mask + 1)) != 0) return null;
+    return mask + 1;
+}
+
 fn matchModStep(nodes: []const Node, rg: []const Rng, id: u32) ?StepMatch {
     const n = nodes[id];
-    if (n.kind != .bin or n.op != .mod) return null;
-    const dn = nodes[n.b];
-    if (dn.kind != .konst or !std.math.isFinite(dn.val) or dn.val != @trunc(dn.val)) return null;
-    if (dn.val < 2 or dn.val >= F24) return null;
-    const d: i32 = @intFromFloat(dn.val);
-    const sr = rg[n.a];
+    if (n.kind != .bin) return null;
+    var d: i32 = 0;
+    var expr_id: u32 = 0;
+    if (n.op == .mod) {
+        const dn = nodes[n.b];
+        if (dn.kind != .konst or !std.math.isFinite(dn.val) or dn.val != @trunc(dn.val)) return null;
+        if (dn.val < 2 or dn.val >= F24) return null;
+        d = @intFromFloat(dn.val);
+        expr_id = n.a;
+    } else if (n.op == .@"and") {
+        if (constPow2Mask(nodes[n.b])) |dv| {
+            d = dv;
+            expr_id = n.a;
+        } else if (constPow2Mask(nodes[n.a])) |dv| {
+            d = dv;
+            expr_id = n.b;
+        } else return null;
+    } else return null;
+    const sr = rg[expr_id];
     if (!sr.fin or !sr.int or sr.lo < 0 or sr.hi >= EXACT) return null;
+    const is_pow2 = d >= 2 and d <= 65536 and (d & (d - 1)) == 0;
+    const en = nodes[expr_id];
+    // Caso binario xor con módulo potencia de dos: (x xor (a·y^2 + c·y + k)) mod 2^b
+    if (is_pow2 and en.kind == .bin and en.op == .xor) {
+        // Probar primero el operando que sea expresión aritmética (o de índice mayor) como f(y)
+        const e_probe = Expand{ .nodes = nodes, .rg = rg, .d = d };
+        const a_in = e_probe.inner(en.a);
+        const b_in = e_probe.inner(en.b);
+        const pairs: [2][2]u32 = if (b_in and !a_in)
+            .{ .{ en.a, en.b }, .{ en.b, en.a } }
+        else if (a_in and !b_in)
+            .{ .{ en.b, en.a }, .{ en.a, en.b } }
+        else if (en.b >= en.a)
+            .{ .{ en.a, en.b }, .{ en.b, en.a } }
+        else
+            .{ .{ en.b, en.a }, .{ en.a, en.b } };
+        for (pairs) |pr| {
+            const x_cand = pr[0];
+            const f_cand = pr[1];
+            const rx = rg[x_cand];
+            const rf = rg[f_cand];
+            if (!rx.fin or !rx.int or rx.lo < 0 or rx.hi >= EXACT) continue;
+            if (!rf.fin or !rf.int or rf.lo < 0 or rf.hi >= EXACT) continue;
+            var e = Expand{ .nodes = nodes, .rg = rg, .d = d };
+            if (!e.collect(f_cand) or e.nl != 1 or e.leaf[0] == x_cand) continue;
+            e.y = e.leaf[0];
+            const p = e.poly(f_cand);
+            if (p.bad or (p.y == 0 and p.yy == 0)) continue;
+            return .{ .x_id = x_cand, .y_id = e.y, .d = d, .k = @intCast(p.k), .a = @intCast(p.yy), .c = @intCast(p.y), .is_xor = true };
+        }
+    }
     var e = Expand{ .nodes = nodes, .rg = rg, .d = d };
-    if (!e.collect(n.a) or e.nl != 2) return null;
+    if (!e.collect(expr_id) or e.nl != 2) return null;
     // Y suele ser la más nueva (el paso anterior); si no cuadra, la otra
     const hi = @max(e.leaf[0], e.leaf[1]);
     const lo = @min(e.leaf[0], e.leaf[1]);
     for ([2]u32{ hi, lo }) |y| {
         e.y = y;
-        const p = e.poly(n.a);
+        const p = e.poly(expr_id);
         if (p.bad or p.x != 1 or (p.y == 0 and p.yy == 0)) continue;
-        return .{ .x_id = if (y == hi) lo else hi, .y_id = y, .d = d, .k = @intCast(p.k), .a = @intCast(p.yy), .c = @intCast(p.y) };
+        return .{ .x_id = if (y == hi) lo else hi, .y_id = y, .d = d, .k = @intCast(p.k), .a = @intCast(p.yy), .c = @intCast(p.y), .is_xor = false };
     }
     return null;
 }
@@ -4512,6 +4678,164 @@ fn buildSuffixKernel(gpa: std.mem.Allocator, b: *const Builder, final_x: u32, fi
     return buildKernel(gpa, &sb, 2, sout);
 }
 
+fn compileStage(gpa: std.mem.Allocator, steps: []const StepMatch) Err!?ModStage {
+    if (steps.len < 2) return null;
+    const d = steps[0].d;
+    const len = steps.len;
+    var pure = true;
+    var small = true;
+    var has_xor = false;
+    for (steps) |sm| {
+        if (sm.d != d) return null;
+        if (sm.is_xor) {
+            has_xor = true;
+            pure = false;
+        }
+        if (sm.a != 1 or sm.c != 0) pure = false;
+        if (sm.a > 1) small = false;
+    }
+    const is_pow2 = d >= 2 and d <= 65536 and (d & (d - 1)) == 0;
+    if (has_xor and !is_pow2) return null;
+    if (is_pow2) {
+        const kp2 = try gpa.alignedAlloc([4]u16, .@"16", len);
+        errdefer gpa.free(kp2);
+        for (steps, 0..) |sm, q| {
+            const a_field: u16 = if (small) (if (sm.a != 0) @as(u16, 0xFFFF) else 0) else @truncate(@as(u32, @intCast(sm.a)));
+            kp2[q] = .{
+                a_field,
+                @truncate(@as(u32, @intCast(sm.c))),
+                @truncate(@as(u32, @intCast(sm.k))),
+                if (sm.is_xor) @as(u16, 0xFFFF) else 0,
+            };
+        }
+        var st = ModStage{
+            .d = d,
+            .rounds = len,
+            .tier = .u16_pow2,
+            .small = small,
+            .keys_p2 = kp2,
+        };
+        if (!verifyPow2Stage(&st, steps)) {
+            st.deinit(gpa);
+            return null;
+        }
+        return st;
+    }
+    const qr = if (pure) certifyQR(d) else null;
+    const mont = if (qr == null and small) certifyMont(d) else null;
+    if (mont == null and !pure) return null;
+
+    const keys_i32 = try gpa.alloc(i32, len);
+    errdefer gpa.free(keys_i32);
+    for (steps, 0..) |sm, q| keys_i32[q] = sm.k;
+
+    var st = ModStage{
+        .d = d,
+        .rounds = len,
+        .tier = .i32_barrett,
+        .keys_i32 = keys_i32,
+    };
+    errdefer st.deinit(gpa);
+
+    if (mont) |mt| {
+        st.tier = .i16_mont;
+        st.mont = mt;
+        const coefs = try gpa.alloc([2]i32, len);
+        for (steps, 0..) |sm, q| coefs[q] = .{ sm.a, sm.c };
+        st.coefs = coefs;
+        const km = try gpa.alignedAlloc(i16, .@"16", len * 4);
+        for (steps, 0..) |sm, q| {
+            km[4 * q ..][0..4].* = .{ st.toState(sm.k), if (sm.a != 0) -1 else 0, st.toState(sm.c), 0 };
+        }
+        st.keys_m = km;
+        const L: usize = if (jit.a64.exec_ok) 8 else 16;
+        for ([3]i16{ @intCast(d), mt.qinv, mt.kred }, 0..) |v, q| @memset(st.consts_16[q * L ..][0..L], v);
+        if (jit.mod_qr_pix > 0 and !std.process.hasEnvVarConstant("ZPDF_NOJIT")) {
+            if (jit.compileModMont(gpa)) |nat| {
+                if (verifyModNative(&st, nat, jit.mod_qr_pix)) {
+                    st.native = nat;
+                    st.vec_pix = jit.mod_qr_pix;
+                } else {
+                    var bad = nat;
+                    bad.deinit();
+                }
+            }
+        }
+    }
+    if (qr) |qc| {
+        st.tier = .i16_qr;
+        st.qr = qc;
+        const pad = (len + 7) & ~@as(usize, 7);
+        const k16 = try gpa.alignedAlloc(i16, .@"16", pad + 8);
+        @memset(k16, 0);
+        const khalf = @divFloor(d, 2);
+        for (steps, 0..) |sm, idx| {
+            k16[idx] = @intCast(if (sm.k > khalf) sm.k - d else sm.k);
+        }
+        st.keys_i16 = k16;
+        const k2: i16 = if (qc.pow2 and !jit.a64.exec_ok)
+            @intCast(@as(i32, 1) << (qc.r - 1))
+        else
+            qc.k;
+        if (jit.a64.exec_ok) {
+            for (0..8) |l| {
+                st.consts_16[l] = @intCast(d);
+                st.consts_16[8 + l] = k2;
+            }
+        } else {
+            for (0..16) |l| {
+                st.consts_16[l] = @intCast(d);
+                st.consts_16[16 + l] = k2;
+            }
+        }
+        if (jit.mod_qr_pix > 0 and !std.process.hasEnvVarConstant("ZPDF_NOJIT")) {
+            if (jit.compileModQR(gpa, qc.pow2, qc.s, qc.r)) |nat| {
+                if (verifyModNative(&st, nat, jit.mod_qr_pix)) {
+                    st.native = nat;
+                    st.vec_pix = jit.mod_qr_pix;
+                } else {
+                    var bad = nat;
+                    bad.deinit();
+                }
+            }
+        }
+    }
+    return st;
+}
+
+fn verifyPow2Stage(st: *const ModStage, steps: []const StepMatch) bool {
+    const mask: i64 = st.d - 1;
+    const seeds = [_]i32{ 0, 1, st.d - 1, st.d - 2, @divFloor(st.d, 2), @divFloor(st.d, 2) + 1, @divFloor(st.d, 3), 17 };
+    const checks = [_]usize{ st.rounds, 1, 3, 4, 14 };
+    for (checks) |nr| {
+        if (nr > st.rounds) continue;
+        var xy: [128]i16 align(32) = [_]i16{0} ** 128;
+        var rx: [64]i64 = undefined;
+        var ry: [64]i64 = undefined;
+        for (0..64) |p| {
+            const x0 = @mod(seeds[p % seeds.len], st.d);
+            const y0 = @mod(seeds[(p / seeds.len + p) % seeds.len], st.d);
+            xy[p] = st.toState(x0);
+            xy[64 + p] = st.toState(y0);
+            rx[p] = x0;
+            ry[p] = y0;
+        }
+        st.pow2Rounds(&xy, 64, 0, nr);
+        for (0..64) |p| {
+            var x = rx[p];
+            var y = ry[p];
+            for (steps[0..nr]) |sm| {
+                const f = @as(i64, sm.a) * y * y + @as(i64, sm.c) * y + @as(i64, sm.k);
+                const ny = if (sm.is_xor) (x ^ (f & mask)) & mask else (x + f) & mask;
+                x = y;
+                y = ny;
+            }
+            if (st.fromState(xy[p]) != x or st.fromState(xy[64 + p]) != y) return false;
+        }
+    }
+    return true;
+}
+
 fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, outs: []const u32, dom: []const f64) Err!?ModChain {
     const nodes = b.nodes.items;
     const nn = nodes.len;
@@ -4543,10 +4867,9 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
     defer gpa.free(rg);
     for (0..nn) |id| rg[id] = if (reach[id]) rangeOf(nodes, rg, id, dom) else .{};
 
-    // Busca la cadena más larga de pasos (x, y) -> (y, (x + a_i·y^2 + c_i·y + k_i) mod d)
+    // Busca la cadena más larga de pasos Feistel (permite cambios de módulo entre etapas)
     var best_end: u32 = 0;
     var best_len: usize = 0;
-    var best_d: i32 = 0;
     const visited = try gpa.alloc(bool, nn);
     defer gpa.free(visited);
     @memset(visited, false);
@@ -4562,7 +4885,7 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
         while (true) {
             if (!reach[prev_y]) break;
             const sm = matchModStep(nodes, rg, prev_y) orelse break;
-            if (sm.d != sm0.d or sm.y_id != prev_x) break;
+            if (sm.y_id != prev_x) break;
             visited[prev_y] = true;
             len += 1;
             prev_y = sm.y_id;
@@ -4571,18 +4894,13 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
         if (len > best_len) {
             best_len = len;
             best_end = @intCast(id);
-            best_d = sm0.d;
         }
     }
     if (best_len < 64) return null;
 
-    // Recolecta claves y marca nodos internos de la cadena
-    const keys_i32 = try gpa.alloc(i32, best_len);
-    errdefer gpa.free(keys_i32);
-    var coefs = try gpa.alloc([2]i32, best_len);
-    defer if (coefs.len > 0) gpa.free(coefs);
-    var pure = true; // todas x + y^2 + k_i
-    var small = true; // a_i en {0, 1}
+    // Recolecta pasos y marca nodos internos de la cadena
+    const steps = try gpa.alloc(StepMatch, best_len);
+    defer gpa.free(steps);
     const chain_mark = try gpa.alloc(bool, nn);
     defer gpa.free(chain_mark);
     @memset(chain_mark, false);
@@ -4593,151 +4911,86 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
     var kpos = best_len;
     while (kpos > 0) {
         kpos -= 1;
-        const sm = matchModStep(nodes, rg, cur) orelse {
-            gpa.free(keys_i32);
-            return null;
-        };
-        coefs[kpos] = .{ sm.a, sm.c };
-        if (sm.a != 1 or sm.c != 0) pure = false;
-        if (sm.a > 1) small = false;
+        const sm = matchModStep(nodes, rg, cur) orelse return null;
+        steps[kpos] = sm;
         if (kpos == best_len - 1) final_x = sm.y_id;
         if (kpos == 0) {
             init_x = sm.x_id;
             init_y = sm.y_id;
         }
-        keys_i32[kpos] = sm.k;
         chain_mark[cur] = true;
         cur = sm.y_id;
     }
     const rx0 = rg[init_x];
     const ry0 = rg[init_y];
     if (!rx0.fin or !rx0.int or rx0.lo < 0 or rx0.hi >= EXACT or
-        !ry0.fin or !ry0.int or ry0.lo < 0 or ry0.hi >= EXACT)
-    {
-        gpa.free(keys_i32);
-        return null;
-    }
-    const qr = if (pure) certifyQR(best_d) else null;
-    const mont = if (qr == null and small) certifyMont(best_d) else null;
-    if (mont == null and !pure) {
-        gpa.free(keys_i32);
-        return null;
-    }
-    // Verifica que prefijo solo use entradas y no sea enorme
-    var prefix = buildKernel(gpa, b, m, &.{ init_x, init_y }) catch {
-        gpa.free(keys_i32);
-        return null;
+        !ry0.fin or !ry0.int or ry0.lo < 0 or ry0.hi >= EXACT) return null;
+
+    // Dividir en etapas contiguas de igual módulo d (máx 8 etapas)
+    var st_list: std.ArrayList(ModStage) = .empty;
+    var keep_stages = false;
+    defer if (!keep_stages) {
+        for (st_list.items) |*st| st.deinit(gpa);
+        st_list.deinit(gpa);
     };
-    errdefer prefix.deinit(gpa);
-    if (prefix.code.len > 64 or prefix.nregs > 64) {
-        prefix.deinit(gpa);
-        gpa.free(keys_i32);
-        return null;
-    }
-    // Verifica que sufijo solo dependa de (final_x, final_y) y constantes
-    var suffix = buildSuffixKernel(gpa, b, final_x, best_end, out_slice, chain_mark) catch {
-        prefix.deinit(gpa);
-        gpa.free(keys_i32);
-        return null;
-    };
-    errdefer suffix.deinit(gpa);
-    if (suffix.code.len > 128 or suffix.nregs > 64) {
-        suffix.deinit(gpa);
-        prefix.deinit(gpa);
-        gpa.free(keys_i32);
-        return null;
+    var seg0: usize = 0;
+    while (seg0 < best_len) {
+        if (st_list.items.len >= 8) return null;
+        var seg1 = seg0 + 1;
+        while (seg1 < best_len and steps[seg1].d == steps[seg0].d) : (seg1 += 1) {}
+        const st = (try compileStage(gpa, steps[seg0..seg1])) orelse return null;
+        try st_list.append(gpa, st);
+        seg0 = seg1;
     }
 
-    const dom_copy = try gpa.dupe(f64, dom);
-    errdefer gpa.free(dom_copy);
-    var mc = ModChain{
-        .d = best_d,
-        .rounds = best_len,
-        .tier = .i32_barrett,
-        .keys_i32 = keys_i32,
-        .dom = dom_copy,
-        .prefix = prefix,
-        .suffix = suffix,
-    };
-    if (mont) |mt| {
-        mc.tier = .i16_mont;
-        mc.mont = mt;
-        mc.coefs = coefs;
-        coefs = &.{};
-        const km = try gpa.alignedAlloc(i16, .@"16", best_len * 4);
-        for (keys_i32, mc.coefs, 0..) |kv, co, q| {
-            km[4 * q ..][0..4].* = .{ mc.toState(kv), if (co[0] != 0) -1 else 0, mc.toState(co[1]), 0 };
-        }
-        mc.keys_m = km;
-        const L: usize = if (jit.a64.exec_ok) 8 else 16;
-        for ([3]i16{ @intCast(best_d), mt.qinv, mt.kred }, 0..) |v, q| @memset(mc.consts_16[q * L ..][0..L], v);
-        if (jit.mod_qr_pix > 0 and !std.process.hasEnvVarConstant("ZPDF_NOJIT")) {
-            if (jit.compileModMont(gpa)) |nat| {
-                if (verifyModNative(&mc, nat, jit.mod_qr_pix)) {
-                    mc.native = nat;
-                    mc.vec_pix = jit.mod_qr_pix;
-                } else {
-                    var bad = nat;
-                    bad.deinit();
-                }
-            }
-        }
-    }
-    if (qr) |qc| {
-        mc.tier = .i16_qr;
-        mc.qr = qc;
-        const pad = (best_len + 7) & ~@as(usize, 7);
-        const k16 = try gpa.alignedAlloc(i16, .@"16", pad + 8);
-        @memset(k16, 0);
-        const khalf = @divFloor(best_d, 2);
-        for (keys_i32, 0..) |kv, idx| {
-            k16[idx] = @intCast(if (kv > khalf) kv - best_d else kv);
-        }
-        mc.keys_i16 = k16;
-        const k2: i16 = if (qc.pow2 and !jit.a64.exec_ok)
-            @intCast(@as(i32, 1) << (qc.r - 1))
-        else
-            qc.k;
-        if (jit.a64.exec_ok) {
-            for (0..8) |l| {
-                mc.consts_16[l] = @intCast(best_d);
-                mc.consts_16[8 + l] = k2;
-            }
-        } else {
-            for (0..16) |l| {
-                mc.consts_16[l] = @intCast(best_d);
-                mc.consts_16[16 + l] = k2;
-            }
-        }
-        if (jit.mod_qr_pix > 0 and !std.process.hasEnvVarConstant("ZPDF_NOJIT")) {
-            if (jit.compileModQR(gpa, qc.pow2, qc.s, qc.r)) |nat| {
-                // Autocomprobación obligatoria contra u64 exacto en las R rondas
-                if (verifyModNative(&mc, nat, jit.mod_qr_pix)) {
-                    mc.native = nat;
-                    mc.vec_pix = jit.mod_qr_pix;
-                } else {
-                    var bad = nat;
-                    bad.deinit();
-                }
-            }
-        }
+    // Verifica que prefijo solo use entradas y no sea enorme
+    var prefix = buildKernel(gpa, b, m, &.{ init_x, init_y }) catch return null;
+    var keep_pre = false;
+    defer if (!keep_pre) prefix.deinit(gpa);
+    if (prefix.code.len > 64 or prefix.nregs > 64) return null;
+    // Verifica que sufijo solo dependa de (final_x, final_y) y constantes
+    var suffix = buildSuffixKernel(gpa, b, final_x, best_end, out_slice, chain_mark) catch return null;
+    var keep_suf = false;
+    defer if (!keep_suf) suffix.deinit(gpa);
+    if (suffix.code.len > 128 or suffix.nregs > 64) return null;
+
+    var all_16 = true;
+    var any_native = false;
+    for (st_list.items) |*st| {
+        if (st.tier == .i32_barrett) all_16 = false;
+        if (st.native != null or st.tier == .u16_pow2) any_native = true;
     }
     const builtin = @import("builtin");
     const fast_portable = builtin.cpu.arch == .aarch64 or
         (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3));
-    if (!builtin.is_test and mc.native == null and !fast_portable) {
-        mc.deinit(gpa);
-        return null;
-    }
+    if (!builtin.is_test and !any_native and !fast_portable) return null;
+
+    const dom_copy = try gpa.dupe(f64, dom);
+    errdefer gpa.free(dom_copy);
+    const stages_slice = try st_list.toOwnedSlice(gpa);
+    keep_stages = true;
+    keep_pre = true;
+    keep_suf = true;
+    const mc = ModChain{
+        .stages = stages_slice,
+        .total_rounds = best_len,
+        .all_16 = all_16,
+        .step = 64,
+        .dom = dom_copy,
+        .prefix = prefix,
+        .suffix = suffix,
+    };
     if (std.process.hasEnvVarConstant("ZPDF_DEBUG")) {
-        std.debug.print("psc: modchain d={d}, rondas={d}, nivel={s}, jit={}, pow2={}, k={d}\n", .{
-            mc.d, mc.rounds, @tagName(mc.tier), mc.native != null, mc.qr.pow2, mc.qr.k,
-        });
+        for (mc.stages, 0..) |st, si| {
+            std.debug.print("psc: modchain[{d}/{d}] d={d}, rondas={d}, nivel={s}, jit={}, pow2={}, k={d}\n", .{
+                si + 1, mc.stages.len, st.d, st.rounds, @tagName(st.tier), st.native != null, st.qr.pow2, st.qr.k,
+            });
+        }
     }
     return mc;
 }
 
-fn verifyModNative(mc: *const ModChain, nat: jit.ModCode, npix: usize) bool {
+fn verifyModNative(mc: *const ModStage, nat: jit.ModCode, npix: usize) bool {
     const d = mc.d;
     const d64: i64 = d;
     const seeds = [_]i32{ 0, 1, d - 1, d - 2, @divFloor(d, 2), @divFloor(d, 2) + 1, @divFloor(d, 3), 17 };
@@ -5105,10 +5358,10 @@ test "psc: modchain igual al intérprete" {
         const c = try compileSegs(gpa, p.code, p.segs, 2, 3, &dom);
         defer deinit(c, gpa);
         try std.testing.expect(c.mod_chain != null);
-        try std.testing.expectEqual(ModTier.i16_qr, c.mod_chain.?.tier);
-        try std.testing.expectEqual(cs.pow2, c.mod_chain.?.qr.pow2);
-        try std.testing.expectEqual(cs.rounds, c.mod_chain.?.rounds);
-        if (jit.mod_qr_pix > 0) try std.testing.expect(c.mod_chain.?.native != null);
+        try std.testing.expectEqual(ModTier.i16_qr, c.mod_chain.?.stages[0].tier);
+        try std.testing.expectEqual(cs.pow2, c.mod_chain.?.stages[0].qr.pow2);
+        try std.testing.expectEqual(cs.rounds, c.mod_chain.?.total_rounds);
+        if (jit.mod_qr_pix > 0) try std.testing.expect(c.mod_chain.?.stages[0].native != null);
     }
 }
 
@@ -5207,9 +5460,60 @@ test "psc: modchain con rondas lineales y cuadráticas" {
             defer deinit(c, gpa);
             if (d % 2 == 1) {
                 try std.testing.expect(c.mod_chain != null);
-                try std.testing.expectEqual(ModTier.i16_mont, c.mod_chain.?.tier);
-                if (jit.mod_qr_pix > 0) try std.testing.expect(c.mod_chain.?.native != null);
+                try std.testing.expectEqual(ModTier.i16_mont, c.mod_chain.?.stages[0].tier);
+                if (jit.mod_qr_pix > 0) try std.testing.expect(c.mod_chain.?.stages[0].native != null);
+            } else if ((d & (d - 1)) == 0) {
+                try std.testing.expect(c.mod_chain != null);
+                try std.testing.expectEqual(ModTier.u16_pow2, c.mod_chain.?.stages[0].tier);
             }
         }
     }
+}
+
+test "psc: modchain multietapa (mod primo + binario add/xor con mod/and)" {
+    const gpa = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(41);
+    const r = rng.random();
+    const p_mod: u32 = 3889;
+    const d2: u32 = 4096;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "{ cvi exch cvi exch\n");
+    var buf: [128]u8 = undefined;
+    // Etapa 1: 120 rondas mod primo (lineales y cuadráticas)
+    for (0..120) |_| {
+        const k = r.uintLessThan(u32, p_mod);
+        if (r.boolean()) {
+            const c = 2 + r.uintLessThan(u32, p_mod - 2);
+            try src.appendSlice(gpa, try std.fmt.bufPrint(&buf, "dup {d} mul {d} add 3 -1 roll add {d} mod\n", .{ c, k, p_mod }));
+        } else {
+            try src.appendSlice(gpa, try std.fmt.bufPrint(&buf, "dup dup mul {d} add 3 -1 roll add {d} mod\n", .{ k, p_mod }));
+        }
+    }
+    // Etapa 2: 120 rondas binarias (add/xor + 4096 mod / 4095 and)
+    for (0..120) |_| {
+        const k = r.uintLessThan(u32, d2);
+        const mix = if (r.boolean()) "xor" else "add";
+        const red = if (r.boolean()) "4095 and" else "4096 mod";
+        if (r.boolean()) {
+            const c = 2 + r.uintLessThan(u32, d2 - 2);
+            try src.appendSlice(gpa, try std.fmt.bufPrint(&buf, "dup {d} mul {d} add 3 -1 roll {s} {s}\n", .{ c, k, mix, red }));
+        } else {
+            try src.appendSlice(gpa, try std.fmt.bufPrint(&buf, "dup dup mul {d} add 3 -1 roll {s} {s}\n", .{ k, mix, red }));
+        }
+    }
+    try src.appendSlice(gpa, "exch 4095 div exch 4095 div 1 2 index sub }");
+    var pts: [2 * 200]f64 = undefined;
+    for (&pts) |*v| v.* = r.float(f64) * 1000;
+    const dom = [_]f64{ 0, 1000, 0, 1000 };
+    try checkSameDom(src.items, 2, 3, &pts, &dom);
+    var p = try ps.parse(gpa, src.items);
+    defer p.deinit(gpa);
+    const c = try compileSegs(gpa, p.code, p.segs, 2, 3, &dom);
+    defer deinit(c, gpa);
+    try std.testing.expect(c.mod_chain != null);
+    try std.testing.expectEqual(@as(usize, 2), c.mod_chain.?.stages.len);
+    try std.testing.expectEqual(ModTier.i16_mont, c.mod_chain.?.stages[0].tier);
+    try std.testing.expectEqual(ModTier.u16_pow2, c.mod_chain.?.stages[1].tier);
+    try std.testing.expectEqual(@as(usize, 240), c.mod_chain.?.total_rounds);
 }
