@@ -1280,7 +1280,7 @@ const SPLAT_BH = 16;
 /// (una fila de manzanas, una línea de texto), así que también se reparte a lo ancho.
 const SPLAT_TW = 128;
 /// Peso como máximo antes de vaciar la cola (un splat pesa 1; un relleno, SPLAT_FILL_W).
-const SPLAT_MAX: usize = 1 << 15;
+const SPLAT_MAX: usize = 1 << 17;
 /// Peso de un relleno en la cola (aplanarlo y rellenarlo cuesta lo que muchos splats).
 const SPLAT_FILL_W: usize = 16;
 /// `col` de una entrada que es un relleno pequeño (`x` es su índice en SplatBuf.fills).
@@ -3090,9 +3090,97 @@ pub const Renderer = struct {
         }
     }
 
+    const BandLeaf = struct {
+        idx: u32,
+        dx: f32,
+        dy: f32,
+        p0: u32,
+        p1: u32,
+        reg: IRect,
+        kind: enum(u8) { trap, gfill, dfill },
+    };
+
+    /// Recolecta una vez por banda las hojas visibles de un árbol de instancias (con margen
+    /// ±0.5 muestras para que sirva para todos los desplazamientos subpíxel en orden exacto).
+    fn collectItems(leaves: *std.ArrayList(BandLeaf), lplanes: *std.ArrayList([3]f64), gr: Groups, g0: u32, g1: u32, dx: f32, dy: f32, stack: *std.ArrayList([3]f64), lvl: usize, reg: IRect, pad_reg: IRect) error{OutOfMemory}!void {
+        const hgpa = @import("../heap.zig").gpa;
+        const ry0: f32 = @floatFromInt(pad_reg.y0);
+        const ry1: f32 = @floatFromInt(pad_reg.y1);
+        const rx0: f32 = @floatFromInt(pad_reg.x0);
+        const rx1: f32 = @floatFromInt(pad_reg.x1);
+        const top = stack.items.len;
+        defer stack.shrinkRetainingCapacity(top);
+        var gi = g0;
+        items: while (gi < g1) {
+            const it_idx = gi;
+            const it = &gr.items[gi];
+            const run = it.c1 > it.c0;
+            gi += if (run) it.run else 1;
+            const bx = if (run) it.rbb else it.bb;
+            const minx = bx[0] + dx;
+            const miny = bx[1] + dy;
+            const maxx = bx[2] + dx;
+            const maxy = bx[3] + dy;
+            if (!(maxy + 1 > ry0 and miny < ry1 and maxx + 1 > rx0 and minx - 1 < rx1)) continue;
+            stack.shrinkRetainingCapacity(top);
+            const has_planes = (lvl < top) or (it.inst and it.p1 > it.p0);
+            if (has_planes) {
+                const cs = [4][2]f64{ .{ minx, miny }, .{ maxx, miny }, .{ minx, maxy }, .{ maxx, maxy } };
+                const Cut = struct {
+                    fn classify(q: [3]f64, pts: [4][2]f64) enum { out, cut, inside } {
+                        const pad = 0.5 * (@abs(q[0]) + @abs(q[1])) + 1e-5;
+                        var any_in = false;
+                        var all_in = true;
+                        for (pts) |pt| {
+                            const v = q[0] * pt[0] + q[1] * pt[1] + q[2];
+                            if (v >= -pad) any_in = true;
+                            if (v < pad) all_in = false;
+                        }
+                        if (!any_in) return .out;
+                        if (all_in) return .inside;
+                        return .cut;
+                    }
+                };
+                for (lvl..top) |k| {
+                    const q = stack.items[k];
+                    switch (Cut.classify(q, cs)) {
+                        .out => continue :items,
+                        .inside => {},
+                        .cut => try stack.append(hgpa, q),
+                    }
+                }
+                if (it.inst) {
+                    for (gr.planes[it.p0..it.p1]) |q0| {
+                        const q = [3]f64{ q0[0], q0[1], q0[2] - q0[0] * @as(f64, dx) - q0[1] * @as(f64, dy) };
+                        switch (Cut.classify(q, cs)) {
+                            .out => continue :items,
+                            .inside => {},
+                            .cut => try stack.append(hgpa, q),
+                        }
+                    }
+                }
+            }
+            if (it.inst) {
+                try collectItems(leaves, lplanes, gr, it.l0, it.l1, dx + it.dx, dy + it.dy, stack, top, reg, pad_reg);
+                continue;
+            }
+            const lp0: u32 = @intCast(lplanes.items.len);
+            if (stack.items.len > top) try lplanes.appendSlice(hgpa, stack.items[top..]);
+            try leaves.append(hgpa, .{
+                .idx = it_idx,
+                .dx = dx,
+                .dy = dy,
+                .p0 = lp0,
+                .p1 = @intCast(lplanes.items.len),
+                .reg = reg,
+                .kind = if (run) .trap else .gfill,
+            });
+        }
+    }
+
     /// Como drawReduce, pero evalúa todos los desplazamientos subpíxel en una sola pasada por
-    /// bandas (reutilizando la escena grabada, los trapecios y el índice por banda; con HX=4/2
-    /// funde las pasadas horizontales en una sola fila de muestras 4x/2x más densa).
+    /// bandas (reutilizando la escena grabada, los trapecios, el índice por banda y la lista
+    /// aplanada de hojas por banda; con HX=4/2 funde las pasadas horizontales).
     fn drawReduceMulti(comptime HX: comptime_int, gpa: Allocator, vr: IRect, fills: []const DFill, lines: []const raster.Line, planes: []const [3]f64, gr: Groups, shifts: []const [2]f32, out: RedOut) !void {
         const S = SS_K;
         const BH = 32 / HX;
@@ -3147,11 +3235,19 @@ pub const Renderer = struct {
         const stacks = try gpa.alloc(std.ArrayList([3]f64), nt);
         defer gpa.free(stacks);
         @memset(stacks, .empty);
+        const leaf_lists = try gpa.alloc(std.ArrayList(BandLeaf), nt);
+        defer gpa.free(leaf_lists);
+        @memset(leaf_lists, .empty);
+        const plane_lists = try gpa.alloc(std.ArrayList([3]f64), nt);
+        defer gpa.free(plane_lists);
+        @memset(plane_lists, .empty);
         defer {
             const hgpa = @import("../heap.zig").gpa;
             for (bufs) |b| if (b.len > 0) hgpa.free(b);
             for (accs) |a| if (a.len > 0) hgpa.free(a);
             for (stacks) |*st| st.deinit(hgpa);
+            for (leaf_lists) |*ll| ll.deinit(hgpa);
+            for (plane_lists) |*pl| pl.deinit(hgpa);
         }
         const Job = struct {
             vr: IRect,
@@ -3166,35 +3262,152 @@ pub const Renderer = struct {
             bufs: [][]u8,
             accs: [][]u16,
             stacks: []std.ArrayList([3]f64),
+            leaf_lists: []std.ArrayList(BandLeaf),
+            plane_lists: []std.ArrayList([3]f64),
             out: RedOut,
             failed: std.atomic.Value(bool) = .init(false),
             fn run(j: *@This(), wk: usize, bi: usize) void {
+                const hgpa = @import("../heap.zig").gpa;
                 const y0 = j.vr.y0 + @as(i32, @intCast(bi * BH));
                 const band = IRect{ .x0 = j.vr.x0, .y0 = y0, .x1 = j.vr.x1, .y1 = @min(j.vr.y1, y0 + BH) };
                 const band_u = IRect{ .x0 = band.x0 * HX, .y0 = band.y0, .x1 = band.x1 * HX, .y1 = band.y1 };
                 const bw_u: usize = @intCast(band_u.w());
                 const rows: usize = @intCast(@divExact(band.h(), S));
-                if (j.bufs[wk].len == 0) j.bufs[wk] = @import("../heap.zig").gpa.alloc(u8, bw_u * BH * 4) catch {
+                if (j.bufs[wk].len == 0) j.bufs[wk] = hgpa.alloc(u8, bw_u * BH * 4) catch {
                     j.failed.store(true, .monotonic);
                     return;
                 };
-                if (j.accs[wk].len == 0) j.accs[wk] = @import("../heap.zig").gpa.alloc(u16, (BH / S) * j.w * 4) catch {
+                if (j.accs[wk].len == 0) j.accs[wk] = hgpa.alloc(u16, (BH / S) * j.w * 4) catch {
                     j.failed.store(true, .monotonic);
                     return;
                 };
                 var pix = Pixmap{ .r = band_u, .data = j.bufs[wk][0 .. band_u.area() * 4], .dither = true };
                 const acc = j.accs[wk][0 .. rows * j.w * 4];
                 @memset(acc, 0);
-                for (j.shifts) |sh| {
-                    @memset(pix.data, 0);
+                // Con varios desplazamientos, aplanar las hojas de la banda una sola vez evita
+                // recorrer el árbol de instancias y recortar cajas en cada pasada.
+                if (j.shifts.len > 1) {
+                    const leaves = &j.leaf_lists[wk];
+                    const lplanes = &j.plane_lists[wk];
+                    const stack = &j.stacks[wk];
+                    leaves.clearRetainingCapacity();
+                    lplanes.clearRetainingCapacity();
+                    const pad_reg = IRect{ .x0 = band.x0 - 1, .y0 = band.y0 - 1, .x1 = band.x1 + 1, .y1 = band.y1 + 1 };
                     for (j.idx[j.cnt[bi]..j.cnt[bi + 1]]) |fi| {
                         const f = &j.fills[fi];
                         const reg = f.region.intersect(band);
                         if (reg.isEmpty()) continue;
-                        drawOneX(HX, &pix, f, j.lines, j.planes, j.gr, reg, sh[0], sh[1], &j.stacks[wk]) catch j.failed.store(true, .monotonic);
+                        if (f.inst) {
+                            stack.clearRetainingCapacity();
+                            stack.appendSlice(hgpa, j.planes[f.p0..f.p1]) catch {
+                                j.failed.store(true, .monotonic);
+                                return;
+                            };
+                            collectItems(leaves, lplanes, j.gr, f.l0, f.l1, f.dx, f.dy, stack, 0, reg, pad_reg) catch {
+                                j.failed.store(true, .monotonic);
+                                return;
+                            };
+                        } else {
+                            const lp0: u32 = @intCast(lplanes.items.len);
+                            if (f.p1 > f.p0) lplanes.appendSlice(hgpa, j.planes[f.p0..f.p1]) catch {
+                                j.failed.store(true, .monotonic);
+                                return;
+                            };
+                            leaves.append(hgpa, .{
+                                .idx = fi,
+                                .dx = f.dx,
+                                .dy = f.dy,
+                                .p0 = lp0,
+                                .p1 = @intCast(lplanes.items.len),
+                                .reg = reg,
+                                .kind = .dfill,
+                            }) catch {
+                                j.failed.store(true, .monotonic);
+                                return;
+                            };
+                        }
                     }
-                    for (0..rows) |ry| {
-                        accumReducedX(HX, pix.data[ry * S * bw_u * 4 ..], bw_u * 4, j.w, acc[ry * j.w * 4 ..][0 .. j.w * 4]);
+                    var pbuf: [32][3]f64 = undefined;
+                    for (j.shifts) |sh| {
+                        @memset(pix.data, 0);
+                        const sx = sh[0];
+                        const sy = sh[1];
+                        for (leaves.items) |*lf| {
+                            const raw_p = lplanes.items[lf.p0..lf.p1];
+                            const pls: []const [3]f64 = if (raw_p.len == 0) &.{} else blk: {
+                                if (raw_p.len <= pbuf.len) {
+                                    for (pbuf[0..raw_p.len], raw_p) |*o, q0| {
+                                        o.* = .{ q0[0], q0[1], q0[2] - q0[0] * @as(f64, sx) - q0[1] * @as(f64, sy) };
+                                    }
+                                    break :blk pbuf[0..raw_p.len];
+                                }
+                                stack.clearRetainingCapacity();
+                                for (raw_p) |q0| {
+                                    stack.append(hgpa, .{ q0[0], q0[1], q0[2] - q0[0] * @as(f64, sx) - q0[1] * @as(f64, sy) }) catch {
+                                        j.failed.store(true, .monotonic);
+                                        return;
+                                    };
+                                }
+                                break :blk stack.items;
+                            };
+                            switch (lf.kind) {
+                                .trap => trapsFillX(HX, &pix, j.gr, &j.gr.items[lf.idx], lf.dx + sx, lf.dy + sy, pls, lf.reg),
+                                .gfill => {
+                                    const it = &j.gr.items[lf.idx];
+                                    const d = FillDesc{
+                                        .lines = j.gr.lines[it.l0..it.l1],
+                                        .dx = lf.dx + sx,
+                                        .dy = lf.dy + sy,
+                                        .minx = it.bb[0] + lf.dx + sx,
+                                        .miny = it.bb[1] + lf.dy + sy,
+                                        .maxx = it.bb[2] + lf.dx + sx,
+                                        .maxy = it.bb[3] + lf.dy + sy,
+                                        .rule = it.rule,
+                                        .rgb = it.rgb,
+                                        .alpha = it.alpha,
+                                        .planes = pls,
+                                    };
+                                    if (!bandFillX(HX, &pix, &d, lf.reg)) {
+                                        drawDFillX(HX, &pix, &d, lf.reg) catch j.failed.store(true, .monotonic);
+                                    }
+                                },
+                                .dfill => {
+                                    const f = &j.fills[lf.idx];
+                                    const d = FillDesc{
+                                        .lines = j.lines[f.l0..f.l1],
+                                        .dx = lf.dx + sx,
+                                        .dy = lf.dy + sy,
+                                        .minx = f.minx + sx,
+                                        .miny = f.miny + sy,
+                                        .maxx = f.maxx + sx,
+                                        .maxy = f.maxy + sy,
+                                        .rule = f.rule,
+                                        .rgb = f.rgb,
+                                        .alpha = f.alpha,
+                                        .planes = pls,
+                                    };
+                                    if (!bandFillX(HX, &pix, &d, lf.reg)) {
+                                        drawDFillX(HX, &pix, &d, lf.reg) catch j.failed.store(true, .monotonic);
+                                    }
+                                },
+                            }
+                        }
+                        for (0..rows) |ry| {
+                            accumReducedX(HX, pix.data[ry * S * bw_u * 4 ..], bw_u * 4, j.w, acc[ry * j.w * 4 ..][0 .. j.w * 4]);
+                        }
+                    }
+                } else {
+                    for (j.shifts) |sh| {
+                        @memset(pix.data, 0);
+                        for (j.idx[j.cnt[bi]..j.cnt[bi + 1]]) |fi| {
+                            const f = &j.fills[fi];
+                            const reg = f.region.intersect(band);
+                            if (reg.isEmpty()) continue;
+                            drawOneX(HX, &pix, f, j.lines, j.planes, j.gr, reg, sh[0], sh[1], &j.stacks[wk]) catch j.failed.store(true, .monotonic);
+                        }
+                        for (0..rows) |ry| {
+                            accumReducedX(HX, pix.data[ry * S * bw_u * 4 ..], bw_u * 4, j.w, acc[ry * j.w * 4 ..][0 .. j.w * 4]);
+                        }
                     }
                 }
                 const total: u32 = @intCast(S * S * HX * j.shifts.len);
@@ -3220,7 +3433,7 @@ pub const Renderer = struct {
                 }
             }
         };
-        var job = Job{ .vr = vr, .w = W / S, .fills = fills, .lines = lines, .planes = planes, .gr = gr, .shifts = shifts, .cnt = cnt, .idx = idx, .bufs = bufs, .accs = accs, .stacks = stacks, .out = out };
+        var job = Job{ .vr = vr, .w = W / S, .fills = fills, .lines = lines, .planes = planes, .gr = gr, .shifts = shifts, .cnt = cnt, .idx = idx, .bufs = bufs, .accs = accs, .stacks = stacks, .leaf_lists = leaf_lists, .plane_lists = plane_lists, .out = out };
         parallel.forEachWorker(nb, &job, Job.run);
         if (job.failed.load(.monotonic)) return error.OutOfMemory;
     }

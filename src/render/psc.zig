@@ -3911,6 +3911,8 @@ const ModStage = struct {
     rounds: usize,
     tier: ModTier,
     small: bool = true,
+    all_add: bool = false,
+    all_xor: bool = false,
     qr: QRCert = .{ .k = 0, .s = 0, .r = 0, .pow2 = false, .bound = 0 },
     mont: MontCert = .{ .qinv = 0, .kred = 0, .r = 1, .rinv = 1 },
     /// a_i y c_i de cada ronda, módulo d (vacío: todas x + y^2 + k_i)
@@ -3998,99 +4000,93 @@ const ModStage = struct {
 
     /// Rondas exactas en u16 SIMD para d = 2^b <= 65536 (sin reducción ni saltos: los bits bajos
     /// en Z/2^16Z coinciden con Z/2^bZ tanto en suma como en multiplicación y xor).
+    /// Desenrollado de 2 en 2 en sitio (a y b alternan destino sin copias ni derrames de registros).
     fn pow2Rounds(st: *const ModStage, xy: [*]align(32) i16, step: usize, r0: usize, n: usize) void {
         const x: [*]u16 = @ptrCast(xy);
         const y: [*]u16 = @ptrCast(xy + step);
         const V16 = @Vector(POW2_VL, u16);
         const keys = st.keys_p2[r0 .. r0 + n];
-        var i: usize = 0;
-        if (st.small) {
-            while (i + 4 * POW2_VL <= step) : (i += 4 * POW2_VL) {
-                var a: [4]V16 = undefined;
-                var b: [4]V16 = undefined;
-                inline for (0..4) |u| {
-                    a[u] = x[i + u * POW2_VL ..][0..POW2_VL].*;
-                    b[u] = y[i + u * POW2_VL ..][0..POW2_VL].*;
-                }
-                for (keys) |kw| {
-                    const ma: V16 = @splat(kw[0]);
-                    const vc: V16 = @splat(kw[1]);
-                    const vk: V16 = @splat(kw[2]);
-                    const xm: V16 = @splat(kw[3]);
-                    const nxm = ~xm;
+        const n2 = keys.len & ~@as(usize, 1);
+        const Mix = enum { both, add, xor };
+        const Runner = struct {
+            inline fn stepOne(comptime small: bool, comptime mix: Mix, a: V16, b: V16, kw: [4]u16) V16 {
+                const vc: V16 = @splat(kw[1]);
+                const vk: V16 = @splat(kw[2]);
+                const f = if (small)
+                    (((b & @as(V16, @splat(kw[0]))) +% vc) *% b) +% vk
+                else
+                    (((@as(V16, @splat(kw[0])) *% b) +% vc) *% b) +% vk;
+                return switch (mix) {
+                    .add => a +% f,
+                    .xor => a ^ f,
+                    .both => blk: {
+                        const xm: V16 = @splat(kw[3]);
+                        break :blk ((a +% f) & ~xm) | ((a ^ f) & xm);
+                    },
+                };
+            }
+            fn run(comptime small: bool, comptime mix: Mix, xp: [*]u16, yp: [*]u16, stp: usize, ks: []const [4]u16, even_n: usize) void {
+                var i: usize = 0;
+                while (i + 4 * POW2_VL <= stp) : (i += 4 * POW2_VL) {
+                    var a: [4]V16 = undefined;
+                    var b: [4]V16 = undefined;
                     inline for (0..4) |u| {
-                        const f = (((b[u] & ma) +% vc) *% b[u]) +% vk;
-                        const s = a[u] +% f;
-                        const xv = a[u] ^ f;
-                        const nb = (s & nxm) | (xv & xm);
-                        a[u] = b[u];
-                        b[u] = nb;
+                        a[u] = xp[i + u * POW2_VL ..][0..POW2_VL].*;
+                        b[u] = yp[i + u * POW2_VL ..][0..POW2_VL].*;
+                    }
+                    var q: usize = 0;
+                    while (q < even_n) : (q += 2) {
+                        const kw0 = ks[q];
+                        inline for (0..4) |u| a[u] = stepOne(small, mix, a[u], b[u], kw0);
+                        const kw1 = ks[q + 1];
+                        inline for (0..4) |u| b[u] = stepOne(small, mix, b[u], a[u], kw1);
+                    }
+                    if (even_n < ks.len) {
+                        const kw = ks[even_n];
+                        inline for (0..4) |u| {
+                            const nb = stepOne(small, mix, a[u], b[u], kw);
+                            a[u] = b[u];
+                            b[u] = nb;
+                        }
+                    }
+                    inline for (0..4) |u| {
+                        xp[i + u * POW2_VL ..][0..POW2_VL].* = a[u];
+                        yp[i + u * POW2_VL ..][0..POW2_VL].* = b[u];
                     }
                 }
-                inline for (0..4) |u| {
-                    x[i + u * POW2_VL ..][0..POW2_VL].* = a[u];
-                    y[i + u * POW2_VL ..][0..POW2_VL].* = b[u];
+                while (i + POW2_VL <= stp) : (i += POW2_VL) {
+                    var a: V16 = xp[i..][0..POW2_VL].*;
+                    var b: V16 = yp[i..][0..POW2_VL].*;
+                    var q: usize = 0;
+                    while (q < even_n) : (q += 2) {
+                        a = stepOne(small, mix, a, b, ks[q]);
+                        b = stepOne(small, mix, b, a, ks[q + 1]);
+                    }
+                    if (even_n < ks.len) {
+                        const nb = stepOne(small, mix, a, b, ks[even_n]);
+                        a = b;
+                        b = nb;
+                    }
+                    xp[i..][0..POW2_VL].* = a;
+                    yp[i..][0..POW2_VL].* = b;
                 }
             }
-            while (i + POW2_VL <= step) : (i += POW2_VL) {
-                var a: V16 = x[i..][0..POW2_VL].*;
-                var b: V16 = y[i..][0..POW2_VL].*;
-                for (keys) |kw| {
-                    const ma: V16 = @splat(kw[0]);
-                    const vc: V16 = @splat(kw[1]);
-                    const vk: V16 = @splat(kw[2]);
-                    const xm: V16 = @splat(kw[3]);
-                    const f = (((b & ma) +% vc) *% b) +% vk;
-                    const nb = ((a +% f) & ~xm) | ((a ^ f) & xm);
-                    a = b;
-                    b = nb;
-                }
-                x[i..][0..POW2_VL].* = a;
-                y[i..][0..POW2_VL].* = b;
+        };
+        if (st.small) {
+            if (st.all_add) {
+                Runner.run(true, .add, x, y, step, keys, n2);
+            } else if (st.all_xor) {
+                Runner.run(true, .xor, x, y, step, keys, n2);
+            } else {
+                Runner.run(true, .both, x, y, step, keys, n2);
             }
         } else {
-            while (i + 4 * POW2_VL <= step) : (i += 4 * POW2_VL) {
-                var a: [4]V16 = undefined;
-                var b: [4]V16 = undefined;
-                inline for (0..4) |u| {
-                    a[u] = x[i + u * POW2_VL ..][0..POW2_VL].*;
-                    b[u] = y[i + u * POW2_VL ..][0..POW2_VL].*;
-                }
-                for (keys) |kw| {
-                    const va: V16 = @splat(kw[0]);
-                    const vc: V16 = @splat(kw[1]);
-                    const vk: V16 = @splat(kw[2]);
-                    const xm: V16 = @splat(kw[3]);
-                    const nxm = ~xm;
-                    inline for (0..4) |u| {
-                        const f = (((va *% b[u]) +% vc) *% b[u]) +% vk;
-                        const s = a[u] +% f;
-                        const xv = a[u] ^ f;
-                        const nb = (s & nxm) | (xv & xm);
-                        a[u] = b[u];
-                        b[u] = nb;
-                    }
-                }
-                inline for (0..4) |u| {
-                    x[i + u * POW2_VL ..][0..POW2_VL].* = a[u];
-                    y[i + u * POW2_VL ..][0..POW2_VL].* = b[u];
-                }
-            }
-            while (i + POW2_VL <= step) : (i += POW2_VL) {
-                var a: V16 = x[i..][0..POW2_VL].*;
-                var b: V16 = y[i..][0..POW2_VL].*;
-                for (keys) |kw| {
-                    const va: V16 = @splat(kw[0]);
-                    const vc: V16 = @splat(kw[1]);
-                    const vk: V16 = @splat(kw[2]);
-                    const xm: V16 = @splat(kw[3]);
-                    const f = (((va *% b) +% vc) *% b) +% vk;
-                    const nb = ((a +% f) & ~xm) | ((a ^ f) & xm);
-                    a = b;
-                    b = nb;
-                }
-                x[i..][0..POW2_VL].* = a;
-                y[i..][0..POW2_VL].* = b;
+            if (st.all_add) {
+                Runner.run(false, .add, x, y, step, keys, n2);
+            } else if (st.all_xor) {
+                Runner.run(false, .xor, x, y, step, keys, n2);
+            } else {
+                Runner.run(false, .both, x, y, step, keys, n2);
             }
         }
     }
@@ -4685,11 +4681,14 @@ fn compileStage(gpa: std.mem.Allocator, steps: []const StepMatch) Err!?ModStage 
     var pure = true;
     var small = true;
     var has_xor = false;
+    var has_add = false;
     for (steps) |sm| {
         if (sm.d != d) return null;
         if (sm.is_xor) {
             has_xor = true;
             pure = false;
+        } else {
+            has_add = true;
         }
         if (sm.a != 1 or sm.c != 0) pure = false;
         if (sm.a > 1) small = false;
@@ -4713,6 +4712,8 @@ fn compileStage(gpa: std.mem.Allocator, steps: []const StepMatch) Err!?ModStage 
             .rounds = len,
             .tier = .u16_pow2,
             .small = small,
+            .all_add = !has_xor,
+            .all_xor = !has_add,
             .keys_p2 = kp2,
         };
         if (!verifyPow2Stage(&st, steps)) {

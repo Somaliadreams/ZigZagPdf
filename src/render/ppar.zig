@@ -121,11 +121,14 @@ const W = struct {
     /// entrada de `out` desde la que hay puntos de trazo (van con más precisión)
     first_dot: ?usize = null,
     // Estado inicial solo supuesto (Spec): qué se ha fijado aquí y qué se ha usado del supuesto.
-    // El color de relleno heredado es siempre cols[0]: si no era el supuesto, basta cambiarlo.
+    // Los colores de relleno y trazo heredados llevan su propia entrada en `cols` para parchearlos
+    // en `adopt` si el color real difería del supuesto.
     fill_set: bool = true,
+    stroke_set: bool = true,
     font_set: bool = true,
     font_read: bool = false,
-    inherits: bool = false,
+    inh_fill: ?u32 = null,
+    inh_stroke: ?u32 = null,
     // Contenido marcado, respecto al de partida: niveles cerrados de los que había y abiertos aquí.
     mc_drop: u32 = 0,
     mc_rise: u32 = 0,
@@ -157,26 +160,35 @@ const W = struct {
         w.t.tm = w.t.tlm;
     }
 
-    /// Color para la entrada siguiente (el de relleno heredado, sin mezclarlo con otros).
-    inline fn color3(w: *W, rgb: [3]f32, inh: bool) !u32 {
-        const n = w.cols.items.len;
-        if (inh and !w.inherits) {
-            // (nada fija el relleno antes; un trazo anterior pudo poner colores)
-            if (n == 0) {
-                w.inherits = true;
+    const ColorKind = enum { solid, inh_fill, inh_stroke };
+
+    /// Color para la entrada siguiente (los heredados van en ranuras dedicadas sin mezclarse).
+    inline fn color3(w: *W, rgb: [3]f32, kind: ColorKind) !u32 {
+        switch (kind) {
+            .inh_fill => {
+                if (w.inh_fill) |idx| return idx;
+                const idx: u32 = @intCast(w.cols.items.len);
                 try w.cols.append(w.gpa, rgb);
-                return 0;
-            }
-            return error.Unsupported;
+                w.inh_fill = idx;
+                return idx;
+            },
+            .inh_stroke => {
+                if (w.inh_stroke) |idx| return idx;
+                const idx: u32 = @intCast(w.cols.items.len);
+                try w.cols.append(w.gpa, rgb);
+                w.inh_stroke = idx;
+                return idx;
+            },
+            .solid => {
+                const n = w.cols.items.len;
+                const last_inh = n > 0 and ((if (w.inh_fill) |i| i == n - 1 else false) or (if (w.inh_stroke) |i| i == n - 1 else false));
+                if (n == 0 or last_inh or !std.mem.eql(f32, &w.cols.items[n - 1], &rgb)) {
+                    try w.cols.append(w.gpa, rgb);
+                    return @intCast(n);
+                }
+                return @intCast(n - 1);
+            },
         }
-        // (el heredado es cols[0] aunque el último sea, por casualidad, igual al supuesto)
-        if (inh) return 0;
-        const last_inh = w.inherits and n == 1;
-        if (n == 0 or last_inh or !std.mem.eql(f32, &w.cols.items[n - 1], &rgb)) {
-            try w.cols.append(w.gpa, rgb);
-            return @intCast(n);
-        }
-        return @intCast(n - 1);
     }
 
     fn emit(w: *W, x: f64, y: f64, area: f64, rgb: [3]f32, alpha: f64) !void {
@@ -199,7 +211,7 @@ const W = struct {
         const top_ok = yy >= dr.y0 and yy < dr.y1 and (aq[0] > 0 or aq[1] > 0);
         const bot_ok = yy + 1 >= dr.y0 and yy + 1 < dr.y1 and (aq[2] > 0 or aq[3] > 0);
         if (!top_ok and !bot_ok) return;
-        const ci = try w.color3(rgb, !w.fill_set);
+        const ci = try w.color3(rgb, if (!w.fill_set) .inh_fill else .solid);
         var e = Ent{ .x = g.x0, .y = yy, .a = aq, .col = ci };
         if (!top_ok) e.a = .{ 0, 0, aq[2], aq[3] };
         if (!bot_ok) e.a = .{ aq[0], aq[1], 0, 0 };
@@ -218,7 +230,7 @@ const W = struct {
         const top_ok = yy >= dr.y0 and yy < dr.y1 and (aq[0] > 0 or aq[1] > 0);
         const bot_ok = yy + 1 >= dr.y0 and yy + 1 < dr.y1 and (aq[2] > 0 or aq[3] > 0);
         if (!top_ok and !bot_ok) return;
-        const ci = try w.color3(rgb, false);
+        const ci = try w.color3(rgb, if (!w.stroke_set) .inh_stroke else .solid);
         var e = Ent{ .x = x, .y = yy, .a = aq, .col = ci };
         if (!top_ok) e.a = .{ 0, 0, aq[2], aq[3] };
         if (!bot_ok) e.a = .{ aq[0], aq[1], 0, 0 };
@@ -277,16 +289,28 @@ const W = struct {
                 setDevice(&gs.fill, &color.cmyk_cs, &(nums(4, ops) orelse return false));
                 w.fill_set = true;
             },
-            K("RG") => setDevice(&gs.stroke, &color.rgb_cs, &(nums(3, ops) orelse return false)),
-            K("G") => setDevice(&gs.stroke, &color.gray_cs, &(nums(1, ops) orelse return false)),
-            K("K") => setDevice(&gs.stroke, &color.cmyk_cs, &(nums(4, ops) orelse return false)),
+            K("RG") => {
+                setDevice(&gs.stroke, &color.rgb_cs, &(nums(3, ops) orelse return false));
+                w.stroke_set = true;
+            },
+            K("G") => {
+                setDevice(&gs.stroke, &color.gray_cs, &(nums(1, ops) orelse return false));
+                w.stroke_set = true;
+            },
+            K("K") => {
+                setDevice(&gs.stroke, &color.cmyk_cs, &(nums(4, ops) orelse return false));
+                w.stroke_set = true;
+            },
             K("sc"), K("scn") => return w.fill_set and setComps(&gs.fill, ops),
-            K("SC"), K("SCN") => return setComps(&gs.stroke, ops),
+            K("SC"), K("SCN") => return w.stroke_set and setComps(&gs.stroke, ops),
             K("cs") => {
                 if (!w.setCS(&gs.fill, ops)) return false;
                 w.fill_set = true;
             },
-            K("CS") => return w.setCS(&gs.stroke, ops),
+            K("CS") => {
+                if (!w.setCS(&gs.stroke, ops)) return false;
+                w.stroke_set = true;
+            },
             K("TD") => {
                 // (aquí solo el interlineado; el texto lo mueve exec)
                 const v = nums(2, ops) orelse return false;
@@ -492,12 +516,12 @@ const W = struct {
         const n0 = w.out.items.len;
         const c0 = w.cols.items.len;
         const t0 = w.t;
-        const inh = w.inherits;
+        const inh_f = w.inh_fill;
         if (try w.showStr(s)) return true;
         w.out.items.len = n0;
         w.cols.items.len = c0;
         w.t = t0;
-        w.inherits = inh;
+        w.inh_fill = inh_f;
         return false;
     }
 
@@ -598,7 +622,7 @@ const W = struct {
         const n0 = w.out.items.len;
         const c0 = w.cols.items.len;
         const t0 = w.t;
-        const inh = w.inherits;
+        const inh_f = w.inh_fill;
         for (items[0..n]) |it| {
             const ok = switch (it) {
                 .string => |s| try w.showStr(s),
@@ -619,7 +643,7 @@ const W = struct {
                 w.out.items.len = n0;
                 w.cols.items.len = c0;
                 w.t = t0;
-                w.inherits = inh;
+                w.inh_fill = inh_f;
                 return false;
             }
         }
@@ -1313,7 +1337,7 @@ pub const Spec = struct {
         sp.out.clearRetainingCapacity();
         sp.cols.clearRetainingCapacity();
         sp.path.reset();
-        sp.w = .{ .gs = sp.gs0, .gpa = gpa, .env = &sp.env, .out = sp.out, .cols = sp.cols, .path = sp.path, .fill_set = false, .font_set = false };
+        sp.w = .{ .gs = sp.gs0, .gpa = gpa, .env = &sp.env, .out = sp.out, .cols = sp.cols, .path = sp.path, .fill_set = false, .stroke_set = false, .font_set = false };
         const at = runRecords(&sp.w, cache, data, s0) catch null;
         sp.out = sp.w.out;
         sp.cols = sp.w.cols;
@@ -1338,14 +1362,17 @@ pub const Spec = struct {
         if (!std.meta.eql(sp.env.dst_r, c.dst.r)) return false;
         var g0 = sp.gs0;
         g0.fill = c.gs.fill;
+        g0.stroke = c.gs.stroke;
         if (!w.font_read) {
             g0.font = c.gs.font;
             g0.fsize = c.gs.fsize;
         }
         if (!same(GState, &c.gs, &g0)) return false;
-        if (!staticCS(c.gs.fill.cs)) return false;
-        if (w.inherits) w.cols.items[0] = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
+        if (!staticCS(c.gs.fill.cs) or !staticCS(c.gs.stroke.cs)) return false;
+        if (w.inh_fill) |idx| w.cols.items[idx] = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
+        if (w.inh_stroke) |idx| w.cols.items[idx] = c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]);
         if (!w.fill_set) w.gs.fill = c.gs.fill;
+        if (!w.stroke_set) w.gs.stroke = c.gs.stroke;
         if (!w.font_set) {
             w.gs.font = c.gs.font;
             w.gs.fsize = c.gs.fsize;
@@ -1366,6 +1393,29 @@ fn runRecords(w: *W, cache: *recs.Cache, data: []const u8, s0: usize) !usize {
         if (p + t.len >= lim) return p;
         t.numbers(data, p, &v);
         t.fill(p, &v);
+        // Atajo directo para `x y w h re f` diminuto: área y centroide exactos sin construir Path
+        if (t.nops == 2 and t.ops[0].k == K("re") and t.ops[0].b - t.ops[0].a == 4 and
+            (t.ops[1].k == K("f") or t.ops[1].k == K("F")) and t.ops[1].b == t.ops[1].a and
+            w.path.isEmpty() and isDevice(w.gs.fill.cs))
+        {
+            const a0 = t.ops[0].a;
+            const rx: f64 = @bitCast(t.toks[a0].val);
+            const ry: f64 = @bitCast(t.toks[a0 + 1].val);
+            const rw: f64 = @bitCast(t.toks[a0 + 2].val);
+            const rh: f64 = @bitCast(t.toks[a0 + 3].val);
+            const m = w.gs.ctm;
+            const bw = @abs(m.a * rw) + @abs(m.c * rh);
+            const bh = @abs(m.b * rw) + @abs(m.d * rh);
+            if (bw < 1.0 and bh < 1.0) {
+                const area = @abs(rw * rh * m.det());
+                if (area > 0 and std.math.isFinite(area)) {
+                    const ctr = m.apply(rx + rw * 0.5, ry + rh * 0.5);
+                    try w.emit(ctr[0], ctr[1], area, w.gs.fill.cs.toRGB(w.gs.fill.c[0..]), w.gs.ca);
+                }
+                p += t.len;
+                continue;
+            }
+        }
         const nops = if (t.poly != recs.NO_POLY) t.poly else t.nops;
         for (t.ops[0..nops]) |o| {
             const ok = if (o.single or (o.k == K("Tj") and o.b - o.a == 1 and t.toks[o.a].kind == .lit)) blk: {
