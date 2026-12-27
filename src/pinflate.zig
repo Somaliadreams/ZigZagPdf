@@ -90,6 +90,42 @@ inline fn bits56At(data: []const u8, bit: u64) u64 {
 /// Salida de las pruebas de findStart, una por hilo (se reutiliza: no se libera).
 threadlocal var find_buf: ?[]u16 = null;
 
+/// Busca un bloque sin comprimir (`BTYPE=00`, alineado a byte) y devuelve el bit exacto del
+/// bloque siguiente (siempre en bit 0 de un byte, validado por dos bloques consecutivos).
+fn findStoredStart(data: []const u8, from_bit: u64, end_bit: u64, scratch: []u16) ?u64 {
+    const start_byte: usize = @intCast((from_bit + 7) >> 3);
+    const end_byte: usize = @min(data.len, @as(usize, @intCast(end_bit >> 3)));
+    if (start_byte + 10 > end_byte) return null;
+    var p: usize = start_byte;
+    while (p + 5 < end_byte) : (p += 1) {
+        if (data[p] != 0) continue;
+        const len = std.mem.readInt(u16, data[p + 1 ..][0..2], .little);
+        const nlen = std.mem.readInt(u16, data[p + 3 ..][0..2], .little);
+        if (len < 1024 or (len ^ nlen) != 0xFFFF) continue;
+        const q = p + 5 + len;
+        if (q + 5 > data.len) continue;
+        const qbit = @as(u64, q) * 8;
+        if (qbit >= end_bit) continue;
+        // Validar el bloque siguiente en q (siempre empieza en bit 0): otro stored o un dinámico válido
+        if ((data[q] & 0xFE) == 0) {
+            const len2 = std.mem.readInt(u16, data[q + 1 ..][0..2], .little);
+            const nlen2 = std.mem.readInt(u16, data[q + 3 ..][0..2], .little);
+            if ((len2 ^ nlen2) == 0xFFFF and q + 5 + len2 <= data.len) return qbit;
+        }
+        if (plausibleHeader(data, qbit)) {
+            var inf = inflate.Inflater(u16).init(data);
+            inf.seekBit(qbit);
+            if (inf.run(scratch, WIN, null, true)) |r| {
+                switch (r.status) {
+                    .block_end, .out_full, .done => return qbit,
+                    .stop_reached => {},
+                }
+            } else |_| {}
+        }
+    }
+    return null;
+}
+
 pub fn findStart(gpa: Allocator, data: []const u8, from: u64, to: u64) ?u64 {
     _ = gpa;
     // prueba corta: la cabecera entera y 512 símbolos sin error. Lo que de verdad filtra es que
@@ -99,16 +135,23 @@ pub fn findStart(gpa: Allocator, data: []const u8, from: u64, to: u64) ?u64 {
     // da igual lo que valgan.
     if (find_buf == null) find_buf = @import("heap.zig").page.alloc(u16, WIN + 512) catch return null;
     const scratch = find_buf.?;
-    var b = from;
     const end = @min(to, @as(u64, data.len) * 8);
-    while (b < end) : (b += 48) {
+    // Primero comprobar bloques sin comprimir (BTYPE=00) en todo el trozo: el barrido por bytes
+    // cuesta microsegundos y evita recorrer bit a bit megabytes de datos literales.
+    if (findStoredStart(data, from, end, scratch)) |c| return c;
+    // En bloques dinámicos normales hay un inicio cada ~16–64 KiB; acotar la búsqueda bit a bit a
+    // los primeros 64 KiB del trozo evita quemar CPU recorriendo enteros bloques gigantes o fijos
+    // donde no existe ninguna cabecera dinámica (si no hay inicio aquí, el trozo anterior sigue).
+    const dyn_end = @min(end, from + (64 * 1024 * 8));
+    var b = from;
+    while (b < dyn_end) : (b += 48) {
         // 48 posiciones de golpe: candidatas las que empiezan por BFINAL=0, BTYPE=10 (bits 0,0,1)
         // (un último bloque no se busca: su trozo se une al anterior)
         const w = bits56At(data, b);
         var m = ~w & ~(w >> 1) & (w >> 2) & ((@as(u64, 1) << 48) - 1);
         while (m != 0) : (m &= m - 1) {
             const c = b + @ctz(m);
-            if (c >= end) return null;
+            if (c >= dyn_end) return null;
             if (!plausibleHeader(data, c)) continue;
             var inf = inflate.Inflater(u16).init(data);
             inf.seekBit(c);
@@ -160,6 +203,7 @@ const Prefetch = struct {
     stop: std.atomic.Value(bool) = .init(false),
     seq: std.atomic.Value(u32) = .init(0), // cambia con cada avance: para dormir sin girar
     ahead: usize,
+    release: bool = true,
     sink: u8 = 0,
 
     fn advance(pf: *Prefetch, prog: usize) void {
@@ -182,7 +226,7 @@ const Prefetch = struct {
             const sq = pf.seq.load(.acquire);
             const prog = pf.progress.load(.monotonic);
             // lo que ya quedó atrás (con margen) deja de ocupar memoria del proceso
-            if (prog > released + (4 << 20) + (1 << 20)) {
+            if (pf.release and prog > released + (4 << 20) + (1 << 20)) {
                 const upto = prog - (1 << 20);
                 platform.releasePages(pf.data[released..upto]);
                 released = upto;
@@ -474,6 +518,9 @@ pub const Opts = struct {
     prefetch: bool = true,
     /// tope de salida total: si un trozo o la cadena pasan de aquí, para con error.TooBig
     max_out: usize = std.math.maxInt(usize),
+    /// en modo desordenado, si es true se consume solo la casilla más antigua sin entregar
+    /// (acota la memoria de consumidores con dependencias entre filas, p. ej. predictor PNG)
+    backpressure: ?*const std.atomic.Value(bool) = null,
 };
 
 fn optChunk(data: []const u8, o: Opts) usize {
@@ -549,7 +596,7 @@ const Slot = struct {
     stop_k: usize = 0, // índice del trozo en cuyo inicio termina este
     bytes: usize = 0, // memoria de su salida (cuenta en U.inflight)
     offset: usize = 0, // posición de su salida en el flujo (la fija la cadena)
-    seq: usize = 0, // orden de entrega (modo ordenado)
+    seq: std.atomic.Value(usize) = .init(0), // orden de entrega (modo ordenado / prioridad)
     lut: [256 + WIN]u8 = undefined, // valor u16 -> byte: identidad y luego la ventana anterior
     /// bloques b16 ya traducidos a bytes en paralelo (modo ordenado)
     t8: std.ArrayList(*Block) = .empty,
@@ -564,9 +611,9 @@ const SUB: usize = 128 << 10;
 fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytype, unit: usize, chunk: usize, opts: Opts) !usize {
     const nt = @max(1, if (opts.workers != 0) @min(opts.workers, parallel.threadCount()) else parallel.threadCount());
     const nchunks = @max(1, (data.len + chunk - 1) / chunk);
-    // unas pocas casillas más que hilos: la cadena no deja a nadie parado mientras espera al
-    // trozo más lento
-    const nslots = if (opts.slots != 0) @max(2, opts.slots) else nt + 4;
+    // suficientes casillas para que un bloque gigante o fijo (varios trozos vacíos) no pare
+    // a los demás hilos esperando a que avance la cadena
+    const nslots = if (opts.slots != 0) @max(2, opts.slots) else nt * 2 + 8;
     const starts = try gpa.alloc(StartInfo, nchunks);
     defer gpa.free(starts);
     for (starts) |*s| s.* = .{};
@@ -589,7 +636,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
         for (scratch) |s| gpa.free(s);
         gpa.free(scratch);
     }
-    var pf = Prefetch{ .data = data, .ahead = (nslots + 2) * chunk };
+    var pf = Prefetch{ .data = data, .ahead = (nslots + 2) * chunk, .release = opts.release_input };
     const pf_thread: ?std.Thread = if (opts.prefetch and data.len > 64 * chunk and data.len > (64 << 20)) std.Thread.spawn(.{ .stack_size = 64 << 10 }, Prefetch.run, .{&pf}) catch null else null;
     defer if (pf_thread) |t| {
         pf.finish();
@@ -610,6 +657,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
         pf: *Prefetch,
         inflight_max: usize,
         max_out: usize,
+        backpressure: ?*const std.atomic.Value(bool),
         /// sacar del conjunto de trabajo la entrada ya encadenada (sin hilo de lectura anticipada)
         release_input: bool,
         released: usize = 0,
@@ -854,7 +902,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                     return true;
                 }
                 sl.offset = u.offset;
-                sl.seq = u.ready_seq;
+                sl.seq.store(u.ready_seq, .monotonic);
                 u.ready_seq += 1;
                 for (0..256) |i| sl.lut[i] = @intCast(i);
                 @memcpy(sl.lut[256..], &u.window);
@@ -905,7 +953,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
             var best: ?*Slot = null;
             for (u.slots) |*sl| {
                 if (sl.state.load(.acquire) != S_READY) continue;
-                if (best == null or sl.seq < best.?.seq) best = sl;
+                if (best == null or sl.seq.load(.monotonic) < best.?.seq.load(.monotonic)) best = sl;
             }
             const sl = best orelse return false;
             if (sl.state.cmpxchgStrong(S_READY, S_TRANSLATING, .acq_rel, .acquire) != null) return true;
@@ -960,11 +1008,41 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
 
         fn tryConsume(u: *Self, w: usize) bool {
             const want_state: u8 = if (ordered) S_TRANSLATED else S_READY;
+            if (!ordered) {
+                var best: ?*Slot = null;
+                var best_seq: usize = 0;
+                for (u.slots) |*sl| {
+                    if (sl.state.load(.acquire) != want_state) continue;
+                    const sq = sl.seq.load(.monotonic);
+                    if (best == null or sq < best_seq) {
+                        best = sl;
+                        best_seq = sq;
+                    }
+                }
+                const sl = best orelse return false;
+                if (u.backpressure) |bp| {
+                    if (bp.load(.acquire)) {
+                        for (u.slots) |*other| {
+                            if (other.state.load(.acquire) == S_CONSUMING and other.seq.load(.monotonic) < best_seq) return false;
+                        }
+                    }
+                }
+                if (sl.state.cmpxchgStrong(want_state, S_CONSUMING, .acq_rel, .acquire) != null) return true;
+                const t0 = std.time.nanoTimestamp();
+                u.consume(sl, w);
+                _ = u.t_cons.fetchAdd(@intCast(std.time.nanoTimestamp() - t0), .monotonic);
+                _ = u.backlog.fetchSub(sl.bytes, .acq_rel);
+                u.release(sl);
+                u.free(sl);
+                _ = u.pending.fetchSub(1, .acq_rel);
+                u.wake();
+                return true;
+            }
             for (u.slots) |*sl| {
                 if (sl.state.load(.acquire) != want_state) continue;
-                if (ordered and sl.seq != u.consume_seq.load(.acquire)) continue;
+                if (sl.seq.load(.monotonic) != u.consume_seq.load(.acquire)) continue;
                 if (sl.state.cmpxchgStrong(want_state, S_CONSUMING, .acq_rel, .acquire) != null) continue;
-                if (ordered and sl.seq != u.consume_seq.load(.acquire)) {
+                if (sl.seq.load(.monotonic) != u.consume_seq.load(.acquire)) {
                     // entre mirarla y cogerla la entregó otro y ya lleva un trozo posterior
                     sl.state.store(want_state, .release);
                     u.wake();
@@ -975,7 +1053,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                 _ = u.t_cons.fetchAdd(@intCast(std.time.nanoTimestamp() - t0), .monotonic);
                 _ = u.backlog.fetchSub(sl.bytes, .acq_rel);
                 u.release(sl);
-                if (ordered) _ = u.consume_seq.fetchAdd(1, .acq_rel);
+                _ = u.consume_seq.fetchAdd(1, .acq_rel);
                 u.free(sl);
                 _ = u.pending.fetchSub(1, .acq_rel);
                 u.wake();
@@ -1030,6 +1108,13 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                 u.deliver(w, off, b.payload());
                 off += b.len;
             }
+            if (!ordered) {
+                const SinkT = switch (@typeInfo(Sink)) {
+                    .pointer => |pi| pi.child,
+                    else => Sink,
+                };
+                if (@hasDecl(SinkT, "endPiece")) u.sink.endPiece(w);
+            }
         }
 
         fn worker(u: *Self, w: usize, _: usize) void {
@@ -1065,6 +1150,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
         .pf = &pf,
         .inflight_max = opts.inflight_max,
         .max_out = opts.max_out,
+        .backpressure = opts.backpressure,
         .cap_backlog = opts.slots != 0,
         .release_input = opts.release_input and pf_thread == null,
         .limit = .init(nchunks),
@@ -1103,4 +1189,42 @@ test "pinflate desordenado igual al secuencial" {
         try std.testing.expectEqual(want.len, sink.n.load(.monotonic));
         try std.testing.expectEqualSlices(u8, want, got);
     }
+}
+
+test "pinflate bloques stored (BTYPE=00) igual al secuencial" {
+    const gpa = std.testing.allocator;
+    // Construir 6 bloques stored de 4096 bytes cada uno (el último con BFINAL=1)
+    const nblk = 6;
+    const bsz = 4096;
+    var want = try gpa.alloc(u8, nblk * bsz);
+    defer gpa.free(want);
+    for (want, 0..) |*b, i| b.* = @truncate((i *% 131) ^ (i >> 5));
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    for (0..nblk) |k| {
+        const last: u8 = if (k + 1 == nblk) 1 else 0;
+        try stream.append(gpa, last);
+        var hdr: [4]u8 = undefined;
+        std.mem.writeInt(u16, hdr[0..2], bsz, .little);
+        std.mem.writeInt(u16, hdr[2..4], ~@as(u16, bsz), .little);
+        try stream.appendSlice(gpa, &hdr);
+        try stream.appendSlice(gpa, want[k * bsz .. (k + 1) * bsz]);
+    }
+    // findStoredStart debe detectar el inicio exacto del segundo bloque
+    const found = findStart(gpa, stream.items, 0, @as(u64, stream.items.len) * 8);
+    try std.testing.expectEqual(@as(?u64, (5 + bsz) * 8), found);
+    // runUnorderedChunked con trozos pequeños debe reconstruir todos los bytes
+    const Sink = struct {
+        got: []u8,
+        pub fn consumeAt(s: *@This(), _: usize, offset: usize, b: []const u8) void {
+            @memcpy(s.got[offset..][0..b.len], b);
+        }
+    };
+    const got = try gpa.alloc(u8, want.len);
+    defer gpa.free(got);
+    @memset(got, 0);
+    var sink = Sink{ .got = got };
+    const n = try runUnorderedChunked(gpa, stream.items, &sink, 16, 4096);
+    try std.testing.expectEqual(want.len, n);
+    try std.testing.expectEqualSlices(u8, want, got);
 }

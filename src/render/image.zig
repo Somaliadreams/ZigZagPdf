@@ -6,6 +6,8 @@ const syn = @import("../syntax.zig");
 const inflate = @import("../inflate.zig");
 const parallel = @import("../parallel.zig");
 const pinflate = @import("../pinflate.zig");
+const platform = @import("../platform.zig");
+const heap = @import("../heap.zig");
 const filters = @import("../filters.zig");
 const geom = @import("geom.zig");
 const canvas = @import("canvas.zig");
@@ -483,6 +485,8 @@ const RowSource = struct {
     pos: usize = 0,
     // modo flate en streaming
     streaming: bool = false,
+    release_input: bool = false,
+    released: usize = 0,
     inf: inflate.Inflater(u8) = undefined,
     buf: []u8 = &.{},
     bstart: usize = 0,
@@ -539,6 +543,11 @@ const RowSource = struct {
             };
             rs.bstart = o;
             rs.bend = res.o;
+            if (rs.release_input and rs.inf.pos > rs.released + (5 << 20)) {
+                const upto = rs.inf.pos - (1 << 20);
+                platform.releasePages(rs.inf.in[rs.released..upto]);
+                rs.released = upto;
+            }
             if (res.status == .done) rs.done = true;
             if (rs.bend == rs.bstart and rs.done) break;
         }
@@ -552,48 +561,9 @@ const RowSource = struct {
             if (n == 0) return null;
             if (n < rs.row_bytes + 1) @memset(rs.praw[n..], 0);
             const bpp = @max(1, (rs.colors * rs.bpc + 7) / 8);
-            const tag = rs.praw[0];
-            const cur = rs.praw[1..];
-            const row = rs.row;
-            const prev = rs.prev;
-            const rb = rs.row_bytes;
-            switch (tag) {
-                0 => @memcpy(row, cur[0..rb]),
-                1 => {
-                    const m = @min(bpp, rb);
-                    @memcpy(row[0..m], cur[0..m]);
-                    var i: usize = m;
-                    while (i < rb) : (i += 1) row[i] = cur[i] +% row[i - bpp];
-                },
-                2 => {
-                    var i: usize = 0;
-                    while (i + 32 <= rb) : (i += 32) {
-                        const a: @Vector(32, u8) = cur[i..][0..32].*;
-                        const b: @Vector(32, u8) = prev[i..][0..32].*;
-                        row[i..][0..32].* = a +% b;
-                    }
-                    while (i < rb) : (i += 1) row[i] = cur[i] +% prev[i];
-                },
-                3 => {
-                    const m = @min(bpp, rb);
-                    for (0..m) |i| row[i] = cur[i] +% (prev[i] >> 1);
-                    var i: usize = m;
-                    while (i < rb) : (i += 1) {
-                        row[i] = cur[i] +% @as(u8, @truncate((@as(u16, row[i - bpp]) + @as(u16, prev[i])) >> 1));
-                    }
-                },
-                4 => {
-                    const m = @min(bpp, rb);
-                    for (0..m) |i| row[i] = cur[i] +% prev[i];
-                    var i: usize = m;
-                    while (i < rb) : (i += 1) {
-                        row[i] = cur[i] +% @as(u8, @truncate(paeth(row[i - bpp], prev[i], prev[i - bpp])));
-                    }
-                },
-                else => @memcpy(row, cur[0..rb]),
-            }
-            @memcpy(prev, row);
-            return row;
+            unfilterPngRow(rs.praw[0], rs.praw[1 .. 1 + rs.row_bytes], rs.prev, rs.row, bpp);
+            @memcpy(rs.prev, rs.row);
+            return rs.row;
         }
         const n = rs.readBytes(rs.row);
         if (n == 0) return null;
@@ -602,12 +572,191 @@ const RowSource = struct {
             // TIFF: diferencias horizontales (8 bits)
             // (/Colors no tiene por qué cuadrar con la imagen: puede pasar de la fila entera)
             if (rs.bpc == 8 and rs.colors < rs.row_bytes) {
-                for (rs.colors..rs.row_bytes) |i| rs.row[i] +%= rs.row[i - rs.colors];
+                unfilterTiffRow(rs.row, rs.colors);
             }
         }
         return rs.row;
     }
 };
+
+fn unfilterTiffRow(row: []u8, colors: usize) void {
+    if (colors >= row.len) return;
+    if (colors == 3) {
+        var a0: u8 = row[0];
+        var a1: u8 = row[1];
+        var a2: u8 = row[2];
+        var i: usize = 3;
+        while (i + 3 <= row.len) : (i += 3) {
+            a0 +%= row[i];
+            a1 +%= row[i + 1];
+            a2 +%= row[i + 2];
+            row[i] = a0;
+            row[i + 1] = a1;
+            row[i + 2] = a2;
+        }
+        while (i < row.len) : (i += 1) row[i] +%= row[i - 3];
+        return;
+    }
+    for (colors..row.len) |i| row[i] +%= row[i - colors];
+}
+
+/// Deshace un filtro de fila PNG (0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth).
+/// `out` y `prev` no deben solaparse; `cur` puede ser igual a `out`.
+fn unfilterPngRow(tag: u8, cur: []const u8, prev: []const u8, out: []u8, bpp: usize) void {
+    const rb = out.len;
+    std.debug.assert(cur.len == rb and prev.len == rb);
+    switch (tag) {
+        0 => if (out.ptr != cur.ptr) @memcpy(out, cur),
+        1 => {
+            if (bpp == 3 and rb >= 3) {
+                var a0: u8 = cur[0];
+                var a1: u8 = cur[1];
+                var a2: u8 = cur[2];
+                out[0] = a0;
+                out[1] = a1;
+                out[2] = a2;
+                var i: usize = 3;
+                while (i + 3 <= rb) : (i += 3) {
+                    a0 +%= cur[i];
+                    a1 +%= cur[i + 1];
+                    a2 +%= cur[i + 2];
+                    out[i] = a0;
+                    out[i + 1] = a1;
+                    out[i + 2] = a2;
+                }
+                while (i < rb) : (i += 1) out[i] = cur[i] +% out[i - 3];
+            } else if (bpp == 4 and rb >= 4) {
+                var va: @Vector(4, u8) = cur[0..4].*;
+                out[0..4].* = va;
+                var i: usize = 4;
+                while (i + 4 <= rb) : (i += 4) {
+                    va +%= cur[i..][0..4].*;
+                    out[i..][0..4].* = va;
+                }
+                while (i < rb) : (i += 1) out[i] = cur[i] +% out[i - 4];
+            } else if (bpp == 1 and rb >= 1) {
+                var a: u8 = 0;
+                for (0..rb) |i| {
+                    a +%= cur[i];
+                    out[i] = a;
+                }
+            } else {
+                const m = @min(bpp, rb);
+                if (out.ptr != cur.ptr) @memcpy(out[0..m], cur[0..m]);
+                var i: usize = m;
+                while (i < rb) : (i += 1) out[i] = cur[i] +% out[i - bpp];
+            }
+        },
+        2 => {
+            var i: usize = 0;
+            while (i + 32 <= rb) : (i += 32) {
+                const a: @Vector(32, u8) = cur[i..][0..32].*;
+                const b: @Vector(32, u8) = prev[i..][0..32].*;
+                out[i..][0..32].* = a +% b;
+            }
+            while (i < rb) : (i += 1) out[i] = cur[i] +% prev[i];
+        },
+        3 => {
+            if (bpp == 3 and rb >= 3) {
+                var a0: u8 = cur[0] +% (prev[0] >> 1);
+                var a1: u8 = cur[1] +% (prev[1] >> 1);
+                var a2: u8 = cur[2] +% (prev[2] >> 1);
+                out[0] = a0;
+                out[1] = a1;
+                out[2] = a2;
+                var i: usize = 3;
+                while (i + 3 <= rb) : (i += 3) {
+                    a0 = cur[i] +% @as(u8, @truncate((@as(u16, a0) + @as(u16, prev[i])) >> 1));
+                    a1 = cur[i + 1] +% @as(u8, @truncate((@as(u16, a1) + @as(u16, prev[i + 1])) >> 1));
+                    a2 = cur[i + 2] +% @as(u8, @truncate((@as(u16, a2) + @as(u16, prev[i + 2])) >> 1));
+                    out[i] = a0;
+                    out[i + 1] = a1;
+                    out[i + 2] = a2;
+                }
+                while (i < rb) : (i += 1) out[i] = cur[i] +% @as(u8, @truncate((@as(u16, out[i - 3]) + @as(u16, prev[i])) >> 1));
+            } else if (bpp == 4 and rb >= 4) {
+                const V4 = @Vector(4, u16);
+                const p0: V4 = @as(@Vector(4, u8), prev[0..4].*);
+                const c0: V4 = @as(@Vector(4, u8), cur[0..4].*);
+                var va: V4 = (c0 + (p0 >> @splat(1))) & @as(V4, @splat(255));
+                out[0..4].* = @as(@Vector(4, u8), @truncate(va));
+                var i: usize = 4;
+                while (i + 4 <= rb) : (i += 4) {
+                    const vb: V4 = @as(@Vector(4, u8), prev[i..][0..4].*);
+                    const vc: V4 = @as(@Vector(4, u8), cur[i..][0..4].*);
+                    va = (vc + ((va + vb) >> @splat(1))) & @as(V4, @splat(255));
+                    out[i..][0..4].* = @as(@Vector(4, u8), @truncate(va));
+                }
+                while (i < rb) : (i += 1) out[i] = cur[i] +% @as(u8, @truncate((@as(u16, out[i - 4]) + @as(u16, prev[i])) >> 1));
+            } else if (bpp == 1 and rb >= 1) {
+                var a: u8 = cur[0] +% (prev[0] >> 1);
+                out[0] = a;
+                for (1..rb) |i| {
+                    a = cur[i] +% @as(u8, @truncate((@as(u16, a) + @as(u16, prev[i])) >> 1));
+                    out[i] = a;
+                }
+            } else {
+                const m = @min(bpp, rb);
+                for (0..m) |i| out[i] = cur[i] +% (prev[i] >> 1);
+                var i: usize = m;
+                while (i < rb) : (i += 1) {
+                    out[i] = cur[i] +% @as(u8, @truncate((@as(u16, out[i - bpp]) + @as(u16, prev[i])) >> 1));
+                }
+            }
+        },
+        4 => {
+            if (bpp == 3 and rb >= 3) {
+                const V4 = @Vector(4, i16);
+                var vc = V4{ prev[0], prev[1], prev[2], 0 };
+                var va = (V4{ cur[0], cur[1], cur[2], 0 } + vc) & @as(V4, @splat(255));
+                out[0] = @intCast(va[0]);
+                out[1] = @intCast(va[1]);
+                out[2] = @intCast(va[2]);
+                var i: usize = 3;
+                while (i + 3 <= rb) : (i += 3) {
+                    const vb = V4{ prev[i], prev[i + 1], prev[i + 2], 0 };
+                    const pa = @abs(vb - vc);
+                    const pb = @abs(va - vc);
+                    const pc = @abs(va + vb - vc - vc);
+                    const bc = @select(i16, pb <= pc, vb, vc);
+                    const pr = @select(i16, pa <= pb, @select(i16, pa <= pc, va, bc), bc);
+                    va = (V4{ cur[i], cur[i + 1], cur[i + 2], 0 } + pr) & @as(V4, @splat(255));
+                    out[i] = @intCast(va[0]);
+                    out[i + 1] = @intCast(va[1]);
+                    out[i + 2] = @intCast(va[2]);
+                    vc = vb;
+                }
+                while (i < rb) : (i += 1) out[i] = cur[i] +% @as(u8, @truncate(paeth(out[i - 3], prev[i], prev[i - 3])));
+            } else if (bpp == 4 and rb >= 4) {
+                const V4 = @Vector(4, i16);
+                var vc: V4 = @as(@Vector(4, u8), prev[0..4].*);
+                var va: V4 = (@as(V4, @as(@Vector(4, u8), cur[0..4].*)) + vc) & @as(V4, @splat(255));
+                out[0..4].* = @as(@Vector(4, u8), @intCast(va));
+                var i: usize = 4;
+                while (i + 4 <= rb) : (i += 4) {
+                    const vb: V4 = @as(@Vector(4, u8), prev[i..][0..4].*);
+                    const pa = @abs(vb - vc);
+                    const pb = @abs(va - vc);
+                    const pc = @abs(va + vb - vc - vc);
+                    const bc = @select(i16, pb <= pc, vb, vc);
+                    const pr = @select(i16, pa <= pb, @select(i16, pa <= pc, va, bc), bc);
+                    va = (@as(V4, @as(@Vector(4, u8), cur[i..][0..4].*)) + pr) & @as(V4, @splat(255));
+                    out[i..][0..4].* = @as(@Vector(4, u8), @intCast(va));
+                    vc = vb;
+                }
+                while (i < rb) : (i += 1) out[i] = cur[i] +% @as(u8, @truncate(paeth(out[i - 4], prev[i], prev[i - 4])));
+            } else {
+                const m = @min(bpp, rb);
+                for (0..m) |i| out[i] = cur[i] +% prev[i];
+                var i: usize = m;
+                while (i < rb) : (i += 1) {
+                    out[i] = cur[i] +% @as(u8, @truncate(paeth(out[i - bpp], prev[i], prev[i - bpp])));
+                }
+            }
+        },
+        else => if (out.ptr != cur.ptr) @memcpy(out, cur),
+    }
+}
 
 fn paeth(a: u32, b: u32, c: u32) u32 {
     const p: i32 = @as(i32, @intCast(a)) + @as(i32, @intCast(b)) - @as(i32, @intCast(c));
@@ -658,6 +807,7 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
         }
         if (stream_ok) {
             rs.streaming = true;
+            rs.release_input = doc.isMapped(s.raw);
             const start = inflate.skipZlibHeader(s.raw);
             rs.inf = inflate.Inflater(u8).init(s.raw[start..]);
             const est = (row_bytes +| 1) *| info.h +| 1024;
@@ -1064,7 +1214,8 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     return .{ .w = w2, .h = h2, .px = out, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
 }
 
-/// Flate grande sin predictor: inflate paralelo y reducción en paralelo por bandas de filas.
+/// Flate grande (sin predictor, TIFF o PNG): inflate paralelo, desfiltrado y reducción en
+/// paralelo por bandas de filas.
 fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: usize, fy_in: usize) !?Reduced {
     const r = c.r;
     const doc = r.doc;
@@ -1078,31 +1229,58 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         break :blk doc.resolve(a[0]).getName() orelse return null;
     };
     if (!std.mem.eql(u8, fname, "FlateDecode") and !std.mem.eql(u8, fname, "Fl")) return null;
+    const w = info.w;
+    const h = info.h;
+    const row_bytes = (w * info.nc * info.bpc + 7) / 8;
+    var pred: i64 = 1;
+    var pcolors: usize = info.nc;
+    var pbpc: usize = info.bpc;
     const pa = doc.resolve(d.get("DecodeParms") orelse .null);
     const parms = if (pa.getArray()) |pp| (if (pp.len > 0) doc.resolve(pp[0]).getDict() else null) else pa.getDict();
     if (parms) |p| {
-        if (doc.getInt(p, "Predictor", 1) > 1) return null;
+        pred = doc.getInt(p, "Predictor", 1);
+        if (pred > 1) {
+            if (pred != 2 and !(pred >= 10 and pred <= 15)) return null;
+            const pcols: usize = @intCast(@max(1, doc.getInt(p, "Columns", 1)));
+            pcolors = @intCast(std.math.clamp(doc.getInt(p, "Colors", 1), 1, 32));
+            pbpc = @intCast(std.math.clamp(doc.getInt(p, "BitsPerComponent", 8), 1, 16));
+            const pred_rb = (pcols *| pcolors *| pbpc +| 7) / 8;
+            if (pred_rb != row_bytes) return null;
+            if (pred == 2 and pbpc != 8) return null;
+        }
     }
-    const w = info.w;
-    const h = info.h;
+    const is_png = pred >= 10;
+    const is_tiff = pred == 2;
+    const bpp = @max(@as(usize, 1), (pcolors * pbpc + 7) / 8);
+    const stride = if (is_png) row_bytes +| 1 else row_bytes;
+    // Evitar DoS de memoria en imágenes hostiles de ancho extremo (p. ej. 16M×1 px):
+    // cada hilo reserva varios búferes de tamaño `stride`.
+    if (stride == 0 or stride > (2 << 20)) return null;
     const fx = @max(1, @min(fx_in, w));
     const fy = boxRows(fx, @max(1, @min(fy_in, h)));
     const w2 = (w + fx - 1) / fx;
     const h2 = (h + fy - 1) / fy;
-    const row_bytes = (w * info.nc * info.bpc + 7) / 8;
-    const total_bytes = h *| row_bytes;
-    if (total_bytes < (16 << 20)) return null;
+    const total_bytes = h *| stride;
+    if (total_bytes < (16 << 20) or total_bytes == std.math.maxInt(usize)) return null;
     var conv = try Converter.init(gpa, info);
     defer conv.deinit(gpa);
-    const acc = try gpa.alloc(u32, w2 * h2 * 4);
-    defer gpa.free(acc);
-    @memset(acc, 0);
+    // Cuando la caja cabe en u16 (fx*fy <= 257 => suma <= 65535) y el formato es RGB8, guardar el
+    // acumulador global en 3×u16 por píxel reducido (37,5 % de memoria frente a 4×u32).
+    const use_acc16 = conv.fast == .rgb8 and fx *| fy <= 257;
+    const acc: []u32 = if (use_acc16) &.{} else try gpa.alloc(u32, w2 * h2 * 4);
+    defer if (acc.len > 0) gpa.free(acc);
+    if (acc.len > 0 and !heap.freshZero(gpa, acc.len * @sizeOf(u32))) @memset(acc, 0);
+    const acc16: []u16 = if (use_acc16) try gpa.alloc(u16, w2 * h2 * 3) else &.{};
+    defer if (acc16.len > 0) gpa.free(acc16);
+    if (acc16.len > 0 and !heap.freshZero(gpa, acc16.len * @sizeOf(u16))) @memset(acc16, 0);
     // El inflate paralelo entrega trozos desordenados y desde varios hilos. Cada hilo suma lo
-    // suyo en su propio estado y lo vuelca con un cerrojo al cambiar de fila reducida. En RGB8 se
-    // suma byte a byte en columnas u16 (sirve cualquier trozo de fila, también los partidos entre
-    // dos trozos) y el alfa sale al final de los bytes recibidos; en el resto, las filas partidas
-    // se recomponen aparte para convertirlas enteras. Las sumas son enteras: el orden no cambia
-    // el resultado.
+    // suyo en su propio estado y lo vuelca con un cerrojo al cambiar de fila reducida.
+    // - Sin predictor (pred == 1): en RGB8 se suma byte a byte en columnas u16 (sirve cualquier
+    //   trozo de fila); en el resto, las filas partidas se recomponen aparte.
+    // - Predictor PNG (pred >= 10): cada hilo mantiene su fila anterior y desfiltra en paralelo
+    //   todo tramo desde cualquier fila None/Sub (o desde una cola ya resuelta del trozo previo);
+    //   solo las pocas filas prefijo antes del primer None/Sub esperan en `pending_rows`, con
+    //   contrapresión si un documento carece de filas None/Sub.
     const Worker = struct {
         col: []u16 = &.{}, // RGB8: sumas por byte de lo pendiente
         local: []u32 = &.{}, // acumulador de una fila reducida
@@ -1110,11 +1288,22 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         nr: usize = 0, // tramos sumados en col (en u16 caben 257)
         nbytes: usize = 0, // bytes RGB8 sumados en esta fila reducida
         any: bool = false, // hay algo en local/col
+        // estado de fila para predictor PNG/TIFF
+        prev: []u8 = &.{},
+        unfilt: []u8 = &.{},
+        have_prev: bool = false,
+        prev_y: usize = 0,
+        // ensamblado local sin cerrojo de filas partidas dentro del mismo trozo
+        part_buf: []u8 = &.{},
+        part_y: usize = 0,
+        part_len: usize = 0,
+        expect_off: usize = std.math.maxInt(usize),
     };
     const Sink = struct {
         gpa: Allocator,
         conv: *const Converter,
         acc: []u32,
+        acc16: []u16,
         oy_bytes: []usize, // RGB8: bytes recibidos por fila reducida
         w: usize,
         h: usize,
@@ -1122,62 +1311,335 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         fy: usize,
         w2: usize,
         row_bytes: usize,
+        stride: usize,
+        is_png: bool,
+        is_tiff: bool,
+        bpp: usize,
+        pcolors: usize,
         workers: []Worker,
         mu: std.Thread.Mutex = .{},
         partials: std.ArrayList(Partial) = .empty,
+        // PNG: colas ya desfiltradas (clave = y) y filas filtradas a la espera de y-1 (clave = y)
+        tails: std.AutoHashMapUnmanaged(usize, []u8) = .{},
+        pending_rows: std.AutoHashMapUnmanaged(usize, []u8) = .{},
+        /// Reserva reutilizable de búferes de fila (evita fragmentación de slabs entre hilos)
+        row_pool: std.ArrayList([]u8) = .empty,
+        reset_bits: []std.atomic.Value(u64) = &.{},
+        pending_bytes: std.atomic.Value(usize) = .init(0),
+        backpressure: std.atomic.Value(bool) = .init(false),
         received: std.atomic.Value(usize) = .init(0),
-        failed: bool = false,
+        failed: std.atomic.Value(bool) = .init(false),
 
         const Partial = struct { y: usize, buf: []u8, filled: usize };
+        const BP_HI: usize = 24 << 20;
+        const BP_LO: usize = 12 << 20;
+
+        /// Debe llamarse con `sk.mu` tomado.
+        fn getRowBuf(sk: *@This()) ?[]u8 {
+            if (sk.row_pool.pop()) |b| return b;
+            return sk.gpa.alloc(u8, sk.stride) catch {
+                sk.failed.store(true, .release);
+                return null;
+            };
+        }
+
+        /// Debe llamarse con `sk.mu` tomado.
+        fn putRowBuf(sk: *@This(), b: []u8) void {
+            sk.row_pool.append(sk.gpa, b) catch sk.gpa.free(b);
+        }
+
+        fn putRowBufLock(sk: *@This(), b: []u8) void {
+            sk.mu.lock();
+            sk.putRowBuf(b);
+            sk.mu.unlock();
+        }
+
+        fn markReset(sk: *@This(), y: usize) void {
+            if (sk.reset_bits.len == 0) return;
+            _ = sk.reset_bits[y >> 6].fetchOr(@as(u64, 1) << @intCast(y & 63), .release);
+        }
+
+        fn isReset(sk: *const @This(), y: usize) bool {
+            if (sk.reset_bits.len == 0 or y >= sk.h) return true;
+            return (sk.reset_bits[y >> 6].load(.acquire) & (@as(u64, 1) << @intCast(y & 63))) != 0;
+        }
+
+        fn updateBP(sk: *@This(), cur: usize) void {
+            if (cur >= BP_HI) {
+                sk.backpressure.store(true, .release);
+            } else if (cur <= BP_LO) {
+                sk.backpressure.store(false, .release);
+            }
+        }
 
         pub fn consumeAt(sk: *@This(), wi: usize, offset: usize, bytes_in: []const u8) void {
-            const rb = sk.row_bytes;
-            const total = sk.h * rb;
+            const st_stride = sk.stride;
+            const total = sk.h *| st_stride;
             if (offset >= total) return;
             var b = bytes_in[0..@min(bytes_in.len, total - offset)];
             _ = sk.received.fetchAdd(b.len, .monotonic);
             var off = offset;
-            if (sk.conv.fast == .rgb8) {
+            if (!sk.is_png and !sk.is_tiff and sk.conv.fast == .rgb8) {
                 const st = sk.state(wi) orelse return;
                 while (b.len > 0) {
-                    const at = off % rb;
-                    const n = @min(rb - at, b.len);
-                    sk.addSeg(st, off / rb, at, b[0..n]);
+                    const at = off % sk.row_bytes;
+                    const n = @min(sk.row_bytes - at, b.len);
+                    sk.addSeg(st, off / sk.row_bytes, at, b[0..n]);
                     off += n;
                     b = b[n..];
                 }
                 return;
             }
-            const r0 = off % rb;
+            const st = sk.state(wi) orelse return;
+            // Si cambiamos de trozo (salto en offset), volcar el estado del trozo anterior
+            if (off != st.expect_off) {
+                if (sk.is_png and st.have_prev) sk.publishTail(wi, st);
+                if (st.part_len > 0) {
+                    const py = st.part_y;
+                    const pl = st.part_len;
+                    st.part_len = 0;
+                    sk.partial(wi, py, 0, st.part_buf[0..pl]);
+                }
+            }
+            st.expect_off = off + b.len;
+            const r0 = off % st_stride;
             if (r0 != 0) {
-                const n = @min(rb - r0, b.len);
-                sk.partial(wi, off / rb, r0, b[0..n]);
+                const n = @min(st_stride - r0, b.len);
+                const y = off / st_stride;
+                if (st.part_len == r0 and st.part_y == y) {
+                    @memcpy(st.part_buf[r0 .. r0 + n], b[0..n]);
+                    st.part_len += n;
+                    if (st.part_len == st_stride) {
+                        st.part_len = 0;
+                        sk.deliverStreamRow(wi, st, y, st.part_buf);
+                    }
+                } else {
+                    if (st.part_len > 0) {
+                        const py = st.part_y;
+                        const pl = st.part_len;
+                        st.part_len = 0;
+                        sk.partial(wi, py, 0, st.part_buf[0..pl]);
+                    }
+                    sk.partial(wi, y, r0, b[0..n]);
+                }
                 off += n;
                 b = b[n..];
             }
-            const nfull = b.len / rb;
-            if (nfull > 0) sk.rows(wi, off / rb, b[0 .. nfull * rb], nfull);
-            const rest = b[nfull * rb ..];
-            if (rest.len > 0) sk.partial(wi, off / rb + nfull, 0, rest);
+            const nfull = b.len / st_stride;
+            if (nfull > 0) {
+                const y0 = off / st_stride;
+                if (sk.is_png or sk.is_tiff) {
+                    for (0..nfull) |i| {
+                        sk.deliverStreamRow(wi, st, y0 + i, b[i * st_stride ..][0..st_stride]);
+                    }
+                } else {
+                    sk.rows(wi, y0, b[0 .. nfull * st_stride], nfull);
+                }
+            }
+            const rest = b[nfull * st_stride ..];
+            if (rest.len > 0) {
+                if (st.part_len > 0) {
+                    const py = st.part_y;
+                    const pl = st.part_len;
+                    st.part_len = 0;
+                    sk.partial(wi, py, 0, st.part_buf[0..pl]);
+                }
+                st.part_y = off / st_stride + nfull;
+                @memcpy(st.part_buf[0..rest.len], rest);
+                st.part_len = rest.len;
+            }
+        }
+
+        /// Llamado por pinflate al acabar cada trozo: publica inmediatamente cola y parcial local
+        /// para que otro hilo (especialmente bajo contrapresión 100% Paeth) nunca quede bloqueado.
+        pub fn endPiece(sk: *@This(), wi: usize) void {
+            const st = &sk.workers[wi];
+            if (st.local.len == 0) return;
+            if (sk.is_png and st.have_prev) sk.publishTail(wi, st);
+            if (st.part_len > 0) {
+                const py = st.part_y;
+                const pl = st.part_len;
+                st.part_len = 0;
+                sk.partial(wi, py, 0, st.part_buf[0..pl]);
+                if (sk.is_png and st.have_prev) sk.publishTail(wi, st);
+            }
+            st.expect_off = std.math.maxInt(usize);
         }
 
         fn state(sk: *@This(), wi: usize) ?*Worker {
             const st = &sk.workers[wi];
             if (st.local.len == 0) {
                 st.local = sk.gpa.alloc(u32, sk.w2 * 4) catch {
-                    sk.failed = true;
+                    sk.failed.store(true, .release);
                     return null;
                 };
                 @memset(st.local, 0);
                 if (sk.conv.fast == .rgb8) {
                     st.col = sk.gpa.alloc(u16, sk.row_bytes) catch {
-                        sk.failed = true;
+                        sk.failed.store(true, .release);
                         return null;
                     };
                     @memset(st.col, 0);
                 }
+                if (sk.is_png or sk.is_tiff or sk.conv.fast != .rgb8) {
+                    st.part_buf = sk.gpa.alloc(u8, sk.stride) catch {
+                        sk.failed.store(true, .release);
+                        return null;
+                    };
+                }
+                if (sk.is_png or sk.is_tiff) {
+                    st.unfilt = sk.gpa.alloc(u8, sk.row_bytes) catch {
+                        sk.failed.store(true, .release);
+                        return null;
+                    };
+                }
+                if (sk.is_png) {
+                    st.prev = sk.gpa.alloc(u8, sk.row_bytes) catch {
+                        sk.failed.store(true, .release);
+                        return null;
+                    };
+                }
             }
             return st;
+        }
+
+        /// Fila ya sin predictor: acumula en RGB8 o convierte en general.
+        fn emitUnfiltered(sk: *@This(), wi: usize, st: *Worker, y: usize, row: []const u8) void {
+            if (sk.conv.fast == .rgb8) {
+                sk.addSeg(st, y, 0, row);
+            } else {
+                sk.rows(wi, y, row, 1);
+            }
+        }
+
+        /// Entrega una fila completa del stream (con predictor si lo hay).
+        fn deliverStreamRow(sk: *@This(), wi: usize, st: *Worker, y: usize, raw: []const u8) void {
+            if (sk.is_tiff) {
+                @memcpy(st.unfilt, raw);
+                if (sk.pcolors < sk.row_bytes) unfilterTiffRow(st.unfilt, sk.pcolors);
+                sk.emitUnfiltered(wi, st, y, st.unfilt);
+                return;
+            }
+            if (!sk.is_png) {
+                sk.emitUnfiltered(wi, st, y, raw);
+                return;
+            }
+            const tag = raw[0];
+            const cur = raw[1..];
+            const is_independent = (tag == 0 or tag == 1 or tag > 4);
+            if (is_independent) {
+                sk.markReset(y);
+                const contiguous = st.have_prev and st.prev_y + 1 == y;
+                if (st.have_prev and !contiguous) sk.publishTail(wi, st);
+                if (!contiguous and y > 0) {
+                    sk.mu.lock();
+                    if (sk.tails.fetchRemove(y - 1)) |kv| sk.putRowBuf(kv.value);
+                    sk.mu.unlock();
+                }
+                if (tag == 0 or tag > 4) {
+                    sk.emitUnfiltered(wi, st, y, cur);
+                    @memcpy(st.prev, cur);
+                } else {
+                    unfilterPngRow(1, cur, st.prev, st.unfilt, sk.bpp);
+                    sk.emitUnfiltered(wi, st, y, st.unfilt);
+                    std.mem.swap([]u8, &st.prev, &st.unfilt);
+                }
+                st.have_prev = true;
+                st.prev_y = y;
+                return;
+            }
+            // tag in {2, 3, 4}: depende de la fila y-1
+            if (y == 0) {
+                @memset(st.prev, 0);
+                unfilterPngRow(tag, cur, st.prev, st.unfilt, sk.bpp);
+                sk.emitUnfiltered(wi, st, 0, st.unfilt);
+                std.mem.swap([]u8, &st.prev, &st.unfilt);
+                st.have_prev = true;
+                st.prev_y = 0;
+                return;
+            }
+            if (st.have_prev and st.prev_y + 1 == y) {
+                unfilterPngRow(tag, cur, st.prev, st.unfilt, sk.bpp);
+                sk.emitUnfiltered(wi, st, y, st.unfilt);
+                std.mem.swap([]u8, &st.prev, &st.unfilt);
+                st.prev_y = y;
+                return;
+            }
+            // No tenemos y-1 en este hilo: publicar nuestra cola previa si había una
+            if (st.have_prev) sk.publishTail(wi, st);
+            // Comprobar si y-1 ya está en `tails`
+            var got_prev: ?[]u8 = null;
+            {
+                sk.mu.lock();
+                defer sk.mu.unlock();
+                if (sk.tails.fetchRemove(y - 1)) |kv| {
+                    got_prev = kv.value;
+                } else {
+                    // Guardar fila filtrada en pending_rows hasta que llegue y-1
+                    const dup = sk.getRowBuf() orelse return;
+                    @memcpy(dup[0..raw.len], raw);
+                    const old = sk.pending_rows.fetchPut(sk.gpa, y, dup) catch {
+                        sk.putRowBuf(dup);
+                        sk.failed.store(true, .release);
+                        return;
+                    };
+                    if (old) |kv| {
+                        sk.putRowBuf(kv.value);
+                    } else {
+                        const cur_b = sk.pending_bytes.fetchAdd(dup.len, .acq_rel) + dup.len;
+                        sk.updateBP(cur_b);
+                    }
+                    return;
+                }
+            }
+            if (got_prev) |pb| {
+                defer sk.putRowBufLock(pb);
+                unfilterPngRow(tag, cur, pb[0..sk.row_bytes], st.unfilt, sk.bpp);
+                sk.emitUnfiltered(wi, st, y, st.unfilt);
+                std.mem.swap([]u8, &st.prev, &st.unfilt);
+                st.have_prev = true;
+                st.prev_y = y;
+            }
+        }
+
+        /// Publica st.prev (fila st.prev_y) resolviendo cualquier cadena de pending_rows[y+1..]
+        /// y guardando la cola final solo si la fila siguiente no es None/Sub.
+        fn publishTail(sk: *@This(), wi: usize, st: *Worker) void {
+            if (!st.have_prev) return;
+            st.have_prev = false;
+            var y = st.prev_y;
+            while (y + 1 < sk.h) {
+                var next_raw: ?[]u8 = null;
+                {
+                    sk.mu.lock();
+                    defer sk.mu.unlock();
+                    if (sk.pending_rows.fetchRemove(y + 1)) |kv| {
+                        next_raw = kv.value;
+                    } else {
+                        if (!sk.isReset(y + 1)) {
+                            const dup = sk.getRowBuf() orelse return;
+                            @memcpy(dup[0..sk.row_bytes], st.prev);
+                            const old = sk.tails.fetchPut(sk.gpa, y, dup) catch {
+                                sk.putRowBuf(dup);
+                                sk.failed.store(true, .release);
+                                return;
+                            };
+                            if (old) |kv| sk.putRowBuf(kv.value);
+                        }
+                        return;
+                    }
+                }
+                if (next_raw) |nr| {
+                    const nlen = nr.len;
+                    unfilterPngRow(nr[0], nr[1..sk.stride], st.prev, st.unfilt, sk.bpp);
+                    sk.putRowBufLock(nr);
+                    const cur_b = sk.pending_bytes.fetchSub(nlen, .acq_rel) - nlen;
+                    sk.updateBP(cur_b);
+                    sk.emitUnfiltered(wi, st, y + 1, st.unfilt);
+                    std.mem.swap([]u8, &st.prev, &st.unfilt);
+                    y += 1;
+                }
+            }
         }
 
         /// RGB8: bytes [at, at+seg.len) de la fila y.
@@ -1207,13 +1669,10 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
                     if (pp.y == y) idx = i;
                 }
                 if (idx == null) {
-                    const buf = sk.gpa.alloc(u8, sk.row_bytes) catch {
-                        sk.failed = true;
-                        return;
-                    };
+                    const buf = sk.getRowBuf() orelse return;
                     sk.partials.append(sk.gpa, .{ .y = y, .buf = buf, .filled = 0 }) catch {
-                        sk.gpa.free(buf);
-                        sk.failed = true;
+                        sk.putRowBuf(buf);
+                        sk.failed.store(true, .release);
                         return;
                     };
                     idx = sk.partials.items.len - 1;
@@ -1221,14 +1680,15 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
                 const pp = &sk.partials.items[idx.?];
                 @memcpy(pp.buf[at .. at + bytes.len], bytes);
                 pp.filled += bytes.len;
-                if (pp.filled == sk.row_bytes) {
+                if (pp.filled == sk.stride) {
                     done = pp.buf;
                     _ = sk.partials.swapRemove(idx.?);
                 }
             }
             if (done) |buf| {
-                sk.rows(wi, y, buf, 1);
-                sk.gpa.free(buf);
+                defer sk.putRowBufLock(buf);
+                const st = sk.state(wi) orelse return;
+                sk.deliverStreamRow(wi, st, y, buf);
             }
         }
 
@@ -1243,8 +1703,17 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
             {
                 sk.mu.lock();
                 defer sk.mu.unlock();
-                const dst = sk.acc[st.oy * sk.w2 * 4 ..][0 .. sk.w2 * 4];
-                for (dst, st.local) |*dv, l| dv.* += l;
+                if (sk.acc16.len > 0) {
+                    const dst = sk.acc16[st.oy * sk.w2 * 3 ..][0 .. sk.w2 * 3];
+                    for (0..sk.w2) |ox| {
+                        dst[ox * 3 + 0] +|= @intCast(@min(@as(u32, 65535), st.local[ox * 4 + 0]));
+                        dst[ox * 3 + 1] +|= @intCast(@min(@as(u32, 65535), st.local[ox * 4 + 1]));
+                        dst[ox * 3 + 2] +|= @intCast(@min(@as(u32, 65535), st.local[ox * 4 + 2]));
+                    }
+                } else {
+                    const dst = sk.acc[st.oy * sk.w2 * 4 ..][0 .. sk.w2 * 4];
+                    for (dst, st.local) |*dv, l| dv.* += l;
+                }
                 sk.oy_bytes[st.oy] += st.nbytes;
             }
             @memset(st.local, 0);
@@ -1279,25 +1748,109 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         for (workers) |wk| {
             gpa.free(wk.col);
             gpa.free(wk.local);
+            gpa.free(wk.prev);
+            gpa.free(wk.unfilt);
+            gpa.free(wk.part_buf);
         }
         gpa.free(workers);
     }
     const oy_bytes = try gpa.alloc(usize, h2);
     defer gpa.free(oy_bytes);
     @memset(oy_bytes, 0);
-    var sink = Sink{ .gpa = gpa, .conv = &conv, .acc = acc, .oy_bytes = oy_bytes, .w = w, .h = h, .fx = fx, .fy = fy, .w2 = w2, .row_bytes = row_bytes, .workers = workers };
+    const reset_bits: []std.atomic.Value(u64) = if (is_png) try gpa.alloc(std.atomic.Value(u64), (h + 63) / 64) else &.{};
+    defer if (reset_bits.len > 0) gpa.free(reset_bits);
+    for (reset_bits) |*rb| rb.* = .init(0);
+    var sink = Sink{
+        .gpa = gpa,
+        .conv = &conv,
+        .acc = acc,
+        .acc16 = acc16,
+        .oy_bytes = oy_bytes,
+        .w = w,
+        .h = h,
+        .fx = fx,
+        .fy = fy,
+        .w2 = w2,
+        .row_bytes = row_bytes,
+        .stride = stride,
+        .is_png = is_png,
+        .is_tiff = is_tiff,
+        .bpp = bpp,
+        .pcolors = pcolors,
+        .workers = workers,
+        .reset_bits = reset_bits,
+    };
     defer {
         for (sink.partials.items) |pp| gpa.free(pp.buf);
         sink.partials.deinit(gpa);
+        var tit = sink.tails.valueIterator();
+        while (tit.next()) |v| gpa.free(v.*);
+        sink.tails.deinit(gpa);
+        var pit = sink.pending_rows.valueIterator();
+        while (pit.next()) |v| gpa.free(v.*);
+        sink.pending_rows.deinit(gpa);
+        for (sink.row_pool.items) |b| gpa.free(b);
+        sink.row_pool.deinit(gpa);
     }
     const start = inflate.skipZlibHeader(s.raw);
     const max_out = @min(@max(total_bytes *| 2, 64 << 20), 1 << 33);
-    _ = pinflate.runUnorderedOpts(gpa, s.raw[start..], &sink, row_bytes, .{ .expect = total_bytes, .max_out = max_out }) catch |e| {
+    _ = pinflate.runUnorderedOpts(gpa, s.raw[start..], &sink, stride, .{
+        .expect = total_bytes,
+        .inflight_max = 48 << 20,
+        .max_out = max_out,
+        .release_input = doc.isMapped(s.raw),
+        .backpressure = if (is_png) &sink.backpressure else null,
+    }) catch |e| {
         if (e != error.TooBig or sink.received.load(.monotonic) < total_bytes) return e;
     };
+    // Vaciar colas y filas parciales restantes de cada hilo (ya en un solo hilo)
+    for (workers, 0..) |*wk, wi| {
+        if (is_png and wk.have_prev) sink.publishTail(wi, wk);
+        if (wk.part_len > 0) {
+            const py = wk.part_y;
+            const pl = wk.part_len;
+            wk.part_len = 0;
+            sink.partial(wi, py, 0, wk.part_buf[0..pl]);
+        }
+    }
+    if (is_png) {
+        for (workers, 0..) |*wk, wi| {
+            if (wk.have_prev) sink.publishTail(wi, wk);
+        }
+        // Si quedara alguna fila en pending_rows (p. ej. por orden de cierre de parciales o flujo truncado),
+        // resolver en orden creciente de y.
+        if (sink.pending_rows.count() > 0) {
+            const keys = try gpa.alloc(usize, sink.pending_rows.count());
+            defer gpa.free(keys);
+            var ki: usize = 0;
+            var it = sink.pending_rows.keyIterator();
+            while (it.next()) |k| : (ki += 1) keys[ki] = k.*;
+            std.mem.sort(usize, keys, {}, std.sort.asc(usize));
+            if (sink.state(0)) |st0| {
+                for (keys) |ky| {
+                    if (sink.pending_rows.fetchRemove(ky)) |kv| {
+                        defer gpa.free(kv.value);
+                        if (ky == 0) {
+                            @memset(st0.prev, 0);
+                        } else if (!st0.have_prev or st0.prev_y + 1 != ky) {
+                            if (sink.tails.fetchRemove(ky - 1)) |tkv| {
+                                @memcpy(st0.prev, tkv.value[0..row_bytes]);
+                                gpa.free(tkv.value);
+                            } else @memset(st0.prev, 0);
+                        }
+                        unfilterPngRow(kv.value[0], kv.value[1..stride], st0.prev, st0.unfilt, bpp);
+                        sink.emitUnfiltered(0, st0, ky, st0.unfilt);
+                        std.mem.swap([]u8, &st0.prev, &st0.unfilt);
+                        st0.have_prev = true;
+                        st0.prev_y = ky;
+                    }
+                }
+            }
+        }
+    }
     for (workers) |*wk| sink.flushWorker(wk);
-    if (sink.failed) return error.OutOfMemory;
-    if (conv.fast == .rgb8) {
+    if (sink.failed.load(.acquire)) return error.OutOfMemory;
+    if (conv.fast == .rgb8 and acc.len > 0) {
         // alfa: 255 por píxel de las filas recibidas
         for (0..h2) |oy| {
             const nrows = oy_bytes[oy] / row_bytes;
@@ -1307,19 +1860,73 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
             }
         }
     }
-    // medias
+    // medias en paralelo por filas de salida
     const out = try gpa.alloc(u8, w2 * h2 * 4);
     errdefer gpa.free(out);
-    for (0..h2) |oy| {
-        const rows_n = @min(fy, h - oy * fy);
-        for (0..w2) |ox| {
-            const cols = @min(fx, w - ox * fx);
-            const nn: u32 = @intCast(cols * rows_n);
-            const a = acc[(oy * w2 + ox) * 4 ..][0..4];
-            const o = out[(oy * w2 + ox) * 4 ..][0..4];
-            inline for (0..4) |k| o[k] = @intCast(@min(255, (a[k] + nn / 2) / nn));
+    const FinJob = struct {
+        acc: []const u32,
+        acc16: []const u16,
+        oy_bytes: []const usize,
+        out: []u8,
+        w: usize,
+        h: usize,
+        fx: usize,
+        fy: usize,
+        w2: usize,
+        row_bytes: usize,
+        fn run(j: *const @This(), oy: usize) void {
+            const rows_n = @min(j.fy, j.h - oy * j.fy);
+            if (j.acc16.len > 0) {
+                const nrows = j.oy_bytes[oy] / j.row_bytes;
+                const full_alpha: u8 = if (nrows >= rows_n) 255 else @intCast(@min(255, (255 * nrows + rows_n / 2) / rows_n));
+                const a_row = j.acc16[oy * j.w2 * 3 ..][0 .. j.w2 * 3];
+                const o_row = j.out[oy * j.w2 * 4 ..][0 .. j.w2 * 4];
+                const full_ox = j.w / j.fx;
+                const nn_full: u32 = @intCast(j.fx * rows_n);
+                const half_full = nn_full / 2;
+                for (0..full_ox) |ox| {
+                    const a = a_row[ox * 3 ..][0..3];
+                    const o = o_row[ox * 4 ..][0..4];
+                    inline for (0..3) |k| o[k] = @intCast(@min(255, (@as(u32, a[k]) + half_full) / nn_full));
+                    o[3] = full_alpha;
+                }
+                for (full_ox..j.w2) |ox| {
+                    const cols = @min(j.fx, j.w - ox * j.fx);
+                    const nn: u32 = @intCast(cols * rows_n);
+                    const half = nn / 2;
+                    const a = a_row[ox * 3 ..][0..3];
+                    const o = o_row[ox * 4 ..][0..4];
+                    inline for (0..3) |k| o[k] = @intCast(@min(255, (@as(u32, a[k]) + half) / nn));
+                    const alpha_sum: u32 = @intCast(255 * cols * nrows);
+                    o[3] = @intCast(@min(255, (alpha_sum + half) / nn));
+                }
+            } else {
+                const a_row = j.acc[oy * j.w2 * 4 ..][0 .. j.w2 * 4];
+                const o_row = j.out[oy * j.w2 * 4 ..][0 .. j.w2 * 4];
+                for (0..j.w2) |ox| {
+                    const cols = @min(j.fx, j.w - ox * j.fx);
+                    const nn: u32 = @intCast(cols * rows_n);
+                    const half = nn / 2;
+                    const a = a_row[ox * 4 ..][0..4];
+                    const o = o_row[ox * 4 ..][0..4];
+                    inline for (0..4) |k| o[k] = @intCast(@min(255, (a[k] + half) / nn));
+                }
+            }
         }
-    }
+    };
+    const fin = FinJob{
+        .acc = acc,
+        .acc16 = acc16,
+        .oy_bytes = oy_bytes,
+        .out = out,
+        .w = w,
+        .h = h,
+        .fx = fx,
+        .fy = fy,
+        .w2 = w2,
+        .row_bytes = row_bytes,
+    };
+    parallel.forEach(h2, &fin, FinJob.run);
     return .{ .w = w2, .h = h2, .px = out, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
 }
 
@@ -2175,4 +2782,38 @@ fn sampleImg(img: *const Reduced, u: f64, v: f64, smooth: bool) [4]f32 {
         inline for (0..4) |k| acc[k] += @as(f32, @floatFromInt(p[k])) * wt;
     }
     return .{ acc[0] / 255, acc[1] / 255, acc[2] / 255, acc[3] / 255 };
+}
+
+test "unfilterPngRow SIMD/registros igual a escalar en todos los filtros y bpp" {
+    var prng = std.Random.DefaultPrng.init(0xC0FFEE);
+    const rnd = prng.random();
+    for ([_]usize{ 1, 2, 3, 4, 6 }) |bpp| {
+        for ([_]usize{ 1, 3, 4, 7, 35, 100 }) |rb| {
+            var cur: [100]u8 = undefined;
+            var prev: [100]u8 = undefined;
+            var got: [100]u8 = undefined;
+            var want: [100]u8 = undefined;
+            rnd.bytes(cur[0..rb]);
+            rnd.bytes(prev[0..rb]);
+            for ([_]u8{ 0, 1, 2, 3, 4, 9 }) |tag| {
+                // referencia escalar
+                for (0..rb) |i| {
+                    const a: u8 = if (i >= bpp) want[i - bpp] else 0;
+                    const b: u8 = prev[i];
+                    const c: u8 = if (i >= bpp) prev[i - bpp] else 0;
+                    const pred: u8 = switch (tag) {
+                        0 => 0,
+                        1 => a,
+                        2 => b,
+                        3 => @truncate((@as(u16, a) + @as(u16, b)) >> 1),
+                        4 => @truncate(paeth(a, b, c)),
+                        else => 0,
+                    };
+                    want[i] = cur[i] +% pred;
+                }
+                unfilterPngRow(tag, cur[0..rb], prev[0..rb], got[0..rb], bpp);
+                try std.testing.expectEqualSlices(u8, want[0..rb], got[0..rb]);
+            }
+        }
+    }
 }

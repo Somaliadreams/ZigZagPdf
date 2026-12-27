@@ -502,8 +502,10 @@ pub fn Inflater(comptime T: type) type {
             }
             try self.checkOverrun();
             if (lens[256] == 0) return Error.BadCodeLengths; // sin fin de bloque
-            try buildTable(&self.tables.lit, lens[0..hlit], LIT_ROOT, true);
+            // Comprobar antes los códigos de distancia (<=30 símbolos, sin pairUp): en cabeceras
+            // falsas de pinflate.findStart rechaza rápido sin construir la tabla de literales.
             try buildTable(&self.tables.dist, lens[hlit..total], DIST_ROOT, false);
+            try buildTable(&self.tables.lit, lens[0..hlit], LIT_ROOT, true);
         }
 
         /// Decodifica en out[o..]. out[0..o] es el historial (incluida la ventana si la hay).

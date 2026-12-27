@@ -554,7 +554,7 @@ pub const Doc = struct {
         return n;
     }
 
-    fn isMapped(self: *const Doc, raw: []const u8) bool {
+    pub fn isMapped(self: *const Doc, raw: []const u8) bool {
         // (también en POSIX: si no, en macOS los object streams leídos para el índice de
         // páginas de infinito, cientos de MB del fichero, seguían contando en la memoria)
         const mapped = if (platform.is_windows) self.file.map_handle != null else self.file.mapped;
