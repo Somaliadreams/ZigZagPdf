@@ -158,14 +158,19 @@ pub const LoadError = error{ Bad, OutOfMemory };
 /// Carga una función. `alloc` debe vivir tanto como la función (caché del documento).
 pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj) LoadError!*Function {
     var left: usize = MAX_FNS;
-    return loadN(doc, alloc, o_in, 0, &left);
+    var memo: std.AutoHashMapUnmanaged(u32, *Function) = .empty;
+    defer memo.deinit(doc.gpa);
+    return loadN(doc, alloc, o_in, 0, &left, &memo);
 }
 
 /// Funciones que se cargan como mucho para una: las de tipo 3 pueden repetir la misma en cada
 /// nivel, y sin tope el trabajo crece como una potencia.
 const MAX_FNS = 1 << 16;
 
-fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usize) LoadError!*Function {
+fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usize, memo: *std.AutoHashMapUnmanaged(u32, *Function)) LoadError!*Function {
+    if (o_in == .ref) {
+        if (memo.get(o_in.ref.num)) |cached| return cached;
+    }
     if (depth > 8 or left.* == 0) return error.Bad;
     left.* -= 1;
     const o = doc.resolve(o_in);
@@ -206,7 +211,7 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
             const fa = doc.getDictKey(d, "Functions").getArray() orelse return error.Bad;
             if (fa.len == 0) return error.Bad;
             const fns = try alloc.alloc(*Function, fa.len);
-            for (fa, 0..) |fo, i| fns[i] = try loadN(doc, alloc, fo, depth + 1, left);
+            for (fa, 0..) |fo, i| fns[i] = try loadN(doc, alloc, fo, depth + 1, left, memo);
             const bounds = try alloc.alloc(f64, fa.len - 1);
             const ba = doc.getDictKey(d, "Bounds").getArray() orelse &.{};
             for (bounds, 0..) |*b, i| b.* = if (i < ba.len) (doc.resolve(ba[i]).asNum() orelse 0) else f.domain[1];
@@ -228,8 +233,8 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
             var total: usize = 1;
             for (0..f.m) |i| {
                 size[i] = @intCast(std.math.clamp(doc.resolve(sa[i]).asInt() orelse 1, 1, 1 << 20));
-                total *= size[i];
-                if (total > 1 << 26) return error.Bad;
+                total = total *| size[i];
+                if (total *| f.n > (1 << 24)) return error.Bad;
             }
             const bps: u32 = @intCast(std.math.clamp(doc.getInt(d, "BitsPerSample", 8), 1, 32));
             var enc: [2 * MAX_IO]f64 = undefined;
@@ -246,17 +251,32 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
             }
             const raw = doc.decodeStreamRaw(s, alloc, 1 << 28) catch return error.Bad;
             const samples = try alloc.alloc(f32, total * f.n);
-            const maxv: f64 = @floatFromInt((@as(u64, 1) << @intCast(bps)) - 1);
-            for (samples, 0..) |*v, i| {
-                const bit = i * bps;
-                var val: u64 = 0;
-                var k: u32 = 0;
-                while (k < bps) : (k += 1) {
-                    const bb = bit + k;
-                    const byte = if (bb / 8 < raw.len) raw[bb / 8] else 0;
-                    val = (val << 1) | ((byte >> @intCast(7 - (bb % 8))) & 1);
+            if (bps == 8) {
+                const inv: f32 = 1.0 / 255.0;
+                const ncopy = @min(samples.len, raw.len);
+                for (0..ncopy) |i| samples[i] = @as(f32, @floatFromInt(raw[i])) * inv;
+                if (ncopy < samples.len) @memset(samples[ncopy..], 0);
+            } else if (bps == 16) {
+                const inv: f32 = 1.0 / 65535.0;
+                for (samples, 0..) |*v, i| {
+                    const p = i * 2;
+                    const hi: u16 = if (p < raw.len) raw[p] else 0;
+                    const lo: u16 = if (p + 1 < raw.len) raw[p + 1] else 0;
+                    v.* = @as(f32, @floatFromInt((hi << 8) | lo)) * inv;
                 }
-                v.* = @floatCast(@as(f64, @floatFromInt(val)) / maxv);
+            } else {
+                const maxv: f64 = @floatFromInt((@as(u64, 1) << @intCast(bps)) - 1);
+                for (samples, 0..) |*v, i| {
+                    const bit = i * bps;
+                    var val: u64 = 0;
+                    var k: u32 = 0;
+                    while (k < bps) : (k += 1) {
+                        const bb = bit + k;
+                        const byte = if (bb / 8 < raw.len) raw[bb / 8] else 0;
+                        val = (val << 1) | ((byte >> @intCast(7 - (bb % 8))) & 1);
+                    }
+                    v.* = @floatCast(@as(f64, @floatFromInt(val)) / maxv);
+                }
             }
             f.kind = .{ .sampled = .{ .size = size, .bps = bps, .encode = enc, .decode = dec, .samples = samples } };
         },
@@ -277,6 +297,7 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
         else => return error.Bad,
     }
     if (f.n == 0) f.n = 1;
+    if (o_in == .ref) memo.put(doc.gpa, o_in.ref.num, f) catch {};
     return f;
 }
 

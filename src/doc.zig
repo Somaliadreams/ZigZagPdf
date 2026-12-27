@@ -67,10 +67,22 @@ pub const ObjStm = struct {
     first: usize,
     nums: []u32,
     offs: []u32,
+    alloc_len: usize = 0,
+    sorted: bool = false,
 
     /// Posición del objeto `num` (la primera, si se repite; solo se busca una vez por objeto:
     /// luego manda la caché de objetos).
     fn find(os: *const ObjStm, num: u32) ?usize {
+        if (os.sorted) {
+            var lo: usize = 0;
+            var hi: usize = os.nums.len;
+            while (lo < hi) {
+                const mid = lo + ((hi - lo) >> 1);
+                if (os.nums[mid] < num) lo = mid + 1 else hi = mid;
+            }
+            if (lo < os.nums.len and os.nums[lo] == num) return lo;
+            return null;
+        }
         return std.mem.indexOfScalar(u32, os.nums, num);
     }
 };
@@ -231,14 +243,15 @@ pub const Doc = struct {
     fn ensureXrefSize(self: *Doc, n: usize) !void {
         if (n <= self.xref.len) return;
         if (n > 50_000_000) return Error.Damaged;
+        const cap = @min(@as(usize, 50_000_000), @max(n, self.xref.len *| 2));
         const old = self.xref;
-        var t = XrefTab{ .len = n, .wide = self.data.len >= (1 << 31) };
+        var t = XrefTab{ .len = cap, .wide = self.data.len >= (1 << 31) };
         // (llega a cero de la reserva)
         if (t.wide) {
-            t.w64 = try xrefAlloc(self.gpa, u64, n);
+            t.w64 = try xrefAlloc(self.gpa, u64, cap);
             @memcpy(t.w64[0..old.len], old.w64);
         } else {
-            t.w32 = try xrefAlloc(self.gpa, u32, n);
+            t.w32 = try xrefAlloc(self.gpa, u32, cap);
             @memcpy(t.w32[0..old.len], old.w32);
         }
         xrefFree(self.gpa, old.w32);
@@ -1036,6 +1049,11 @@ pub const Doc = struct {
         const ref = Ref{ .num = pi.pages[index] };
         const pd = self.resolve(.{ .ref = ref }).getDict() orelse return Error.PageNotFound;
         var inh = Inherited{};
+        if (self.pages_root == null) {
+            if (self.catalog().get("Pages")) |po| {
+                if (self.resolve(po).getDict()) |root_d| takeInherited(&inh, root_d);
+            }
+        }
         if (pi.runOf(index)) |run| {
             if (run.m != 0) inh.media = self.nodeAttr(run.m, "MediaBox");
             if (run.c != 0) inh.crop = self.nodeAttr(run.c, "CropBox");
@@ -1144,7 +1162,14 @@ pub const Doc = struct {
         defer gpa.free(streams);
         for (stm_list, 0..) |sn, i| {
             streams[i] = switch (self.getObj(.{ .num = sn })) {
-                .stream => |s| s,
+                .stream => |s| blk: {
+                    // Si /Filter o /DecodeParms son referencias indirectas, decodeStreamRaw
+                    // llamaría a doc.resolve() desde el pool (carrera sobre doc.cache); omitir
+                    // aquí para que walkIndex lo cargue con seguridad en el hilo principal.
+                    if (s.dict.get("Filter")) |fv| if (fv == .ref) break :blk null;
+                    if (s.dict.get("DecodeParms")) |dp| if (dp == .ref) break :blk null;
+                    break :blk s;
+                },
                 else => null,
             };
         }
@@ -1289,10 +1314,7 @@ pub const Doc = struct {
             pages.deinit(gpa);
             runs.deinit(gpa);
         }
-        const root = self.pages_root orelse {
-            // raíz directa (no referencia): se usa el descenso normal para lo que se pueda
-            return Error.Damaged;
-        };
+        const root_opt = self.pages_root;
         // cada marco guarda sus hijos: del índice (traducidos) o, si no, números de objeto
         // copiados en `owned` (`raw`)
         const Frame = struct { kids: []const u32, owned: ?[]u32, kid: u32, raw: bool, m: u32, c: u32, r: u32, res: u32 };
@@ -1341,10 +1363,18 @@ pub const Doc = struct {
                 return false;
             }
         };
-        {
+        if (root_opt) |root| {
             const rr = (try ix.get(self, root.num, &kids_tmp)) orelse return Error.Damaged;
             _ = try Push.seen(gpa, &visited, self.xref.len + 1, rr);
             try stack.append(gpa, try Push.frame(gpa, rr, null));
+        } else {
+            // /Pages directo (no referencia) en /Catalog: leer /Kids del diccionario raíz inline
+            const pd = self.resolve(self.catalog().get("Pages") orelse return Error.Damaged).getDict() orelse return Error.Damaged;
+            const ka = self.resolve(pd.get("Kids") orelse return Error.Damaged).getArray() orelse return Error.Damaged;
+            kids_tmp.clearRetainingCapacity();
+            for (ka) |k| if (k == .ref) try kids_tmp.append(gpa, k.ref.num);
+            const owned = try gpa.dupe(u32, kids_tmp.items);
+            try stack.append(gpa, .{ .kids = owned, .owned = owned, .kid = 0, .raw = true, .m = 0, .c = 0, .r = 0, .res = 0 });
         }
         while (stack.items.len > 0) {
             const top = &stack.items[stack.items.len - 1];
@@ -2434,8 +2464,10 @@ const NodeIndex = struct {
 
 fn freeObjStm(gpa: Allocator, s: *ObjStm) void {
     gpa.free(s.data);
-    gpa.free(s.nums);
-    gpa.free(s.offs);
+    if (s.alloc_len > 0) {
+        gpa.free(s.nums.ptr[0..s.alloc_len]);
+        gpa.free(s.offs.ptr[0..s.alloc_len]);
+    }
     gpa.destroy(s);
 }
 
@@ -2448,12 +2480,18 @@ fn decodeObjStm(gpa: Allocator, doc: *Doc, s: *const Stream) !*ObjStm {
 fn decodeObjStmWith(gpa: Allocator, data_alloc: Allocator, doc: *Doc, s: *const Stream) !*ObjStm {
     const n_o = s.dict.get("N") orelse return Error.Damaged;
     const f_o = s.dict.get("First") orelse return Error.Damaged;
-    const n: usize = @intCast(std.math.clamp(n_o.asInt() orelse 0, 0, 10_000_000));
+    const n_raw: usize = @intCast(std.math.clamp(n_o.asInt() orelse 0, 0, 10_000_000));
     const first: usize = @intCast(std.math.clamp(f_o.asInt() orelse 0, 0, 1 << 30));
     const data = try doc.decodeStreamRaw(s, data_alloc, 1 << 30);
-    const nums = try gpa.alloc(u32, n);
-    const offs = try gpa.alloc(u32, n);
+    errdefer data_alloc.free(data);
     const hdr = data[0..@min(first, data.len)];
+    // Cada par "num off" ocupa al menos 2 bytes en la cabecera: acotar por hdr.len evita
+    // reservas de 80 MB por un /N falsificado en streams pequeños.
+    const n = @min(n_raw, (hdr.len + 1) / 2);
+    const nums: []u32 = if (n > 0) try gpa.alloc(u32, n) else &.{};
+    errdefer if (n > 0) gpa.free(nums);
+    const offs: []u32 = if (n > 0) try gpa.alloc(u32, n) else &.{};
+    errdefer if (n > 0) gpa.free(offs);
     var k = headerFast(hdr, nums, offs);
     if (k == std.math.maxInt(usize)) {
         // algo distinto de dígitos y espacios: el analizador léxico
@@ -2467,8 +2505,17 @@ fn decodeObjStmWith(gpa: Allocator, data_alloc: Allocator, doc: *Doc, s: *const 
             offs[k] = @intCast(std.math.clamp(b.int, 0, std.math.maxInt(u32)));
         }
     }
+    var sorted = k > 1;
+    if (sorted) {
+        for (1..k) |idx| {
+            if (nums[idx] <= nums[idx - 1]) {
+                sorted = false;
+                break;
+            }
+        }
+    }
     const os = try gpa.create(ObjStm);
-    os.* = .{ .data = data, .first = first, .nums = nums[0..k], .offs = offs[0..k] };
+    os.* = .{ .data = data, .first = first, .nums = nums[0..k], .offs = offs[0..k], .alloc_len = n, .sorted = sorted };
     return os;
 }
 

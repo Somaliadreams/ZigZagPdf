@@ -34,13 +34,13 @@ const Ctx = struct {
     gpa: Allocator,
     doc: *Doc,
     pages: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+    pages_loaded: bool = false,
     names: std.StringHashMapUnmanaged(Obj) = .empty,
     names_loaded: bool = false,
+    dests_tree_broken: bool = false,
 
     fn init(gpa: Allocator, doc: *Doc) Ctx {
-        var c = Ctx{ .gpa = gpa, .doc = doc };
-        c.loadPages() catch {};
-        return c;
+        return .{ .gpa = gpa, .doc = doc };
     }
 
     fn deinit(c: *Ctx) void {
@@ -49,6 +49,8 @@ const Ctx = struct {
     }
 
     fn loadPages(c: *Ctx) !void {
+        if (c.pages_loaded) return;
+        c.pages_loaded = true;
         if (c.doc.page_index == null) try c.doc.buildPageIndex();
         const pi = c.doc.page_index orelse return;
         try c.pages.ensureTotalCapacity(c.gpa, @intCast(pi.pages.len));
@@ -56,6 +58,83 @@ const Ctx = struct {
             const gop = c.pages.getOrPutAssumeCapacity(num);
             if (!gop.found_existing) gop.value_ptr.* = i;
         }
+    }
+
+    /// Búsqueda O(log N) en el árbol /Names /Dests aprovechando /Limits y hojas ordenadas.
+    /// Devuelve `.miss` si no existe, `.found` si se encontró, o `.fallback` si falta /Limits
+    /// o el árbol está desordenado.
+    const TreeLookup = union(enum) { found: Obj, miss, fallback };
+    fn lookupNameTree(c: *Ctx, node_o: Obj, key: []const u8, depth: u32) TreeLookup {
+        if (depth > MAX_TREE_DEPTH) return .miss;
+        const doc = c.doc;
+        const node = doc.resolve(node_o).getDict() orelse return .miss;
+        if (doc.getDictKey(node, "Limits").getArray()) |lim| {
+            if (lim.len >= 2) {
+                const lo_o = doc.resolve(lim[0]);
+                const hi_o = doc.resolve(lim[1]);
+                const lo = lo_o.getString() orelse lo_o.getName();
+                const hi = hi_o.getString() orelse hi_o.getName();
+                if (lo != null and hi != null) {
+                    if (std.mem.order(u8, key, lo.?) == .lt or std.mem.order(u8, key, hi.?) == .gt) return .miss;
+                }
+            }
+        }
+        if (doc.getDictKey(node, "Names").getArray()) |arr| {
+            const npairs = arr.len / 2;
+            if (npairs == 0) return .miss;
+            var lo: usize = 0;
+            var hi: usize = npairs;
+            while (lo < hi) {
+                const mid = lo + ((hi - lo) >> 1);
+                const k = doc.resolve(arr[mid * 2]);
+                const ks = k.getString() orelse k.getName() orelse return .fallback;
+                switch (std.mem.order(u8, ks, key)) {
+                    .lt => lo = mid + 1,
+                    .gt => hi = mid,
+                    .eq => return .{ .found = arr[mid * 2 + 1] },
+                }
+            }
+            return .miss;
+        }
+        if (doc.getDictKey(node, "Kids").getArray()) |kids| {
+            for (kids) |k| {
+                const kd = doc.resolve(k).getDict() orelse continue;
+                const lim = doc.getDictKey(kd, "Limits").getArray() orelse return .fallback;
+                if (lim.len < 2) return .fallback;
+                const lo_o = doc.resolve(lim[0]);
+                const hi_o = doc.resolve(lim[1]);
+                const lo = lo_o.getString() orelse lo_o.getName() orelse return .fallback;
+                const hi = hi_o.getString() orelse hi_o.getName() orelse return .fallback;
+                if (std.mem.order(u8, key, lo) == .lt) continue;
+                if (std.mem.order(u8, key, hi) == .gt) continue;
+                const r = c.lookupNameTree(k, key, depth + 1);
+                if (r != .miss) return r;
+            }
+            return .miss;
+        }
+        return .miss;
+    }
+
+    fn lookupDestName(c: *Ctx, key: []const u8) ?Obj {
+        if (c.names_loaded) return c.names.get(key);
+        const doc = c.doc;
+        const cat = doc.catalog();
+        if (doc.getDictKey(cat, "Dests").getDict()) |d| {
+            if (d.get(key)) |v| return v;
+        }
+        if (!c.dests_tree_broken) {
+            if (doc.getDictKey(cat, "Names").getDict()) |nd| {
+                if (nd.get("Dests")) |root| {
+                    switch (c.lookupNameTree(root, key, 0)) {
+                        .found => |v| return v,
+                        .miss => return null,
+                        .fallback => c.dests_tree_broken = true,
+                    }
+                } else return null;
+            } else return null;
+        }
+        c.loadNames();
+        return c.names.get(key);
     }
 
     /// Aplana una sola vez /Dests del catálogo y el árbol /Names /Dests.
@@ -101,6 +180,7 @@ const Ctx = struct {
     fn pageOf(c: *Ctx, o: Obj) ?usize {
         switch (o) {
             .ref => |r| {
+                if (!c.pages_loaded) c.loadPages() catch {};
                 if (c.pages.get(r.num)) |i| return i;
                 return null;
             },
@@ -121,8 +201,7 @@ const Ctx = struct {
         switch (o) {
             .array => |a| return c.destArray(a),
             .name, .string => |key| {
-                c.loadNames();
-                const v = c.names.get(key) orelse return null;
+                const v = c.lookupDestName(key) orelse return null;
                 return c.dest(v, depth + 1);
             },
             .dict => |d| {

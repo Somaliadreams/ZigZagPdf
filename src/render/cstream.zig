@@ -434,6 +434,12 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
         }
         if (raw_mode) {
             try raw.feed(c, gpa, b.mem[PREFIX..][0..b.len]);
+            if (raw.carry.items.len <= PREFIX and c.nargs == 0 and std.mem.indexOf(u8, raw.carry.items, "BI") == null) {
+                try carry.appendSlice(hgpa, raw.carry.items);
+                raw.carry.clearRetainingCapacity();
+                raw_mode = false;
+                sh.pred.publish(c, &par, b.seq, true);
+            }
             continue;
         }
         const start = PREFIX - carry.items.len;
@@ -515,8 +521,14 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
             if (all_ws) safe = win.len;
         }
         if (to_raw) {
-            raw_mode = true;
             try raw.feed(c, gpa, win[safe..]);
+            if (raw.carry.items.len <= PREFIX and c.nargs == 0 and std.mem.indexOf(u8, raw.carry.items, "BI") == null) {
+                try carry.appendSlice(hgpa, raw.carry.items);
+                raw.carry.clearRetainingCapacity();
+                sh.pred.publish(c, &par, b.seq, true);
+            } else {
+                raw_mode = true;
+            }
         } else try carry.appendSlice(hgpa, win[safe..]);
     }
     if (raw_mode) {

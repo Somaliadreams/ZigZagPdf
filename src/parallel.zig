@@ -148,20 +148,25 @@ pub fn threadCount() usize {
 pub const Async = struct {
     task: Task = .{ .run = runTask },
     func: *const fn (*Async) void,
-    done: std.atomic.Value(u32) = .init(0),
+    done: std.atomic.Value(u32) align(64) = .init(0),
+    waiters: std.atomic.Value(u32) = .init(0),
+    exited: std.atomic.Value(u32) = .init(0),
     started: bool = false,
 
     fn runTask(t: *Task) void {
         const a: *Async = @alignCast(@fieldParentPtr("task", t));
         a.func(a);
-        a.done.store(1, .release);
-        std.Thread.Futex.wake(&a.done, 1);
+        a.done.store(1, .seq_cst);
+        if (a.waiters.load(.seq_cst) != 0) std.Thread.Futex.wake(&a.done, 1);
+        a.exited.store(1, .release);
     }
 
     pub fn start(a: *Async) void {
         init_once.call();
         a.started = true;
         a.done.store(0, .monotonic);
+        a.waiters.store(0, .monotonic);
+        a.exited.store(0, .monotonic);
         if (!pool_ok) return runTask(&a.task);
         push(&a.task);
     }
@@ -172,6 +177,8 @@ pub const Async = struct {
         for (batch) |a| {
             a.started = true;
             a.done.store(0, .monotonic);
+            a.waiters.store(0, .monotonic);
+            a.exited.store(0, .monotonic);
         }
         if (!pool_ok) {
             for (batch) |a| runTask(&a.task);
@@ -194,7 +201,11 @@ pub const Async = struct {
         if (!a.started) return;
         a.started = false;
         if (pop(.{ @intFromPtr(&a.task), @intFromPtr(&a.task) + 1 })) |t| t.run(t);
-        while (a.done.load(.acquire) == 0) std.Thread.Futex.wait(&a.done, 0);
+        if (a.done.load(.acquire) == 0) {
+            a.waiters.store(1, .seq_cst);
+            while (a.done.load(.seq_cst) == 0) std.Thread.Futex.wait(&a.done, 0);
+        }
+        while (a.exited.load(.acquire) == 0) std.atomic.spinLoopHint();
     }
 };
 
@@ -205,8 +216,11 @@ fn runShared(n: usize, ctx: anytype, comptime func: anytype, comptime with_worke
     const nt = threadCount();
     const Ctx = @TypeOf(ctx);
     const Shared = struct {
-        next: std.atomic.Value(usize) = .init(0),
-        done: std.atomic.Value(u32) = .init(0),
+        next: std.atomic.Value(usize) align(64) = .init(0),
+        done: std.atomic.Value(u32) align(64) = .init(0),
+        waiters: std.atomic.Value(u32) = .init(0),
+        exited: std.atomic.Value(u32) = .init(0),
+        helpers: u32 = 0,
         n: usize,
         ctx: Ctx,
         fn work(s: *@This(), w: usize) void {
@@ -225,8 +239,11 @@ fn runShared(n: usize, ctx: anytype, comptime func: anytype, comptime with_worke
             const h: *@This() = @alignCast(@fieldParentPtr("task", t));
             const sh = h.sh;
             sh.work(h.w);
-            _ = sh.done.fetchAdd(1, .release);
-            std.Thread.Futex.wake(&sh.done, 1);
+            const prev = sh.done.fetchAdd(1, .seq_cst);
+            if (prev + 1 == sh.helpers) {
+                if (sh.waiters.load(.seq_cst) != 0) std.Thread.Futex.wake(&sh.done, 1);
+                sh.exited.store(1, .release);
+            }
         }
     };
     var sh = Shared{ .n = n, .ctx = ctx };
@@ -235,6 +252,7 @@ fn runShared(n: usize, ctx: anytype, comptime func: anytype, comptime with_worke
         return;
     }
     const helpers: u32 = @intCast(@min(nt - 1, n - 1, MAX_HELPERS));
+    sh.helpers = helpers;
     var hs: [MAX_HELPERS]Helper = undefined;
     for (0..helpers) |k| {
         hs[k] = .{ .sh = &sh, .w = k + 1 };
@@ -260,8 +278,13 @@ fn runShared(n: usize, ctx: anytype, comptime func: anytype, comptime with_worke
             }
         }
         if (changed) continue;
-        std.Thread.Futex.wait(&sh.done, d);
+        sh.waiters.store(1, .seq_cst);
+        const d2 = sh.done.load(.seq_cst);
+        if (d2 >= helpers) break;
+        if (d2 != d) continue;
+        std.Thread.Futex.wait(&sh.done, d2);
     }
+    while (sh.exited.load(.acquire) == 0) std.atomic.spinLoopHint();
 }
 
 /// Ejecuta func(ctx, i) para i en [0, n), repartido entre todos los núcleos. El hilo que llama

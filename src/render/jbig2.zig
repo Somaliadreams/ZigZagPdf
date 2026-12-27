@@ -1084,6 +1084,7 @@ const Doc = struct {
     segs: std.ArrayList(Seg) = .empty,
     page: ?Img = null,
     page_unknown_h: bool = false,
+    page_used_h: u32 = 0,
     page_final_h: ?u32 = null,
     defpixel: u1 = 0,
     ended: bool = false,
@@ -1245,13 +1246,18 @@ const Doc = struct {
         var img = try Img.init(self.a, w, hh);
         if (self.defpixel != 0) img.fill(1);
         self.page = img;
+        self.page_used_h = hh;
     }
 
     fn ensureHeight(self: *Doc, need: u64) Error!void {
         const pg = if (self.page) |*p| p else return;
-        if (!self.page_unknown_h or need <= pg.h) return;
+        if (!self.page_unknown_h) return;
         if (need * pg.w > max_pixels) return error.TooLarge;
-        const nh: u32 = @intCast(need);
+        const need32: u32 = @intCast(need);
+        if (need32 > self.page_used_h) self.page_used_h = need32;
+        if (need <= pg.h) return;
+        const max_h: u64 = max_pixels / @max(@as(u64, pg.w), 1);
+        const nh: u32 = @intCast(@min(max_h, @max(need, @as(u64, pg.h) * 2)));
         var img = try Img.init(self.a, pg.w, nh);
         if (self.defpixel != 0) img.fill(1);
         @memcpy(img.data[0..pg.data.len], pg.data);
@@ -1957,7 +1963,7 @@ const GlobalsEntry = struct {
 };
 
 var gcache_mutex: std.Thread.Mutex = .{};
-var gcache: [4]?*GlobalsEntry = .{ null, null, null, null };
+var gcache: [16]?*GlobalsEntry = .{null} ** 16;
 var gcache_clock: u64 = 0;
 
 /// Devuelve los segmentos globales decodificados (o null si no se pueden cachear,
@@ -2052,7 +2058,7 @@ pub fn decode(gpa: Allocator, data: []const u8, globals: ?[]const u8) Error!Bitm
     const pg = doc.page orelse return error.InvalidData;
     var h = pg.h;
     if (doc.page_unknown_h) {
-        if (doc.page_final_h) |fh| h = @min(h, fh);
+        h = @min(h, doc.page_final_h orelse doc.page_used_h);
     }
     const out = try gpa.alloc(u8, pg.stride * h);
     for (out, pg.data[0..out.len]) |*o, s| o.* = ~s;

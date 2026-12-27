@@ -148,20 +148,143 @@ fn Job(comptime T: type, comptime rev: bool) type {
             const t = j.tmp[worker * j.tmp_len ..][0..j.w];
             const ya = chunk * ROWS;
             const yb = @min(ya + ROWS, j.h);
-            for (ya..yb) |y| {
-                const row = j.buf[y * j.stride ..][0..j.w];
-                // entrelazado
-                const lo = row[0..j.wl];
-                const hi = row[j.wl..j.w];
-                if (j.px == 0) {
-                    for (lo, 0..) |v, k| t[2 * k] = v;
-                    for (hi, 0..) |v, k| t[2 * k + 1] = v;
-                } else {
-                    for (hi, 0..) |v, k| t[2 * k] = v;
-                    for (lo, 0..) |v, k| t[2 * k + 1] = v;
+            const w = j.w;
+            const wl = j.wl;
+            const wh = w - wl;
+            const W8 = 8;
+            const Vec8 = @Vector(W8, T);
+            const sh1: @Vector(W8, std.math.Log2Int(if (rev) i32 else u32)) = @splat(1);
+            const sh2: @Vector(W8, std.math.Log2Int(if (rev) i32 else u32)) = @splat(2);
+            const liftSep = struct {
+                inline fn run(dst: []T, src: []const T, dst_off: usize, comptime kind: u8, c: T) void {
+                    const nd = dst.len;
+                    const ns = src.len;
+                    if (nd == 0 or ns == 0) return;
+                    // dst[k] está en índice 2*k + dst_off; sus vecinos en src están en 2*k+dst_off-1 y +1:
+                    // si dst_off == 0: vecinos src[k-1] y src[k] (en k=0, l=src[0])
+                    // si dst_off == 1: vecinos src[k] y src[k+1] (en k=nd-1, r=src[ns-1])
+                    if (dst_off == 0) {
+                        // borde k=0: l = r = src[0]
+                        const s0 = src[0];
+                        switch (kind) {
+                            0 => dst[0] -= (s0 + s0 + 2) >> 2,
+                            1 => dst[0] += (s0 + s0) >> 1,
+                            else => dst[0] -= c * (s0 + s0),
+                        }
+                        const mid_end = @min(nd, ns);
+                        var k: usize = 1;
+                        while (k + W8 <= mid_end) : (k += W8) {
+                            const lv: Vec8 = src[k - 1 ..][0..W8].*;
+                            const rv: Vec8 = src[k..][0..W8].*;
+                            var dv: Vec8 = dst[k..][0..W8].*;
+                            if (rev) {
+                                switch (kind) {
+                                    0 => dv -= (lv + rv + @as(Vec8, @splat(2))) >> sh2,
+                                    else => dv += (lv + rv) >> sh1,
+                                }
+                            } else {
+                                dv -= @as(Vec8, @splat(c)) * (lv + rv);
+                            }
+                            dst[k..][0..W8].* = dv;
+                        }
+                        while (k < mid_end) : (k += 1) {
+                            const l = src[k - 1];
+                            const r = src[k];
+                            switch (kind) {
+                                0 => dst[k] -= (l + r + 2) >> 2,
+                                1 => dst[k] += (l + r) >> 1,
+                                else => dst[k] -= c * (l + r),
+                            }
+                        }
+                        if (nd > ns) {
+                            // borde derecho: k = ns, l = r = src[ns-1]
+                            const sl = src[ns - 1];
+                            switch (kind) {
+                                0 => dst[ns] -= (sl + sl + 2) >> 2,
+                                1 => dst[ns] += (sl + sl) >> 1,
+                                else => dst[ns] -= c * (sl + sl),
+                            }
+                        }
+                    } else {
+                        const mid_end = if (ns > 1) @min(nd, ns - 1) else 0;
+                        var k: usize = 0;
+                        while (k + W8 <= mid_end) : (k += W8) {
+                            const lv: Vec8 = src[k..][0..W8].*;
+                            const rv: Vec8 = src[k + 1 ..][0..W8].*;
+                            var dv: Vec8 = dst[k..][0..W8].*;
+                            if (rev) {
+                                switch (kind) {
+                                    0 => dv -= (lv + rv + @as(Vec8, @splat(2))) >> sh2,
+                                    else => dv += (lv + rv) >> sh1,
+                                }
+                            } else {
+                                dv -= @as(Vec8, @splat(c)) * (lv + rv);
+                            }
+                            dst[k..][0..W8].* = dv;
+                        }
+                        while (k < mid_end) : (k += 1) {
+                            const l = src[k];
+                            const r = src[k + 1];
+                            switch (kind) {
+                                0 => dst[k] -= (l + r + 2) >> 2,
+                                1 => dst[k] += (l + r) >> 1,
+                                else => dst[k] -= c * (l + r),
+                            }
+                        }
+                        while (k < nd) : (k += 1) {
+                            const l = src[@min(k, ns - 1)];
+                            const r = if (k + 1 < ns) src[k + 1] else l;
+                            switch (kind) {
+                                0 => dst[k] -= (l + r + 2) >> 2,
+                                1 => dst[k] += (l + r) >> 1,
+                                else => dst[k] -= c * (l + r),
+                            }
+                        }
+                    }
                 }
-                synthFast(T, rev, t, j.w, j.px);
-                @memcpy(row, t);
+            };
+            for (ya..yb) |y| {
+                const row = j.buf[y * j.stride ..][0..w];
+                if (w < 4) {
+                    const lo = row[0..wl];
+                    const hi = row[wl..w];
+                    if (j.px == 0) {
+                        for (lo, 0..) |v, k| t[2 * k] = v;
+                        for (hi, 0..) |v, k| t[2 * k + 1] = v;
+                    } else {
+                        for (hi, 0..) |v, k| t[2 * k] = v;
+                        for (lo, 0..) |v, k| t[2 * k + 1] = v;
+                    }
+                    synth(T, rev, t, w, j.px);
+                    @memcpy(row, t);
+                    continue;
+                }
+                const lo = t[0..wl];
+                const hi = t[wl..w];
+                @memcpy(lo, row[0..wl]);
+                @memcpy(hi, row[wl..w]);
+                if (rev) {
+                    liftSep.run(lo, hi, j.px, 0, 0);
+                    liftSep.run(hi, lo, 1 - j.px, 1, 0);
+                } else {
+                    var k: usize = 0;
+                    while (k + W8 <= wl) : (k += W8) lo[k..][0..W8].* = @as(Vec8, lo[k..][0..W8].*) * @as(Vec8, @splat(K));
+                    while (k < wl) : (k += 1) lo[k] *= K;
+                    k = 0;
+                    while (k + W8 <= wh) : (k += W8) hi[k..][0..W8].* = @as(Vec8, hi[k..][0..W8].*) * @as(Vec8, @splat(INV_K));
+                    while (k < wh) : (k += 1) hi[k] *= INV_K;
+                    liftSep.run(lo, hi, j.px, 2, DELTA);
+                    liftSep.run(hi, lo, 1 - j.px, 2, GAMMA);
+                    liftSep.run(lo, hi, j.px, 2, BETA);
+                    liftSep.run(hi, lo, 1 - j.px, 2, ALPHA);
+                }
+                if (j.px == 0) {
+                    for (lo, 0..) |v, k| row[2 * k] = v;
+                    for (hi, 0..) |v, k| row[2 * k + 1] = v;
+                } else {
+                    for (hi, 0..) |v, k| row[2 * k] = v;
+                    for (lo, 0..) |v, k| row[2 * k + 1] = v;
+                }
             }
         }
 

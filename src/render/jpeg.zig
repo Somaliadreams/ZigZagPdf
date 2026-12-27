@@ -23,7 +23,7 @@ const ZZ = [64]u8{
 
 // ------------------------------------------------------------------ Huffman
 
-const FAST = 9;
+const FAST = 10;
 
 const Huff = struct {
     /// los FAST bits siguientes -> (longitud << 8) | símbolo; 0: código más largo
@@ -115,6 +115,12 @@ const Bits = struct {
         return v;
     }
 
+    inline fn skip(b: *Bits, k: u32) void {
+        if (k == 0) return;
+        if (b.n < k) b.fill();
+        b.consume(k);
+    }
+
     inline fn bit(b: *Bits) bool {
         return b.get(1) != 0;
     }
@@ -141,11 +147,33 @@ const Bits = struct {
 
     /// `s` bits con el signo de T.81 (F.12)
     inline fn extend(b: *Bits, s: u32) i32 {
-        if (s == 0) return 0;
-        if (s > 16) return 0;
-        const v: i32 = @intCast(b.get(s));
+        if (s == 0 or s > 16) return 0;
+        if (b.n < s) b.fill();
+        const v: i32 = @intCast(b.acc >> @intCast(64 - s));
+        b.consume(s);
         const half = @as(i32, 1) << @intCast(s - 1);
         return if (v < half) v - (@as(i32, 1) << @intCast(s)) + 1 else v;
+    }
+
+    /// Lectura combinada Huffman + extend para `blockSeq`: rellena una sola vez hasta 56 bits.
+    inline fn huffFast(b: *Bits, h: *const Huff) !u8 {
+        if (b.n < 32) b.fill();
+        const e = h.fast[@intCast(b.acc >> (64 - FAST))];
+        if (e != 0) {
+            b.consume(e >> 8);
+            return @truncate(e);
+        }
+        var len: u32 = FAST + 1;
+        while (len <= 16) : (len += 1) {
+            const code: i32 = @intCast(b.acc >> @intCast(64 - len));
+            if (code <= h.maxcode[len]) {
+                b.consume(len);
+                const idx = h.valptr[len] + code - h.mincode[len];
+                if (idx < 0 or idx > 255) return error.BadHuffman;
+                return h.vals[@intCast(idx)];
+            }
+        }
+        return error.BadHuffman;
     }
 
     /// Tras un intervalo de reinicio: se descarta lo que quede y se salta el RSTn.
@@ -203,10 +231,43 @@ const Dec = struct {
     transform: i32 = -1,
     eobrun: u32 = 0,
     frame: bool = false,
+    scale_shift: u3 = 0, // 0=1/1 (8x8), 1=1/2 (4x4), 2=1/4 (2x2), 3=1/8 (1x1)
+    q_aan: [4][64]f32 = undefined,
+    planes: [4][]u8 = .{ &.{}, &.{}, &.{}, &.{} },
+    direct_done: bool = false,
 
     fn deinit(d: *Dec) void {
         if (!d.frame) return;
-        for (d.comps[0..d.nc]) |c| d.gpa.free(c.coefs);
+        for (d.comps[0..d.nc]) |c| if (c.coefs.len > 0) d.gpa.free(c.coefs);
+        for (d.planes[0..d.nc]) |p| if (p.len > 0) d.gpa.free(p);
+    }
+
+    fn ensureCoefs(d: *Dec) !void {
+        for (d.comps[0..d.nc]) |*c| {
+            if (c.coefs.len == 0) {
+                c.coefs = try d.gpa.alloc(i16, c.bw * c.bh * 64);
+                @memset(c.coefs, 0);
+            }
+        }
+    }
+
+    fn ensurePlanes(d: *Dec) !void {
+        const bs: usize = @as(usize, 8) >> d.scale_shift;
+        for (d.comps[0..d.nc], 0..) |c, i| {
+            if (d.planes[i].len == 0) {
+                d.planes[i] = try d.gpa.alloc(u8, c.bw * bs * c.bh * bs);
+            }
+        }
+    }
+
+    fn prepQuant(d: *Dec) void {
+        for (0..4) |t| {
+            for (0..8) |v| {
+                for (0..8) |u| {
+                    d.q_aan[t][v * 8 + u] = @as(f32, @floatFromInt(d.qt[t][v * 8 + u])) * AAN_SCALE[v] * AAN_SCALE[u] * 0.125;
+                }
+            }
+        }
     }
 
     fn sof(d: *Dec, seg: []const u8, progressive: bool) !void {
@@ -239,16 +300,17 @@ const Dec = struct {
         }
         d.mcux = (d.w + 8 * d.hmax - 1) / (8 * d.hmax);
         d.mcuy = (d.h + 8 * d.vmax - 1) / (8 * d.vmax);
-        var done: usize = 0;
-        errdefer for (d.comps[0..done]) |c| d.gpa.free(c.coefs);
+        // Solo usar IDCT escalada si la imagen tiene tamaño suficiente
+        while (d.scale_shift > 0) {
+            const sc: usize = @as(usize, 1) << d.scale_shift;
+            if (d.w >= 16 * sc and d.h >= 16 * sc) break;
+            d.scale_shift -= 1;
+        }
         for (d.comps[0..d.nc]) |*c| {
             c.bw = d.mcux * c.h;
             c.bh = d.mcuy * c.v;
             c.cw = (d.w * c.h + d.hmax - 1) / d.hmax;
             c.ch = (d.h * c.v + d.vmax - 1) / d.vmax;
-            c.coefs = try d.gpa.alloc(i16, c.bw * c.bh * 64);
-            @memset(c.coefs, 0);
-            done += 1;
         }
         d.frame = true;
     }
@@ -314,6 +376,64 @@ const Dec = struct {
         d.eobrun = 0;
         var b = Bits{ .d = data, .pos = start };
         const S = Scan{ .ss = ss, .se = if (d.progressive) se else 63, .ah = ah, .al = al };
+        // Camino directo para JPEG base entrelazado de un barrido: decodifica bloque a bloque
+        // en la pila y ejecuta la IDCT escalada directo a `planes`, sin reservar decenas de MB en `coefs`.
+        if (!d.progressive and ns == d.nc and !d.direct_done) {
+            for (sc[0..ns]) |c| {
+                if (!d.dc[c.td].ok or !d.ac[c.ta].ok) return error.BadHuffman;
+            }
+            try d.ensurePlanes();
+            d.prepQuant();
+            const bs: usize = @as(usize, 8) >> d.scale_shift;
+            var sc_idx: [4]usize = undefined;
+            for (0..ns) |i| sc_idx[i] = (@intFromPtr(sc[i]) - @intFromPtr(&d.comps[0])) / @sizeOf(Comp);
+            var count: usize = 0;
+            if (ns == 1) {
+                const c = sc[0];
+                const ci = sc_idx[0];
+                const nbx = (c.cw + 7) / 8;
+                const nby = (c.ch + 7) / 8;
+                const stride = c.bw * bs;
+                const plane = d.planes[ci];
+                @memset(plane, 128);
+                outer1: for (0..nby) |by| {
+                    for (0..nbx) |bx| {
+                        if (d.restart > 0 and count > 0 and count % d.restart == 0) {
+                            b.restart();
+                            c.pred = 0;
+                            d.eobrun = 0;
+                        }
+                        count += 1;
+                        d.decodeDirectBlock(&b, c, plane[by * bs * stride + bx * bs ..], stride) catch break :outer1;
+                    }
+                }
+            } else {
+                for (0..ns) |i| @memset(d.planes[sc_idx[i]], 128);
+                outer2: for (0..d.mcuy) |my| {
+                    for (0..d.mcux) |mx| {
+                        if (d.restart > 0 and count > 0 and count % d.restart == 0) {
+                            b.restart();
+                            for (sc[0..ns]) |c| c.pred = 0;
+                            d.eobrun = 0;
+                        }
+                        count += 1;
+                        for (sc[0..ns], 0..) |c, i| {
+                            const ci = sc_idx[i];
+                            const stride = c.bw * bs;
+                            const plane = d.planes[ci];
+                            for (0..c.v) |v| for (0..c.h) |h| {
+                                const bx = mx * c.h + h;
+                                const by = my * c.v + v;
+                                d.decodeDirectBlock(&b, c, plane[by * bs * stride + bx * bs ..], stride) catch break :outer2;
+                            };
+                        }
+                    }
+                }
+            }
+            d.direct_done = true;
+            return b.pos;
+        }
+        try d.ensureCoefs();
         var count: usize = 0;
         if (ns == 1) {
             const c = sc[0];
@@ -373,16 +493,139 @@ const Dec = struct {
         return d.acRefine(b, c, blk, s);
     }
 
+    inline fn decodeDirectBlock(d: *Dec, b: *Bits, c: *Comp, out: []u8, stride: usize) !void {
+        const dct = &d.dc[c.td];
+        const act = &d.ac[c.ta];
+        const t = try b.huffFast(dct);
+        c.pred +%= b.extend(t);
+        const dc_val: i16 = @truncate(c.pred);
+        switch (d.scale_shift) {
+            3 => {
+                // 1/8 (1x1): solo DC; saltar AC sin escribir ni extender
+                var k: u32 = 1;
+                while (k < 64) {
+                    const rs = try b.huffFast(act);
+                    const r = rs >> 4;
+                    const sz = rs & 15;
+                    if (sz == 0) {
+                        if (r != 15) break;
+                        k += 16;
+                        continue;
+                    }
+                    k += r;
+                    if (k > 63) return error.BadJpeg;
+                    b.skip(sz);
+                    k += 1;
+                }
+                const dc = @as(f32, @floatFromInt(@as(i32, dc_val) * d.qt[c.tq][0])) * 0.125 + 128.0;
+                out[0] = @intFromFloat(std.math.clamp(@round(dc), 0, 255));
+                return;
+            },
+            2 => {
+                // 1/4 (2x2): solo coeficientes (0,0), (0,1), (1,0), (1,1) -> k <= 4
+                var c2 = [4]i16{ dc_val, 0, 0, 0 };
+                var has_ac = false;
+                var k: u32 = 1;
+                while (k < 64) {
+                    const rs = try b.huffFast(act);
+                    const r = rs >> 4;
+                    const sz = rs & 15;
+                    if (sz == 0) {
+                        if (r != 15) break;
+                        k += 16;
+                        continue;
+                    }
+                    k += r;
+                    if (k > 63) return error.BadJpeg;
+                    if (k <= 4 and k != 3) {
+                        const v: i16 = @truncate(b.extend(sz));
+                        if (v != 0) {
+                            has_ac = true;
+                            switch (k) {
+                                1 => c2[1] = v,
+                                2 => c2[2] = v,
+                                4 => c2[3] = v,
+                                else => unreachable,
+                            }
+                        }
+                    } else b.skip(sz);
+                    k += 1;
+                }
+                idct2(&c2, has_ac, &d.qt[c.tq], out, stride);
+                return;
+            },
+            1 => {
+                // 1/2 (4x4): solo coeficientes en 4x4 superior izquierdo (k <= 27)
+                var c4 = [_]i16{0} ** 16;
+                c4[0] = dc_val;
+                var has_ac = false;
+                var k: u32 = 1;
+                while (k < 64) {
+                    const rs = try b.huffFast(act);
+                    const r = rs >> 4;
+                    const sz = rs & 15;
+                    if (sz == 0) {
+                        if (r != 15) break;
+                        k += 16;
+                        continue;
+                    }
+                    k += r;
+                    if (k > 63) return error.BadJpeg;
+                    if (k <= 27) {
+                        const z = ZZ[k];
+                        const row = z >> 3;
+                        const col = z & 7;
+                        if (row < 4 and col < 4) {
+                            const v: i16 = @truncate(b.extend(sz));
+                            if (v != 0) {
+                                has_ac = true;
+                                c4[row * 4 + col] = v;
+                            }
+                        } else b.skip(sz);
+                    } else b.skip(sz);
+                    k += 1;
+                }
+                idct4(&c4, has_ac, &d.qt[c.tq], out, stride);
+                return;
+            },
+            else => {
+                var blk = [_]i16{0} ** 64;
+                blk[0] = dc_val;
+                var has_ac = false;
+                var k: u32 = 1;
+                while (k < 64) {
+                    const rs = try b.huffFast(act);
+                    const r = rs >> 4;
+                    const sz = rs & 15;
+                    if (sz == 0) {
+                        if (r != 15) break;
+                        k += 16;
+                        continue;
+                    }
+                    k += r;
+                    if (k > 63) return error.BadJpeg;
+                    const v: i16 = @truncate(b.extend(sz));
+                    if (v != 0) {
+                        has_ac = true;
+                        blk[ZZ[k]] = v;
+                    }
+                    k += 1;
+                }
+                idct8(&blk, has_ac, &d.q_aan[c.tq], d.qt[c.tq][0], out, stride);
+            },
+        }
+    }
+
     inline fn blockSeq(d: *Dec, b: *Bits, c: *Comp, blk: *[64]i16) !void {
         const dct = &d.dc[c.td];
         const act = &d.ac[c.ta];
         if (!dct.ok or !act.ok) return error.BadHuffman;
-        const t = try b.huff(dct);
+        const t = try b.huffFast(dct);
         c.pred +%= b.extend(t);
         blk[0] = @truncate(c.pred);
         var k: u32 = 1;
         while (k < 64) {
-            const rs = try b.huff(act);
+            const rs = try b.huffFast(act);
             const r = rs >> 4;
             const sz = rs & 15;
             if (sz == 0) {
@@ -474,58 +717,246 @@ fn be16(p: []const u8) usize {
 // ------------------------------------------------------------------ IDCT y color
 
 const V8 = @Vector(8, f32);
+const V4 = @Vector(4, f32);
+
+/// Factores de preescala AAN (Arai-Agui-Nakajima): a0 = 1, ak = cos(k·π/16)·√2.
+const AAN_SCALE = [8]f32{
+    1.0,
+    1.387039845,
+    1.306562965,
+    1.175875602,
+    1.0,
+    0.785694958,
+    0.541196100,
+    0.275899379,
+};
 
 /// cols[u][x] = C(u)/2 · cos((2x+1)uπ/16)
-const IDCT_COLS: [8]V8 = blk: {
+const IDCT_COLS: [8][8]f32 = blk: {
     @setEvalBranchQuota(10000);
-    var t: [8]V8 = undefined;
+    var t: [8][8]f32 = undefined;
     for (0..8) |u| {
-        var a: [8]f32 = undefined;
         for (0..8) |x| {
             const cu: f64 = if (u == 0) 1.0 / @sqrt(2.0) else 1.0;
-            a[x] = @floatCast(0.5 * cu * @cos(@as(f64, @floatFromInt((2 * x + 1) * u)) * std.math.pi / 16.0));
+            t[u][x] = @floatCast(0.5 * cu * @cos(@as(f64, @floatFromInt((2 * x + 1) * u)) * std.math.pi / 16.0));
         }
+    }
+    break :blk t;
+};
+
+/// Base 4x4 exacta como media 2x2 de IDCT_COLS (para reducción 1/2).
+const IDCT4_COLS: [4]V4 = blk: {
+    var t: [4]V4 = undefined;
+    for (0..4) |u| {
+        var a: [4]f32 = undefined;
+        for (0..4) |x| a[x] = 0.5 * (IDCT_COLS[u][2 * x] + IDCT_COLS[u][2 * x + 1]);
         t[u] = a;
     }
     break :blk t;
 };
 
-/// Bloque de coeficientes (orden natural) -> 8x8 muestras en `out` (paso `stride`).
-fn idct(coef: *const [64]i16, q: *const [64]u16, out: []u8, stride: usize) void {
-    var ac: i32 = 0;
-    for (coef[1..]) |v| ac |= v;
-    if (ac == 0) {
-        const dc = @as(f32, @floatFromInt(@as(i32, coef[0]) * q[0])) / 8.0 + 128.0;
+/// Base 2x2 exacta como media 4x4 de IDCT_COLS (para reducción 1/4).
+const IDCT2_COLS: [2][2]f32 = blk: {
+    var t: [2][2]f32 = undefined;
+    for (0..2) |u| {
+        for (0..2) |x| {
+            t[u][x] = 0.25 * (IDCT_COLS[u][4 * x] + IDCT_COLS[u][4 * x + 1] + IDCT_COLS[u][4 * x + 2] + IDCT_COLS[u][4 * x + 3]);
+        }
+    }
+    break :blk t;
+};
+
+/// 1D AAN IDCT en paralelo sobre 8 carriles (`d[0..8]` son 8 filas/columnas simultáneas).
+inline fn aan1d(d: *[8]V8) void {
+    const tmp10 = d[0] + d[4];
+    const tmp11 = d[0] - d[4];
+    const tmp13 = d[2] + d[6];
+    const tmp12 = (d[2] - d[6]) * @as(V8, @splat(1.414213562)) - tmp13;
+    const tmp0 = tmp10 + tmp13;
+    const tmp3 = tmp10 - tmp13;
+    const tmp1 = tmp11 + tmp12;
+    const tmp2 = tmp11 - tmp12;
+
+    const z13 = d[5] + d[3];
+    const z10 = d[5] - d[3];
+    const z11 = d[1] + d[7];
+    const z12 = d[1] - d[7];
+    const tmp7 = z11 + z13;
+    const tmp11o = (z11 - z13) * @as(V8, @splat(1.414213562));
+    const z5 = (z10 + z12) * @as(V8, @splat(1.847759065));
+    const tmp10o = @as(V8, @splat(1.082392200)) * z12 - z5;
+    const tmp12o = @as(V8, @splat(-2.613125930)) * z10 + z5;
+    const tmp6 = tmp12o - tmp7;
+    const tmp5 = tmp11o - tmp6;
+    const tmp4 = tmp10o + tmp5;
+
+    d[0] = tmp0 + tmp7;
+    d[7] = tmp0 - tmp7;
+    d[1] = tmp1 + tmp6;
+    d[6] = tmp1 - tmp6;
+    d[2] = tmp2 + tmp5;
+    d[5] = tmp2 - tmp5;
+    d[3] = tmp3 - tmp4;
+    d[4] = tmp3 + tmp4;
+}
+
+/// Transposición 8x8 de `V8` in-place mediante `@shuffle`.
+inline fn transpose8(r: *[8]V8) void {
+    const a0 = @shuffle(f32, r[0], r[1], [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 4, ~@as(i32, 4), 5, ~@as(i32, 5) });
+    const a1 = @shuffle(f32, r[0], r[1], [8]i32{ 2, ~@as(i32, 2), 3, ~@as(i32, 3), 6, ~@as(i32, 6), 7, ~@as(i32, 7) });
+    const a2 = @shuffle(f32, r[2], r[3], [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 4, ~@as(i32, 4), 5, ~@as(i32, 5) });
+    const a3 = @shuffle(f32, r[2], r[3], [8]i32{ 2, ~@as(i32, 2), 3, ~@as(i32, 3), 6, ~@as(i32, 6), 7, ~@as(i32, 7) });
+    const a4 = @shuffle(f32, r[4], r[5], [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 4, ~@as(i32, 4), 5, ~@as(i32, 5) });
+    const a5 = @shuffle(f32, r[4], r[5], [8]i32{ 2, ~@as(i32, 2), 3, ~@as(i32, 3), 6, ~@as(i32, 6), 7, ~@as(i32, 7) });
+    const a6 = @shuffle(f32, r[6], r[7], [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 4, ~@as(i32, 4), 5, ~@as(i32, 5) });
+    const a7 = @shuffle(f32, r[6], r[7], [8]i32{ 2, ~@as(i32, 2), 3, ~@as(i32, 3), 6, ~@as(i32, 6), 7, ~@as(i32, 7) });
+
+    const b0 = @shuffle(f32, a0, a2, [8]i32{ 0, 1, ~@as(i32, 0), ~@as(i32, 1), 4, 5, ~@as(i32, 4), ~@as(i32, 5) });
+    const b1 = @shuffle(f32, a0, a2, [8]i32{ 2, 3, ~@as(i32, 2), ~@as(i32, 3), 6, 7, ~@as(i32, 6), ~@as(i32, 7) });
+    const b2 = @shuffle(f32, a1, a3, [8]i32{ 0, 1, ~@as(i32, 0), ~@as(i32, 1), 4, 5, ~@as(i32, 4), ~@as(i32, 5) });
+    const b3 = @shuffle(f32, a1, a3, [8]i32{ 2, 3, ~@as(i32, 2), ~@as(i32, 3), 6, 7, ~@as(i32, 6), ~@as(i32, 7) });
+    const b4 = @shuffle(f32, a4, a6, [8]i32{ 0, 1, ~@as(i32, 0), ~@as(i32, 1), 4, 5, ~@as(i32, 4), ~@as(i32, 5) });
+    const b5 = @shuffle(f32, a4, a6, [8]i32{ 2, 3, ~@as(i32, 2), ~@as(i32, 3), 6, 7, ~@as(i32, 6), ~@as(i32, 7) });
+    const b6 = @shuffle(f32, a5, a7, [8]i32{ 0, 1, ~@as(i32, 0), ~@as(i32, 1), 4, 5, ~@as(i32, 4), ~@as(i32, 5) });
+    const b7 = @shuffle(f32, a5, a7, [8]i32{ 2, 3, ~@as(i32, 2), ~@as(i32, 3), 6, 7, ~@as(i32, 6), ~@as(i32, 7) });
+
+    r[0] = @shuffle(f32, b0, b4, [8]i32{ 0, 1, 2, 3, ~@as(i32, 0), ~@as(i32, 1), ~@as(i32, 2), ~@as(i32, 3) });
+    r[1] = @shuffle(f32, b1, b5, [8]i32{ 0, 1, 2, 3, ~@as(i32, 0), ~@as(i32, 1), ~@as(i32, 2), ~@as(i32, 3) });
+    r[2] = @shuffle(f32, b2, b6, [8]i32{ 0, 1, 2, 3, ~@as(i32, 0), ~@as(i32, 1), ~@as(i32, 2), ~@as(i32, 3) });
+    r[3] = @shuffle(f32, b3, b7, [8]i32{ 0, 1, 2, 3, ~@as(i32, 0), ~@as(i32, 1), ~@as(i32, 2), ~@as(i32, 3) });
+    r[4] = @shuffle(f32, b0, b4, [8]i32{ 4, 5, 6, 7, ~@as(i32, 4), ~@as(i32, 5), ~@as(i32, 6), ~@as(i32, 7) });
+    r[5] = @shuffle(f32, b1, b5, [8]i32{ 4, 5, 6, 7, ~@as(i32, 4), ~@as(i32, 5), ~@as(i32, 6), ~@as(i32, 7) });
+    r[6] = @shuffle(f32, b2, b6, [8]i32{ 4, 5, 6, 7, ~@as(i32, 4), ~@as(i32, 5), ~@as(i32, 6), ~@as(i32, 7) });
+    r[7] = @shuffle(f32, b3, b7, [8]i32{ 4, 5, 6, 7, ~@as(i32, 4), ~@as(i32, 5), ~@as(i32, 6), ~@as(i32, 7) });
+}
+
+/// Bloque de coeficientes (orden natural) -> 8x8 muestras en `out` (AAN separable SIMD).
+fn idct8(coef: *const [64]i16, has_ac: bool, q_aan: *const [64]f32, q0: u16, out: []u8, stride: usize) void {
+    if (!has_ac) {
+        const dc = @as(f32, @floatFromInt(@as(i32, coef[0]) * q0)) * 0.125 + 128.0;
         const v: u8 = @intFromFloat(std.math.clamp(@round(dc), 0, 255));
         for (0..8) |y| @memset(out[y * stride ..][0..8], v);
         return;
     }
-    // filas: tmp[v] = Σ_u F[v][u] · cols[u]
-    var tmp: [8]V8 = undefined;
-    for (0..8) |v| {
-        var acc: V8 = @splat(0);
-        for (0..8) |u| {
-            const f = coef[v * 8 + u];
-            if (f == 0) continue;
-            const fv: f32 = @floatFromInt(@as(i32, f) * q[v * 8 + u]);
-            acc += @as(V8, @splat(fv)) * IDCT_COLS[u];
-        }
-        tmp[v] = acc;
+    var r: [8]V8 = undefined;
+    inline for (0..8) |v| {
+        const cv: @Vector(8, i16) = coef[v * 8 ..][0..8].*;
+        const fv: V8 = @floatFromInt(cv);
+        const qv: V8 = q_aan[v * 8 ..][0..8].*;
+        r[v] = fv * qv;
     }
-    // columnas: out[y] = Σ_v cols[v][y] · tmp[v]
+    // 1D IDCT por columnas (8 columnas en paralelo), transponer, 1D IDCT por filas, transponer
+    aan1d(&r);
+    transpose8(&r);
+    aan1d(&r);
+    transpose8(&r);
     const half: V8 = @splat(128.5);
-    for (0..8) |y| {
-        var acc: V8 = half;
-        for (0..8) |v| acc += @as(V8, @splat(IDCT_COLS[v][y])) * tmp[v];
-        const cl = @min(@max(@floor(acc), @as(V8, @splat(0))), @as(V8, @splat(255)));
+    const zero: V8 = @splat(0);
+    const maxv: V8 = @splat(255);
+    inline for (0..8) |y| {
+        const cl = @min(@max(@floor(r[y] + half), zero), maxv);
         const iv: @Vector(8, u8) = @intFromFloat(cl);
         out[y * stride ..][0..8].* = iv;
     }
 }
 
+/// IDCT 4x4 (reducción 1/2) sobre los coeficientes del cuadrante superior izquierdo.
+fn idct4(c4: *const [16]i16, has_ac: bool, q: *const [64]u16, out: []u8, stride: usize) void {
+    if (!has_ac) {
+        const dc = @as(f32, @floatFromInt(@as(i32, c4[0]) * q[0])) * 0.125 + 128.0;
+        const v: u8 = @intFromFloat(std.math.clamp(@round(dc), 0, 255));
+        for (0..4) |y| @memset(out[y * stride ..][0..4], v);
+        return;
+    }
+    var tmp: [4]V4 = undefined;
+    inline for (0..4) |v| {
+        var acc: V4 = @splat(0);
+        inline for (0..4) |u| {
+            const f = c4[v * 4 + u];
+            if (f != 0) {
+                const fv: f32 = @floatFromInt(@as(i32, f) * q[v * 8 + u]);
+                acc += @as(V4, @splat(fv)) * IDCT4_COLS[u];
+            }
+        }
+        tmp[v] = acc;
+    }
+    const half: V4 = @splat(128.5);
+    const zero: V4 = @splat(0);
+    const maxv: V4 = @splat(255);
+    inline for (0..4) |y| {
+        var acc: V4 = half;
+        inline for (0..4) |v| acc += @as(V4, @splat(IDCT4_COLS[v][y])) * tmp[v];
+        const cl = @min(@max(@floor(acc), zero), maxv);
+        const iv: @Vector(4, u8) = @intFromFloat(cl);
+        out[y * stride ..][0..4].* = iv;
+    }
+}
+
+/// IDCT 2x2 (reducción 1/4) sobre los 4 coeficientes superiores izquierdos.
+fn idct2(c2: *const [4]i16, has_ac: bool, q: *const [64]u16, out: []u8, stride: usize) void {
+    const f00: f32 = @floatFromInt(@as(i32, c2[0]) * q[0]);
+    if (!has_ac) {
+        const v: u8 = @intFromFloat(std.math.clamp(@round(f00 * 0.125 + 128.0), 0, 255));
+        out[0] = v;
+        out[1] = v;
+        out[stride] = v;
+        out[stride + 1] = v;
+        return;
+    }
+    const f01: f32 = @floatFromInt(@as(i32, c2[1]) * q[1]);
+    const f10: f32 = @floatFromInt(@as(i32, c2[2]) * q[8]);
+    const f11: f32 = @floatFromInt(@as(i32, c2[3]) * q[9]);
+    const b0 = IDCT2_COLS[0][0];
+    const b1 = IDCT2_COLS[1][0]; // IDCT2_COLS[1][1] == -b1
+    const t00 = f00 * b0 + f01 * b1;
+    const t01 = f00 * b0 - f01 * b1;
+    const t10 = f10 * b0 + f11 * b1;
+    const t11 = f10 * b0 - f11 * b1;
+    out[0] = @intFromFloat(std.math.clamp(@floor(t00 * b0 + t10 * b1 + 128.5), 0, 255));
+    out[1] = @intFromFloat(std.math.clamp(@floor(t01 * b0 + t11 * b1 + 128.5), 0, 255));
+    out[stride] = @intFromFloat(std.math.clamp(@floor(t00 * b0 - t10 * b1 + 128.5), 0, 255));
+    out[stride + 1] = @intFromFloat(std.math.clamp(@floor(t01 * b0 - t11 * b1 + 128.5), 0, 255));
+}
+
+fn idctBlockScaled(d: *const Dec, tq: u8, coef: *const [64]i16, out: []u8, stride: usize) void {
+    switch (d.scale_shift) {
+        3 => {
+            const dc = @as(f32, @floatFromInt(@as(i32, coef[0]) * d.qt[tq][0])) * 0.125 + 128.0;
+            out[0] = @intFromFloat(std.math.clamp(@round(dc), 0, 255));
+        },
+        2 => {
+            const c2 = [4]i16{ coef[0], coef[1], coef[8], coef[9] };
+            const has_ac = (c2[1] | c2[2] | c2[3]) != 0;
+            idct2(&c2, has_ac, &d.qt[tq], out, stride);
+        },
+        1 => {
+            var c4: [16]i16 = undefined;
+            var ac: i16 = 0;
+            inline for (0..4) |v| {
+                inline for (0..4) |u| {
+                    const val = coef[v * 8 + u];
+                    c4[v * 4 + u] = val;
+                    if (v != 0 or u != 0) ac |= val;
+                }
+            }
+            idct4(&c4, ac != 0, &d.qt[tq], out, stride);
+        },
+        else => {
+            var ac: i32 = 0;
+            for (coef[1..]) |v| ac |= v;
+            idct8(coef, ac != 0, &d.q_aan[tq], d.qt[tq][0], out, stride);
+        },
+    }
+}
+
 pub fn decode(gpa: std.mem.Allocator, data: []const u8) !Image {
+    return decodeScaled(gpa, data, 0);
+}
+
+/// Decodifica JPEG con reducción opcional 1/(2^reduce) (0=1:1, 1=1/2, 2=1/4, 3=1/8).
+pub fn decodeScaled(gpa: std.mem.Allocator, data: []const u8, reduce: u8) !Image {
     if (data.len < 4 or data[0] != 0xFF or data[1] != 0xD8) return error.BadJpeg;
-    var d = Dec{ .gpa = gpa };
+    var d = Dec{ .gpa = gpa, .scale_shift = @intCast(@min(reduce, 3)) };
     defer d.deinit();
     var pos: usize = 2;
     var scans: usize = 0;
@@ -580,54 +1011,56 @@ pub fn decode(gpa: std.mem.Allocator, data: []const u8) !Image {
 
 fn output(d: *Dec) !Image {
     const gpa = d.gpa;
-    // planos de muestras (con el relleno de las MCU)
-    var planes: [4][]u8 = undefined;
-    var np: usize = 0;
-    defer for (planes[0..np]) |p| gpa.free(p);
-    for (d.comps[0..d.nc]) |c| {
-        planes[np] = try gpa.alloc(u8, c.bw * 8 * c.bh * 8);
-        np += 1;
+    const sc: usize = @as(usize, 1) << d.scale_shift;
+    const bs: usize = @as(usize, 8) >> d.scale_shift;
+    const out_w = (d.w + sc - 1) / sc;
+    const out_h = (d.h + sc - 1) / sc;
+    if (!d.direct_done) {
+        try d.ensurePlanes();
+        d.prepQuant();
+        const IJob = struct {
+            d: *const Dec,
+            bs: usize,
+            fn run(j: *const @This(), i: usize) void {
+                var ci: usize = 0;
+                var row = i;
+                while (row >= j.d.comps[ci].bh) {
+                    row -= j.d.comps[ci].bh;
+                    ci += 1;
+                }
+                const c = &j.d.comps[ci];
+                const stride = c.bw * j.bs;
+                for (0..c.bw) |bx| {
+                    const coef = c.coefs[(row * c.bw + bx) * 64 ..][0..64];
+                    idctBlockScaled(j.d, c.tq, coef, j.d.planes[ci][row * j.bs * stride + bx * j.bs ..], stride);
+                }
+            }
+        };
+        var nrows: usize = 0;
+        for (d.comps[0..d.nc]) |c| nrows += c.bh;
+        const ij = IJob{ .d = d, .bs = bs };
+        parallel.forEach(nrows, &ij, IJob.run);
     }
-    const IJob = struct {
-        d: *const Dec,
-        planes: *const [4][]u8,
-        fn run(j: *const @This(), i: usize) void {
-            // tarea i: una fila de bloques de un componente
-            var ci: usize = 0;
-            var row = i;
-            while (row >= j.d.comps[ci].bh) {
-                row -= j.d.comps[ci].bh;
-                ci += 1;
-            }
-            const c = &j.d.comps[ci];
-            const stride = c.bw * 8;
-            for (0..c.bw) |bx| {
-                const coef = c.coefs[(row * c.bw + bx) * 64 ..][0..64];
-                idct(coef, &j.d.qt[c.tq], j.planes[ci][row * 8 * stride + bx * 8 ..], stride);
-            }
-        }
-    };
-    var nrows: usize = 0;
-    for (d.comps[0..d.nc]) |c| nrows += c.bh;
-    const ij = IJob{ .d = d, .planes = &planes };
-    parallel.forEach(nrows, &ij, IJob.run);
 
-    const out = try gpa.alloc(u8, d.w * d.h * d.nc);
+    const out = try gpa.alloc(u8, out_w * out_h * d.nc);
     errdefer gpa.free(out);
     const ycc = (d.nc == 3 and (d.transform == 1 or (d.transform == -1 and !(d.comps[0].id == 'R' and d.comps[1].id == 'G' and d.comps[2].id == 'B')))) or
         (d.nc == 4 and d.transform == 2);
     const CJob = struct {
         d: *const Dec,
-        planes: *const [4][]u8,
         out: []u8,
+        out_w: usize,
+        out_h: usize,
+        sc: usize,
+        bs: usize,
         ycc: bool,
         const RB = 16;
         fn run(j: *const @This(), i: usize) void {
             const dd = j.d;
-            const w = dd.w;
+            const w = j.out_w;
             const nc = dd.nc;
             const y0 = i * RB;
-            const y1 = @min(dd.h, y0 + RB);
+            const y1 = @min(j.out_h, y0 + RB);
             var rowbuf: [4][]u8 = undefined;
             var bufs: [4][8192]u8 = undefined;
             const big = w > 8192;
@@ -635,23 +1068,65 @@ fn output(d: *Dec) !Image {
             if (big) heap = @import("../heap.zig").page.alloc(u8, w * 4) catch return;
             defer if (heap) |hp| @import("../heap.zig").page.free(hp);
             for (0..nc) |k| rowbuf[k] = if (heap) |hp| hp[k * w ..][0..w] else bufs[k][0..w];
+            const k128: V8 = @splat(128.0);
+            const k1402: V8 = @splat(1.402);
+            const k0344: V8 = @splat(0.344136);
+            const k0714: V8 = @splat(0.714136);
+            const k1772: V8 = @splat(1.772);
+            const z0: V8 = @splat(0.0);
+            const m255: V8 = @splat(255.0);
+            const v255: @Vector(8, u8) = @splat(255);
             for (y0..y1) |y| {
-                for (0..nc) |k| sampleRow(dd, k, j.planes[k], y, rowbuf[k]);
+                for (0..nc) |k| sampleRow(dd, k, dd.planes[k], y, w, j.sc, j.bs, rowbuf[k]);
                 const o = j.out[y * w * nc ..][0 .. w * nc];
                 if (nc == 1) {
                     @memcpy(o, rowbuf[0]);
                     continue;
                 }
-                for (0..w) |x| {
-                    if (j.ycc) {
-                        const yy: f32 = @floatFromInt(rowbuf[0][x]);
-                        const cb: f32 = @as(f32, @floatFromInt(rowbuf[1][x])) - 128;
-                        const cr: f32 = @as(f32, @floatFromInt(rowbuf[2][x])) - 128;
+                if (j.ycc) {
+                    const r0 = rowbuf[0];
+                    const r1 = rowbuf[1];
+                    const r2 = rowbuf[2];
+                    var x: usize = 0;
+                    if (nc == 3) {
+                        while (x + 8 <= w) : (x += 8) {
+                            const yy: V8 = @floatFromInt(@as(@Vector(8, u8), r0[x..][0..8].*));
+                            const cb: V8 = @as(V8, @floatFromInt(@as(@Vector(8, u8), r1[x..][0..8].*))) - k128;
+                            const cr: V8 = @as(V8, @floatFromInt(@as(@Vector(8, u8), r2[x..][0..8].*))) - k128;
+                            const rr: [8]u8 = @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy + k1402 * cr)))));
+                            const gg: [8]u8 = @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy - k0344 * cb - k0714 * cr)))));
+                            const bb: [8]u8 = @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy + k1772 * cb)))));
+                            inline for (0..8) |q| {
+                                o[(x + q) * 3] = rr[q];
+                                o[(x + q) * 3 + 1] = gg[q];
+                                o[(x + q) * 3 + 2] = bb[q];
+                            }
+                        }
+                    } else {
+                        const r3 = rowbuf[3];
+                        while (x + 8 <= w) : (x += 8) {
+                            const yy: V8 = @floatFromInt(@as(@Vector(8, u8), r0[x..][0..8].*));
+                            const cb: V8 = @as(V8, @floatFromInt(@as(@Vector(8, u8), r1[x..][0..8].*))) - k128;
+                            const cr: V8 = @as(V8, @floatFromInt(@as(@Vector(8, u8), r2[x..][0..8].*))) - k128;
+                            const rr: [8]u8 = v255 - @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy + k1402 * cr)))));
+                            const gg: [8]u8 = v255 - @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy - k0344 * cb - k0714 * cr)))));
+                            const bb: [8]u8 = v255 - @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy + k1772 * cb)))));
+                            inline for (0..8) |q| {
+                                o[(x + q) * 4] = rr[q];
+                                o[(x + q) * 4 + 1] = gg[q];
+                                o[(x + q) * 4 + 2] = bb[q];
+                                o[(x + q) * 4 + 3] = r3[x + q];
+                            }
+                        }
+                    }
+                    while (x < w) : (x += 1) {
+                        const yy: f32 = @floatFromInt(r0[x]);
+                        const cb: f32 = @as(f32, @floatFromInt(r1[x])) - 128;
+                        const cr: f32 = @as(f32, @floatFromInt(r2[x])) - 128;
                         var rr = to8(yy + 1.402 * cr);
                         var gg = to8(yy - 0.344136 * cb - 0.714136 * cr);
                         var bb = to8(yy + 1.772 * cb);
                         if (nc == 4) {
-                            // YCCK -> CMYK
                             rr = 255 - rr;
                             gg = 255 - gg;
                             bb = 255 - bb;
@@ -659,17 +1134,19 @@ fn output(d: *Dec) !Image {
                         o[x * nc] = rr;
                         o[x * nc + 1] = gg;
                         o[x * nc + 2] = bb;
-                    } else {
-                        for (0..3) |k| o[x * nc + k] = rowbuf[k][x];
+                        if (nc == 4) o[x * nc + 3] = rowbuf[3][x];
                     }
-                    if (nc == 4) o[x * nc + 3] = rowbuf[3][x];
+                } else {
+                    for (0..w) |x| {
+                        for (0..nc) |k| o[x * nc + k] = rowbuf[k][x];
+                    }
                 }
             }
         }
     };
-    const cj = CJob{ .d = d, .planes = &planes, .out = out, .ycc = ycc };
-    parallel.forEach((d.h + CJob.RB - 1) / CJob.RB, &cj, CJob.run);
-    return .{ .w = d.w, .h = d.h, .nc = d.nc, .data = out, .adobe_inverted = d.adobe and d.nc == 4 };
+    const cj = CJob{ .d = d, .out = out, .out_w = out_w, .out_h = out_h, .sc = sc, .bs = bs, .ycc = ycc };
+    parallel.forEach((out_h + CJob.RB - 1) / CJob.RB, &cj, CJob.run);
+    return .{ .w = out_w, .h = out_h, .nc = d.nc, .data = out, .adobe_inverted = d.adobe and d.nc == 4 };
 }
 
 inline fn to8(v: f32) u8 {
@@ -677,27 +1154,82 @@ inline fn to8(v: f32) u8 {
 }
 
 /// Fila `y` de la imagen para el componente k: muestreo bilineal con los centros alineados
-/// (el filtro triangular habitual para 2:1), bordes replicados.
-fn sampleRow(d: *const Dec, k: usize, plane: []const u8, y: usize, out: []u8) void {
+/// (el filtro triangular habitual para 2:1, vectorizado en enteros para 4:2:0 y 4:2:2), bordes replicados.
+fn sampleRow(d: *const Dec, k: usize, plane: []const u8, y: usize, out_w: usize, sc: usize, bs: usize, out: []u8) void {
     const c = &d.comps[k];
-    const stride = c.bw * 8;
+    const stride = c.bw * bs;
     if (c.h == d.hmax and c.v == d.vmax) {
-        @memcpy(out, plane[y * stride ..][0..d.w]);
+        @memcpy(out, plane[y * stride ..][0..out_w]);
+        return;
+    }
+    const cw = @max(@as(usize, 1), (c.cw + sc - 1) / sc);
+    const ch = @max(@as(usize, 1), (c.ch + sc - 1) / sc);
+    // Vía rápida en enteros para sobremuestreo 2:1 horizontal (4:2:0 y 4:2:2)
+    if (c.h * 2 == d.hmax and (c.v == d.vmax or c.v * 2 == d.vmax) and cw >= 2) {
+        // 1) Mezcla vertical 3:1 (o copia directa en 4:2:2)
+        const v2 = c.v * 2 == d.vmax;
+        const ya: usize = if (!v2) @min(y, ch - 1) else if (y == 0) 0 else @min((y - 1) >> 1, ch - 1);
+        const yb: usize = if (!v2) ya else @min((y + 1) >> 1, ch - 1);
+        const near_is_a = !v2 or ((y & 1) != 0);
+        const rnear = plane[(if (near_is_a) ya else yb) * stride ..];
+        const rfar = plane[(if (near_is_a) yb else ya) * stride ..];
+        // 2) Sobremuestreo horizontal 2:1 con filtro triangular [1/4, 3/4] / [3/4, 1/4]
+        const mixV = struct {
+            inline fn get(rn: []const u8, rf: []const u8, idx: usize, v2_: bool) u16 {
+                return if (!v2_) rn[idx] else (@as(u16, rn[idx]) * 3 + @as(u16, rf[idx]) + 2) >> 2;
+            }
+        }.get;
+        out[0] = @intCast(mixV(rnear, rfar, 0, v2));
+        if (out_w > 1) {
+            const V16 = @Vector(16, u16);
+            var sx: usize = 0;
+            // Cada par de entrada (sx, sx+1) produce dos salidas: out[2*sx+1] y out[2*sx+2]
+            while (sx + 16 < cw and (sx + 16) * 2 + 1 <= out_w) : (sx += 16) {
+                var a: V16 = undefined;
+                var b: V16 = undefined;
+                if (!v2) {
+                    a = @as(@Vector(16, u8), rnear[sx..][0..16].*);
+                    b = @as(@Vector(16, u8), rnear[sx + 1 ..][0..16].*);
+                } else {
+                    const an: V16 = @as(@Vector(16, u8), rnear[sx..][0..16].*);
+                    const af: V16 = @as(@Vector(16, u8), rfar[sx..][0..16].*);
+                    const bn: V16 = @as(@Vector(16, u8), rnear[sx + 1 ..][0..16].*);
+                    const bf: V16 = @as(@Vector(16, u8), rfar[sx + 1 ..][0..16].*);
+                    a = (an * @as(V16, @splat(3)) + af + @as(V16, @splat(2))) >> @as(@Vector(16, u4), @splat(2));
+                    b = (bn * @as(V16, @splat(3)) + bf + @as(V16, @splat(2))) >> @as(@Vector(16, u4), @splat(2));
+                }
+                const o1: [16]u8 = @as(@Vector(16, u8), @intCast((a * @as(V16, @splat(3)) + b + @as(V16, @splat(2))) >> @as(@Vector(16, u4), @splat(2))));
+                const o2: [16]u8 = @as(@Vector(16, u8), @intCast((a + b * @as(V16, @splat(3)) + @as(V16, @splat(2))) >> @as(@Vector(16, u4), @splat(2))));
+                const base = sx * 2 + 1;
+                inline for (0..16) |q| {
+                    out[base + q * 2] = o1[q];
+                    out[base + q * 2 + 1] = o2[q];
+                }
+            }
+            var x = sx * 2 + 1;
+            while (x < out_w) : (x += 1) {
+                const xa = @min((x - 1) >> 1, cw - 1);
+                const xb = @min((x + 1) >> 1, cw - 1);
+                const va = mixV(rnear, rfar, xa, v2);
+                const vb = mixV(rnear, rfar, xb, v2);
+                out[x] = @intCast(if ((x & 1) != 0) (va * 3 + vb + 2) >> 2 else (va + vb * 3 + 2) >> 2);
+            }
+        }
         return;
     }
     const fy = (@as(f32, @floatFromInt(y)) + 0.5) * @as(f32, @floatFromInt(c.v)) / @as(f32, @floatFromInt(d.vmax)) - 0.5;
-    const yc = std.math.clamp(fy, 0, @as(f32, @floatFromInt(c.ch - 1)));
+    const yc = std.math.clamp(fy, 0, @as(f32, @floatFromInt(ch - 1)));
     const ya: usize = @intFromFloat(@floor(yc));
-    const yb = @min(ya + 1, c.ch - 1);
+    const yb = @min(ya + 1, ch - 1);
     const wy = yc - @as(f32, @floatFromInt(ya));
     const ra = plane[ya * stride ..];
     const rb = plane[yb * stride ..];
     const sx = @as(f32, @floatFromInt(c.h)) / @as(f32, @floatFromInt(d.hmax));
-    const maxx: f32 = @floatFromInt(c.cw - 1);
+    const maxx: f32 = @floatFromInt(cw - 1);
     for (out, 0..) |*o, x| {
         const fx = std.math.clamp((@as(f32, @floatFromInt(x)) + 0.5) * sx - 0.5, 0, maxx);
         const xa: usize = @intFromFloat(@floor(fx));
-        const xb = @min(xa + 1, c.cw - 1);
+        const xb = @min(xa + 1, cw - 1);
         const wx = fx - @as(f32, @floatFromInt(xa));
         const top = @as(f32, @floatFromInt(ra[xa])) * (1 - wx) + @as(f32, @floatFromInt(ra[xb])) * wx;
         const bot = @as(f32, @floatFromInt(rb[xa])) * (1 - wx) + @as(f32, @floatFromInt(rb[xb])) * wx;

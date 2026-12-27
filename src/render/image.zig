@@ -54,16 +54,52 @@ pub const Cache = struct {
     pub const MIN_PX: usize = 64 << 10;
     pub const MAX_BYTES: usize = 64 << 20;
 
+    const Jbig2Glob = struct { num: u32 = 0, data: []u8 = &.{}, last_used: u64 = 0 };
+
     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
     bytes: usize = 0,
     clock: u64 = 0,
+    jbig2_globs: [8]Jbig2Glob = [_]Jbig2Glob{.{}} ** 8,
 
     pub fn clear(k: *Cache, gpa: Allocator) void {
         var it = k.map.valueIterator();
         while (it.next()) |e| gpa.free(e.img.px);
         k.map.clearRetainingCapacity();
+        for (&k.jbig2_globs) |*g| {
+            if (g.data.len > 0) gpa.free(g.data);
+            g.* = .{};
+        }
         k.bytes = 0;
         k.clock = 0;
+    }
+
+    pub fn getJbig2Globals(k: *Cache, doc: *@import("../doc.zig").Doc, gpa: Allocator, s: *const Stream) ?[]const u8 {
+        const num = s.ref.num;
+        if (num == 0) return null;
+        for (&k.jbig2_globs) |*g| {
+            if (g.num == num and g.data.len > 0) {
+                k.clock += 1;
+                g.last_used = k.clock;
+                return g.data;
+            }
+        }
+        const raw = doc.decodeStreamRaw(s, gpa, 8 << 20) catch return null;
+        if (raw.len == 0) {
+            gpa.free(raw);
+            return null;
+        }
+        var slot: usize = 0;
+        for (k.jbig2_globs, 0..) |g, i| {
+            if (g.data.len == 0) {
+                slot = i;
+                break;
+            }
+            if (g.last_used < k.jbig2_globs[slot].last_used) slot = i;
+        }
+        if (k.jbig2_globs[slot].data.len > 0) gpa.free(k.jbig2_globs[slot].data);
+        k.clock += 1;
+        k.jbig2_globs[slot] = .{ .num = num, .data = raw, .last_used = k.clock };
+        return raw;
     }
 
     pub fn deinit(k: *Cache, gpa: Allocator) void {
@@ -595,7 +631,8 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
     if (dec.image_filter) |f| {
         defer gpa.free(dec.data);
         if (std.mem.eql(u8, f, "DCTDecode") or std.mem.eql(u8, f, "DCT")) {
-            var jinfo = jpeg.decode(gpa, dec.data) catch return null;
+            const indexed = info.kind == .color and info.cs.?.* == .indexed;
+            var jinfo = jpeg.decodeScaled(gpa, dec.data, if (indexed) 0 else reduce_hint) catch return null;
             // la imagen JPEG manda en tamaño y componentes
             info.w = jinfo.w;
             info.h = jinfo.h;
@@ -649,19 +686,22 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
                 if (info.cs) |cs| cs.defaultDecode(8, &info.decode);
             }
             const tn = info.nc;
-            const out = try gpa.alloc(u8, img.w * img.h * tn);
-            if (tn == img.nc) {
-                @memcpy(out, img.data[0..out.len]);
-            } else {
+            const out = if (tn == img.nc) blk: {
+                const buf = img.data;
+                img.data = &.{};
+                break :blk buf;
+            } else blk: {
+                const buf = try gpa.alloc(u8, img.w * img.h * tn);
                 for (0..img.w * img.h) |i| {
-                    for (0..tn) |k| out[i * tn + k] = img.data[i * img.nc + @min(k, img.nc - 1)];
+                    for (0..tn) |k| buf[i * tn + k] = img.data[i * img.nc + @min(k, img.nc - 1)];
                 }
-            }
+                break :blk buf;
+            };
             gpa.free(rs.row);
             rs.row_bytes = info.w * tn;
             rs.row = try gpa.alloc(u8, rs.row_bytes);
             rs.full_owned = out;
-            rs.full = out;
+            rs.full = out[0 .. info.w * info.h * tn];
             return rs;
         }
         // bitonales (JBIG2, fax): filas de 1 bit, 0 = negro, como las daría el filtro PDF
@@ -669,11 +709,18 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
         var bw: usize = info.w;
         var bh: usize = info.h;
         if (std.mem.eql(u8, f, "JBIG2Decode")) {
-            var globals: ?[]u8 = null;
-            defer if (globals) |g| gpa.free(g);
+            var globals_owned: ?[]u8 = null;
+            defer if (globals_owned) |g| gpa.free(g);
+            var globals: ?[]const u8 = null;
             if (dec.image_parms) |pp| {
                 const go = doc.getDictKey(pp, "JBIG2Globals");
-                if (go == .stream) globals = doc.decodeStreamRaw(go.stream, gpa, 64 << 20) catch null;
+                if (go == .stream) {
+                    globals = r.img_cache.getJbig2Globals(doc, gpa, go.stream);
+                    if (globals == null) {
+                        globals_owned = doc.decodeStreamRaw(go.stream, gpa, 64 << 20) catch null;
+                        globals = globals_owned;
+                    }
+                }
             }
             const bm = jbig2.decode(gpa, dec.data, globals) catch return null;
             bits = bm.data;

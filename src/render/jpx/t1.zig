@@ -89,12 +89,16 @@ pub const Mq = struct {
     }
 
     inline fn renorm(m: *Mq) void {
-        while (true) {
+        var need: u32 = @clz(@as(u16, @truncate(m.a)));
+        if (need == 0) need = 1;
+        while (need > 0) {
             if (m.ct == 0) m.byteIn();
-            m.a <<= 1;
-            m.c <<= 1;
-            m.ct -= 1;
-            if (m.a & 0x8000 != 0) break;
+            const k = @min(need, m.ct);
+            const sh: u5 = @intCast(k);
+            m.a <<= sh;
+            m.c <<= sh;
+            m.ct -= k;
+            need -= k;
         }
     }
 

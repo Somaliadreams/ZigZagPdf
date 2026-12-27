@@ -73,6 +73,8 @@ pub fn main() !u8 {
     {
         var r = zpdf.render.Renderer.init(gpa, doc);
         defer r.deinit();
+        var page_buf: []u8 = &.{};
+        defer if (page_buf.len > 0) gpa.free(page_buf);
         for (args[4..]) |a| {
         const n = std.fmt.parseInt(i64, a, 10) catch 0;
         if (n < 1 or n > npages) {
@@ -108,6 +110,15 @@ pub fn main() !u8 {
         }
         wpx = @max(wpx, 1);
         hpx = @max(hpx, 1);
+        const need_bytes: usize = @as(usize, @intCast(wpx)) * @as(usize, @intCast(hpx)) * 4;
+        if (need_bytes > page_buf.len) {
+            if (gpa.alloc(u8, need_bytes)) |nb| {
+                if (page_buf.len > 0) gpa.free(page_buf);
+                page_buf = nb;
+            } else |_| {}
+        }
+        r.target = if (page_buf.len >= need_bytes) page_buf[0..need_bytes] else null;
+        defer r.target = null;
         var pix = r.renderPage(page, @intCast(wpx), @intCast(hpx)) catch |e| {
             try out.print("{{\"paso\":\"pagina\",\"n\":{d},\"error\":", .{n});
             try jsonStr(out, @errorName(e));
@@ -116,6 +127,7 @@ pub fn main() !u8 {
             errores += 1;
             continue;
         };
+        const in_target = r.target != null and pix.data.ptr == page_buf.ptr;
         const dt = now() - tp;
         if (std.process.hasEnvVarConstant("ZPDF_PROF")) {
             const I = zpdf.render.interp;
@@ -132,7 +144,7 @@ pub fn main() !u8 {
         var path_buf: [4096]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "{s}_p{d}.ppm", .{ args[3], n });
         zpdf.render.writePPM(gpa, &pix, path) catch {};
-        pix.deinit(gpa);
+        if (!in_target) pix.deinit(gpa);
         }
     }
     if (zpdf.heap.tracking and std.process.hasEnvVarConstant("ZPDF_MEMREP")) zpdf.heap.memtrack.report();
