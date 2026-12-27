@@ -1294,3 +1294,168 @@ test "adversarial: cadena de 15 Forms con 10 alias cada uno dentro de un grupo g
     defer gpa.free(img);
     try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
 }
+
+test "contenido: 500 líneas de 0,2 px cruzadas con otras 500 salen en gris y no en negro" {
+    // 600 pt a 200 px (escala 1/3): 0.6 pt = 0.2 px de grosor.
+    // 500 líneas horizontales + 500 verticales repartidas en 600 pt (paso 1.2 pt = 0.4 px):
+    // cada dirección cubre el 50 %; la unión exacta es 75 % (gris ~64), no negro (0).
+    var d = Doc{};
+    try d.add("0 0 0 RG 0.6 w\n", .{});
+    for (0..500) |i| {
+        const c = (@as(f64, @floatFromInt(i)) + 0.5) * 1.2;
+        try d.add("0 {d:.2} m 600 {d:.2} l\n", .{ c, c });
+    }
+    for (0..500) |i| {
+        const c = (@as(f64, @floatFromInt(i)) + 0.5) * 1.2;
+        try d.add("{d:.2} 0 m {d:.2} 600 l\n", .{ c, c });
+    }
+    try d.add("S\n", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    var sum: usize = 0;
+    var cnt: usize = 0;
+    for (40..160) |y| {
+        for (40..160) |x| {
+            sum += img[(y * 200 + x) * 3];
+            cnt += 1;
+        }
+    }
+    const avg = sum / cnt;
+    try std.testing.expect(avg >= 55 and avg <= 90);
+}
+
+test "contenido: guiones de 0,4 px con >420000 segmentos seguidos salen en negro y no en gris" {
+    // 600 pt a 200 px (escala 1/3): 1.2 pt = 0.4 px. Patrón [1.2 1.2] 0 d (periodo 0.8 px < 1 px).
+    // 850 filas × 500 segmentos de longitud 1.2 pt = 425.000 segmentos (total_len > 200_000 * period),
+    // cada uno más corto o igual al primer guion: deben salir en negro (<= 15), no en gris (~128).
+    var d = Doc{};
+    try d.add("0 0 0 RG 3 w [1.2 1.2] 0 d\n", .{});
+    for (0..850) |row| {
+        const y = 5.0 + @as(f64, @floatFromInt(row)) * 0.7;
+        for (0..500) |col| {
+            const x = @as(f64, @floatFromInt(col)) * 1.2;
+            try d.add("{d:.1} {d:.1} m {d:.1} {d:.1} l\n", .{ x, y, x + 1.2, y });
+        }
+    }
+    try d.add("S\n", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    try std.testing.expect(img[(100 * 200 + 100) * 3] <= 15);
+}
+
+test "contenido: B con /ca 0.5 y /CA 0.5 en path > 32768 puntos mezcla el solape como un objeto" {
+    // Polígono cerrado [100,100]..[500,500] con 34.000 vértices (> bigpath.SPILL_PTS = 32768).
+    // Relleno rojo y trazo azul ancho (60 pt = 20 px), ambos al 50 %: en el borde donde se pisan
+    // solo debe verse el azul al 50 % sobre blanco (128, 128, 255), sin rojo por debajo.
+    var d = Doc{};
+    try d.add("/G gs 1 0 0 rg 0 0 1 RG 60 w\n", .{});
+    const N = 8500;
+    try d.add("100 100 m\n", .{});
+    for (1..N + 1) |i| try d.add("{d:.3} 100 l\n", .{100.0 + 400.0 * @as(f64, @floatFromInt(i)) / N});
+    for (1..N + 1) |i| try d.add("500 {d:.3} l\n", .{100.0 + 400.0 * @as(f64, @floatFromInt(i)) / N});
+    for (1..N + 1) |i| try d.add("{d:.3} 500 l\n", .{500.0 - 400.0 * @as(f64, @floatFromInt(i)) / N});
+    for (1..N) |i| try d.add("100 {d:.3} l\n", .{500.0 - 400.0 * @as(f64, @floatFromInt(i)) / N});
+    try d.add("h B\n", .{});
+    const img = try d.check("/ExtGState<</G<</ca 0.5/CA 0.5>>>>", "", &.{});
+    defer gpa.free(img);
+    // Interior (solo relleno rojo al 50 % sobre blanco): (255, 128, 128)
+    try expectRgb(img, 100, 100, .{ 255, 128, 128 });
+    // Borde izquierdo (x = 100 pt -> px 33, y = 300 pt -> px 100): solape trazo azul sobre relleno
+    // rojo con knockout -> (128, 128, 255) (sin knockout daría ~(191, 64, 191))
+    try expectRgb(img, 33, 100, .{ 128, 128, 255 });
+}
+
+test "contenido: mosaico con BBox mayor que XStep lejos del origen no pierde franjas" {
+    // Celda desplazada [1000 0 1120 30] (anchura 120 = 4*XStep), con una franja roja al final
+    // [1105 0 15 30]: a 200/600 px/pt, XStep = 10 px y la franja mide 5 px de cada 10.
+    const pat_s = "1 0 0 rg 1105 0 15 30 re f";
+    const pat = std.fmt.comptimePrint(
+        "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[1000 0 1120 30]/XStep 30/YStep 30/Resources<<>>/Length {d}>>\nstream\n{s}\nendstream",
+        .{ pat_s.len, pat_s },
+    );
+    var d = Doc{};
+    try d.add("/Pattern cs /P1 scn 0 0 600 600 re f\n", .{});
+    const img = try d.check("/Pattern<</P1 5 0 R>>", "", &.{pat});
+    defer gpa.free(img);
+    // Aproximadamente la mitad de los píxeles de la fila central deben ser rojos
+    var red_px: usize = 0;
+    for (20..180) |x| {
+        const off = (100 * 200 + x) * 3;
+        if (img[off] > 200 and img[off + 1] < 50 and img[off + 2] < 50) red_px += 1;
+    }
+    try std.testing.expect(red_px >= 60 and red_px <= 100);
+}
+
+test "contenido: streaming de [/ASCIIHexDecode /FlateDecode] en Form supera CONTENT_MEM_CAP" {
+    // Genera un flujo DEFLATE (Huffman fijo) que descomprime a ~260 MiB de espacios +
+    // "1 0 0 rg 0 0 600 600 re f", lo codifica en ASCIIHex y lo mete en un Form XObject.
+    // Sin streaming de ASCIIHex+Flate, getContentOrStream truncaría a 256 MiB y la página saldría blanca.
+    const BitW = struct {
+        out: *std.ArrayList(u8),
+        alloc: std.mem.Allocator,
+        acc: u64 = 0,
+        nb: u6 = 0,
+        fn put(w: *@This(), val: u32, bits: u6) !void {
+            w.acc |= @as(u64, val) << w.nb;
+            w.nb += bits;
+            while (w.nb >= 8) {
+                try w.out.append(w.alloc, @truncate(w.acc));
+                w.acc >>= 8;
+                w.nb -= 8;
+            }
+        }
+        fn putRev(w: *@This(), code: u32, bits: u6) !void {
+            var rev: u32 = 0;
+            var k: u6 = 0;
+            while (k < bits) : (k += 1) rev = (rev << 1) | ((code >> @intCast(k)) & 1);
+            try w.put(rev, bits);
+        }
+        fn lit(w: *@This(), b: u8) !void {
+            // Huffman fijo (RFC 1951 §3.2.6): 0..143 -> 00110000 + b (8 bits, MSB primero)
+            try w.putRev(@as(u32, 0x30) + b, 8);
+        }
+        fn flush(w: *@This()) !void {
+            if (w.nb > 0) try w.out.append(w.alloc, @truncate(w.acc));
+        }
+    };
+    var z: std.ArrayList(u8) = .empty;
+    defer z.deinit(gpa);
+    try z.appendSlice(gpa, &.{ 0x78, 0x01 }); // cabecera zlib
+    var bw = BitW{ .out = &z, .alloc = gpa };
+    try bw.put(1, 1); // BFINAL = 1
+    try bw.put(1, 2); // BTYPE = 01 (Huffman fijo)
+    try bw.lit(' ');
+    // 1.060.000 copias de longitud 258 a distancia 1 = 273.480.000 bytes (~260,8 MiB > 256 MiB)
+    // Símbolo 285 (len=258): código fijo 0b11000101 (8 bits); distancia 1 (sym 0): 00000 (5 bits)
+    for (0..1_060_000) |_| {
+        try bw.putRev(0xC5, 8);
+        try bw.put(0, 5);
+    }
+    const tail = "1 0 0 rg 0 0 600 600 re f\n";
+    for (tail) |ch| try bw.lit(ch);
+    try bw.putRev(0, 7); // fin de bloque (símbolo 256: 0000000)
+    try bw.flush();
+    try z.appendSlice(gpa, &.{ 0, 0, 0, 0 }); // adler32 (ignorado por el inflador)
+
+    const hex_chars = "0123456789ABCDEF";
+    var hex = try gpa.alloc(u8, z.items.len * 2 + 1);
+    defer gpa.free(hex);
+    for (z.items, 0..) |b, i| {
+        hex[i * 2] = hex_chars[b >> 4];
+        hex[i * 2 + 1] = hex_chars[b & 0xF];
+    }
+    hex[z.items.len * 2] = '>';
+
+    const form = try std.fmt.allocPrint(
+        gpa,
+        "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Filter[/ASCIIHexDecode/FlateDecode]/Length {d}>>\nstream\n{s}\nendstream",
+        .{ hex.len, hex },
+    );
+    defer gpa.free(form);
+
+    var d = Doc{};
+    try d.add("/F1 Do\n", .{});
+    const img = try d.check("/XObject<</F1 5 0 R>>", "", &.{form});
+    defer gpa.free(img);
+    try expectRgb(img, 100, 100, .{ 255, 0, 0 });
+}

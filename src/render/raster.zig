@@ -118,11 +118,15 @@ pub const Edges = struct {
     /// grosor, o bordes de sobra para que haya uno en casi cada píxel de su caja. No importa qué
     /// figuras sean ni en cuántos subpaths estén escritas. (Donde no hay solapes da lo mismo.)
     pub fn isThinCloud(e: *const Edges) bool {
-        if ((e.subpaths < 1000 and e.lines.items.len < 4000) or e.perim <= 0) return false;
+        if (e.perim <= 0) return false;
         const mean_w = 2.0 * e.abs_area / e.perim;
-        if (mean_w < 0.5) return true;
         const box = @as(f64, e.maxx - e.minx) * @as(f64, e.maxy - e.miny);
-        return e.perim > 0.7 * box and e.perim < 1e8;
+        if (e.subpaths >= 1000 or e.lines.items.len >= 4000) {
+            if (mean_w < 0.5) return true;
+            return e.perim > 0.7 * box and e.perim < 1e8;
+        }
+        // Tramas o cruces densos más finos que medio píxel con menos de 1000 piezas.
+        return e.subpaths >= 64 and mean_w < 0.5 and box > 0 and e.abs_area > 0.4 * box;
     }
 };
 
@@ -1211,6 +1215,26 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
             // la fase del guion (ISO 32000-1 §8.4.3.6) y promediar on/periodo aclara de más
             // (p. ej. tramos más cortos que el primer guion se pintan enteros, no al 50 %).
             const avg_ok = blk: {
+                // Primer tramo inicial del patrón según dash_phase: los subpaths más cortos que
+                // `remain0` no producen ninguna transición de guion (0 cortes en Stroker.dashed).
+                const n_steps: usize = if (dash.len % 2 == 1) dash.len * 2 else dash.len;
+                const raw_phase = if (std.math.isFinite(style.dash_phase)) style.dash_phase else 0;
+                var phase = @mod(raw_phase, period);
+                if (!std.math.isFinite(phase) or phase < 0 or phase >= period) phase = 0;
+                var d_idx: usize = 0;
+                var d_on = true;
+                var init_it: usize = 0;
+                while (init_it < n_steps) : (init_it += 1) {
+                    const seg = dash[d_idx % dash.len];
+                    if (phase < seg or (d_on and phase == 0)) break;
+                    phase -= seg;
+                    d_idx += 1;
+                    d_on = !d_on;
+                }
+                const remain0 = @max(0.0, dash[d_idx % dash.len] - phase);
+                const eps = 1e-9 * period;
+                const n_steps_f: f64 = @floatFromInt(n_steps);
+
                 const pts = path.pts.items;
                 var pi: usize = 0;
                 var cur: [2]f64 = .{ 0, 0 };
@@ -1218,6 +1242,7 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
                 var sub_len: f64 = 0;
                 var total_len: f64 = 0;
                 var short_len: f64 = 0;
+                var est_transitions: f64 = 0;
                 var has_sub = false;
                 const thresh = 8.0 * period;
                 for (path.verbs.items) |v| switch (v) {
@@ -1225,6 +1250,9 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
                         if (has_sub) {
                             total_len += sub_len;
                             if (sub_len < thresh) short_len += sub_len;
+                            if (sub_len > remain0 + eps) {
+                                est_transitions += @ceil((sub_len - remain0) / period) * n_steps_f;
+                            }
                         }
                         cur = pts[pi];
                         start = cur;
@@ -1251,6 +1279,9 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
                             sub_len += dist(cur, start);
                             total_len += sub_len;
                             if (sub_len < thresh) short_len += sub_len;
+                            if (sub_len > remain0 + eps) {
+                                est_transitions += @ceil((sub_len - remain0) / period) * n_steps_f;
+                            }
                             sub_len = 0;
                             has_sub = false;
                         }
@@ -1260,9 +1291,12 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
                 if (has_sub) {
                     total_len += sub_len;
                     if (sub_len < thresh) short_len += sub_len;
+                    if (sub_len > remain0 + eps) {
+                        est_transitions += @ceil((sub_len - remain0) / period) * n_steps_f;
+                    }
                 }
                 if (!(total_len > 0) or !std.math.isFinite(total_len)) break :blk true;
-                if (short_len > 0.05 * total_len and total_len <= 200_000.0 * period) break :blk false;
+                if (short_len > 0.05 * total_len and est_transitions <= 1_500_000.0) break :blk false;
                 break :blk true;
             };
             if (avg_ok) {
@@ -1497,13 +1531,14 @@ const Stroker = struct {
             const r = v.toRect();
             break :blk .{ .x0 = r.x0 - g, .y0 = r.y0 - g, .x1 = r.x1 + g, .y1 = r.y1 + g };
         } else null;
+        const eps_tail = 1e-12 * total;
         var i: usize = 1;
         while (i < n) : (i += 1) {
             var a = pts[i - 1];
             const b = pts[i % pts.len];
             var len = dist(a, b);
             if (!std.math.isFinite(len)) continue;
-            while (len > remain) {
+            while (len > remain + (if (remain > 0) eps_tail else 0.0)) {
                 if (!on and len > 4 * total) if (view) |v| {
                     const skip = @floor(s.hidden(a, b, v) * len / total - 2) * total;
                     if (skip > 0 and std.math.isFinite(skip)) {
@@ -1536,7 +1571,7 @@ const Stroker = struct {
                 s.dash_left -= 1;
                 if (s.dash_left == 0) return; // patrón degenerado
             }
-            remain -= len;
+            remain = @max(0.0, remain - len);
             if (on) try cur.append(s.gpa, b);
         }
         if (on and cur.items.len >= 2) try s.polyline(cur.items, false);
@@ -1753,15 +1788,13 @@ test "fill rect simple" {
 /// enormes, donde los tramos se cruzan en casi cada píxel, la estimada con thinFinish.
 /// Trazados enormes: por bandas de filas en paralelo. Cada banda recorre los tramos en el mismo
 /// orden y solo suma lo que cae en sus filas, así que cada píxel acumula exactamente lo mismo.
-/// Estadísticas de orientación de segmentos (armónicos 2θ y 4θ, sin trigonometría): distingue
-/// tramas ordenadas (líneas paralelas o cuadrículas perpendiculares, que no se cruzan al azar
-/// y deben sumar su tinta hasta 1) de marañas caóticas donde los tramos se pisan en todos los ángulos.
+/// Estadísticas de orientación de segmentos (armónico 2θ, sin trigonometría): distingue
+/// tramas paralelas (una sola orientación, que no se cruzan entre sí y deben sumar su tinta
+/// hasta 1) de cuadrículas cruzadas o marañas donde los tramos se pisan en cada píxel.
 pub const DirStats = struct {
     len: f64 = 0,
     c2: f64 = 0,
     s2: f64 = 0,
-    c4: f64 = 0,
-    s4: f64 = 0,
     cur: [2]f64 = .{ 0, 0 },
     start: [2]f64 = .{ 0, 0 },
 
@@ -1772,13 +1805,9 @@ pub const DirStats = struct {
         const inv = 1.0 / l2;
         const cos2 = (dx * dx - dy * dy) * inv;
         const sin2 = (2.0 * dx * dy) * inv;
-        const cos4 = cos2 * cos2 - sin2 * sin2;
-        const sin4 = 2.0 * cos2 * sin2;
         d.len += l;
         d.c2 += l * cos2;
         d.s2 += l * sin2;
-        d.c4 += l * cos4;
-        d.s4 += l * sin4;
     }
 
     pub fn addPath(d: *DirStats, path: *const Path, m: Matrix) void {
@@ -1812,8 +1841,7 @@ pub const DirStats = struct {
     pub fn isHatch(d: DirStats) bool {
         if (!(d.len > 0)) return false;
         const r2 = std.math.hypot(d.c2, d.s2) / d.len;
-        const r4 = std.math.hypot(d.c4, d.s4) / d.len;
-        return r2 >= 0.85 or r4 >= 0.85;
+        return r2 >= 0.85;
     }
 };
 
@@ -1921,7 +1949,7 @@ pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f
 }
 
 /// Verbos como mínimo para repartir thinStroke en bandas; tamaño de trozo y de banda.
-const THIN_PAR_MIN = 16384;
+pub const THIN_PAR_MIN = 16384;
 
 /// Acumulación dispersa para `thinStroke` cuando el lienzo es grande y hay pocos verbos.
 /// Agrupa las muestras por fila en O(N + h) preservando el orden original de suma (idéntico bit a bit
@@ -2643,4 +2671,17 @@ test "raster: los guiones que no se ven se saltan y los demás quedan donde esta
     try std.testing.expect(sum > 200);
     try std.testing.expect(dif <= 2); // (algún centro justo en un borde)
     try std.testing.expect(lines[1] * 20 < lines[0]);
+}
+
+test "raster: DirStats distingue trama paralela de cuadrícula cruzada" {
+    var par = DirStats{};
+    for (0..100) |_| par.addSeg(100, 0);
+    try std.testing.expect(par.isHatch());
+
+    var grid = DirStats{};
+    for (0..100) |_| {
+        grid.addSeg(100, 0);
+        grid.addSeg(0, 100);
+    }
+    try std.testing.expect(!grid.isHatch());
 }
