@@ -35,7 +35,7 @@ fn rd32(d: []const u8, o: usize) u32 {
 
 /// Convierte un operando de DICT a desplazamiento; los valores absurdos se quedan en 0.
 fn toOff(v: f64) usize {
-    if (!(v >= 0 and v < 1e9)) return 0;
+    if (!std.math.isFinite(v) or v < 0 or v >= 1e9) return 0;
     return @intFromFloat(v);
 }
 
@@ -62,10 +62,9 @@ const Index = struct {
         if (i >= ix.count) return &.{};
         const a = ix.off(i);
         const b = ix.off(i + 1);
-        if (a == 0 or b < a) return &.{};
+        if (a == 0 or b < a or b > ix.d.len - ix.base) return &.{};
         const s = ix.base + a;
         const e = ix.base + b;
-        if (e > ix.d.len) return &.{};
         return ix.d[s..e];
     }
 };
@@ -585,7 +584,7 @@ pub const Font = struct {
 
     /// gid del código `code` de StandardEncoding (para seac).
     fn stdCodeGid(f: *const Font, code: f64) u32 {
-        if (!(code >= 0 and code < 256)) return 0;
+        if (!std.math.isFinite(code) or code < 0 or code >= 256) return 0;
         const sid = std_encoding[@intFromFloat(code)];
         if (sid == 0) return 0;
         return f.gidOfKey(sid);
@@ -856,7 +855,7 @@ const Ctx = struct {
         if (c.sp == 0) return;
         c.sp -= 1;
         const v = c.st[c.sp];
-        if (!(v >= -40000 and v <= 70000)) return;
+        if (!std.math.isFinite(v) or v < -40000 or v > 70000) return;
         const k: i64 = @as(i64, @intFromFloat(v)) + b;
         if (k < 0 or k >= idx.count) return;
         const sub = idx.get(@intCast(k));
@@ -1074,12 +1073,12 @@ const Ctx = struct {
             },
             20 => if (c.need(2)) { // put
                 const idx = c.st[c.sp - 1];
-                if (idx >= 0 and idx < c.trans.len) c.trans[@intFromFloat(idx)] = c.st[c.sp - 2];
+                if (std.math.isFinite(idx) and idx >= 0 and idx < c.trans.len) c.trans[@intFromFloat(idx)] = c.st[c.sp - 2];
                 c.sp -= 2;
             },
             21 => if (c.need(1)) { // get
                 const idx = c.st[c.sp - 1];
-                c.st[c.sp - 1] = if (idx >= 0 and idx < c.trans.len) c.trans[@intFromFloat(idx)] else 0;
+                c.st[c.sp - 1] = if (std.math.isFinite(idx) and idx >= 0 and idx < c.trans.len) c.trans[@intFromFloat(idx)] else 0;
             },
             22 => if (c.need(4)) { // ifelse
                 const s1 = c.st[c.sp - 4];
@@ -1111,14 +1110,14 @@ const Ctx = struct {
                 const v = c.st[c.sp - 1];
                 const below = c.sp - 1;
                 var k: usize = 0;
-                if (v > 0 and v < @as(f64, @floatFromInt(max_stack))) k = @intFromFloat(v);
+                if (std.math.isFinite(v) and v > 0 and v < @as(f64, @floatFromInt(max_stack))) k = @intFromFloat(v);
                 c.st[c.sp - 1] = if (k < below) c.st[below - 1 - k] else 0;
             },
             30 => if (c.need(2)) { // roll
                 const nv = c.st[c.sp - 2];
                 const jv = c.st[c.sp - 1];
                 c.sp -= 2;
-                if (nv >= 1 and nv <= @as(f64, @floatFromInt(c.sp)) and @abs(jv) < 1e6) {
+                if (std.math.isFinite(nv) and std.math.isFinite(jv) and nv >= 1 and nv <= @as(f64, @floatFromInt(c.sp)) and @abs(jv) < 1e6) {
                     const n: usize = @intFromFloat(nv);
                     const j: i64 = @intFromFloat(jv);
                     const sh: usize = @intCast(@mod(j, @as(i64, @intCast(n))));
@@ -1331,7 +1330,7 @@ const Ctx = struct {
                 const nv = c.st[c.sp - 2];
                 c.sp -= 2;
                 var n: usize = 0;
-                if (nv > 0 and nv <= @as(f64, @floatFromInt(c.sp))) n = @intFromFloat(nv);
+                if (std.math.isFinite(nv) and nv > 0 and nv <= @as(f64, @floatFromInt(c.sp))) n = @intFromFloat(nv);
                 const args = c.st[c.sp - n .. c.sp];
                 c.psp = 0;
                 if (num == 1) {
@@ -1900,4 +1899,108 @@ test "findCffTable" {
     try testing.expectEqual(@as(usize, 4), t.len);
     try testing.expectEqual(@as(u8, 1), t[0]);
     try testing.expect(findCffTable("OTTO") == null);
+}
+
+test "charstrings con NaN, Inf y ±1e30 no hacen panic en ReleaseSafe" {
+    const gpa = testing.allocator;
+    const data = try buildTestFont(gpa);
+    defer gpa.free(data);
+    var f = try Font.parse(gpa, data);
+    defer f.deinit(gpa);
+
+    // toOff y stdCodeGid con valores extremos / no finitos
+    const bad_vals = [_]f64{
+        std.math.nan(f64),
+        std.math.inf(f64),
+        -std.math.inf(f64),
+        1e30,
+        -1e30,
+        -1.0,
+    };
+    for (bad_vals) |v| {
+        try testing.expectEqual(@as(usize, 0), toOff(v));
+        try testing.expectEqual(@as(u32, 0), f.stdCodeGid(v));
+    }
+    try testing.expectEqual(@as(u32, 0), f.stdCodeGid(256.0));
+
+    // Secuencias Type 2 que producen +1e36, -1e36, +Inf, -Inf y NaN en la pila:
+    // 28 0x7f 0xff = 32767; 12 27 = dup; 12 24 = mul; 12 14 = neg; 12 11 = sub
+    const mk_big = [_]u8{ 28, 0x7f, 0xff, 12, 27, 12, 24, 12, 27, 12, 24, 12, 27, 12, 24 }; // ~1.15e36
+    const mk_neg_big = mk_big ++ [_]u8{ 12, 14 }; // ~-1.15e36
+    const mk_inf = mk_big ++ [_]u8{ 12, 27, 12, 24, 12, 27, 12, 24, 12, 27, 12, 24, 12, 27, 12, 24 }; // +Inf
+    const mk_ninf = mk_inf ++ [_]u8{ 12, 14 }; // -Inf
+    const mk_nan = mk_inf ++ [_]u8{ 12, 27, 12, 11 }; // Inf - Inf = NaN
+    const producers = [_][]const u8{ &mk_big, &mk_neg_big, &mk_inf, &mk_ninf, &mk_nan };
+
+    var p: Path = .{};
+    defer p.deinit(gpa);
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(gpa);
+
+    for (producers) |prod| {
+        // 1) callsubr (10) y callgsubr (29)
+        for ([_]u8{ 10, 29 }) |op| {
+            cs.clearRetainingCapacity();
+            try cs.appendSlice(gpa, prod);
+            try cs.appendSlice(gpa, &.{ op, 14 });
+            p.reset();
+            var c = Ctx{ .f = &f, .gpa = gpa, .p = &p, .m = .{ 1, 0, 0, 1, 0, 0 }, .fd = &f.fds[0] };
+            try c.run(cs.items, 0);
+        }
+        // 2) roll (12 30) con j = bad y con n = bad
+        cs.clearRetainingCapacity();
+        try cs.appendSlice(gpa, &.{ 140, 141, 142, 142 }); // tres valores + n=3
+        try cs.appendSlice(gpa, prod); // j = bad
+        try cs.appendSlice(gpa, &.{ 12, 30, 14 });
+        p.reset();
+        {
+            var c = Ctx{ .f = &f, .gpa = gpa, .p = &p, .m = .{ 1, 0, 0, 1, 0, 0 }, .fd = &f.fds[0] };
+            try c.run(cs.items, 0);
+        }
+        cs.clearRetainingCapacity();
+        try cs.appendSlice(gpa, &.{ 140, 141, 142 });
+        try cs.appendSlice(gpa, prod); // n = bad
+        try cs.appendSlice(gpa, &.{ 140, 12, 30, 14 }); // j = 1
+        p.reset();
+        {
+            var c = Ctx{ .f = &f, .gpa = gpa, .p = &p, .m = .{ 1, 0, 0, 1, 0, 0 }, .fd = &f.fds[0] };
+            try c.run(cs.items, 0);
+        }
+        // 3) put (12 20), get (12 21), index (12 29)
+        for ([_][2]u8{ .{ 12, 20 }, .{ 12, 21 }, .{ 12, 29 } }) |esc| {
+            cs.clearRetainingCapacity();
+            try cs.appendSlice(gpa, &.{ 140, 141 });
+            try cs.appendSlice(gpa, prod);
+            try cs.appendSlice(gpa, &.{ esc[0], esc[1], 14 });
+            p.reset();
+            var c = Ctx{ .f = &f, .gpa = gpa, .p = &p, .m = .{ 1, 0, 0, 1, 0, 0 }, .fd = &f.fds[0] };
+            try c.run(cs.items, 0);
+        }
+        // 4) seac vía endchar de 4 operandos con bchar/achar = bad
+        cs.clearRetainingCapacity();
+        try cs.appendSlice(gpa, &.{ 139, 139 });
+        try cs.appendSlice(gpa, prod);
+        try cs.appendSlice(gpa, prod);
+        try cs.append(gpa, 14);
+        p.reset();
+        {
+            var c = Ctx{ .f = &f, .gpa = gpa, .p = &p, .m = .{ 1, 0, 0, 1, 0, 0 }, .fd = &f.fds[0] };
+            try c.run(cs.items, 0);
+            if (c.seac) |sa| {
+                _ = f.stdCodeGid(sa[3]);
+                _ = f.stdCodeGid(sa[4]);
+            }
+        }
+    }
+
+    // 5) Type 1 callothersubr (12 16) con n = NaN / Inf / 1e30
+    for (bad_vals) |v| {
+        p.reset();
+        var c = Ctx{ .f = &f, .gpa = gpa, .p = &p, .m = .{ 1, 0, 0, 1, 0, 0 }, .fd = &f.fds[0] };
+        c.push(1);
+        c.push(2);
+        c.push(v); // nv
+        c.push(3); // othersubr#
+        try c.escapeT1(16);
+    }
 }

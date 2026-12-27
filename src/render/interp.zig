@@ -4691,6 +4691,8 @@ pub const Renderer = struct {
         var raw_total: usize = 0;
         var a85_count: usize = 0;
         var a85_total: usize = 0;
+        var ahx_count: usize = 0;
+        var ahx_total: usize = 0;
         for (items) |it| {
             const so = doc.resolve(it);
             if (so != .stream) continue;
@@ -4699,6 +4701,9 @@ pub const Renderer = struct {
             if (isAscii85Flate(doc, s.dict)) {
                 a85_count += 1;
                 a85_total +|= s.raw.len;
+            } else if (isAsciiHexFlate(doc, s.dict)) {
+                ahx_count += 1;
+                ahx_total +|= s.raw.len;
             }
         }
         if (raw_total < min_raw) return false;
@@ -4710,9 +4715,10 @@ pub const Renderer = struct {
             for (owned.items) |o| gpa.free(o);
             owned.deinit(gpa);
         }
-        // Si hay varios trozos ASCII85+Flate grandes (acotados en memoria), descodificar la capa
-        // ASCII85 en paralelo antes de pasar el flujo Flate comprimido a cstream.
+        // Si hay varios trozos ASCII85+Flate o ASCIIHex+Flate grandes (acotados en memoria),
+        // descodificar la capa ASCII en paralelo antes de pasar el flujo Flate comprimido a cstream.
         const A85_BUDGET: usize = 256 << 20;
+        const AHX_BUDGET: usize = 256 << 20;
         var par_a85: ?[]?[]u8 = null;
         defer if (par_a85) |pa| {
             const hgpa = @import("../heap.zig").gpa;
@@ -4746,7 +4752,41 @@ pub const Renderer = struct {
             const job = A85Job{ .raws = raw_a85, .outs = out_a85, .lim = per_lim };
             parallel.forEach(items.len, &job, A85Job.run);
         }
+        var par_ahx: ?[]?[]u8 = null;
+        defer if (par_ahx) |ph| {
+            const hgpa = @import("../heap.zig").gpa;
+            for (ph) |maybe| if (maybe) |buf| hgpa.free(buf);
+            gpa.free(ph);
+        };
+        if (ahx_count >= 2 and ahx_total >= (1 << 20) and ahx_total <= AHX_BUDGET * 2) {
+            const raw_ahx = try gpa.alloc(?[]const u8, items.len);
+            defer gpa.free(raw_ahx);
+            const out_ahx = try gpa.alloc(?[]u8, items.len);
+            @memset(out_ahx, null);
+            par_ahx = out_ahx;
+            const per_lim: usize = @max(@as(usize, 1 << 20), AHX_BUDGET / ahx_count);
+            for (items, 0..) |it, idx| {
+                const so = doc.resolve(it);
+                if (so == .stream and isAsciiHexFlate(doc, so.stream.dict)) {
+                    raw_ahx[idx] = so.stream.raw;
+                } else {
+                    raw_ahx[idx] = null;
+                }
+            }
+            const AhxJob = struct {
+                raws: []const ?[]const u8,
+                outs: []?[]u8,
+                lim: usize,
+                fn run(j: *const @This(), k: usize) void {
+                    const src = j.raws[k] orelse return;
+                    j.outs[k] = filters.asciiHexLimit(@import("../heap.zig").gpa, src, j.lim) catch null;
+                }
+            };
+            const job = AhxJob{ .raws = raw_ahx, .outs = out_ahx, .lim = per_lim };
+            parallel.forEach(items.len, &job, AhxJob.run);
+        }
         var a85_used: usize = 0;
+        var ahx_used: usize = 0;
         for (items, 0..) |it, idx| {
             const so = doc.resolve(it);
             if (so != .stream) continue;
@@ -4766,6 +4806,21 @@ pub const Renderer = struct {
                 if (a85_used >= A85_BUDGET) continue;
                 const dec = filters.ascii85Limit(gpa, s.raw, A85_BUDGET - a85_used) catch continue;
                 a85_used +|= dec.len;
+                try owned.append(gpa, dec);
+                const z = dec[inflate.skipZlibHeader(dec)..];
+                try pieces.append(gpa, .{ .flate = z });
+            } else if (isAsciiHexFlate(doc, s.dict)) {
+                if (par_ahx) |ph| {
+                    if (ph[idx]) |dec| {
+                        const z = dec[inflate.skipZlibHeader(dec)..];
+                        try pieces.append(gpa, .{ .flate = z });
+                        ahx_used +|= dec.len;
+                        continue;
+                    }
+                }
+                if (ahx_used >= AHX_BUDGET) continue;
+                const dec = filters.asciiHexLimit(gpa, s.raw, AHX_BUDGET - ahx_used) catch continue;
+                ahx_used +|= dec.len;
                 try owned.append(gpa, dec);
                 const z = dec[inflate.skipZlibHeader(dec)..];
                 try pieces.append(gpa, .{ .flate = z });
@@ -4813,6 +4868,22 @@ pub const Renderer = struct {
         return true;
     }
 
+    fn isAsciiHexFlate(doc: *Doc, d: Dict) bool {
+        const fo = doc.resolve(d.get("Filter") orelse d.get("F") orelse return false);
+        const a = fo.getArray() orelse return false;
+        if (a.len != 2) return false;
+        const n0 = doc.resolve(a[0]).getName() orelse return false;
+        const n1 = doc.resolve(a[1]).getName() orelse return false;
+        if (!std.mem.eql(u8, n0, "ASCIIHexDecode") and !std.mem.eql(u8, n0, "AHx")) return false;
+        if (!std.mem.eql(u8, n1, "FlateDecode") and !std.mem.eql(u8, n1, "Fl")) return false;
+        const pa = doc.resolve(d.get("DecodeParms") orelse d.get("DP") orelse return true);
+        const parms = if (pa.getArray()) |pp| (if (pp.len > 1) doc.resolve(pp[1]).getDict() else null) else null;
+        if (parms) |p| {
+            if (doc.getInt(p, "Predictor", 1) > 1) return false;
+        }
+        return true;
+    }
+
     fn isUncompressed(doc: *Doc, d: Dict) bool {
         if (doc.crypt != null) return false;
         const fo = doc.resolve(d.get("Filter") orelse d.get("F") orelse return true);
@@ -4824,7 +4895,7 @@ pub const Renderer = struct {
     }
 
     fn isStreamableFilter(doc: *Doc, s: *const Stream) bool {
-        return doc.crypt == null and (isPlainFlate(doc, s.dict) or isAscii85Flate(doc, s.dict));
+        return doc.crypt == null and (isPlainFlate(doc, s.dict) or isAscii85Flate(doc, s.dict) or isAsciiHexFlate(doc, s.dict));
     }
 
     fn isStreamable(doc: *Doc, s: *const Stream) bool {
@@ -6511,9 +6582,19 @@ pub const Ctx = struct {
                 if (try c.strokeTiny()) break :stroke_blk;
                 c.flushSplats();
                 const lw = c.strokeWidth();
-                // trazo muy fino con color liso: tinta directa, sin polígonos
+                // trazo muy fino con color liso: tinta directa, sin polígonos.
+                // En trazados medianos (64..THIN_PAR_MIN verbos) cuyos segmentos se cruzan en
+                // varias orientaciones (p. ej. cuadrículas de 500×500 líneas de 0,2 px), sumar
+                // tinta linealmente satura a negro: se rasterizan con strokePath + solape (unión exacta).
                 const wdev = lw * c.gs.ctm.scale();
-                if (lw > 0 and wdev < c.thinLimit() and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.r.ss == 1) {
+                const use_thin = lw > 0 and wdev < c.thinLimit() and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.r.ss == 1 and blk: {
+                    const nv = r.path.verbs.items.len;
+                    if (nv < 64 or nv >= raster.THIN_PAR_MIN) break :blk true;
+                    var ds = raster.DirStats{};
+                    ds.addPath(&r.path, c.gs.ctm);
+                    break :blk ds.isHatch();
+                };
+                if (use_thin) {
                     const region = c.gs.clip_box.intersect(c.dst.r);
                     const cl_mask: ?*const Mask = switch (try c.clipMaskFor(region)) {
                         .none => break :stroke_blk,
@@ -7529,7 +7610,7 @@ pub const Ctx = struct {
         const dyj = near.int(vy[1]) orelse return false;
         // la copia (0, 0), con su recorte de BBox
         const cell_r = m.transformRect(tl.bbox);
-        if (!(cell_r.x1 - cell_r.x0 < 4096 and cell_r.y1 - cell_r.y0 < 4096)) return false;
+        if (!(cell_r.x1 - cell_r.x0 < 4096 and cell_r.y1 - cell_r.y0 < 4096 and @abs(cell_r.x0) < 1e7 and @abs(cell_r.y0) < 1e7)) return false;
         const R0 = IRect.fromRect(cell_r);
         if (R0.isEmpty()) return false;
         try c.flushCvx();

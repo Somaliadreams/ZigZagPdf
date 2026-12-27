@@ -51,7 +51,14 @@ pub const Tiling = struct {
         const nx = @max(1, @ceil((t.bbox.x1 - t.bbox.x0) / @abs(t.xstep)) + 1);
         const ny = @max(1, @ceil((t.bbox.y1 - t.bbox.y0) / @abs(t.ystep)) + 1);
         if (nx * ny <= MAX_REACH) return .{ @intFromFloat(nx), @intFromFloat(ny) };
-        return .{ @intFromFloat(@min(nx, 8)), @intFromFloat(@min(ny, 8)) };
+        if (nx >= ny) {
+            const ny_c = @min(ny, 32);
+            const nx_c = @min(nx, @max(8, @floor(MAX_REACH / ny_c)));
+            return .{ @intFromFloat(nx_c), @intFromFloat(ny_c) };
+        }
+        const nx_c = @min(nx, 32);
+        const ny_c = @min(ny, @max(8, @floor(MAX_REACH / nx_c)));
+        return .{ @intFromFloat(nx_c), @intFromFloat(ny_c) };
     }
 };
 
