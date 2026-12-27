@@ -1278,7 +1278,7 @@ pub const Splat = struct {
 const SPLAT_BH = 16;
 /// Columnas por casilla al componer la cola: el contenido suele llegar en franjas de pocas filas
 /// (una fila de manzanas, una línea de texto), así que también se reparte a lo ancho.
-const SPLAT_TW = 128;
+const SPLAT_TW = 64;
 /// Peso como máximo antes de vaciar la cola (un splat pesa 1; un relleno, SPLAT_FILL_W).
 const SPLAT_MAX: usize = 1 << 17;
 /// Peso de un relleno en la cola (aplanarlo y rellenarlo cuesta lo que muchos splats).
@@ -1318,6 +1318,7 @@ const SplatBuf = struct {
     /// al componer, los índices de cada banda (en orden) son idx[off[b] .. off[b + 1]] (una
     /// sola lista: con una por banda, cada una se quedaría con su máximo)
     idx: std.ArrayList(u32) = .empty,
+    tags: std.ArrayList(u16) = .empty,
     off: []u32 = &.{},
     fills: std.ArrayList(QFill) = .empty,
     verbs: std.ArrayList(geom.Verb) = .empty,
@@ -1334,6 +1335,7 @@ const SplatBuf = struct {
         b.q.deinit(gpa);
         b.cols.deinit(gpa);
         b.idx.deinit(@import("../heap.zig").gpa);
+        b.tags.deinit(@import("../heap.zig").gpa);
         gpa.free(b.off);
         b.fills.deinit(gpa);
         b.verbs.deinit(gpa);
@@ -4094,14 +4096,46 @@ pub const Renderer = struct {
             }
         };
         const fills = b.fills.items;
+        const hgpa = @import("../heap.zig").gpa;
         @memset(off, 0);
         var total: usize = 0;
-        for (Q) |e| {
-            const t = Tile.of(e, fills, dst.r, nby, ntx);
-            for (t[0]..t[1] + 1) |ty| {
-                for (t[2]..t[3] + 1) |tx| off[ty * ntx + tx + 1] += 1;
+        const can_tag = nb < 0xFFFF;
+        const have_tags = can_tag and (b.tags.resize(hgpa, Q.len) catch null) != null;
+        const rx0 = dst.r.x0;
+        const ry0 = dst.r.y0;
+        const rx1m1 = dst.r.x1 - 1;
+        const ry1m1 = dst.r.y1 - 1;
+        const tw_sh = @ctz(@as(u32, SPLAT_TW));
+        const bh_sh = @ctz(@as(u32, SPLAT_BH));
+        if (have_tags) {
+            const tags = b.tags.items;
+            for (Q, 0..) |e, i| {
+                if (e.col != SPLAT_FILL and e.x >= rx0 and e.x < rx1m1 and e.y >= ry0 and e.y < ry1m1) {
+                    const dx: u32 = @intCast(e.x - rx0);
+                    const dy: u32 = @intCast(e.y - ry0);
+                    if ((dx & (SPLAT_TW - 1)) < SPLAT_TW - 1 and (dy & (SPLAT_BH - 1)) < SPLAT_BH - 1) {
+                        const k = (@as(usize, dy) >> bh_sh) * ntx + (@as(usize, dx) >> tw_sh);
+                        tags[i] = @intCast(k);
+                        off[k + 1] += 1;
+                        total += 1;
+                        continue;
+                    }
+                }
+                tags[i] = 0xFFFF;
+                const t = Tile.of(e, fills, dst.r, nby, ntx);
+                for (t[0]..t[1] + 1) |ty| {
+                    for (t[2]..t[3] + 1) |tx| off[ty * ntx + tx + 1] += 1;
+                }
+                total += (t[1] + 1 - t[0]) * (t[3] + 1 - t[2]);
             }
-            total += (t[1] + 1 - t[0]) * (t[3] + 1 - t[2]);
+        } else {
+            for (Q) |e| {
+                const t = Tile.of(e, fills, dst.r, nby, ntx);
+                for (t[0]..t[1] + 1) |ty| {
+                    for (t[2]..t[3] + 1) |tx| off[ty * ntx + tx + 1] += 1;
+                }
+                total += (t[1] + 1 - t[0]) * (t[3] + 1 - t[2]);
+            }
         }
         for (0..nb) |k| off[k + 1] += off[k];
         if (prof_on) {
@@ -4111,10 +4145,10 @@ pub const Renderer = struct {
             _ = qstat[3].fetchAdd(1, .monotonic);
         }
         const big = std.math.maxInt(i32);
-        b.idx.resize(@import("../heap.zig").gpa, total) catch {
+        b.idx.resize(hgpa, total) catch {
             // sin memoria para los índices: todo en este hilo, en orden
             var edges = raster.Edges{};
-            defer edges.deinit(@import("../heap.zig").gpa);
+            defer edges.deinit(hgpa);
             const all = IRect{ .x0 = -big, .y0 = -big, .x1 = big, .y1 = big };
             for (Q) |e| {
                 if (hi) |h| {
@@ -4123,18 +4157,39 @@ pub const Renderer = struct {
                         continue;
                     }
                 }
-                compositeEntry(dst, b, e, all, &edges, @import("../heap.zig").gpa);
+                compositeEntry(dst, b, e, all, &edges, hgpa);
             }
             return;
         };
         // posiciones de llenado: off[k] avanza y luego se rehace restando
-        for (Q, 0..) |e, i| {
-            const t = Tile.of(e, fills, dst.r, nby, ntx);
-            for (t[0]..t[1] + 1) |ty| {
-                for (t[2]..t[3] + 1) |tx| {
-                    const k = ty * ntx + tx;
-                    b.idx.items[off[k]] = @intCast(i);
-                    off[k] += 1;
+        if (have_tags) {
+            const tags = b.tags.items;
+            const idxs = b.idx.items;
+            for (Q, 0..) |e, i| {
+                const tg = tags[i];
+                if (tg != 0xFFFF) {
+                    idxs[off[tg]] = @intCast(i);
+                    off[tg] += 1;
+                    continue;
+                }
+                const t = Tile.of(e, fills, dst.r, nby, ntx);
+                for (t[0]..t[1] + 1) |ty| {
+                    for (t[2]..t[3] + 1) |tx| {
+                        const k = ty * ntx + tx;
+                        idxs[off[k]] = @intCast(i);
+                        off[k] += 1;
+                    }
+                }
+            }
+        } else {
+            for (Q, 0..) |e, i| {
+                const t = Tile.of(e, fills, dst.r, nby, ntx);
+                for (t[0]..t[1] + 1) |ty| {
+                    for (t[2]..t[3] + 1) |tx| {
+                        const k = ty * ntx + tx;
+                        b.idx.items[off[k]] = @intCast(i);
+                        off[k] += 1;
+                    }
                 }
             }
         }
@@ -4217,34 +4272,35 @@ pub const Renderer = struct {
 
     /// Compone un splat en el acumulador de 16 bits por canal (evita el estancamiento de redondeo
     /// de 8 bits cuando se superponen muchos puntos de baja opacidad).
-    fn compositeSplatHi(dst: *Pixmap, hi: []u16, cols: []const [3]f32, e: Splat, cell: IRect) void {
+    inline fn compositeSplatHi(dst: *Pixmap, hi: []u16, cols: []const [3]f32, e: Splat, cell: IRect) void {
+        const V4 = @Vector(4, f32);
         const rgb = cols[e.col];
-        const r16 = rgb[0] * 65535.0;
-        const g16 = rgb[1] * 65535.0;
-        const b16 = rgb[2] * 65535.0;
+        const src_v: V4 = .{ rgb[0] * 65535.0, rgb[1] * 65535.0, rgb[2] * 65535.0, 65535.0 };
+        const zero: V4 = @splat(0);
+        const maxv: V4 = @splat(65535.0);
+        const half: V4 = @splat(0.5);
         const w = dst.r.w();
+        const drt_opt = dst.dirty;
         inline for (0..4) |k| {
             const a = e.a[k];
             const py = e.y + @as(i32, k / 2);
             const px = e.x + @as(i32, k % 2);
             if (a > 0 and py >= cell.y0 and py < cell.y1 and px >= cell.x0 and px < cell.x1) {
                 const yi: usize = @intCast(py - dst.r.y0);
-                if (dst.dirty) |drt| {
+                if (drt_opt) |drt| {
                     if (@atomicLoad(u8, &drt[yi], .monotonic) == 0) @atomicStore(u8, &drt[yi], 1, .monotonic);
                 }
                 const off = (yi * w + @as(usize, @intCast(px - dst.r.x0))) * 4;
                 const d = hi[off..][0..4];
                 if (a >= 1) {
-                    d[0] = @intFromFloat(std.math.clamp(r16 + 0.5, 0, 65535));
-                    d[1] = @intFromFloat(std.math.clamp(g16 + 0.5, 0, 65535));
-                    d[2] = @intFromFloat(std.math.clamp(b16 + 0.5, 0, 65535));
-                    d[3] = 65535;
+                    const out = @min(@max(src_v + half, zero), maxv);
+                    d.* = @as(@Vector(4, u16), @intFromFloat(out));
                 } else {
-                    const inv = 1 - a;
-                    d[0] = @intFromFloat(std.math.clamp(r16 * a + @as(f32, @floatFromInt(d[0])) * inv + 0.5, 0, 65535));
-                    d[1] = @intFromFloat(std.math.clamp(g16 * a + @as(f32, @floatFromInt(d[1])) * inv + 0.5, 0, 65535));
-                    d[2] = @intFromFloat(std.math.clamp(b16 * a + @as(f32, @floatFromInt(d[2])) * inv + 0.5, 0, 65535));
-                    d[3] = @intFromFloat(std.math.clamp(65535.0 * a + @as(f32, @floatFromInt(d[3])) * inv + 0.5, 0, 65535));
+                    const dv: V4 = @floatFromInt(@as(@Vector(4, u16), d.*));
+                    const va: V4 = @splat(a);
+                    const vi: V4 = @splat(1 - a);
+                    const out = @min(@max(src_v * va + dv * vi + half, zero), maxv);
+                    d.* = @as(@Vector(4, u16), @intFromFloat(out));
                 }
             }
         }
