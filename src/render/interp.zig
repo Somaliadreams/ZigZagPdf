@@ -89,6 +89,8 @@ pub const Recording = struct {
     planes: std.ArrayList([3]f64) = .empty,
     /// tiene copias de otras grabaciones: solo vale con el lienzo virtual
     has_inst: bool = false,
+    /// hojas estimadas que expande esta grabación (cota contra DAGs exponenciales)
+    weight: u64 = 0,
     /// copiada a Renderer.gfills[g0..g1] mientras Renderer.ggen == ggen
     g0: u32 = 0,
     g1: u32 = 0,
@@ -878,6 +880,8 @@ fn tnow() i128 {
 pub const MAX_FORMS: usize = 1 << 20;
 pub const MAX_PATTERNS: usize = 4096;
 pub const MAX_TILE_EVALS: usize = 65_536;
+pub const MAX_T3_GLYPHS: usize = 250_000;
+pub const MAX_Q_DEPTH: usize = 4096;
 const CONTENT_MEM_CAP: usize = 256 << 20;
 
 pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
@@ -1489,6 +1493,8 @@ pub const Renderer = struct {
     patterns_left: usize = MAX_PATTERNS,
     /// Evaluaciones directas de contenido de mosaico restantes en esta página (corta DAGs exponenciales)
     tile_evals_left: usize = MAX_TILE_EVALS,
+    /// Glifos Type 3 sin caché restantes en esta página (corta DAGs exponenciales en Type 3)
+    t3_left: usize = MAX_T3_GLYPHS,
     /// muestras por píxel y eje del dibujo en curso (>1: muestreo por centro, sin suavizar)
     ss: f64 = 1,
     /// calculando la media de una celda: los mosaicos de dentro usan también su media
@@ -2378,13 +2384,20 @@ pub const Renderer = struct {
         }
     };
 
+    const MAX_BAND_STEPS: usize = 1_000_000;
+    const MAX_BAND_LEAVES: usize = 65_536;
+    const MAX_BAND_PLANES: usize = 131_072;
+    const MAX_REC_WEIGHT: u64 = 16_000_000;
+
     /// Pinta un relleno aplazado (o la copia de grabación que es) en `dst`, solo dentro de `reg`.
     /// `stack`: memoria de trabajo para los semiplanos de las copias anidadas.
     fn drawOne(dst: *Pixmap, f: *const DFill, lines: []const raster.Line, planes: []const [3]f64, gr: Groups, reg: IRect, stack: *std.ArrayList([3]f64)) !void {
-        return drawOneX(1, dst, f, lines, planes, gr, reg, 0, 0, stack);
+        var budget: usize = MAX_BAND_STEPS;
+        return drawOneX(1, dst, f, lines, planes, gr, reg, 0, 0, stack, &budget);
     }
 
-    fn drawOneX(comptime HX: comptime_int, dst: *Pixmap, f: *const DFill, lines: []const raster.Line, planes: []const [3]f64, gr: Groups, reg: IRect, sx: f32, sy: f32, stack: *std.ArrayList([3]f64)) !void {
+    fn drawOneX(comptime HX: comptime_int, dst: *Pixmap, f: *const DFill, lines: []const raster.Line, planes: []const [3]f64, gr: Groups, reg: IRect, sx: f32, sy: f32, stack: *std.ArrayList([3]f64), budget: *usize) !void {
+        if (budget.* == 0) return;
         const hgpa = @import("../heap.zig").gpa;
         stack.clearRetainingCapacity();
         if (sx != 0 or sy != 0) {
@@ -2395,8 +2408,9 @@ pub const Renderer = struct {
             try stack.appendSlice(hgpa, planes[f.p0..f.p1]);
         }
         if (f.inst) {
-            return drawItemsX(HX, dst, gr, f.l0, f.l1, f.dx + sx, f.dy + sy, stack, 0, reg);
+            return drawItemsX(HX, dst, gr, f.l0, f.l1, f.dx + sx, f.dy + sy, stack, 0, reg, budget);
         }
+        budget.* -= 1;
         const pl: []const [3]f64 = if (sx != 0 or sy != 0) stack.items else planes[f.p0..f.p1];
         const d = FillDesc{
             .lines = lines[f.l0..f.l1],
@@ -2419,7 +2433,7 @@ pub const Renderer = struct {
     /// los semiplanos stack[lvl..] (ya desplazados) como recorte: lo mismo que haría
     /// replayDeferred con cada relleno (los que quedan fuera de algún semiplano no se pintan; a
     /// cada uno solo le llegan los que cortan su caja), anidando las copias de dentro.
-    fn drawItemsX(comptime HX: comptime_int, dst: *Pixmap, gr: Groups, g0: u32, g1: u32, dx: f32, dy: f32, stack: *std.ArrayList([3]f64), lvl: usize, reg: IRect) error{OutOfMemory}!void {
+    fn drawItemsX(comptime HX: comptime_int, dst: *Pixmap, gr: Groups, g0: u32, g1: u32, dx: f32, dy: f32, stack: *std.ArrayList([3]f64), lvl: usize, reg: IRect, budget: *usize) error{OutOfMemory}!void {
         const hgpa = @import("../heap.zig").gpa;
         const ry0: f32 = @floatFromInt(reg.y0);
         const ry1: f32 = @floatFromInt(reg.y1);
@@ -2429,6 +2443,8 @@ pub const Renderer = struct {
         defer stack.shrinkRetainingCapacity(top);
         var gi = g0;
         items: while (gi < g1) {
+            if (budget.* == 0) return;
+            budget.* -= 1;
             const it = &gr.items[gi];
             // tanda en trapecios: de una vez, con la caja de toda ella
             const run = it.c1 > it.c0 and dst.dither;
@@ -2471,7 +2487,7 @@ pub const Renderer = struct {
                 }
             }
             if (it.inst) {
-                try drawItemsX(HX, dst, gr, it.l0, it.l1, dx + it.dx, dy + it.dy, stack, top, reg);
+                try drawItemsX(HX, dst, gr, it.l0, it.l1, dx + it.dx, dy + it.dy, stack, top, reg, budget);
                 continue;
             }
             if (run) {
@@ -3104,7 +3120,8 @@ pub const Renderer = struct {
 
     /// Recolecta una vez por banda las hojas visibles de un árbol de instancias (con margen
     /// ±0.5 muestras para que sirva para todos los desplazamientos subpíxel en orden exacto).
-    fn collectItems(leaves: *std.ArrayList(BandLeaf), lplanes: *std.ArrayList([3]f64), gr: Groups, g0: u32, g1: u32, dx: f32, dy: f32, stack: *std.ArrayList([3]f64), lvl: usize, reg: IRect, pad_reg: IRect) error{OutOfMemory}!void {
+    /// Devuelve false si supera las cotas por banda (entonces se pinta en streaming con O(profundidad)).
+    fn collectItems(leaves: *std.ArrayList(BandLeaf), lplanes: *std.ArrayList([3]f64), gr: Groups, g0: u32, g1: u32, dx: f32, dy: f32, stack: *std.ArrayList([3]f64), lvl: usize, reg: IRect, pad_reg: IRect, budget: *usize) error{OutOfMemory}!bool {
         const hgpa = @import("../heap.zig").gpa;
         const ry0: f32 = @floatFromInt(pad_reg.y0);
         const ry1: f32 = @floatFromInt(pad_reg.y1);
@@ -3114,6 +3131,8 @@ pub const Renderer = struct {
         defer stack.shrinkRetainingCapacity(top);
         var gi = g0;
         items: while (gi < g1) {
+            if (budget.* == 0 or leaves.items.len >= MAX_BAND_LEAVES or lplanes.items.len >= MAX_BAND_PLANES) return false;
+            budget.* -= 1;
             const it_idx = gi;
             const it = &gr.items[gi];
             const run = it.c1 > it.c0;
@@ -3163,11 +3182,14 @@ pub const Renderer = struct {
                 }
             }
             if (it.inst) {
-                try collectItems(leaves, lplanes, gr, it.l0, it.l1, dx + it.dx, dy + it.dy, stack, top, reg, pad_reg);
+                if (!try collectItems(leaves, lplanes, gr, it.l0, it.l1, dx + it.dx, dy + it.dy, stack, top, reg, pad_reg, budget)) return false;
                 continue;
             }
             const lp0: u32 = @intCast(lplanes.items.len);
-            if (stack.items.len > top) try lplanes.appendSlice(hgpa, stack.items[top..]);
+            if (stack.items.len > top) {
+                if (lplanes.items.len + (stack.items.len - top) > MAX_BAND_PLANES) return false;
+                try lplanes.appendSlice(hgpa, stack.items[top..]);
+            }
             try leaves.append(hgpa, .{
                 .idx = it_idx,
                 .dx = dx,
@@ -3178,6 +3200,7 @@ pub const Renderer = struct {
                 .kind = if (run) .trap else .gfill,
             });
         }
+        return true;
     }
 
     /// Como drawReduce, pero evalúa todos los desplazamientos subpíxel en una sola pasada por
@@ -3288,13 +3311,15 @@ pub const Renderer = struct {
                 @memset(acc, 0);
                 // Con varios desplazamientos, aplanar las hojas de la banda una sola vez evita
                 // recorrer el árbol de instancias y recortar cajas en cada pasada.
-                if (j.shifts.len > 1) {
+                var use_flat = j.shifts.len > 1;
+                if (use_flat) {
                     const leaves = &j.leaf_lists[wk];
                     const lplanes = &j.plane_lists[wk];
                     const stack = &j.stacks[wk];
                     leaves.clearRetainingCapacity();
                     lplanes.clearRetainingCapacity();
                     const pad_reg = IRect{ .x0 = band.x0 - 1, .y0 = band.y0 - 1, .x1 = band.x1 + 1, .y1 = band.y1 + 1 };
+                    var col_budget: usize = MAX_BAND_STEPS;
                     for (j.idx[j.cnt[bi]..j.cnt[bi + 1]]) |fi| {
                         const f = &j.fills[fi];
                         const reg = f.region.intersect(band);
@@ -3305,11 +3330,19 @@ pub const Renderer = struct {
                                 j.failed.store(true, .monotonic);
                                 return;
                             };
-                            collectItems(leaves, lplanes, j.gr, f.l0, f.l1, f.dx, f.dy, stack, 0, reg, pad_reg) catch {
+                            const ok = collectItems(leaves, lplanes, j.gr, f.l0, f.l1, f.dx, f.dy, stack, 0, reg, pad_reg, &col_budget) catch {
                                 j.failed.store(true, .monotonic);
                                 return;
                             };
+                            if (!ok) {
+                                use_flat = false;
+                                break;
+                            }
                         } else {
+                            if (leaves.items.len >= MAX_BAND_LEAVES or lplanes.items.len + (f.p1 - f.p0) > MAX_BAND_PLANES) {
+                                use_flat = false;
+                                break;
+                            }
                             const lp0: u32 = @intCast(lplanes.items.len);
                             if (f.p1 > f.p0) lplanes.appendSlice(hgpa, j.planes[f.p0..f.p1]) catch {
                                 j.failed.store(true, .monotonic);
@@ -3329,6 +3362,15 @@ pub const Renderer = struct {
                             };
                         }
                     }
+                    if (!use_flat) {
+                        leaves.clearRetainingCapacity();
+                        lplanes.clearRetainingCapacity();
+                    }
+                }
+                if (use_flat) {
+                    const leaves = &j.leaf_lists[wk];
+                    const lplanes = &j.plane_lists[wk];
+                    const stack = &j.stacks[wk];
                     var pbuf: [32][3]f64 = undefined;
                     for (j.shifts) |sh| {
                         @memset(pix.data, 0);
@@ -3401,11 +3443,13 @@ pub const Renderer = struct {
                 } else {
                     for (j.shifts) |sh| {
                         @memset(pix.data, 0);
+                        var band_budget: usize = MAX_BAND_STEPS;
                         for (j.idx[j.cnt[bi]..j.cnt[bi + 1]]) |fi| {
+                            if (band_budget == 0) break;
                             const f = &j.fills[fi];
                             const reg = f.region.intersect(band);
                             if (reg.isEmpty()) continue;
-                            drawOneX(HX, &pix, f, j.lines, j.planes, j.gr, reg, sh[0], sh[1], &j.stacks[wk]) catch j.failed.store(true, .monotonic);
+                            drawOneX(HX, &pix, f, j.lines, j.planes, j.gr, reg, sh[0], sh[1], &j.stacks[wk], &band_budget) catch j.failed.store(true, .monotonic);
                         }
                         for (0..rows) |ry| {
                             accumReducedX(HX, pix.data[ry * S * bw_u * 4 ..], bw_u * 4, j.w, acc[ry * j.w * 4 ..][0 .. j.w * 4]);
@@ -4333,10 +4377,14 @@ pub const Renderer = struct {
 
     pub fn ocVisible(r: *Renderer, obj: Obj) bool {
         r.initOC();
-        if (!r.oc_base_off and r.oc_off.count() == 0) return true;
         const ro = r.doc.resolve(obj);
         if (ro.getDict()) |d| {
             if (r.doc.getDictKey(d, "Type").isName("OCMD")) {
+                if (d.get("VE")) |ve| {
+                    var ctx = VeCtx{ .r = r };
+                    defer ctx.deinit();
+                    return ctx.eval(ve, 0);
+                }
                 const pol = r.doc.getDictKey(d, "P").getName() orelse "AnyOn";
                 const ocgs_raw = d.get("OCGs") orelse return true;
                 var total: usize = 0;
@@ -4360,9 +4408,65 @@ pub const Renderer = struct {
                 return on_cnt > 0;
             }
         }
+        if (!r.oc_base_off and r.oc_off.count() == 0) return true;
         if (obj == .ref) return r.ocgNumVisible(obj.ref.num);
         return true;
     }
+
+    const VeCtx = struct {
+        r: *Renderer,
+        visits_left: usize = 4096,
+        memo: std.AutoHashMapUnmanaged(u32, bool) = .empty,
+        active: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+        fn deinit(self: *VeCtx) void {
+            self.memo.deinit(self.r.gpa);
+            self.active.deinit(self.r.gpa);
+        }
+
+        fn eval(self: *VeCtx, obj: Obj, depth: u32) bool {
+            if (depth > 64 or self.visits_left == 0) return true;
+            self.visits_left -= 1;
+            const ref_num: u32 = if (obj == .ref) obj.ref.num else 0;
+            if (ref_num != 0) {
+                if (self.memo.get(ref_num)) |cached| return cached;
+                if (self.active.contains(ref_num)) return true; // corta ciclos
+            }
+            const res = self.r.doc.resolve(obj);
+            if (res.getArray()) |arr| {
+                if (arr.len == 0) return true;
+                if (ref_num != 0) self.active.put(self.r.gpa, ref_num, {}) catch {};
+                defer if (ref_num != 0) {
+                    _ = self.active.remove(ref_num);
+                };
+                const op = self.r.doc.resolve(arr[0]).getName() orelse return true;
+                var val: bool = true;
+                if (std.mem.eql(u8, op, "Not")) {
+                    val = if (arr.len >= 2) !self.eval(arr[1], depth + 1) else true;
+                } else if (std.mem.eql(u8, op, "And")) {
+                    val = true;
+                    for (arr[1..]) |it| {
+                        if (!self.eval(it, depth + 1)) {
+                            val = false;
+                            break;
+                        }
+                    }
+                } else if (std.mem.eql(u8, op, "Or")) {
+                    val = false;
+                    for (arr[1..]) |it| {
+                        if (self.eval(it, depth + 1)) {
+                            val = true;
+                            break;
+                        }
+                    }
+                }
+                if (ref_num != 0) self.memo.put(self.r.gpa, ref_num, val) catch {};
+                return val;
+            }
+            if (ref_num != 0) return self.r.ocgNumVisible(ref_num);
+            return true;
+        }
+    };
 
     pub fn getContent(r: *Renderer, s: *const Stream) []const u8 {
         if (s.ref.num != 0) {
@@ -4729,6 +4833,7 @@ pub const Renderer = struct {
         r.forms_left = MAX_FORMS;
         r.patterns_left = MAX_PATTERNS;
         r.tile_evals_left = MAX_TILE_EVALS;
+        r.t3_left = MAX_T3_GLYPHS;
         r.tile_copies = 0;
         // Reiniciar los contadores de uso de la caché de grupos por página: así un segundo dibujo
         // de la misma página con el documento abierto toma exactamente el mismo camino (1.ª vez
@@ -5017,6 +5122,8 @@ pub const Ctx = struct {
     res: Dict,
     gs: GState,
     stack: std.ArrayList(GState) = .empty,
+    /// `q` que superaron MAX_Q_DEPTH (para emparejar los `Q` correspondientes sin perder el equilibrio)
+    q_overflow: u32 = 0,
     base: Matrix,
     t: TextObj = .{},
     /// contornos de los glifos mostrados con los modos de texto 4 a 7 desde BT (text.clipGlyph)
@@ -5195,12 +5302,20 @@ pub const Ctx = struct {
     }
 
     fn pushState(c: *Ctx) !void {
+        if (c.stack.items.len >= MAX_Q_DEPTH) {
+            c.q_overflow +|= 1;
+            return;
+        }
         var g = c.gs;
         retainState(&g);
         try c.stack.append(c.r.gpa, g);
     }
 
     fn popState(c: *Ctx) void {
+        if (c.q_overflow > 0) {
+            c.q_overflow -= 1;
+            return;
+        }
         const g = c.stack.pop() orelse return;
         c.releaseState(&c.gs);
         c.gs = g;
@@ -7284,9 +7399,12 @@ pub const Ctx = struct {
                 }
             }
         };
+        const w_child: u64 = @max(1, if (rec.weight > 0) rec.weight else @as(u64, rec.fills.items.len));
         var it = r.rec;
         while (it) |rc| : (it = rc.parent) {
             if (rc.dst != c.dst or rc.bad) continue;
+            if (rc.weight >= Renderer.MAX_REC_WEIGHT) continue;
+            rc.weight +|= w_child;
             const p0: u32 = @intCast(rc.planes.items.len);
             try rc.planes.appendSlice(r.gpa, cut[0..ncut]);
             try rc.fills.append(r.gpa, .{ .l0 = rec.g0, .l1 = rec.g1, .rule = .nonzero, .rgb = .{ 0, 0, 0 }, .alpha = 1, .bb = bb, .subpaths = 0, .abs_area = 0, .perim = 0, .inst = true, .dx = dx, .dy = dy, .p0 = p0, .p1 = @intCast(rc.planes.items.len) });
@@ -10648,7 +10766,8 @@ pub const Ctx = struct {
                 if (cs.ncomps() <= nn) bc = cs.toRGB(v[0..nn]);
             }
         }
-        const outside: u8 = if (lum) lumByte(bc) else 0;
+        const tr = if (smd.get("TR")) |t| (if (doc.resolve(t).isName("Identity")) null else r.getFunction(t)) else null;
+        const outside: u8 = if (lum) maskVal(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]) }, tr) else maskAlpha(0, tr);
         const mask = try Mask.init(r.gpa, region, outside);
         errdefer mask.deinit(r.gpa);
         if (!region.isEmpty()) {
@@ -10656,7 +10775,6 @@ pub const Ctx = struct {
             const m = c.formMatrix(d).mul(ctm);
             const bbox = readRect(doc, d.get("BBox") orelse .null) orelse Rect{ .x0 = -1e9, .y0 = -1e9, .x1 = 1e9, .y1 = 1e9 };
             const res = if (d.get("Resources")) |ro| (doc.resolve(ro).getDict() orelse cres) else cres;
-            const tr = if (smd.get("TR")) |t| (if (doc.resolve(t).isName("Identity")) null else r.getFunction(t)) else null;
             if (lum and r.depth < 48 and try c.shadingMask(mask, gs_, m, bbox, res, bc, tr)) {
                 const k = try r.gpa.create(Clip);
                 k.* = .{ .mask = mask };
@@ -10699,7 +10817,11 @@ pub const Ctx = struct {
                 defer r.depth -= 1;
                 if (r.depth < 48) {
                     try sub.clipRect(bbox);
-                    try sub.runCached(r.getContent(gs_));
+                    if (r.getContentOrStream(gs_)) |sm_content| {
+                        try sub.runCached(sm_content);
+                    } else {
+                        _ = try r.runStreamedMin(&sub, .{ .stream = gs_ }, 0);
+                    }
                     try sub.onionEnd();
                 }
             }
@@ -10742,9 +10864,11 @@ pub const Ctx = struct {
                                     (0.3 * @as(f32, @floatFromInt(p[0])) + 0.59 * @as(f32, @floatFromInt(p[1])) + 0.11 * @as(f32, @floatFromInt(p[2]))) / 255.0
                                 else
                                     @as(f32, @floatFromInt(p[3])) / 255.0;
-                                var o: [1]f64 = .{0};
-                                f.eval(&.{val}, &o);
-                                val = @floatCast(o[0]);
+                                var o = [_]f64{0} ** function.MAX_IO;
+                                if (f.m == 1 and f.n >= 1) {
+                                    f.eval(&.{val}, &o);
+                                    val = @floatCast(o[0]);
+                                }
                                 v.* = to8(val);
                             }
                         }
@@ -10768,6 +10892,7 @@ pub const Ctx = struct {
     /// degradado de fundido de siempre) con matriz sin giro: luminosidad directa del sombreado
     /// sobre el fondo BC, por filas y en paralelo, sin pixmap intermedio. false: no es el caso.
     fn shadingMask(c: *Ctx, mask: *Mask, gs_: *const Stream, m: Matrix, bbox: Rect, res: Dict, bc: [3]f32, tr: ?*const function.Function) !bool {
+        if (@abs(m.b) > 1e-9 or @abs(m.c) > 1e-9) return false;
         const r = c.r;
         const doc = r.doc;
         const inv = m.invert() orelse return false;
@@ -10775,11 +10900,11 @@ pub const Ctx = struct {
         const gx = @sqrt(inv.a * inv.a + inv.c * inv.c);
         const gy = @sqrt(inv.b * inv.b + inv.d * inv.d);
         if (!(gx > 0) or !(gy > 0) or !std.math.isFinite(gx) or !std.math.isFinite(gy)) return false;
-        const content = r.getContent(gs_);
+        const content = r.getContentOrStream(gs_) orelse return false;
         var lx = syn.Lexer.init(content);
         var t = lx.next();
         if (t == .keyword and std.mem.eql(u8, t.keyword, "q")) t = lx.next();
-        const name = switch (t) {
+        const raw_name = switch (t) {
             .name => |n| n,
             else => return false,
         };
@@ -10789,18 +10914,21 @@ pub const Ctx = struct {
         if (t == .keyword and std.mem.eql(u8, t.keyword, "Q")) t = lx.next();
         if (t != .eof) return false;
         const shd = doc.getDictKey(res, "Shading").getDict() orelse return false;
+        const name = c.decodeName(raw_name);
         const sho = shd.get(name) orelse return false;
         const sh = r.getShading(sho) orelse return false;
+        // Solo sombreados evaluables por fila (tipos 1..3); las mallas (4..7) requieren el grupo general.
+        if (sh.kind > 3) return false;
+        // fondo: BC en toda la máscara (con /TR aplicada); luego las filas de la zona pintada
+        const bcv = maskVal(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]) }, tr);
+        @memset(mask.data, bcv);
         // caja de la forma en dispositivo (eje alineado): cobertura exacta por píxel
         const db = m.transformRect(bbox);
         var reg = mask.r.intersect(IRect.fromRect(db));
         if (sh.bbox) |bb| reg = reg.intersect(IRect.fromRect(m.transformRect(bb)));
-        if (reg.isEmpty()) return true; // todo fuera: el valor de fuera (BC) ya está puesto
+        if (reg.isEmpty()) return true;
         var inst = try shading.Inst.init(r, sh, m, reg, false);
         defer inst.deinit(r.gpa);
-        // fondo: BC en toda la máscara; luego las filas de la zona pintada
-        const bcv = maskVal(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]) }, tr);
-        @memset(mask.data, bcv);
         const Job = struct {
             inst: *const shading.Inst,
             mask: *Mask,
@@ -10907,9 +11035,23 @@ pub const Ctx = struct {
     fn maskVal(p: [3]u8, tr: ?*const function.Function) u8 {
         var val: f32 = (0.3 * @as(f32, @floatFromInt(p[0])) + 0.59 * @as(f32, @floatFromInt(p[1])) + 0.11 * @as(f32, @floatFromInt(p[2]))) / 255.0;
         if (tr) |f| {
-            var o: [1]f64 = .{0};
-            f.eval(&.{val}, &o);
-            val = @floatCast(o[0]);
+            var o = [_]f64{0} ** function.MAX_IO;
+            if (f.m == 1 and f.n >= 1) {
+                f.eval(&.{val}, &o);
+                val = @floatCast(o[0]);
+            }
+        }
+        return to8(val);
+    }
+
+    fn maskAlpha(a: u8, tr: ?*const function.Function) u8 {
+        var val: f32 = @as(f32, @floatFromInt(a)) / 255.0;
+        if (tr) |f| {
+            var o = [_]f64{0} ** function.MAX_IO;
+            if (f.m == 1 and f.n >= 1) {
+                f.eval(&.{val}, &o);
+                val = @floatCast(o[0]);
+            }
         }
         return to8(val);
     }
