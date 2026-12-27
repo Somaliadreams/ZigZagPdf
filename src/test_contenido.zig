@@ -806,3 +806,76 @@ test "contenido: guiones cortos en muchos subpaths no salen demasiado claros" {
     const avg = sum / 60;
     try std.testing.expect(avg < 220 and avg > 150);
 }
+
+test "adversarial: mosaico directo en página aislada y grupo knockout no desaparece (dirty)" {
+    // Mosaico rojo de 30x30 pt (10x10 px a 200/600) sobre página entera: entra en RedOut directo
+    const pat = "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 30 30]/XStep 30/YStep 30/Resources<<>>/Length 27>>\nstream\n1 0 0 rg 0 0 30 30 re f\nendstream";
+    // 1) Página aislada (/BM /Screen en ExtGState activa top prestado del pool con top.dirty)
+    var d1 = Doc{};
+    try d1.add("/Pattern cs /P1 scn 0 0 600 600 re f\n", .{});
+    const img1 = try d1.check("/ExtGState<</S<</BM/Screen>>>>/Pattern<</P1 5 0 R>>", "", &.{pat});
+    defer gpa.free(img1);
+    try expectRgb(img1, 100, 100, .{ 255, 0, 0 });
+
+    // 2) Grupo knockout (/K true) pintando el mismo mosaico
+    const ko_form = "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/I true/K true>>/Resources<</Pattern<</P1 5 0 R>>>>/Length 37>>\nstream\n/Pattern cs /P1 scn 0 0 600 600 re f\nendstream";
+    var d2 = Doc{};
+    try d2.add("/G1 Do\n", .{});
+    const img2 = try d2.check("/XObject<</G1 6 0 R>>", "", &.{ pat, ko_form });
+    defer gpa.free(img2);
+    try expectRgb(img2, 100, 100, .{ 255, 0, 0 });
+}
+
+test "adversarial: Lab con Range invertido y sombreado axial con Coords enormes no hacen panic" {
+    const sh = "<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 1e200 1e200]/Function<</FunctionType 2/Domain[0 1]/C0[1 0 0]/C1[0 0 1]/N 1>>>>";
+    var d = Doc{};
+    try d.add("/CS1 cs 50 0 0 scn 0 0 300 600 re f /Sh1 sh\n", .{});
+    const img = try d.check("/ColorSpace<</CS1[/Lab<</WhitePoint[0.9505 1 1.089]/Range[100 -100 100 -100]>>]>>/Shading<</Sh1 5 0 R>>", "", &.{sh});
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}
+
+test "adversarial: árbol /Names /Dests cíclico no se cuelga en nav.links" {
+    const pdf =
+        \\%PDF-1.7
+        \\1 0 obj << /Type /Catalog /Pages 2 0 R /Names << /Dests 5 0 R >> >> endobj
+        \\2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+        \\3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >> endobj
+        \\4 0 obj << /Type /Annot /Subtype /Link /Rect [0 0 50 50] /Dest (m) >> endobj
+        \\5 0 obj << /Limits [(a) (z)] /Kids [5 0 R 5 0 R] >> endobj
+        \\%%EOF
+    ;
+    const doc = try @import("doc.zig").Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    const nav = @import("textx/nav.zig");
+    const ls = try nav.links(gpa, doc, 0);
+    defer nav.freeLinks(gpa, ls);
+    try std.testing.expectEqual(@as(usize, 0), ls.len);
+}
+
+test "adversarial: cadena inversa de funciones Tipo 3 respeta límite de profundidad" {
+    const pdf =
+        \\%PDF-1.7
+        \\1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+        \\2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+        \\3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >> endobj
+        \\10 0 obj << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> endobj
+        \\11 0 obj << /FunctionType 3 /Domain [0 1] /Functions [10 0 R] /Bounds [] /Encode [0 1] >> endobj
+        \\12 0 obj << /FunctionType 3 /Domain [0 1] /Functions [11 0 R] /Bounds [] /Encode [0 1] >> endobj
+        \\13 0 obj << /FunctionType 3 /Domain [0 1] /Functions [12 0 R] /Bounds [] /Encode [0 1] >> endobj
+        \\14 0 obj << /FunctionType 3 /Domain [0 1] /Functions [13 0 R] /Bounds [] /Encode [0 1] >> endobj
+        \\15 0 obj << /FunctionType 3 /Domain [0 1] /Functions [14 0 R] /Bounds [] /Encode [0 1] >> endobj
+        \\16 0 obj << /FunctionType 3 /Domain [0 1] /Functions [15 0 R] /Bounds [] /Encode [0 1] >> endobj
+        \\17 0 obj << /FunctionType 3 /Domain [0 1] /Functions [16 0 R] /Bounds [] /Encode [0 1] >> endobj
+        \\18 0 obj << /FunctionType 3 /Domain [0 1] /Functions [17 0 R] /Bounds [] /Encode [0 1] >> endobj
+        \\19 0 obj << /FunctionType 3 /Domain [0 1] /Functions [18 0 R] /Bounds [] /Encode [0 1] >> endobj
+        \\20 0 obj << /FunctionType 3 /Domain [0 1] /Functions [10 0 R 11 0 R 12 0 R 13 0 R 14 0 R 15 0 R 16 0 R 17 0 R 18 0 R 19 0 R] /Bounds [0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 0.9] /Encode [0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1] >> endobj
+        \\%%EOF
+    ;
+    const doc = try @import("doc.zig").Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const func = @import("render/function.zig");
+    try std.testing.expectError(error.Bad, func.load(doc, ar.allocator(), .{ .ref = .{ .num = 20 } }));
+}

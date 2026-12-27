@@ -36,12 +36,21 @@ pub const Reduced = struct {
     px: []u8,
     /// los píxeles son de la caché del renderizador (Cache)
     shared: bool = false,
+    cache_key: ?Cache.Key = null,
     fn size(r: *const Reduced) [2]f64 {
         return .{ if (r.fw > 0) r.fw else @floatFromInt(r.w), if (r.fh > 0) r.fh else @floatFromInt(r.h) };
     }
 
-    fn deinit(r: *Reduced, gpa: Allocator) void {
-        if (!r.shared) gpa.free(r.px);
+    fn deinit(r: *Reduced, cache: *Cache, gpa: Allocator) void {
+        if (r.shared) {
+            if (r.cache_key) |ck| {
+                if (cache.map.getPtr(ck)) |e| {
+                    if (e.pins > 0) e.pins -= 1;
+                }
+            }
+            return;
+        }
+        gpa.free(r.px);
     }
 };
 
@@ -49,7 +58,7 @@ pub const Reduced = struct {
 pub const Cache = struct {
     /// `cs`: el de los recursos al que se refiere la imagen por su nombre (csKey); 0 si va en ella
     const Key = struct { num: u32, kind: Kind, cs: usize, fx: usize, fy: usize, dhash: u64 };
-    const Entry = struct { img: Reduced, w: usize, h: usize, last_used: u64 };
+    const Entry = struct { img: Reduced, w: usize, h: usize, last_used: u64, pins: u32 = 0 };
     /// píxeles a partir de los que se guardan, y memoria como mucho
     pub const MIN_PX: usize = 64 << 10;
     pub const MAX_BYTES: usize = 64 << 20;
@@ -108,7 +117,7 @@ pub const Cache = struct {
     }
 
     /// Desaloja las entradas menos usadas recientemente hasta hacer sitio para `need` bytes,
-    /// sin tocar la entrada cuyo puntero sea `pin` (p. ej. la imagen principal al cargar su SMask).
+    /// sin tocar entradas fijadas (`pins > 0`) ni la que coincida con `pin`.
     fn evictFor(k: *Cache, gpa: Allocator, need: usize, pin: ?[*]const u8) bool {
         if (need > MAX_BYTES) return false;
         while (k.bytes + need > MAX_BYTES) {
@@ -116,6 +125,7 @@ pub const Cache = struct {
             var victim_t: u64 = std.math.maxInt(u64);
             var it = k.map.iterator();
             while (it.next()) |kv| {
+                if (kv.value_ptr.pins > 0) continue;
                 if (pin) |p| {
                     if (kv.value_ptr.img.px.ptr == p) continue;
                 }
@@ -169,6 +179,7 @@ fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]u
     if (k.map.getPtr(key)) |e| {
         k.clock += 1;
         e.last_used = k.clock;
+        e.pins += 1;
         info.w = e.w;
         info.h = e.h;
         return e.img;
@@ -177,8 +188,10 @@ fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]u
     if (k.evictFor(gpa, img.px.len, pin)) {
         k.clock += 1;
         img.shared = true;
-        k.map.put(gpa, key, .{ .img = img, .w = info.w, .h = info.h, .last_used = k.clock }) catch {
+        img.cache_key = key;
+        k.map.put(gpa, key, .{ .img = img, .w = info.w, .h = info.h, .last_used = k.clock, .pins = 1 }) catch {
             img.shared = false;
+            img.cache_key = null;
             return img;
         };
         k.bytes += img.px.len;
@@ -215,10 +228,10 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const ly = vlen(ctm.applyVec(0, 1));
     const f = factors(info.w, info.h, lx, ly);
     var img = try cachedReduced(c, d, s, &info, f, null) orelse return;
-    defer img.deinit(r.gpa);
+    defer img.deinit(&r.img_cache, r.gpa);
     const img_pin: ?[*]const u8 = if (img.shared) img.px.ptr else null;
     var alpha: ?Reduced = null;
-    defer if (alpha) |*a| a.deinit(r.gpa);
+    defer if (alpha) |*a| a.deinit(&r.img_cache, r.gpa);
     if (!is_mask) {
         if (d.get("SMask")) |so| {
             const sm = doc.resolve(so);
@@ -633,6 +646,7 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
         if (std.mem.eql(u8, f, "DCTDecode") or std.mem.eql(u8, f, "DCT")) {
             const indexed = info.kind == .color and info.cs.?.* == .indexed;
             var jinfo = jpeg.decodeScaled(gpa, dec.data, if (indexed) 0 else reduce_hint) catch return null;
+            errdefer gpa.free(jinfo.data);
             // la imagen JPEG manda en tamaño y componentes
             info.w = jinfo.w;
             info.h = jinfo.h;
@@ -648,9 +662,11 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
             }
             // CMYK con marcador Adobe: en PDF no se invierte (como PDFium y pdf.js); quien
             // escribe un CMYK invertido lo indica con /Decode [1 0 1 0 1 0 1 0]
+            const new_rb = info.w * info.nc;
+            const new_row = try gpa.alloc(u8, new_rb);
             gpa.free(rs.row);
-            rs.row_bytes = info.w * info.nc;
-            rs.row = try gpa.alloc(u8, rs.row_bytes);
+            rs.row_bytes = new_rb;
+            rs.row = new_row;
             rs.full_owned = jinfo.data;
             rs.full = jinfo.data;
             jinfo.data = &.{};
@@ -697,9 +713,12 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
                 }
                 break :blk buf;
             };
+            errdefer gpa.free(out);
+            const new_rb = info.w * tn;
+            const new_row = try gpa.alloc(u8, new_rb);
             gpa.free(rs.row);
-            rs.row_bytes = info.w * tn;
-            rs.row = try gpa.alloc(u8, rs.row_bytes);
+            rs.row_bytes = new_rb;
+            rs.row = new_row;
             rs.full_owned = out;
             rs.full = out[0 .. info.w * info.h * tn];
             return rs;
@@ -756,9 +775,11 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
             info.nc = 1;
             info.cs.?.defaultDecode(1, &info.decode);
         }
+        const new_rb = (bw + 7) / 8;
+        const new_row = try gpa.alloc(u8, new_rb);
         gpa.free(rs.row);
-        rs.row_bytes = (bw + 7) / 8;
-        rs.row = try gpa.alloc(u8, rs.row_bytes);
+        rs.row_bytes = new_rb;
+        rs.row = new_row;
         rs.full_owned = bits;
         rs.full = bits[0 .. rs.row_bytes * bh];
         return rs;
@@ -854,11 +875,11 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     }
     // Imagen en streaming (Flate con/sin predictor): decodificar en bloques de filas y convertir/reducir
     // cada bloque en paralelo para no saturar un solo hilo en CMYK/Lab/RGB grandes.
-    if (fx <= SPAN and fy <= 64 and w * h >= (1 << 18) and parallel.threadCount() > 1) {
+    const raw_per_oy = src.row_bytes *| fy;
+    if (fx <= SPAN and fy <= 64 and w * h >= (1 << 18) and raw_per_oy <= (2 << 20) and parallel.threadCount() > 1) {
         var conv = try Converter.init(gpa, info);
         defer conv.deinit(gpa);
-        const raw_per_oy = src.row_bytes * fy;
-        const batch_oy: usize = @min(h2, @max(@as(usize, 16), (2 << 20) / @max(raw_per_oy, 1)));
+        const batch_oy: usize = @min(h2, @max(@as(usize, 1), (2 << 20) / @max(raw_per_oy, 1)));
         const chunk_buf = try gpa.alloc(u8, batch_oy * fy * src.row_bytes);
         defer gpa.free(chunk_buf);
         const CJob = struct {
@@ -1356,11 +1377,15 @@ const LabTab = struct {
         const s1 = (decode[3] - decode[2]) / 255.0;
         const d2 = decode[4];
         const s2 = (decode[5] - decode[4]) / 255.0;
+        const a_lo = @min(range[0], range[1]);
+        const a_hi = @max(range[0], range[1]);
+        const b_lo = @min(range[2], range[3]);
+        const b_hi = @max(range[2], range[3]);
         for (0..256) |v| {
             const fv: f64 = @floatFromInt(v);
             const l = std.math.clamp(d0 + fv * s0, 0.0, 100.0);
-            const a = std.math.clamp(d1 + fv * s1, range[0], range[1]);
-            const b = std.math.clamp(d2 + fv * s2, range[2], range[3]);
+            const a = std.math.clamp(d1 + fv * s1, a_lo, a_hi);
+            const b = std.math.clamp(d2 + fv * s2, b_lo, b_hi);
             t.l_fy[v] = @floatCast((l + 16.0) / 116.0);
             t.a_off[v] = @floatCast(a / 500.0);
             t.b_off[v] = @floatCast(b / 200.0);

@@ -238,9 +238,10 @@ fn runShared(n: usize, ctx: anytype, comptime func: anytype, comptime with_worke
         fn run(t: *Task) void {
             const h: *@This() = @alignCast(@fieldParentPtr("task", t));
             const sh = h.sh;
+            const helpers = sh.helpers;
             sh.work(h.w);
             const prev = sh.done.fetchAdd(1, .seq_cst);
-            if (prev + 1 == sh.helpers) {
+            if (prev + 1 == helpers) {
                 if (sh.waiters.load(.seq_cst) != 0) std.Thread.Futex.wake(&sh.done, 1);
                 sh.exited.store(1, .release);
             }

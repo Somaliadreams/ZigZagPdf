@@ -607,13 +607,17 @@ pub const Inst = struct {
                 const dx = c[2] - c[0];
                 const dy = c[3] - c[1];
                 const den = dx * dx + dy * dy;
-                const inv_den = if (den > 0) 1.0 / den else 0.0;
+                const inv_den = if (den > 0 and std.math.isFinite(den)) 1.0 / den else 0.0;
                 const m = inst.inv;
                 // s(x) = s0 + (x - x0) * ds (lineal en x: 8 píxeles a la vez con SIMD)
                 const px0 = @as(f64, @floatFromInt(x0)) + 0.5;
                 const p0 = m.apply(px0, py);
                 const s0 = ((p0[0] - c[0]) * dx + (p0[1] - c[1]) * dy) * inv_den;
                 const ds = (m.a * dx + m.b * dy) * inv_den;
+                if (!std.math.isFinite(s0) or !std.math.isFinite(ds)) {
+                    for (out) |*o| inst.setBg(o);
+                    return;
+                }
                 const zero: RF = @splat(0);
                 const one: RF = @splat(1);
                 const scale_lut: RF = @splat(LUT_N - 1);
@@ -737,15 +741,16 @@ fn radialRow8(inst: *const Inst, py: f64, x0: i32, out: *[RL][4]f32) bool {
     var done: RB = @splat(false);
     if (@abs(a) < 1e-12) {
         // Caso tangente (|c1 - c0| == |r1 - r0|): 2*b*s = cc -> s = cc / (2*b)
-        const b_ok = @abs(b) > @as(RF, @splat(1e-12));
+        const b_ok = b != zero;
         const sv = @select(f64, b_ok, cc / (@as(RF, @splat(2.0)) * b), zero);
+        const finite = sv == sv;
         const back = @as(RF, @splat(r0)) + sv * @as(RF, @splat(dr)) < zero;
         const lt = sv < zero;
         const gt = sv > one;
         var take = andB(notB(lt), notB(gt));
         if (sh.extend[0]) take = orB(take, lt);
         if (sh.extend[1]) take = orB(take, gt);
-        done = andB(andB(take, notB(back)), b_ok);
+        done = andB(andB(andB(take, notB(back)), b_ok), finite);
         res = @select(f64, lt, zero, @select(f64, gt, one, sv));
     } else {
         const av: RF = @splat(a);

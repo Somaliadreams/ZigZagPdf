@@ -67,6 +67,7 @@ pub const GlyphCache = struct {
 
     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
     bytes: usize = 0,
+    pin_depth: u32 = 0,
     edges: raster.Edges = .{},
 
     pub fn clear(gc: *GlyphCache, gpa: Allocator) void {
@@ -84,9 +85,14 @@ pub const GlyphCache = struct {
 
     fn put(gc: *GlyphCache, gpa: Allocator, key: Key, entry: Entry) ?*const Entry {
         if (entry.data.len > MAX_BYTES) return null;
-        if (gc.bytes + entry.data.len > MAX_BYTES) gc.clear(gpa);
+        if (gc.bytes + entry.data.len > MAX_BYTES) {
+            // No vaciar mientras un blitGlyphAlpha externo mantiene punteros en la caché
+            if (gc.pin_depth > 0) return null;
+            gc.clear(gpa);
+        }
         const res = gc.map.getOrPut(gpa, key) catch return null;
         if (res.found_existing) {
+            if (gc.pin_depth > 0) return null;
             if (res.value_ptr.data.len > 0) {
                 gc.bytes -= res.value_ptr.data.len;
                 gpa.free(res.value_ptr.data);
@@ -1264,13 +1270,24 @@ pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void 
     if (fill_mode) {
         const can_cache = em <= 128.0 and c.gs.fill.cs.* != .pattern and r.ss == 1 and !r.avg_all and
             !c.center_mode and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and
-            c.dst.fdata == null and c.gs.cvx == null and c.gs.fill.cs.* != .pattern;
+            c.dst.fdata == null and c.gs.cvx == null;
         if (can_cache and try drawGlyphCached(c, f, gid, g, m, trm)) {
             // ya compuesto desde la caché de glifos rasterizados
         } else {
-            r.glyph_cache.edges.reset();
-            try raster.flattenPath(r.gpa, &g.path, m, &r.glyph_cache.edges);
-            try c.fillEdges(&r.glyph_cache.edges, .nonzero, &c.gs.fill, c.gs.ca);
+            // Tomar prestado el búfer de aristas en local para ser seguro frente a reentrancia
+            // (p. ej. texto relleno con un patrón o /SMask que contiene texto).
+            var edges = r.glyph_cache.edges;
+            r.glyph_cache.edges = .{};
+            defer {
+                if (r.glyph_cache.edges.lines.capacity == 0) {
+                    r.glyph_cache.edges = edges;
+                } else {
+                    edges.deinit(r.gpa);
+                }
+            }
+            edges.reset();
+            try raster.flattenPath(r.gpa, &g.path, m, &edges);
+            try c.fillEdges(&edges, .nonzero, &c.gs.fill, c.gs.ca);
         }
     }
     if (c.gs.tr == 1 or c.gs.tr == 2 or c.gs.tr == 5 or c.gs.tr == 6) {
@@ -1374,6 +1391,8 @@ fn blitGlyphAlpha(c: *interp.Ctx, entry: GlyphCache.Entry, ix: i32, iy: i32, rgb
     const grect = geom.IRect{ .x0 = gx0, .y0 = gy0, .x1 = gx0 + @as(i32, entry.w), .y1 = gy0 + @as(i32, entry.h) };
     const vis = grect.intersect(reg);
     if (vis.isEmpty()) return;
+    c.r.glyph_cache.pin_depth += 1;
+    defer c.r.glyph_cache.pin_depth -= 1;
     c.r.canvasReady(c.dst);
     const cl_mask: ?*const canvas.Mask = switch (try c.clipMaskFor(vis)) {
         .none => return,
@@ -1618,9 +1637,37 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
                     } else if (!eq(u8, kw, "q")) return .{ .content = data };
                     nnums = 0;
                 } else if (eq(u8, kw, "BI")) {
+                    // Solo permitir caché con BI si es una imagen máscara (/IM true o /ImageMask true)
+                    // y nada más que Q/espacios aparece tras el último EI (fuentes bitmap Type 3).
+                    const hdr_end = @min(data.len, lex.pos + 256);
+                    var im_ok = false;
+                    var hl = syn.Lexer.init(data[lex.pos..hdr_end]);
+                    var prev_im = false;
+                    while (true) {
+                        const ht = hl.next();
+                        if (ht == .eof) break;
+                        if (ht == .keyword and eq(u8, ht.keyword, "ID")) break;
+                        if (ht == .name and (eq(u8, ht.name, "IM") or eq(u8, ht.name, "ImageMask"))) {
+                            prev_im = true;
+                        } else if (prev_im) {
+                            if (ht == .keyword and eq(u8, ht.keyword, "true")) im_ok = true;
+                            prev_im = false;
+                        } else prev_im = false;
+                    }
+                    if (!im_ok) {
+                        cache_ok = false;
+                    } else if (std.mem.lastIndexOf(u8, data[lex.pos..], "EI")) |ei_rel| {
+                        const tail = data[lex.pos + ei_rel + 2 ..];
+                        for (tail) |ch| {
+                            if (ch != 'Q' and !syn.isWs(ch)) {
+                                cache_ok = false;
+                                break;
+                            }
+                        }
+                    } else cache_ok = false;
                     break; // datos binarios: lo que queda, tal cual
                 } else {
-                    if (eq(u8, kw, "S") or eq(u8, kw, "s") or eq(u8, kw, "B") or eq(u8, kw, "B*") or eq(u8, kw, "b") or eq(u8, kw, "b*") or eq(u8, kw, "Do") or eq(u8, kw, "sh") or eq(u8, kw, "gs")) {
+                    if (eq(u8, kw, "S") or eq(u8, kw, "s") or eq(u8, kw, "B") or eq(u8, kw, "B*") or eq(u8, kw, "b") or eq(u8, kw, "b*") or eq(u8, kw, "Do") or eq(u8, kw, "sh") or eq(u8, kw, "gs") or eq(u8, kw, "Tf") or eq(u8, kw, "Tj") or eq(u8, kw, "TJ") or eq(u8, kw, "'") or eq(u8, kw, "\"") or eq(u8, kw, "Tr")) {
                         cache_ok = false;
                     }
                     for ([_][]const u8{ "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN" }) |x| {
@@ -1673,7 +1720,7 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
     // Glifo Type 3 sin color propio (d1): cachear su máscara alpha (u8) por fuente/código/escala/fase
     // para evitar re-interpretar el CharProc (y sus BI..EI) en cada aparición.
     const t3_box = info.d1_box orelse f.t3_bbox;
-    if (info.cache_ok and t3_box != null and c.t3_depth == 0 and c.gs.tr == 0 and c.gs.fill.cs.* != .pattern and c.gs.stroke.cs.* != .pattern and
+    if (info.cache_ok and t3_box != null and c.t3_depth == 0 and c.gs.tr == 0 and !r.shape_only and c.gs.fill.cs.* != .pattern and c.gs.stroke.cs.* != .pattern and
         r.ss == 1 and !r.avg_all and !c.center_mode and r.rec == null and r.defer_dst != c.dst and
         !c.dst.dither and c.dst.fdata == null and c.gs.cvx == null)
     {

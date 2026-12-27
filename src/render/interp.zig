@@ -951,7 +951,8 @@ const RedOut = struct {
         const x = o.ox + @as(i32, @intCast(xx));
         const y = o.oy + @as(i32, @intCast(yy));
         if (x < o.clip.x0 or x >= o.clip.x1 or y < o.clip.y0 or y >= o.clip.y1) return;
-        putPx(d.data[(@as(usize, @intCast(y - d.r.y0)) * @as(usize, @intCast(d.r.w())) + @as(usize, @intCast(x - d.r.x0))) * 4 ..][0..4], px);
+        const row = d.row(y);
+        putPx(row[@as(usize, @intCast(x - d.r.x0)) * 4 ..][0..4], px);
     }
 
     /// Fila yy del resultado reducida 4x4 desde las cuatro filas de muestras que empiezan en
@@ -983,7 +984,7 @@ const RedOut = struct {
         const xb = @min(xs + @as(i32, @intCast(n)), o.clip.x1);
         if (xb <= xa) return;
         const m: usize = @intCast(xb - xa);
-        const row = d.data[(@as(usize, @intCast(y - d.r.y0)) * @as(usize, @intCast(d.r.w())) + @as(usize, @intCast(xa - d.r.x0))) * 4 ..][0 .. m * 4];
+        const row = d.row(y)[@as(usize, @intCast(xa - d.r.x0)) * 4 ..][0 .. m * 4];
         const sr = px[@as(usize, @intCast(xa - xs)) * 4 ..][0 .. m * 4];
         var k: usize = 0;
         while (k + 4 <= m) : (k += 4) {
@@ -1557,6 +1558,10 @@ pub const Renderer = struct {
             r.group_pool_n -= 1;
             r.group_pool[bi] = r.group_pool[r.group_pool_n];
             r.group_pool_bytes -= slot.data.len;
+            errdefer {
+                r.gpa.free(slot.data);
+                r.gpa.free(slot.dirty);
+            }
             if (slot.dirty.len < h) {
                 const nd = try r.gpa.alloc(u8, h);
                 r.gpa.free(slot.dirty);
@@ -1626,6 +1631,10 @@ pub const Renderer = struct {
             r.backdrop_pool_n -= 1;
             r.backdrop_pool[bi] = r.backdrop_pool[r.backdrop_pool_n];
             r.backdrop_pool_bytes -= slot.data.len;
+            errdefer {
+                r.gpa.free(slot.data);
+                r.gpa.free(slot.dirty);
+            }
             if (slot.dirty.len < h) {
                 const nd = try r.gpa.alloc(u8, h);
                 r.gpa.free(slot.dirty);
@@ -3539,7 +3548,11 @@ pub const Renderer = struct {
             const py = e.y + @as(i32, k / 2);
             const px = e.x + @as(i32, k % 2);
             if (a > 0 and py >= cell.y0 and py < cell.y1 and px >= cell.x0 and px < cell.x1) {
-                const off = (@as(usize, @intCast(py - dst.r.y0)) * w + @as(usize, @intCast(px - dst.r.x0))) * 4;
+                const yi: usize = @intCast(py - dst.r.y0);
+                if (dst.dirty) |drt| {
+                    if (@atomicLoad(u8, &drt[yi], .monotonic) == 0) @atomicStore(u8, &drt[yi], 1, .monotonic);
+                }
+                const off = (yi * w + @as(usize, @intCast(px - dst.r.x0))) * 4;
                 const d = hi[off..][0..4];
                 if (a >= 1) {
                     d[0] = @intFromFloat(std.math.clamp(r16 + 0.5, 0, 65535));
@@ -7005,7 +7018,20 @@ pub const Ctx = struct {
                 const stride = sh.cw * 4;
                 const yf: f64 = @floatFromInt(y);
                 const x0f: f64 = @floatFromInt(x0);
-                const px_step = @mod(sh.kx, cwf);
+                const W = struct {
+                    inline fn wrap(v: f64, lim: f64) f64 {
+                        var r_ = @mod(v, lim);
+                        if (!(r_ >= 0 and r_ < lim)) r_ = 0;
+                        return r_;
+                    }
+                    inline fn step(v: f64, s: f64, lim: f64) f64 {
+                        var r_ = v + s;
+                        if (r_ >= lim) r_ -= lim;
+                        if (!(r_ >= 0 and r_ < lim)) r_ = 0;
+                        return r_;
+                    }
+                };
+                const px_step = W.wrap(sh.kx, cwf);
                 if (sh.S == 1) {
                     const py = (yf + 0.5 - sh.oy) * sh.ky - 0.5;
                     const fy0 = @floor(py);
@@ -7013,18 +7039,17 @@ pub const Ctx = struct {
                     const wy0: V = @splat(1.0 - ty);
                     const wy1: V = @splat(ty);
                     const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(fy0)), chi));
-                    const iy1: usize = if (iy0 + 1 == sh.ch) 0 else iy0 + 1;
+                    const iy1: usize = if (iy0 + 1 >= sh.ch) 0 else iy0 + 1;
                     const r0 = sh.tex.data[iy0 * stride ..][0..stride];
                     const r1 = sh.tex.data[iy1 * stride ..][0..stride];
                     const inv255: f32 = 1.0 / 255.0;
-                    var px = @mod((x0f + 0.5 - sh.ox) * sh.kx - 0.5, cwf);
+                    var px = W.wrap((x0f + 0.5 - sh.ox) * sh.kx - 0.5, cwf);
                     for (out) |*o| {
                         const fx0 = @floor(px);
                         const tx: f32 = @floatCast(px - fx0);
-                        const ix0: usize = @intFromFloat(fx0);
-                        const ix1: usize = if (ix0 + 1 == sh.cw) 0 else ix0 + 1;
-                        px += px_step;
-                        if (px >= cwf) px -= cwf;
+                        const ix0: usize = @min(sh.cw - 1, @as(usize, @intFromFloat(fx0)));
+                        const ix1: usize = if (ix0 + 1 >= sh.cw) 0 else ix0 + 1;
+                        px = W.step(px, px_step, cwf);
                         const s = bilinVec(r0, r1, ix0, ix1, @splat(1.0 - tx), @splat(tx), wy0, wy1);
                         if (!(s[3] > 0)) {
                             o.* = .{ 0, 0, 0, 0 };
@@ -7047,31 +7072,29 @@ pub const Ctx = struct {
                         wy0s[sy] = @splat(1.0 - ty);
                         wy1s[sy] = @splat(ty);
                         const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(fy0)), chi));
-                        const iy1: usize = if (iy0 + 1 == sh.ch) 0 else iy0 + 1;
+                        const iy1: usize = if (iy0 + 1 >= sh.ch) 0 else iy0 + 1;
                         r0s[sy] = sh.tex.data[iy0 * stride ..][0..stride];
                         r1s[sy] = sh.tex.data[iy1 * stride ..][0..stride];
                     }
                     const inv_a: f32 = 1.0 / (4.0 * 255.0);
-                    var px0 = @mod((x0f + 0.25 - sh.ox) * sh.kx - 0.5, cwf);
-                    var px1 = @mod((x0f + 0.75 - sh.ox) * sh.kx - 0.5, cwf);
+                    var px0 = W.wrap((x0f + 0.25 - sh.ox) * sh.kx - 0.5, cwf);
+                    var px1 = W.wrap((x0f + 0.75 - sh.ox) * sh.kx - 0.5, cwf);
                     for (out) |*o| {
                         const fx0 = @floor(px0);
                         const tx0: f32 = @floatCast(px0 - fx0);
-                        const ix00: usize = @intFromFloat(fx0);
-                        const ix01: usize = if (ix00 + 1 == sh.cw) 0 else ix00 + 1;
+                        const ix00: usize = @min(sh.cw - 1, @as(usize, @intFromFloat(fx0)));
+                        const ix01: usize = if (ix00 + 1 >= sh.cw) 0 else ix00 + 1;
                         const wx00: V = @splat(1.0 - tx0);
                         const wx01: V = @splat(tx0);
-                        px0 += px_step;
-                        if (px0 >= cwf) px0 -= cwf;
+                        px0 = W.step(px0, px_step, cwf);
 
                         const fx1 = @floor(px1);
                         const tx1: f32 = @floatCast(px1 - fx1);
-                        const ix10: usize = @intFromFloat(fx1);
-                        const ix11: usize = if (ix10 + 1 == sh.cw) 0 else ix10 + 1;
+                        const ix10: usize = @min(sh.cw - 1, @as(usize, @intFromFloat(fx1)));
+                        const ix11: usize = if (ix10 + 1 >= sh.cw) 0 else ix10 + 1;
                         const wx10: V = @splat(1.0 - tx1);
                         const wx11: V = @splat(tx1);
-                        px1 += px_step;
-                        if (px1 >= cwf) px1 -= cwf;
+                        px1 = W.step(px1, px_step, cwf);
 
                         const sum = bilinVec(r0s[0], r1s[0], ix00, ix01, wx00, wx01, wy0s[0], wy1s[0]) +
                             bilinVec(r0s[0], r1s[0], ix10, ix11, wx10, wx11, wy0s[0], wy1s[0]) +
@@ -7098,13 +7121,12 @@ pub const Ctx = struct {
                     }
                     const inv_a: f32 = 1.0 / (16.0 * 255.0);
                     var pxs: [4]f64 = undefined;
-                    inline for (0..4) |sx| pxs[sx] = @mod((x0f + (@as(f64, @floatFromInt(sx)) + 0.5) * 0.25 - sh.ox) * sh.kx, cwf);
+                    inline for (0..4) |sx| pxs[sx] = W.wrap((x0f + (@as(f64, @floatFromInt(sx)) + 0.5) * 0.25 - sh.ox) * sh.kx, cwf);
                     for (out) |*o| {
                         var ixs: [4]usize = undefined;
                         inline for (0..4) |sx| {
-                            ixs[sx] = @intFromFloat(@floor(pxs[sx]));
-                            pxs[sx] += px_step;
-                            if (pxs[sx] >= cwf) pxs[sx] -= cwf;
+                            ixs[sx] = @min(sh.cw - 1, @as(usize, @intFromFloat(@floor(pxs[sx]))));
+                            pxs[sx] = W.step(pxs[sx], px_step, cwf);
                         }
                         var sum: @Vector(4, u32) = @splat(0);
                         inline for (0..4) |sy| {
@@ -7132,13 +7154,13 @@ pub const Ctx = struct {
                         wy0s[sy] = @splat(1.0 - ty);
                         wy1s[sy] = @splat(ty);
                         const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(fy0)), chi));
-                        const iy1: usize = if (iy0 + 1 == sh.ch) 0 else iy0 + 1;
+                        const iy1: usize = if (iy0 + 1 >= sh.ch) 0 else iy0 + 1;
                         r0s[sy] = sh.tex.data[iy0 * stride ..][0..stride];
                         r1s[sy] = sh.tex.data[iy1 * stride ..][0..stride];
                     }
                     const inv_a: f32 = 1.0 / (16.0 * 255.0);
                     var pxs: [4]f64 = undefined;
-                    inline for (0..4) |sx| pxs[sx] = @mod((x0f + (@as(f64, @floatFromInt(sx)) + 0.5) * 0.25 - sh.ox) * sh.kx - 0.5, cwf);
+                    inline for (0..4) |sx| pxs[sx] = W.wrap((x0f + (@as(f64, @floatFromInt(sx)) + 0.5) * 0.25 - sh.ox) * sh.kx - 0.5, cwf);
                     for (out) |*o| {
                         var ix0s: [4]usize = undefined;
                         var ix1s: [4]usize = undefined;
@@ -7147,12 +7169,11 @@ pub const Ctx = struct {
                         inline for (0..4) |sx| {
                             const fx0 = @floor(pxs[sx]);
                             const tx: f32 = @floatCast(pxs[sx] - fx0);
-                            ix0s[sx] = @intFromFloat(fx0);
-                            ix1s[sx] = if (ix0s[sx] + 1 == sh.cw) 0 else ix0s[sx] + 1;
+                            ix0s[sx] = @min(sh.cw - 1, @as(usize, @intFromFloat(fx0)));
+                            ix1s[sx] = if (ix0s[sx] + 1 >= sh.cw) 0 else ix0s[sx] + 1;
                             wx0s[sx] = @splat(1.0 - tx);
                             wx1s[sx] = @splat(tx);
-                            pxs[sx] += px_step;
-                            if (pxs[sx] >= cwf) pxs[sx] -= cwf;
+                            pxs[sx] = W.step(pxs[sx], px_step, cwf);
                         }
                         var sum: V = @splat(0);
                         inline for (0..4) |sy| {

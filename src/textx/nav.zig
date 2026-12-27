@@ -61,11 +61,15 @@ const Ctx = struct {
     }
 
     /// Búsqueda O(log N) en el árbol /Names /Dests aprovechando /Limits y hojas ordenadas.
-    /// Devuelve `.miss` si no existe, `.found` si se encontró, o `.fallback` si falta /Limits
-    /// o el árbol está desordenado.
+    /// Detecta ciclos (`seen`), `/Limits` invertidos y hojas pequeñas/desordenadas; ante cualquier
+    /// anomalía devuelve `.fallback` para aplanar el árbol completo con `loadNames()`.
     const TreeLookup = union(enum) { found: Obj, miss, fallback };
-    fn lookupNameTree(c: *Ctx, node_o: Obj, key: []const u8, depth: u32) TreeLookup {
+    fn lookupNameTree(c: *Ctx, node_o: Obj, key: []const u8, depth: u32, seen: *std.AutoHashMapUnmanaged(u32, void)) TreeLookup {
         if (depth > MAX_TREE_DEPTH) return .miss;
+        if (node_o == .ref) {
+            const gop = seen.getOrPut(c.gpa, node_o.ref.num) catch return .fallback;
+            if (gop.found_existing) return .miss;
+        }
         const doc = c.doc;
         const node = doc.resolve(node_o).getDict() orelse return .miss;
         if (doc.getDictKey(node, "Limits").getArray()) |lim| {
@@ -75,26 +79,48 @@ const Ctx = struct {
                 const lo = lo_o.getString() orelse lo_o.getName();
                 const hi = hi_o.getString() orelse hi_o.getName();
                 if (lo != null and hi != null) {
+                    if (std.mem.order(u8, lo.?, hi.?) == .gt) return .fallback;
                     if (std.mem.order(u8, key, lo.?) == .lt or std.mem.order(u8, key, hi.?) == .gt) return .miss;
                 }
             }
         }
         if (doc.getDictKey(node, "Names").getArray()) |arr| {
             const npairs = arr.len / 2;
-            if (npairs == 0) return .miss;
-            var lo: usize = 0;
-            var hi: usize = npairs;
-            while (lo < hi) {
-                const mid = lo + ((hi - lo) >> 1);
-                const k = doc.resolve(arr[mid * 2]);
-                const ks = k.getString() orelse k.getName() orelse return .fallback;
-                switch (std.mem.order(u8, ks, key)) {
-                    .lt => lo = mid + 1,
-                    .gt => hi = mid,
-                    .eq => return .{ .found = arr[mid * 2 + 1] },
+            if (npairs > 0) {
+                if (npairs <= 16) {
+                    // Hoja pequeña: escaneo lineal (primera aparición gana e inmune a desorden)
+                    for (0..npairs) |i| {
+                        const k = doc.resolve(arr[i * 2]);
+                        const ks = k.getString() orelse k.getName() orelse continue;
+                        if (std.mem.eql(u8, ks, key)) return .{ .found = arr[i * 2 + 1] };
+                    }
+                } else {
+                    const k0 = doc.resolve(arr[0]);
+                    const kn = doc.resolve(arr[(npairs - 1) * 2]);
+                    const s0 = k0.getString() orelse k0.getName() orelse return .fallback;
+                    const sn = kn.getString() orelse kn.getName() orelse return .fallback;
+                    if (std.mem.order(u8, s0, sn) == .gt) return .fallback;
+                    // Lower-bound: con claves duplicadas, devuelve siempre la primera aparición
+                    var lo: usize = 0;
+                    var hi: usize = npairs;
+                    while (lo < hi) {
+                        const mid = lo + ((hi - lo) >> 1);
+                        const k = doc.resolve(arr[mid * 2]);
+                        const ks = k.getString() orelse k.getName() orelse return .fallback;
+                        if (std.mem.order(u8, ks, key) == .lt) lo = mid + 1 else hi = mid;
+                    }
+                    if (lo < npairs) {
+                        const kl = doc.resolve(arr[lo * 2]);
+                        const sl = kl.getString() orelse kl.getName() orelse return .fallback;
+                        if (std.mem.eql(u8, sl, key)) return .{ .found = arr[lo * 2 + 1] };
+                        if (lo > 0) {
+                            const kp = doc.resolve(arr[(lo - 1) * 2]);
+                            const sp = kp.getString() orelse kp.getName() orelse return .fallback;
+                            if (std.mem.order(u8, sp, sl) == .gt) return .fallback;
+                        }
+                    }
                 }
             }
-            return .miss;
         }
         if (doc.getDictKey(node, "Kids").getArray()) |kids| {
             for (kids) |k| {
@@ -105,9 +131,10 @@ const Ctx = struct {
                 const hi_o = doc.resolve(lim[1]);
                 const lo = lo_o.getString() orelse lo_o.getName() orelse return .fallback;
                 const hi = hi_o.getString() orelse hi_o.getName() orelse return .fallback;
+                if (std.mem.order(u8, lo, hi) == .gt) return .fallback;
                 if (std.mem.order(u8, key, lo) == .lt) continue;
                 if (std.mem.order(u8, key, hi) == .gt) continue;
-                const r = c.lookupNameTree(k, key, depth + 1);
+                const r = c.lookupNameTree(k, key, depth + 1, seen);
                 if (r != .miss) return r;
             }
             return .miss;
@@ -125,7 +152,9 @@ const Ctx = struct {
         if (!c.dests_tree_broken) {
             if (doc.getDictKey(cat, "Names").getDict()) |nd| {
                 if (nd.get("Dests")) |root| {
-                    switch (c.lookupNameTree(root, key, 0)) {
+                    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                    defer seen.deinit(c.gpa);
+                    switch (c.lookupNameTree(root, key, 0, &seen)) {
                         .found => |v| return v,
                         .miss => return null,
                         .fallback => c.dests_tree_broken = true,

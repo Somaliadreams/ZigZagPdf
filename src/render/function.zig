@@ -155,21 +155,26 @@ fn sortPairs(p: []f64) void {
 
 pub const LoadError = error{ Bad, OutOfMemory };
 
+const MemoEntry = struct { f: *Function, height: u32 };
+
 /// Carga una función. `alloc` debe vivir tanto como la función (caché del documento).
 pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj) LoadError!*Function {
     var left: usize = MAX_FNS;
-    var memo: std.AutoHashMapUnmanaged(u32, *Function) = .empty;
+    var memo: std.AutoHashMapUnmanaged(u32, MemoEntry) = .empty;
     defer memo.deinit(doc.gpa);
-    return loadN(doc, alloc, o_in, 0, &left, &memo);
+    return (try loadN(doc, alloc, o_in, 0, &left, &memo)).f;
 }
 
 /// Funciones que se cargan como mucho para una: las de tipo 3 pueden repetir la misma en cada
 /// nivel, y sin tope el trabajo crece como una potencia.
 const MAX_FNS = 1 << 16;
 
-fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usize, memo: *std.AutoHashMapUnmanaged(u32, *Function)) LoadError!*Function {
+fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usize, memo: *std.AutoHashMapUnmanaged(u32, MemoEntry)) LoadError!MemoEntry {
     if (o_in == .ref) {
-        if (memo.get(o_in.ref.num)) |cached| return cached;
+        if (memo.get(o_in.ref.num)) |cached| {
+            if (depth + cached.height > 8) return error.Bad;
+            return cached;
+        }
     }
     if (depth > 8 or left.* == 0) return error.Bad;
     left.* -= 1;
@@ -191,6 +196,7 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
             f.range = rr;
         }
     }
+    var height: u32 = 0;
     switch (ft) {
         2 => {
             var c0 = [_]f64{0} ** MAX_IO;
@@ -211,7 +217,13 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
             const fa = doc.getDictKey(d, "Functions").getArray() orelse return error.Bad;
             if (fa.len == 0) return error.Bad;
             const fns = try alloc.alloc(*Function, fa.len);
-            for (fa, 0..) |fo, i| fns[i] = try loadN(doc, alloc, fo, depth + 1, left, memo);
+            var max_ch: u32 = 0;
+            for (fa, 0..) |fo, i| {
+                const sub = try loadN(doc, alloc, fo, depth + 1, left, memo);
+                fns[i] = sub.f;
+                if (sub.height > max_ch) max_ch = sub.height;
+            }
+            height = 1 + max_ch;
             const bounds = try alloc.alloc(f64, fa.len - 1);
             const ba = doc.getDictKey(d, "Bounds").getArray() orelse &.{};
             for (bounds, 0..) |*b, i| b.* = if (i < ba.len) (doc.resolve(ba[i]).asNum() orelse 0) else f.domain[1];
@@ -297,8 +309,9 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
         else => return error.Bad,
     }
     if (f.n == 0) f.n = 1;
-    if (o_in == .ref) memo.put(doc.gpa, o_in.ref.num, f) catch {};
-    return f;
+    const res = MemoEntry{ .f = f, .height = height };
+    if (o_in == .ref) memo.put(doc.gpa, o_in.ref.num, res) catch {};
+    return res;
 }
 
 test "eval con menos sitio que salidas no escribe de más" {

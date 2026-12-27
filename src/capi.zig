@@ -208,18 +208,20 @@ fn renderNow(job: *Job) c_int {
                 const d = c.dst + y * c.stride;
                 if (c.rgb) {
                     var x: usize = 0;
-                    while (x + 16 <= c.w) : (x += 16) {
-                        const v: @Vector(16, u32) = @bitCast(s[x * 4 ..][0..64].*);
-                        if (@reduce(.And, (v >> @splat(24)) == @as(@Vector(16, u32), @splat(255)))) {
-                            inline for (0..16) |q| {
-                                d[(x + q) * 3] = s[(x + q) * 4];
-                                d[(x + q) * 3 + 1] = s[(x + q) * 4 + 1];
-                                d[(x + q) * 3 + 2] = s[(x + q) * 4 + 2];
-                            }
-                        } else {
-                            for (x .. x + 16) |p| {
-                                const k: u32 = 255 - @as(u32, s[p * 4 + 3]);
-                                inline for (0..3) |ch| d[p * 3 + ch] = @intCast(@min(255, @as(u32, s[p * 4 + ch]) + k));
+                    if (comptime @import("builtin").cpu.arch.endian() == .little) {
+                        while (x + 16 <= c.w) : (x += 16) {
+                            const v: @Vector(16, u32) = @bitCast(s[x * 4 ..][0..64].*);
+                            if (@reduce(.And, (v >> @splat(24)) == @as(@Vector(16, u32), @splat(255)))) {
+                                inline for (0..16) |q| {
+                                    d[(x + q) * 3] = s[(x + q) * 4];
+                                    d[(x + q) * 3 + 1] = s[(x + q) * 4 + 1];
+                                    d[(x + q) * 3 + 2] = s[(x + q) * 4 + 2];
+                                }
+                            } else {
+                                for (x .. x + 16) |p| {
+                                    const k: u32 = 255 - @as(u32, s[p * 4 + 3]);
+                                    inline for (0..3) |ch| d[p * 3 + ch] = @intCast(@min(255, @as(u32, s[p * 4 + ch]) + k));
+                                }
                             }
                         }
                     }

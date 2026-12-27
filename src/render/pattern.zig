@@ -161,26 +161,38 @@ pub const Inst = struct {
         const stride = w * 4;
         const dx = inst.map.a;
         const dy = inst.map.b;
-        const fx_step = @mod(dx, wf);
-        var fx = @mod(p0[0] - 0.5, wf);
+        const W = struct {
+            inline fn wrap(v: f64, lim: f64) f64 {
+                var r_ = @mod(v, lim);
+                if (!(r_ >= 0 and r_ < lim)) r_ = 0;
+                return r_;
+            }
+            inline fn step(v: f64, s: f64, lim: f64) f64 {
+                var r_ = v + s;
+                if (r_ >= lim) r_ -= lim;
+                if (!(r_ >= 0 and r_ < lim)) r_ = 0;
+                return r_;
+            }
+        };
+        const fx_step = W.wrap(dx, wf);
+        var fx = W.wrap(p0[0] - 0.5, wf);
         // Vía rápida alineada con el eje (dy == 0): y0, y1 y filas de textura fijas en toda la fila
         if (dy == 0) {
-            const fy = @mod(p0[1] - 0.5, hf);
+            const fy = W.wrap(p0[1] - 0.5, hf);
             const y0f = @floor(fy);
             const ty: f32 = @floatCast(fy - y0f);
             const omy: V = @splat(1.0 - ty);
             const vty: V = @splat(ty);
-            const y0: usize = @intFromFloat(y0f);
+            const y0: usize = @min(h - 1, @as(usize, @intFromFloat(y0f)));
             const y1: usize = if (y0 + 1 >= h) 0 else y0 + 1;
             const row0 = pix.data[y0 * stride ..][0..stride];
             const row1 = pix.data[y1 * stride ..][0..stride];
             for (out) |*o| {
                 const x0f = @floor(fx);
                 const tx: f32 = @floatCast(fx - x0f);
-                const xi0: usize = @intFromFloat(x0f);
+                const xi0: usize = @min(w - 1, @as(usize, @intFromFloat(x0f)));
                 const xi1: usize = if (xi0 + 1 >= w) 0 else xi0 + 1;
-                fx += fx_step;
-                if (fx >= wf) fx -= wf;
+                fx = W.step(fx, fx_step, wf);
                 const p00: V = @floatFromInt(@as(@Vector(4, u8), row0[xi0 * 4 ..][0..4].*));
                 const p10: V = @floatFromInt(@as(@Vector(4, u8), row0[xi1 * 4 ..][0..4].*));
                 const p01: V = @floatFromInt(@as(@Vector(4, u8), row1[xi0 * 4 ..][0..4].*));
@@ -202,21 +214,19 @@ pub const Inst = struct {
             return;
         }
         // General (con giro/inclinación): paso incremental en [0, wf) × [0, hf) sin fmod ni @mod por píxel
-        const fy_step = @mod(dy, hf);
-        var fy = @mod(p0[1] - 0.5, hf);
+        const fy_step = W.wrap(dy, hf);
+        var fy = W.wrap(p0[1] - 0.5, hf);
         for (out) |*o| {
             const x0f = @floor(fx);
             const y0f = @floor(fy);
             const tx: f32 = @floatCast(fx - x0f);
             const ty: f32 = @floatCast(fy - y0f);
-            const xi0: usize = @intFromFloat(x0f);
-            const yi0: usize = @intFromFloat(y0f);
+            const xi0: usize = @min(w - 1, @as(usize, @intFromFloat(x0f)));
+            const yi0: usize = @min(h - 1, @as(usize, @intFromFloat(y0f)));
             const xi1: usize = if (xi0 + 1 >= w) 0 else xi0 + 1;
             const yi1: usize = if (yi0 + 1 >= h) 0 else yi0 + 1;
-            fx += fx_step;
-            if (fx >= wf) fx -= wf;
-            fy += fy_step;
-            if (fy >= hf) fy -= hf;
+            fx = W.step(fx, fx_step, wf);
+            fy = W.step(fy, fy_step, hf);
             const r0 = yi0 * stride;
             const r1 = yi1 * stride;
             const p00: V = @floatFromInt(@as(@Vector(4, u8), pix.data[r0 + xi0 * 4 ..][0..4].*));

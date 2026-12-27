@@ -256,6 +256,7 @@ const Dec = struct {
         for (d.comps[0..d.nc], 0..) |c, i| {
             if (d.planes[i].len == 0) {
                 d.planes[i] = try d.gpa.alloc(u8, c.bw * bs * c.bh * bs);
+                @memset(d.planes[i], 128);
             }
         }
     }
@@ -359,6 +360,7 @@ const Dec = struct {
             const c = for (d.comps[0..d.nc]) |*c| {
                 if (c.id == id) break c;
             } else return error.BadJpeg;
+            for (0..i) |prev| if (sc[prev] == c) return error.BadJpeg;
             c.td = t >> 4;
             c.ta = t & 15;
             if (c.td > 3 or c.ta > 3) return error.BadJpeg;
@@ -371,6 +373,7 @@ const Dec = struct {
         const al: u32 = q[2] & 15;
         if (!d.progressive) {
             if (ss != 0) return error.BadJpeg;
+            if (d.direct_done) return start;
         } else if (ss == 0 and se != 0) return error.BadJpeg;
         for (sc[0..ns]) |c| c.pred = 0;
         d.eobrun = 0;

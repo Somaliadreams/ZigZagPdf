@@ -56,12 +56,13 @@ pub const Pixmap = struct {
             } else @memset(p.data, rgba[0]);
             return;
         }
+        if (p.data.len < 4) return;
         const w4: u32 = @bitCast(rgba);
-        const words: []u32 = @as([*]u32, @ptrCast(@alignCast(p.data.ptr)))[0 .. p.data.len / 4];
+        const words: []align(1) u32 = std.mem.bytesAsSlice(u32, p.data);
         if (p.data.len >= (1 << 18) and parallel.threadCount() > 1) {
             const CH: usize = 1 << 16;
             const Job = struct {
-                buf: []u32,
+                buf: []align(1) u32,
                 v: u32,
                 fn run(j: *const @This(), ci: usize) void {
                     const a = ci * CH;
@@ -370,14 +371,12 @@ fn compositeRowT(comptime m: Blend, dst: []u8, src: []const [4]f32) void {
 /// Composición con color sólido y alfa por píxel (camino rápido para el modo Normal y SIMD 8x en mezclas).
 pub fn compositeSolid(dst: []u8, rgb: [3]f32, alpha: []const f32, mode: Blend) void {
     if (mode == .normal) {
-        const sv = V4{ rgb[0] * 255, rgb[1] * 255, rgb[2] * 255, 255 };
-        const solid = [4]u8{
-            @intFromFloat(sv[0] + 0.5),
-            @intFromFloat(sv[1] + 0.5),
-            @intFromFloat(sv[2] + 0.5),
-            255,
-        };
+        const zero: V4 = @splat(0);
+        const k255: V4 = @splat(255);
+        const raw_sv = V4{ rgb[0] * 255, rgb[1] * 255, rgb[2] * 255, 255 };
+        const sv = @max(zero, @min(raw_sv, k255));
         const half: V4 = @splat(0.5);
+        const solid: [4]u8 = @as(@Vector(4, u8), @intFromFloat(@max(zero, @min(sv + half, k255))));
         for (alpha, 0..) |a, i| {
             if (!(a > 0)) continue;
             const d = dst[i * 4 ..][0..4];
@@ -386,7 +385,7 @@ pub fn compositeSolid(dst: []u8, rgb: [3]f32, alpha: []const f32, mode: Blend) v
                 continue;
             }
             const dv: V4 = @floatFromInt(@as(@Vector(4, u8), d.*));
-            const out = sv * @as(V4, @splat(a)) + dv * @as(V4, @splat(1 - a)) + half;
+            const out = @max(zero, @min(sv * @as(V4, @splat(a)) + dv * @as(V4, @splat(1 - a)) + half, k255));
             d.* = @as(@Vector(4, u8), @intFromFloat(out));
         }
         return;
@@ -938,3 +937,13 @@ pub const MaskSink = struct {
         }
     }
 };
+
+test "Pixmap.fill admite búfer vacío y desalineado" {
+    var empty = Pixmap{ .r = .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 }, .data = &.{} };
+    empty.fill(.{ 1, 2, 3, 255 });
+    var raw: [17]u8 = [_]u8{0} ** 17;
+    var unaligned = Pixmap{ .r = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 }, .data = raw[1..17] };
+    unaligned.fill(.{ 10, 20, 30, 255 });
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 255 }, unaligned.data[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 255 }, unaligned.data[12..16]);
+}

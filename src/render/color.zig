@@ -464,9 +464,14 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, d
                 if (doc.resolve(a[1]).getDict()) |d| {
                     wp = whitePoint(doc, d);
                     if (doc.getDictKey(d, "Range").getArray()) |r| {
-                        for (0..@min(4, r.len)) |i| range[i] = doc.resolve(r[i]).asNum() orelse range[i];
+                        for (0..@min(4, r.len)) |i| {
+                            const val = doc.resolve(r[i]).asNum() orelse range[i];
+                            if (std.math.isFinite(val)) range[i] = val;
+                        }
                     }
                 }
+                if (range[0] > range[1]) std.mem.swap(f64, &range[0], &range[1]);
+                if (range[2] > range[3]) std.mem.swap(f64, &range[2], &range[3]);
                 const cs = try alloc.create(CS);
                 cs.* = .{ .lab = .{ .wp = wp, .range = range, .rgb = xyzToRGB(wp) } };
                 return cs;

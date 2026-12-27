@@ -1160,14 +1160,30 @@ pub const Doc = struct {
         // Los diccionarios de los object streams deben estar cargados antes (no es seguro entre hilos).
         var streams = try gpa.alloc(?*const Stream, stm_list.len);
         defer gpa.free(streams);
+        const HasRef = struct {
+            fn check(o: Obj, depth: u32) bool {
+                if (depth > 8) return true;
+                return switch (o) {
+                    .ref => true,
+                    .array => |a| for (a) |it| {
+                        if (check(it, depth + 1)) break true;
+                    } else false,
+                    .dict => |dd| for (dd.entries) |e| {
+                        if (check(e.val, depth + 1)) break true;
+                    } else false,
+                    else => false,
+                };
+            }
+        };
         for (stm_list, 0..) |sn, i| {
             streams[i] = switch (self.getObj(.{ .num = sn })) {
                 .stream => |s| blk: {
-                    // Si /Filter o /DecodeParms son referencias indirectas, decodeStreamRaw
-                    // llamaría a doc.resolve() desde el pool (carrera sobre doc.cache); omitir
-                    // aquí para que walkIndex lo cargue con seguridad en el hilo principal.
-                    if (s.dict.get("Filter")) |fv| if (fv == .ref) break :blk null;
-                    if (s.dict.get("DecodeParms")) |dp| if (dp == .ref) break :blk null;
+                    // Si /Filter, /F, /DecodeParms o /DP contienen alguna referencia indirecta
+                    // (directa o anidada en array/dict), decodeStreamRaw llamaría a doc.resolve()
+                    // desde el pool (carrera sobre doc.cache); omitir aquí para cargarlo en serie.
+                    for ([_][]const u8{ "Filter", "F", "DecodeParms", "DP" }) |k| {
+                        if (s.dict.get(k)) |v| if (HasRef.check(v, 0)) break :blk null;
+                    }
                     break :blk s;
                 },
                 else => null,
@@ -1374,6 +1390,7 @@ pub const Doc = struct {
             kids_tmp.clearRetainingCapacity();
             for (ka) |k| if (k == .ref) try kids_tmp.append(gpa, k.ref.num);
             const owned = try gpa.dupe(u32, kids_tmp.items);
+            errdefer gpa.free(owned);
             try stack.append(gpa, .{ .kids = owned, .owned = owned, .kid = 0, .raw = true, .m = 0, .c = 0, .r = 0, .res = 0 });
         }
         while (stack.items.len > 0) {
