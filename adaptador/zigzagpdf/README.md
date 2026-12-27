@@ -50,8 +50,10 @@ geometría y el dibujo; el PPM se escribe fuera.
   de píxel cruzadas en múltiples ángulos, la cobertura es una estimación, `1 - exp(-tinta)`; en tramas
   ordenadas y en los demás trazos finos, su área. Los mosaicos con celdas de hasta un píxel se pintan con
   su color medio. Los polígonos y textos de menos de un píxel dejan su área en los píxeles que tocan.
-- **Fuentes sin incrustar** (los rótulos de Helvetica del abismo y fuentes CJK con CMap Unicode):
-  usa las del sistema (Times, Helvetica, Courier, Arial, Times New Roman, Courier New y fuentes
-  TrueType CJK como PingFang/Songti/Arial Unicode en macOS; `msttcorefonts`/Liberation/Noto en
-  Linux).
+- **Fuentes sin incrustar y TrueType complejas**: para fuentes sin incrustar (Helvetica del abismo,
+  CMaps Unicode y CMaps CJK predefinidos `EUC-H/V`, `*RKSJ-H/V`, `GBK-EUC-H/V`, `GBKp-EUC-H/V`,
+  `Identity-H` + `Adobe-Japan1`) usa las del sistema (Times, Helvetica, Courier, Arial, Times New
+  Roman, Courier New y fuentes TrueType CJK como PingFang/Songti/Arial Unicode en macOS;
+  `msttcorefonts`/Liberation/Noto en Linux). En fuentes TrueType CJK «tricky» (DFKaiShu, MingLiU,
+  etc.) ejecuta sus instrucciones de bytecode (`fpgm`/`prep`/`glyf`) con una VM propia.
 - Variables de entorno: `ZPDF_THREADS=N` fija el número de hilos; `ZPDF_NOJIT=1` desactiva el JIT.
