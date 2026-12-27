@@ -1492,6 +1492,9 @@ pub const Renderer = struct {
     avg_k: f64 = 1,
     /// dibujando un mosaico en varias pasadas (fillTilingSS)
     tile_multi: bool = false,
+    /// grabando una escena de mosaico reutilizable para todos los desplazamientos subpíxel
+    multi_shift: bool = false,
+    multi_shift_ok: bool = false,
     /// se pintó un mosaico anidado durante la pasada actual de fillTilingSS
     nested_tile_used: bool = false,
     /// objetos (formularios y mosaicos) que se están dibujando, de fuera a dentro (véase enter)
@@ -2369,21 +2372,45 @@ pub const Renderer = struct {
     /// Pinta un relleno aplazado (o la copia de grabación que es) en `dst`, solo dentro de `reg`.
     /// `stack`: memoria de trabajo para los semiplanos de las copias anidadas.
     fn drawOne(dst: *Pixmap, f: *const DFill, lines: []const raster.Line, planes: []const [3]f64, gr: Groups, reg: IRect, stack: *std.ArrayList([3]f64)) !void {
-        if (f.inst) {
-            stack.clearRetainingCapacity();
-            try stack.appendSlice(@import("../heap.zig").gpa, planes[f.p0..f.p1]);
-            return drawItems(dst, gr, f.l0, f.l1, f.dx, f.dy, stack, 0, reg);
+        return drawOneX(1, dst, f, lines, planes, gr, reg, 0, 0, stack);
+    }
+
+    fn drawOneX(comptime HX: comptime_int, dst: *Pixmap, f: *const DFill, lines: []const raster.Line, planes: []const [3]f64, gr: Groups, reg: IRect, sx: f32, sy: f32, stack: *std.ArrayList([3]f64)) !void {
+        const hgpa = @import("../heap.zig").gpa;
+        stack.clearRetainingCapacity();
+        if (sx != 0 or sy != 0) {
+            for (planes[f.p0..f.p1]) |q0| {
+                try stack.append(hgpa, .{ q0[0], q0[1], q0[2] - q0[0] * @as(f64, sx) - q0[1] * @as(f64, sy) });
+            }
+        } else if (f.inst) {
+            try stack.appendSlice(hgpa, planes[f.p0..f.p1]);
         }
-        const d = FillDesc.ofDFill(f, lines, planes);
-        if (bandFill(dst, &d, reg)) return;
-        try drawDFill(dst, &d, reg);
+        if (f.inst) {
+            return drawItemsX(HX, dst, gr, f.l0, f.l1, f.dx + sx, f.dy + sy, stack, 0, reg);
+        }
+        const pl: []const [3]f64 = if (sx != 0 or sy != 0) stack.items else planes[f.p0..f.p1];
+        const d = FillDesc{
+            .lines = lines[f.l0..f.l1],
+            .dx = f.dx + sx,
+            .dy = f.dy + sy,
+            .minx = f.minx + sx,
+            .miny = f.miny + sy,
+            .maxx = f.maxx + sx,
+            .maxy = f.maxy + sy,
+            .rule = f.rule,
+            .rgb = f.rgb,
+            .alpha = f.alpha,
+            .planes = pl,
+        };
+        if (bandFillX(HX, dst, &d, reg)) return;
+        try drawDFillX(HX, dst, &d, reg);
     }
 
     /// Pinta los elementos gr.items[g0..g1] de una grabación compartida desplazados (dx, dy), con
     /// los semiplanos stack[lvl..] (ya desplazados) como recorte: lo mismo que haría
     /// replayDeferred con cada relleno (los que quedan fuera de algún semiplano no se pintan; a
     /// cada uno solo le llegan los que cortan su caja), anidando las copias de dentro.
-    fn drawItems(dst: *Pixmap, gr: Groups, g0: u32, g1: u32, dx: f32, dy: f32, stack: *std.ArrayList([3]f64), lvl: usize, reg: IRect) error{OutOfMemory}!void {
+    fn drawItemsX(comptime HX: comptime_int, dst: *Pixmap, gr: Groups, g0: u32, g1: u32, dx: f32, dy: f32, stack: *std.ArrayList([3]f64), lvl: usize, reg: IRect) error{OutOfMemory}!void {
         const hgpa = @import("../heap.zig").gpa;
         const ry0: f32 = @floatFromInt(reg.y0);
         const ry1: f32 = @floatFromInt(reg.y1);
@@ -2406,70 +2433,105 @@ pub const Renderer = struct {
             if (!(maxy + 1 > ry0 and miny < ry1 and maxx + 1 > rx0 and minx - 1 < rx1)) continue;
             stack.shrinkRetainingCapacity(top);
             // semiplanos que cortan la caja; si alguno la deja fuera entera, no se pinta
-            const cs = [4][2]f64{ .{ minx, miny }, .{ maxx, miny }, .{ minx, maxy }, .{ maxx, maxy } };
-            const Cut = struct {
-                fn count(q: [3]f64, pts: [4][2]f64) u32 {
-                    var nin: u32 = 0;
-                    for (pts) |pt| {
-                        if (q[0] * pt[0] + q[1] * pt[1] + q[2] >= 1e-6) nin += 1;
+            const has_planes = (lvl < top) or (it.inst and it.p1 > it.p0);
+            if (has_planes) {
+                const cs = [4][2]f64{ .{ minx, miny }, .{ maxx, miny }, .{ minx, maxy }, .{ maxx, maxy } };
+                const Cut = struct {
+                    fn count(q: [3]f64, pts: [4][2]f64) u32 {
+                        var nin: u32 = 0;
+                        for (pts) |pt| {
+                            if (q[0] * pt[0] + q[1] * pt[1] + q[2] >= 1e-6) nin += 1;
+                        }
+                        return nin;
                     }
-                    return nin;
-                }
-            };
-            for (lvl..top) |k| {
-                const q = stack.items[k];
-                const nin = Cut.count(q, cs);
-                if (nin == 0) continue :items;
-                if (nin < 4) try stack.append(hgpa, q);
-            }
-            if (it.inst) {
-                // los semiplanos propios de la copia, llevados al sitio de esta repetición
-                for (gr.planes[it.p0..it.p1]) |q0| {
-                    const q = [3]f64{ q0[0], q0[1], q0[2] - q0[0] * @as(f64, dx) - q0[1] * @as(f64, dy) };
+                };
+                for (lvl..top) |k| {
+                    const q = stack.items[k];
                     const nin = Cut.count(q, cs);
                     if (nin == 0) continue :items;
                     if (nin < 4) try stack.append(hgpa, q);
                 }
-                try drawItems(dst, gr, it.l0, it.l1, dx + it.dx, dy + it.dy, stack, top, reg);
+                if (it.inst) {
+                    // los semiplanos propios de la copia, llevados al sitio de esta repetición
+                    for (gr.planes[it.p0..it.p1]) |q0| {
+                        const q = [3]f64{ q0[0], q0[1], q0[2] - q0[0] * @as(f64, dx) - q0[1] * @as(f64, dy) };
+                        const nin = Cut.count(q, cs);
+                        if (nin == 0) continue :items;
+                        if (nin < 4) try stack.append(hgpa, q);
+                    }
+                }
+            }
+            if (it.inst) {
+                try drawItemsX(HX, dst, gr, it.l0, it.l1, dx + it.dx, dy + it.dy, stack, top, reg);
                 continue;
             }
             if (run) {
-                trapsFill(dst, gr, it, dx, dy, stack.items[top..], reg);
+                trapsFillX(HX, dst, gr, it, dx, dy, stack.items[top..], reg);
                 continue;
             }
             const d = FillDesc{ .lines = gr.lines[it.l0..it.l1], .dx = dx, .dy = dy, .minx = minx, .miny = miny, .maxx = maxx, .maxy = maxy, .rule = it.rule, .rgb = it.rgb, .alpha = it.alpha, .planes = stack.items[top..] };
-            if (bandFill(dst, &d, reg)) continue;
-            try drawDFill(dst, &d, reg);
+            if (bandFillX(HX, dst, &d, reg)) continue;
+            try drawDFillX(HX, dst, &d, reg);
+        }
+    }
+
+    inline fn writeDitherSpan(row: [*]u32, off: usize, n: usize, ph: usize, drow: *const [8]u32) void {
+        const dw = row[off..][0..n];
+        switch (n) {
+            1 => dw[0] = drow[ph],
+            2 => dw[0..2].* = drow[ph..][0..2].*,
+            3 => {
+                dw[0..2].* = drow[ph..][0..2].*;
+                dw[2] = drow[ph + 2];
+            },
+            4 => dw[0..4].* = drow[ph..][0..4].*,
+            else => {
+                const vs: [4]u32 = drow[ph..][0..4].*;
+                if (n >= 16) {
+                    const pat: @Vector(16, u32) = @shuffle(u32, @as(@Vector(4, u32), vs), undefined, @Vector(16, i32){ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 });
+                    var q: usize = 0;
+                    while (q + 16 < n) : (q += 16) dw[q..][0..16].* = pat;
+                    const ve: [4]u32 = drow[(ph + n) & 3 ..][0..4].*;
+                    dw[n - 16 ..][0..16].* = @shuffle(u32, @as(@Vector(4, u32), ve), undefined, @Vector(16, i32){ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 });
+                } else {
+                    var q: usize = 0;
+                    while (q + 4 < n) : (q += 4) dw[q..][0..4].* = vs;
+                    dw[n - 4 ..][0..4].* = drow[(ph + n) & 3 ..][0..4].*;
+                }
+            },
         }
     }
 
     /// bandFill para un relleno partido en trapecios (trapezoids), desplazado (dx, dy): cada
     /// fila de cada trapecio es un tramo entre sus dos aristas, sin ordenar cortes.
-    fn trapsFill(pix: *Pixmap, gr: Groups, it: *const GFill, dx: f32, dy: f32, planes: []const [3]f64, reg_in: IRect) void {
+    fn trapsFillX(comptime HX: comptime_int, pix: *Pixmap, gr: Groups, it: *const GFill, dx: f32, dy: f32, planes: []const [3]f64, reg_in: IRect) void {
         const bb = it.rbb;
         if (!(bb[2] >= bb[0]) or !(bb[3] >= bb[1])) return;
-        const reg = IRect.fromRect(.{ .x0 = bb[0] + dx, .y0 = bb[1] + dy, .x1 = bb[2] + dx, .y1 = bb[3] + dy }).intersect(reg_in).intersect(pix.r);
+        const fhx: f32 = @floatFromInt(HX);
+        const reg_u = IRect{ .x0 = reg_in.x0 * HX, .y0 = reg_in.y0, .x1 = reg_in.x1 * HX, .y1 = reg_in.y1 };
+        const reg = IRect.fromRect(.{ .x0 = (bb[0] + dx) * fhx, .y0 = bb[1] + dy, .x1 = (bb[2] + dx) * fhx, .y1 = bb[3] + dy }).intersect(reg_u).intersect(pix.r);
         if (reg.isEmpty()) return;
         const fw: f32 = @floatFromInt(reg.w());
         const rx0: f32 = @floatFromInt(reg.x0);
         const pw: usize = @intCast(pix.r.w());
-        const ps = PlaneSink{ .inner = undefined, .planes = planes };
         // recorte de los semiplanos de cada fila de la zona, una vez (PlaneSink.rowRange)
         const MAXR = 64;
         const N = 8;
         var plo: [MAXR + N]i32 = undefined;
         var phi: [MAXR + N]i32 = undefined;
         const pre = planes.len > 0 and reg.h() <= MAXR;
-        if (pre) planeRows(planes, reg.y0, reg.y1, plo[0..MAXR], phi[0..MAXR]);
+        if (pre) planeRowsX(HX, planes, reg.y0, reg.y1, plo[0..MAXR], phi[0..MAXR]);
         const fry0: f32 = @floatFromInt(reg.y0);
         const fry1: f32 = @floatFromInt(reg.y1);
         // los de arriba de la zona, de una vez (búsqueda binaria por el y1 mayor hasta cada uno)
         const ts = gr.traps[it.c0..it.c1];
         var lo: usize = 0;
-        var hi: usize = ts.len;
-        while (lo < hi) {
-            const mid = (lo + hi) / 2;
-            if ((ts[mid].ym + dy) + 1 < fry0) lo = mid + 1 else hi = mid;
+        if (ts.len > 8 and (ts[0].ym + dy) + 1 < fry0) {
+            var hi: usize = ts.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if ((ts[mid].ym + dy) + 1 < fry0) lo = mid + 1 else hi = mid;
+            }
         }
         // filas de 8 trapecios a la vez: con el centro en [y0, y1) (desplazados como los
         // extremos de las aristas); ceil(t - 0.5) en f32 es exacto aquí (|t| < 2^22: restar
@@ -2500,6 +2562,35 @@ pub const Renderer = struct {
                 const t = &ts[gi + kt];
                 const y0 = y0a[kt];
                 const y1 = y1a[kt];
+                const dt = &gr.dith[t.f];
+                // Camino escalar rápido para trapecios muy bajos (1-2 filas: caso común en celdas pequeñas)
+                if (y1 - y0 <= 2) {
+                    var yr = y0;
+                    while (yr < y1) : (yr += 1) {
+                        const cy: f32 = @as(f32, @floatFromInt(yr)) + 0.5;
+                        const le = if (cy >= t.ls + dy) t.l[1] else t.l[0];
+                        const re = if (cy >= t.rs + dy) t.r[1] else t.r[0];
+                        const xl = ((le.x0 + dx) + (cy - (le.y0 + dy)) * le.k) * fhx;
+                        const xr = ((re.x0 + dx) + (cy - (re.y0 + dy)) * re.k) * fhx;
+                        var a = reg.x0 + @as(i32, @intFromFloat(@min(@max(@ceil(xl - 0.5) - rx0, 0), fw)));
+                        var b = reg.x0 + @as(i32, @intFromFloat(@min(@max(@ceil(xr - 0.5) - rx0, 0), fw)));
+                        if (pre) {
+                            const k0: usize = @intCast(yr - reg.y0);
+                            a = @max(a, plo[k0]);
+                            b = @min(b, phi[k0]);
+                        } else if (planes.len > 0) {
+                            const rr = planeRowRangeX(HX, planes, yr);
+                            a = @max(a, rr[0]);
+                            b = @min(b, rr[1]);
+                        }
+                        if (b <= a) continue;
+                        const row: [*]u32 = @ptrCast(@alignCast(pix.data.ptr + @as(usize, @intCast(yr - pix.r.y0)) * pw * 4));
+                        const ph: usize = @intCast(a & 3);
+                        const drow = &dt[@as(usize, @intCast(yr & 3))];
+                        writeDitherSpan(row, @intCast(a - pix.r.x0), @intCast(b - a), ph, drow);
+                    }
+                    continue;
+                }
                 // filas de 8 en 8: la arista de cada cadena (la última que ya vale) y los extremos
                 // de cada fila a la vez (las mismas cuentas que fila a fila)
                 const VF = @Vector(N, f32);
@@ -2509,17 +2600,29 @@ pub const Renderer = struct {
                         return @splat(v);
                     }
                 }.f;
+                const lX0 = sp((t.l[0].x0 + dx) * fhx);
+                const lX1 = sp((t.l[1].x0 + dx) * fhx);
+                const lY0 = sp(t.l[0].y0 + dy);
+                const lY1 = sp(t.l[1].y0 + dy);
+                const lK0 = sp(t.l[0].k * fhx);
+                const lK1 = sp(t.l[1].k * fhx);
+                const rX0 = sp((t.r[0].x0 + dx) * fhx);
+                const rX1 = sp((t.r[1].x0 + dx) * fhx);
+                const rY0 = sp(t.r[0].y0 + dy);
+                const rY1 = sp(t.r[1].y0 + dy);
+                const rK0 = sp(t.r[0].k * fhx);
+                const rK1 = sp(t.r[1].k * fhx);
                 var y = y0;
                 while (y < y1) : (y += N) {
                     const cy = sp(@floatFromInt(y)) + std.simd.iota(f32, N) + sp(0.5);
                     const ml = cy >= sp(t.ls + dy);
                     const mr = cy >= sp(t.rs + dy);
-                    const lX = @select(f32, ml, sp(t.l[1].x0 + dx), sp(t.l[0].x0 + dx));
-                    const lY = @select(f32, ml, sp(t.l[1].y0 + dy), sp(t.l[0].y0 + dy));
-                    const lK = @select(f32, ml, sp(t.l[1].k), sp(t.l[0].k));
-                    const rX = @select(f32, mr, sp(t.r[1].x0 + dx), sp(t.r[0].x0 + dx));
-                    const rY = @select(f32, mr, sp(t.r[1].y0 + dy), sp(t.r[0].y0 + dy));
-                    const rK = @select(f32, mr, sp(t.r[1].k), sp(t.r[0].k));
+                    const lX = @select(f32, ml, lX1, lX0);
+                    const lY = @select(f32, ml, lY1, lY0);
+                    const lK = @select(f32, ml, lK1, lK0);
+                    const rX = @select(f32, mr, rX1, rX0);
+                    const rY = @select(f32, mr, rY1, rY0);
+                    const rK = @select(f32, mr, rK1, rK0);
                     const xl = lX + (cy - lY) * lK;
                     const xr = rX + (cy - rY) * rK;
                     const ia: VI = @intFromFloat(@min(@max(@ceil(xl - sp(0.5)) - sp(rx0), sp(0)), sp(fw)));
@@ -2537,7 +2640,6 @@ pub const Renderer = struct {
                     const en = std.simd.iota(i32, N) < @as(VI, @splat(y1 - y));
                     const lleno = if (planes.len > 0 and !pre) en else en & (bv > av);
                     var bits: u8 = @bitCast(lleno);
-                    const dt = &gr.dith[t.f];
                     while (bits != 0) {
                         const kk: usize = @ctz(bits);
                         bits &= bits - 1;
@@ -2545,37 +2647,15 @@ pub const Renderer = struct {
                         var b = ba[kk];
                         const yr = y + @as(i32, @intCast(kk));
                         if (planes.len > 0 and !pre) {
-                            const rr = ps.rowRange(yr);
+                            const rr = planeRowRangeX(HX, planes, yr);
                             a = @max(a, rr[0]);
                             b = @min(b, rr[1]);
                         }
+                        if (b <= a) continue;
                         const row: [*]u32 = @ptrCast(@alignCast(pix.data.ptr + @as(usize, @intCast(yr - pix.r.y0)) * pw * 4));
                         const ph: usize = @intCast(a & 3);
                         const drow = &dt[@as(usize, @intCast(yr & 3))];
-                        const vs: [4]u32 = drow[ph..][0..4].*;
-                        const V16 = @Vector(16, u32);
-                        const pat: V16 = @shuffle(u32, @as(@Vector(4, u32), vs), undefined, @Vector(16, i32){ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 });
-                        const off: usize = @intCast(a - pix.r.x0);
-                        const n = b - a;
-                        if (n <= 16 and off + 16 <= pw) {
-                            // tramo corto: 16 palabras leídas y reescritas, solo cambian las del
-                            // tramo (sin saltos que dependan de su largo; no sale de la fila)
-                            const m = std.simd.iota(i32, 16) < @as(@Vector(16, i32), @splat(n));
-                            const p16: *align(4) [16]u32 = @ptrCast(row + off);
-                            p16.* = @select(u32, m, pat, @as(V16, p16.*));
-                            continue;
-                        }
-                        if (n <= 0) continue;
-                        const dw = row[off..][0..@intCast(n)];
-                        if (dw.len >= 16) {
-                            // de 16 en 16 y los 16 últimos solapados (sin cola)
-                            var q: usize = 0;
-                            while (q + 16 < dw.len) : (q += 16) dw[q..][0..16].* = pat;
-                            const ve: [4]u32 = drow[(ph + dw.len) & 3 ..][0..4].*;
-                            dw[dw.len - 16 ..][0..16].* = @shuffle(u32, @as(@Vector(4, u32), ve), undefined, @Vector(16, i32){ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 });
-                        } else for (dw, 0..) |*d, q| {
-                            d.* = drow[(ph + q) & 3];
-                        }
+                        writeDitherSpan(row, @intCast(a - pix.r.x0), @intCast(b - a), ph, drow);
                     }
                 }
             }
@@ -2583,10 +2663,31 @@ pub const Renderer = struct {
         }
     }
 
+    fn planeRowRangeX(comptime HX: comptime_int, planes: []const [3]f64, y: i32) [2]i32 {
+        const fhx: f64 = @floatFromInt(HX);
+        const yc = @as(f64, @floatFromInt(y)) + 0.5;
+        var lo: f64 = -1e9;
+        var hi: f64 = 1e9;
+        for (planes) |q| {
+            const v = q[1] * yc + q[2];
+            if (@abs(q[0]) <= 1e-12 * @abs(q[1])) {
+                if (v < 0) return .{ 0, 0 };
+                continue;
+            }
+            const t = (-v / q[0]) * fhx;
+            if (q[0] > 0) lo = @max(lo, @ceil(t - 0.5)) else hi = @min(hi, @floor(t - 0.5) + 1);
+        }
+        lo = std.math.clamp(lo, -1e9, 1e9);
+        hi = std.math.clamp(hi, -1e9, 1e9);
+        if (!(hi > lo)) return .{ 0, 0 };
+        return .{ @intFromFloat(lo), @intFromFloat(hi) };
+    }
+
     /// PlaneSink.rowRange de las filas [y0, y1) (como mucho 64), de 8 en 8 (las mismas cuentas)
-    fn planeRows(planes: []const [3]f64, y0: i32, y1: i32, olo: *[64]i32, ohi: *[64]i32) void {
+    fn planeRowsX(comptime HX: comptime_int, planes: []const [3]f64, y0: i32, y1: i32, olo: *[64]i32, ohi: *[64]i32) void {
         const N = 8;
         const V = @Vector(N, f64);
+        const fhx: V = @splat(@floatFromInt(HX));
         var y = y0;
         while (y < y1) : (y += N) {
             const yc = @as(V, @splat(@as(f64, @floatFromInt(y)))) + std.simd.iota(f64, N) + @as(V, @splat(0.5));
@@ -2599,9 +2700,13 @@ pub const Renderer = struct {
                     vacia = vacia | (v < @as(V, @splat(0)));
                     continue;
                 }
-                const t = -v / @as(V, @splat(q[0]));
+                const t = (-v / @as(V, @splat(q[0]))) * fhx;
                 if (q[0] > 0) lo = @max(lo, @ceil(t - @as(V, @splat(0.5)))) else hi = @min(hi, @floor(t - @as(V, @splat(0.5))) + @as(V, @splat(1)));
             }
+            const lim_lo: V = @splat(-1e9);
+            const lim_hi: V = @splat(1e9);
+            lo = @min(@max(lo, lim_lo), lim_hi);
+            hi = @min(@max(hi, lim_lo), lim_hi);
             vacia = vacia | !(hi > lo);
             const z: V = @splat(0);
             const li: @Vector(N, i32) = @intFromFloat(@select(f64, vacia, z, lo));
@@ -2632,26 +2737,40 @@ pub const Renderer = struct {
 
     /// Pinta el relleno `d` en `dst`, solo dentro de `reg` (las copias repetidas trasladan aquí
     /// sus aristas compartidas, en una copia local).
-    fn drawDFill(dst: *Pixmap, d: *const FillDesc, reg: IRect) !void {
+    fn drawDFillX(comptime HX: comptime_int, dst: *Pixmap, d: *const FillDesc, reg_in: IRect) !void {
         const hgpa = @import("../heap.zig").gpa;
-        var e = raster.Edges{ .minx = d.minx, .miny = d.miny, .maxx = d.maxx, .maxy = d.maxy };
+        const fhx: f32 = @floatFromInt(HX);
+        const reg = IRect{ .x0 = reg_in.x0 * HX, .y0 = reg_in.y0, .x1 = reg_in.x1 * HX, .y1 = reg_in.y1 };
+        var e = raster.Edges{ .minx = d.minx * fhx, .miny = d.miny, .maxx = d.maxx * fhx, .maxy = d.maxy };
         const src = d.lines;
         var tmp: [256]raster.Line = undefined;
         var owned: []raster.Line = &.{};
         defer if (owned.len > 0) hgpa.free(owned);
-        if (d.dx != 0 or d.dy != 0) {
+        if (HX != 1 or d.dx != 0 or d.dy != 0) {
             const t = if (src.len <= tmp.len) tmp[0..src.len] else blk: {
                 owned = try hgpa.alloc(raster.Line, src.len);
                 break :blk owned;
             };
-            for (t, src) |*o, ln| o.* = .{ .x0 = ln.x0 + d.dx, .y0 = ln.y0 + d.dy, .x1 = ln.x1 + d.dx, .y1 = ln.y1 + d.dy };
+            for (t, src) |*o, ln| o.* = .{ .x0 = (ln.x0 + d.dx) * fhx, .y0 = ln.y0 + d.dy, .x1 = (ln.x1 + d.dx) * fhx, .y1 = ln.y1 + d.dy };
             e.lines = .{ .items = t, .capacity = t.len };
         } else e.lines = .{ .items = @constCast(src), .capacity = src.len };
         var sink = canvas.FillSink{ .dst = dst, .paint = .{ .solid = d.rgb }, .alpha = d.alpha, .clip = null, .smask = null, .blend = .normal };
         const tb = if (dst.dither) canvas.FillSink.ditherTable(d.rgb) else undefined;
         if (dst.dither) sink.dith = &tb;
         if (d.planes.len > 0) {
-            const ps = PlaneSink{ .inner = &sink, .planes = d.planes };
+            var ptmp: [32][3]f64 = undefined;
+            var powned: [][3]f64 = &.{};
+            defer if (powned.len > 0) hgpa.free(powned);
+            const pls: []const [3]f64 = if (HX == 1) d.planes else blk: {
+                const dst_p = if (d.planes.len <= ptmp.len) ptmp[0..d.planes.len] else p: {
+                    powned = try hgpa.alloc([3]f64, d.planes.len);
+                    break :p powned;
+                };
+                const inv_hx: f64 = 1.0 / @as(f64, @floatFromInt(HX));
+                for (dst_p, d.planes) |*o, q| o.* = .{ q[0] * inv_hx, q[1], q[2] };
+                break :blk dst_p;
+            };
+            const ps = PlaneSink{ .inner = &sink, .planes = pls };
             try raster.fill(hgpa, &e, d.rule, .center, reg, &ps);
         } else try raster.fill(hgpa, &e, d.rule, .center, reg, &sink);
     }
@@ -2660,12 +2779,14 @@ pub const Renderer = struct {
     /// ordenado: los mismos cálculos que raster.fill (.center) con FillSink y PlaneSink, pero
     /// sin sus comprobaciones por tramo (el rango de los semiplanos se calcula una vez por fila
     /// y los colores umbralizados, una vez por relleno). false: no aplica.
-    fn bandFill(pix: *Pixmap, d: *const FillDesc, reg_in: IRect) bool {
-        const MAXE = 64;
+    fn bandFillX(comptime HX: comptime_int, pix: *Pixmap, d: *const FillDesc, reg_in: IRect) bool {
+        const MAXE = 256;
         const src = d.lines;
         if (!(d.alpha >= 1) or src.len > MAXE or !pix.dither) return false;
         if (!(d.maxx >= d.minx) or !(d.maxy >= d.miny)) return true;
-        const reg = IRect.fromRect(.{ .x0 = d.minx, .y0 = d.miny, .x1 = d.maxx, .y1 = d.maxy }).intersect(reg_in).intersect(pix.r);
+        const fhx: f32 = @floatFromInt(HX);
+        const reg_u = IRect{ .x0 = reg_in.x0 * HX, .y0 = reg_in.y0, .x1 = reg_in.x1 * HX, .y1 = reg_in.y1 };
+        const reg = IRect.fromRect(.{ .x0 = d.minx * fhx, .y0 = d.miny, .x1 = d.maxx * fhx, .y1 = d.maxy }).intersect(reg_u).intersect(pix.r);
         if (reg.isEmpty()) return true;
         // aristas no horizontales que cruzan algún centro de fila de la zona, por y mínima
         const Ed = struct { ymin: f32, ymax: f32, x0: f32, dxdy: f32, dir: i32 };
@@ -2674,7 +2795,7 @@ pub const Renderer = struct {
         const ylo = @as(f32, @floatFromInt(reg.y0)) + 0.5;
         const yhi = @as(f32, @floatFromInt(reg.y1 - 1)) + 0.5;
         for (src) |sl| {
-            const l = raster.Line{ .x0 = sl.x0 + d.dx, .y0 = sl.y0 + d.dy, .x1 = sl.x1 + d.dx, .y1 = sl.y1 + d.dy };
+            const l = raster.Line{ .x0 = (sl.x0 + d.dx) * fhx, .y0 = sl.y0 + d.dy, .x1 = (sl.x1 + d.dx) * fhx, .y1 = sl.y1 + d.dy };
             if (l.y0 == l.y1) continue;
             const up = l.y0 < l.y1;
             const ya = if (up) l.y0 else l.y1;
@@ -2691,17 +2812,7 @@ pub const Renderer = struct {
         if (n < 2) return true;
         // colores ya umbralizados (como FillSink.ditherTable)
         var tb: [4][4]u32 = undefined;
-        {
-            const V = @Vector(4, f32);
-            const c255 = [3]f32{ d.rgb[0] * 255, d.rgb[1] * 255, d.rgb[2] * 255 };
-            for (0..4) |yy| {
-                var tv: V = undefined;
-                inline for (0..4) |xx| tv[xx] = (@as(f32, @floatFromInt(canvas.BAYER4[yy][xx])) + 0.5) * (1.0 / 16.0);
-                var ch: [3]@Vector(4, u8) = undefined;
-                inline for (0..3) |q| ch[q] = @intFromFloat(@min(@as(V, @splat(255)), @as(V, @splat(c255[q])) + tv));
-                inline for (0..4) |xx| tb[yy][xx] = @bitCast([4]u8{ ch[0][xx], ch[1][xx], ch[2][xx], 255 });
-            }
-        }
+        ditherWords(d.rgb, &tb);
         // aristas activas, en el orden de x de la fila anterior (casi siempre sigue valiendo:
         // la ordenación por inserción de cada fila es casi lineal)
         const X = struct { x: f32, d: i32, e: u8 };
@@ -2710,7 +2821,6 @@ pub const Renderer = struct {
         const fw: f32 = @floatFromInt(reg.w());
         const rx0: f32 = @floatFromInt(reg.x0);
         const pw: usize = @intCast(pix.r.w());
-        const ps = PlaneSink{ .inner = undefined, .planes = d.planes };
         var next: usize = 0;
         var y = reg.y0;
         while (y < reg.y1) : (y += 1) {
@@ -2747,7 +2857,7 @@ pub const Renderer = struct {
             var lo: i32 = pix.r.x0;
             var hi: i32 = pix.r.x1;
             if (d.planes.len > 0) {
-                const rr = ps.rowRange(y);
+                const rr = planeRowRangeX(HX, d.planes, y);
                 lo = @max(lo, rr[0]);
                 hi = @min(hi, rr[1]);
                 if (hi <= lo) continue;
@@ -2875,6 +2985,235 @@ pub const Renderer = struct {
             }
         };
         var job = Job{ .vr = vr, .w = W / S, .fills = fills, .lines = lines, .planes = planes, .gr = gr, .cnt = cnt, .idx = idx, .bufs = bufs, .stacks = stacks, .out = out };
+        parallel.forEachWorker(nb, &job, Job.run);
+        if (job.failed.load(.monotonic)) return error.OutOfMemory;
+    }
+
+    /// Acumula `4` filas de muestras (con `4 * HX` muestras horizontales por píxel) sobre `acc_row`.
+    fn accumReducedX(comptime HX: comptime_int, src: []const u8, stride: usize, w: usize, acc_row: []u16) void {
+        if (HX == 4) {
+            const m32a = comptime blk: {
+                var m: [32]i32 = undefined;
+                for (0..32) |i| m[i] = @intCast(i);
+                break :blk m;
+            };
+            const m32b = comptime blk: {
+                var m: [32]i32 = undefined;
+                for (0..32) |i| m[i] = @intCast(i + 32);
+                break :blk m;
+            };
+            const m16a = comptime blk: {
+                var m: [16]i32 = undefined;
+                for (0..16) |i| m[i] = @intCast(i);
+                break :blk m;
+            };
+            const m16b = comptime blk: {
+                var m: [16]i32 = undefined;
+                for (0..16) |i| m[i] = @intCast(i + 16);
+                break :blk m;
+            };
+            const m8a = comptime blk: {
+                var m: [8]i32 = undefined;
+                for (0..8) |i| m[i] = @intCast(i);
+                break :blk m;
+            };
+            const m8b = comptime blk: {
+                var m: [8]i32 = undefined;
+                for (0..8) |i| m[i] = @intCast(i + 8);
+                break :blk m;
+            };
+            for (0..w) |k| {
+                var v: @Vector(64, u16) = @splat(0);
+                inline for (0..4) |ry| {
+                    const s: @Vector(64, u8) = src[ry * stride + k * 64 ..][0..64].*;
+                    v += @as(@Vector(64, u16), s);
+                }
+                const v32 = @shuffle(u16, v, undefined, m32a) + @shuffle(u16, v, undefined, m32b);
+                const v16 = @shuffle(u16, v32, undefined, m16a) + @shuffle(u16, v32, undefined, m16b);
+                const v8 = @shuffle(u16, v16, undefined, m8a) + @shuffle(u16, v16, undefined, m8b);
+                const v4 = @shuffle(u16, v8, undefined, @Vector(4, i32){ 0, 1, 2, 3 }) + @shuffle(u16, v8, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+                const cur: @Vector(4, u16) = acc_row[k * 4 ..][0..4].*;
+                acc_row[k * 4 ..][0..4].* = cur + v4;
+            }
+        } else if (HX == 2) {
+            const m16a = comptime blk: {
+                var m: [16]i32 = undefined;
+                for (0..16) |i| m[i] = @intCast(i);
+                break :blk m;
+            };
+            const m16b = comptime blk: {
+                var m: [16]i32 = undefined;
+                for (0..16) |i| m[i] = @intCast(i + 16);
+                break :blk m;
+            };
+            const m8a = comptime blk: {
+                var m: [8]i32 = undefined;
+                for (0..8) |i| m[i] = @intCast(i);
+                break :blk m;
+            };
+            const m8b = comptime blk: {
+                var m: [8]i32 = undefined;
+                for (0..8) |i| m[i] = @intCast(i + 8);
+                break :blk m;
+            };
+            for (0..w) |k| {
+                var v: @Vector(32, u16) = @splat(0);
+                inline for (0..4) |ry| {
+                    const s: @Vector(32, u8) = src[ry * stride + k * 32 ..][0..32].*;
+                    v += @as(@Vector(32, u16), s);
+                }
+                const v16 = @shuffle(u16, v, undefined, m16a) + @shuffle(u16, v, undefined, m16b);
+                const v8 = @shuffle(u16, v16, undefined, m8a) + @shuffle(u16, v16, undefined, m8b);
+                const v4 = @shuffle(u16, v8, undefined, @Vector(4, i32){ 0, 1, 2, 3 }) + @shuffle(u16, v8, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+                const cur: @Vector(4, u16) = acc_row[k * 4 ..][0..4].*;
+                acc_row[k * 4 ..][0..4].* = cur + v4;
+            }
+        } else {
+            for (0..w) |k| {
+                var v: @Vector(16, u16) = @splat(0);
+                inline for (0..4) |ry| {
+                    const s: @Vector(16, u8) = src[ry * stride + k * 16 ..][0..16].*;
+                    v += @as(@Vector(16, u16), s);
+                }
+                const v8 = @shuffle(u16, v, undefined, @Vector(8, i32){ 0, 1, 2, 3, 4, 5, 6, 7 }) + @shuffle(u16, v, undefined, @Vector(8, i32){ 8, 9, 10, 11, 12, 13, 14, 15 });
+                const v4 = @shuffle(u16, v8, undefined, @Vector(4, i32){ 0, 1, 2, 3 }) + @shuffle(u16, v8, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+                const cur: @Vector(4, u16) = acc_row[k * 4 ..][0..4].*;
+                acc_row[k * 4 ..][0..4].* = cur + v4;
+            }
+        }
+    }
+
+    /// Como drawReduce, pero evalúa todos los desplazamientos subpíxel en una sola pasada por
+    /// bandas (reutilizando la escena grabada, los trapecios y el índice por banda; con HX=4/2
+    /// funde las pasadas horizontales en una sola fila de muestras 4x/2x más densa).
+    fn drawReduceMulti(comptime HX: comptime_int, gpa: Allocator, vr: IRect, fills: []const DFill, lines: []const raster.Line, planes: []const [3]f64, gr: Groups, shifts: []const [2]f32, out: RedOut) !void {
+        const S = SS_K;
+        const BH = 32 / HX;
+        const H: usize = @intCast(vr.h());
+        const W: usize = @intCast(vr.w());
+        const nb = (H + BH - 1) / BH;
+        if (nb == 0 or W == 0 or shifts.len == 0) return;
+        const Rng = struct {
+            /// bandas [a, b] que puede tocar un relleno con desplazamiento |sy| < 0.5
+            fn bands(f: *const DFill, vr_: IRect, nb_: usize) ?[2]usize {
+                const reg = f.region.intersect(vr_);
+                if (reg.isEmpty()) return null;
+                const a = @max(@as(f32, @floatFromInt(reg.y0)), f.miny - 1);
+                const b = @min(@as(f32, @floatFromInt(reg.y1)), f.maxy + 2);
+                if (!(b > a)) return null;
+                const fy0: f32 = @floatFromInt(vr_.y0);
+                const top: f32 = @floatFromInt(nb_ * BH - 1);
+                const ia: usize = @intFromFloat(std.math.clamp(@floor(a - fy0), 0, top));
+                const ib: usize = @intFromFloat(std.math.clamp(@floor(b - fy0), 0, top));
+                return .{ ia / BH, ib / BH };
+            }
+        };
+        const cnt = try gpa.alloc(u32, nb + 1);
+        defer gpa.free(cnt);
+        @memset(cnt, 0);
+        for (fills) |*f| {
+            const ab = Rng.bands(f, vr, nb) orelse continue;
+            for (ab[0]..ab[1] + 1) |b| cnt[b + 1] += 1;
+        }
+        for (0..nb) |b| cnt[b + 1] += cnt[b];
+        const idx = try gpa.alloc(u32, cnt[nb]);
+        defer gpa.free(idx);
+        {
+            const pos = try gpa.alloc(u32, nb);
+            defer gpa.free(pos);
+            @memcpy(pos, cnt[0..nb]);
+            for (fills, 0..) |*f, fi| {
+                const ab = Rng.bands(f, vr, nb) orelse continue;
+                for (ab[0]..ab[1] + 1) |b| {
+                    idx[pos[b]] = @intCast(fi);
+                    pos[b] += 1;
+                }
+            }
+        }
+        const nt = parallel.threadCount();
+        const bufs = try gpa.alloc([]u8, nt);
+        defer gpa.free(bufs);
+        @memset(bufs, &.{});
+        const accs = try gpa.alloc([]u16, nt);
+        defer gpa.free(accs);
+        @memset(accs, &.{});
+        const stacks = try gpa.alloc(std.ArrayList([3]f64), nt);
+        defer gpa.free(stacks);
+        @memset(stacks, .empty);
+        defer {
+            const hgpa = @import("../heap.zig").gpa;
+            for (bufs) |b| if (b.len > 0) hgpa.free(b);
+            for (accs) |a| if (a.len > 0) hgpa.free(a);
+            for (stacks) |*st| st.deinit(hgpa);
+        }
+        const Job = struct {
+            vr: IRect,
+            w: usize,
+            fills: []const DFill,
+            lines: []const raster.Line,
+            planes: []const [3]f64,
+            gr: Groups,
+            shifts: []const [2]f32,
+            cnt: []const u32,
+            idx: []const u32,
+            bufs: [][]u8,
+            accs: [][]u16,
+            stacks: []std.ArrayList([3]f64),
+            out: RedOut,
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(j: *@This(), wk: usize, bi: usize) void {
+                const y0 = j.vr.y0 + @as(i32, @intCast(bi * BH));
+                const band = IRect{ .x0 = j.vr.x0, .y0 = y0, .x1 = j.vr.x1, .y1 = @min(j.vr.y1, y0 + BH) };
+                const band_u = IRect{ .x0 = band.x0 * HX, .y0 = band.y0, .x1 = band.x1 * HX, .y1 = band.y1 };
+                const bw_u: usize = @intCast(band_u.w());
+                const rows: usize = @intCast(@divExact(band.h(), S));
+                if (j.bufs[wk].len == 0) j.bufs[wk] = @import("../heap.zig").gpa.alloc(u8, bw_u * BH * 4) catch {
+                    j.failed.store(true, .monotonic);
+                    return;
+                };
+                if (j.accs[wk].len == 0) j.accs[wk] = @import("../heap.zig").gpa.alloc(u16, (BH / S) * j.w * 4) catch {
+                    j.failed.store(true, .monotonic);
+                    return;
+                };
+                var pix = Pixmap{ .r = band_u, .data = j.bufs[wk][0 .. band_u.area() * 4], .dither = true };
+                const acc = j.accs[wk][0 .. rows * j.w * 4];
+                @memset(acc, 0);
+                for (j.shifts) |sh| {
+                    @memset(pix.data, 0);
+                    for (j.idx[j.cnt[bi]..j.cnt[bi + 1]]) |fi| {
+                        const f = &j.fills[fi];
+                        const reg = f.region.intersect(band);
+                        if (reg.isEmpty()) continue;
+                        drawOneX(HX, &pix, f, j.lines, j.planes, j.gr, reg, sh[0], sh[1], &j.stacks[wk]) catch j.failed.store(true, .monotonic);
+                    }
+                    for (0..rows) |ry| {
+                        accumReducedX(HX, pix.data[ry * S * bw_u * 4 ..], bw_u * 4, j.w, acc[ry * j.w * 4 ..][0 .. j.w * 4]);
+                    }
+                }
+                const total: u32 = @intCast(S * S * HX * j.shifts.len);
+                const half: u32 = total / 2;
+                const py0: usize = @intCast(@divExact(band.y0 - j.vr.y0, S));
+                var rbuf: [512 * 4]u8 = undefined;
+                for (0..rows) |ry| {
+                    const arow = acc[ry * j.w * 4 ..][0 .. j.w * 4];
+                    var x0: usize = 0;
+                    while (x0 < j.w) : (x0 += 512) {
+                        const n: usize = @min(512, j.w - x0);
+                        const dst = rbuf[0 .. n * 4];
+                        const src_a = arow[x0 * 4 ..][0 .. n * 4];
+                        if (total == 256) {
+                            for (dst, src_a) |*d, a| d.* = @intCast((@as(u32, a) + 128) >> 8);
+                        } else if (total == 64) {
+                            for (dst, src_a) |*d, a| d.* = @intCast((@as(u32, a) + 32) >> 6);
+                        } else {
+                            for (dst, src_a) |*d, a| d.* = @intCast((@as(u32, a) + half) / total);
+                        }
+                        j.out.putRow(py0 + ry, x0, dst);
+                    }
+                }
+            }
+        };
+        var job = Job{ .vr = vr, .w = W / S, .fills = fills, .lines = lines, .planes = planes, .gr = gr, .shifts = shifts, .cnt = cnt, .idx = idx, .bufs = bufs, .accs = accs, .stacks = stacks, .out = out };
         parallel.forEachWorker(nb, &job, Job.run);
         if (job.failed.load(.monotonic)) return error.OutOfMemory;
     }
@@ -6277,7 +6616,7 @@ pub const Ctx = struct {
         if (cr.count() > TILE_DIRECT_MAX * 4) return;
         r.depth += 1;
         defer r.depth -= 1;
-        if (r.ss > 1 and cr.count() >= 3) {
+        if (r.ss > 1 and cr.count() >= 3 and !(r.multi_shift and r.defer_virtual)) {
             if (try c.stampTileCopies(tl, m, cr)) return;
         }
         // Grabación: la primera copia entera dentro del recorte se dibuja grabando sus
@@ -6729,6 +7068,7 @@ pub const Ctx = struct {
         const nested = hasNestedTiling(r.doc, tl.res);
         const passes: usize = if (!nested and !r.tile_multi) 1 else if (w * h <= TILE_PASS_AREA) 16 else if (w * h <= 4 * TILE_PASS_AREA) 4 else 1;
         if (passes == 1) return c.fillTilingPass(edges, rule, tl, m, region, alpha, null, .{ 0, 0 });
+        if (try c.fillTilingSSFast(edges, rule, tl, m, region, alpha, passes)) return true;
         var small = Pixmap{ .r = .{ .x1 = @intCast(w), .y1 = @intCast(h) }, .data = try gpa.alloc(u8, w * h * 4) };
         defer small.deinit(gpa);
         const acc = try gpa.alloc(u16, w * h * 4);
@@ -6773,6 +7113,108 @@ pub const Ctx = struct {
         r.canvasReady(c.dst);
         const full_cov = raster.regionCoverage(edges, rule, region) == .full;
         try c.compositeSmall(&small, region.x0, region.y0, w, h, alpha, if (full_cov) null else edges, rule);
+        return true;
+    }
+
+    /// Camino rápido de fillTilingSS: graba la escena virtual una sola vez (con margen de 1
+    /// muestra) y evalúa todos los desplazamientos subpíxel en una sola pasada paralela por bandas
+    /// (`drawReduceMulti`), fundiendo las pasadas horizontales (HX=4 o HX=2). false: usar el bucle
+    /// multipasada normal.
+    fn fillTilingSSFast(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule, tl: *const pattern.Tiling, m: Matrix, region: IRect, alpha: f64, passes: usize) !bool {
+        const r = c.r;
+        const gpa = r.gpa;
+        const S = 4;
+        if (r.defer_dst != null or r.no_defer) return false;
+        const w: usize = @intCast(region.w());
+        const h: usize = @intCast(region.h());
+        if (w == 0 or h == 0 or w * h > (1 << 20)) return false;
+        const big_alloc = @import("../heap.zig").page;
+        var big = Pixmap{
+            .r = .{ .x0 = -1, .y0 = -1, .x1 = @intCast(w * S + 1), .y1 = @intCast(h * S + 1) },
+            .data = &.{},
+            .dither = true,
+        };
+        defer big.deinit(big_alloc);
+        const work0 = r.ops_count + r.tile_copies;
+        const was_multi = r.tile_multi;
+        r.tile_multi = true;
+        defer r.tile_multi = was_multi;
+        const prev_nested = r.nested_tile_used;
+        r.nested_tile_used = false;
+        defer r.nested_tile_used = prev_nested or r.nested_tile_used;
+        r.defer_dst = &big;
+        r.defer_virtual = true;
+        r.multi_shift = true;
+        r.multi_shift_ok = true;
+        defer {
+            r.multi_shift = false;
+            r.defer_virtual = false;
+            r.waitDeferred() catch {};
+            r.clearDeferred();
+            r.gfills.clearRetainingCapacity();
+            r.glines.clearRetainingCapacity();
+            r.gplanes.clearRetainingCapacity();
+            r.gtraps.clearRetainingCapacity();
+            r.gty0.clearRetainingCapacity();
+            r.gty1.clearRetainingCapacity();
+            r.gdith.clearRetainingCapacity();
+            r.gsegs.clearRetainingCapacity();
+            r.ggen +%= 1;
+            r.defer_dst = null;
+        }
+        const ox = region.x0;
+        const oy = region.y0;
+        const sf: f64 = S;
+        const to_big = Matrix.translate(-@as(f64, @floatFromInt(ox)), -@as(f64, @floatFromInt(oy))).mul(Matrix.scaling(sf, sf));
+        {
+            var sub = Ctx.init(r, &big, tl.res, to_big);
+            defer sub.finish();
+            sub.gs.clip_box = big.r;
+            sub.t3_depth = c.t3_depth;
+            const old_ss = r.ss;
+            r.ss = S;
+            defer r.ss = old_ss;
+            try sub.drawTileCopies(tl, m.mul(to_big));
+            try sub.onionEnd();
+        }
+        if (!r.defer_virtual or !r.multi_shift_ok) return false;
+        const limit: usize = if (!r.nested_tile_used) 1 else blk: {
+            const work = (r.ops_count + r.tile_copies) -| work0;
+            if (prof_on) std.debug.print("mosaico: trabajo de una pasada {d}\n", .{work});
+            break :blk @min(passes, std.math.clamp(TILE_PASS_WORK / @max(work, 1), 1, 16));
+        };
+        try r.prepTraps();
+        r.canvasReady(c.dst);
+        const full_cov = raster.regionCoverage(edges, rule, region) == .full;
+        const direct = full_cov and c.directOut(alpha);
+        var small = Pixmap{ .r = .{ .x1 = @intCast(w), .y1 = @intCast(h) }, .data = if (direct) &.{} else try gpa.alloc(u8, w * h * 4) };
+        defer if (!direct) small.deinit(gpa);
+        const rout: RedOut = if (direct) .{ .dst = c.dst, .clip = c.gs.clip_box.intersect(c.dst.r), .ox = ox, .oy = oy } else .{ .small = &small };
+        const vr = IRect{ .x0 = 0, .y0 = 0, .x1 = @intCast(w * S), .y1 = @intCast(h * S) };
+        const tq = tnow();
+        if (limit == 16) {
+            const sh4 = [_][2]f32{ .{ 0, -0.375 }, .{ 0, -0.125 }, .{ 0, 0.125 }, .{ 0, 0.375 } };
+            try Renderer.drawReduceMulti(4, gpa, vr, r.dfills.items, r.dlines.items, r.dplanes.items, r.shared(), &sh4, rout);
+        } else if (limit == 4) {
+            const sh2 = [_][2]f32{ .{ 0, -0.25 }, .{ 0, 0.25 } };
+            try Renderer.drawReduceMulti(2, gpa, vr, r.dfills.items, r.dlines.items, r.dplanes.items, r.shared(), &sh2, rout);
+        } else if (limit == 1) {
+            const sh1 = [_][2]f32{.{ 0, 0 }};
+            try Renderer.drawReduceMulti(1, gpa, vr, r.dfills.items, r.dlines.items, r.dplanes.items, r.shared(), &sh1, rout);
+        } else {
+            const side: usize = if (passes == 16) 4 else 2;
+            var shs: [16][2]f32 = undefined;
+            for (0..limit) |di| {
+                const k = if (passes == 16) TILE_ORDER[di] else ([4]u8{ 0, 3, 1, 2 })[di];
+                shs[di] = .{
+                    @floatCast((@as(f64, @floatFromInt(k % side)) + 0.5) / @as(f64, @floatFromInt(side)) - 0.5),
+                    @floatCast((@as(f64, @floatFromInt(k / side)) + 0.5) / @as(f64, @floatFromInt(side)) - 0.5),
+                };
+            }
+            try Renderer.drawReduceMulti(1, gpa, vr, r.dfills.items, r.dlines.items, r.dplanes.items, r.shared(), shs[0..limit], rout);
+        }
+        dbg("ss-fast ({d} pasadas): dibujar y reducir {d} ms", .{ limit, @divTrunc(tnow() - tq, 1000000) });
+        if (!direct) try c.compositeSmall(&small, ox, oy, w, h, alpha, if (full_cov) null else edges, rule);
         return true;
     }
 
@@ -7968,6 +8410,7 @@ pub const Ctx = struct {
 
     fn clipPath(c: *Ctx, path: *const Path, rule: raster.FillRule) !void {
         const r = c.r;
+        if (r.multi_shift and !r.avg_all) r.multi_shift_ok = false;
         const had_clip = c.gs.clip != null or c.gs.clip_pend != null or c.gs.clip_rect != null;
         if (path.asRect()) |ur| {
             if (c.coversPage(ur)) return;
@@ -8548,7 +8991,8 @@ pub const Ctx = struct {
         const pl = rectPlanes(ur, m) orelse return c.clipRectWith(ur, m);
         const dr = m.transformRect(ur);
         if (@abs(dr.x0) < 1e9 and @abs(dr.y0) < 1e9 and @abs(dr.x1) < 1e9 and @abs(dr.y1) < 1e9) {
-            c.gs.clip_box = c.gs.clip_box.intersect(IRect.fromRect(dr));
+            const ir = IRect.fromRect(dr);
+            c.gs.clip_box = c.gs.clip_box.intersect(if (c.r.multi_shift and !c.r.avg_all) ir.outset(1) else ir);
         }
         const box = c.gs.clip_box.intersect(c.dst.r);
         if (box.isEmpty()) return;
