@@ -740,6 +740,12 @@ pub const Onion = struct {
                         d[1] = @intCast((sum[1] + 8) >> 4);
                         d[2] = @intCast((sum[2] + 8) >> 4);
                         d[3] = @intCast((sum[3] + 8) >> 4);
+                        if (oo.dst.fdata) |fd| {
+                            const fy: usize = @intCast((rr.y0 + @as(i32, @intCast(yi))) - oo.dst.r.y0);
+                            const fx: usize = @intCast(j.x_off + @as(i32, @intCast(xi)));
+                            const fpx = fd[(fy * oo.dst.r.w() + fx) * 4 ..][0..4];
+                            inline for (0..4) |ch| fpx[ch] = @as(f32, @floatFromInt(sum[ch])) * (1.0 / 16.0);
+                        }
                         mrow[xi] = @intCast((@as(u32, live_cnt) * 255 + 8) >> 4);
                     }
                 }
@@ -1289,4 +1295,45 @@ test "onion: propaga OOM en run/flattenOne al vaciar" {
     // Ahora todas las reservas en clipRaw ya terminaron; el próximo malloc ocurre en flattenOne.
     fail.fail_index = fail.alloc_index;
     try std.testing.expectError(error.OutOfMemory, o.destroy());
+}
+
+test "onion: actualiza dst.fdata con la media exacta 4x4" {
+    const gpa = std.testing.allocator;
+    const rect = IRect{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 8 };
+    var dst = try Pixmap.init(gpa, rect);
+    defer dst.deinit(gpa);
+    const fbuf = try gpa.alloc(f32, 8 * 8 * 4);
+    defer gpa.free(fbuf);
+    @memset(fbuf, 0);
+    dst.fdata = fbuf;
+    var mask = try Mask.init(gpa, rect, 255);
+    defer mask.deinit(gpa);
+    @memset(mask.data, 255);
+
+    var path = geom.Path{};
+    defer path.deinit(gpa);
+    try path.moveTo(gpa, 2, 2);
+    try path.lineTo(gpa, 6, 2);
+    try path.lineTo(gpa, 6, 6);
+    try path.lineTo(gpa, 2, 6);
+    try path.close(gpa);
+
+    const o = try Onion.create(gpa, mask, &dst, rect, null);
+    try o.fill(.{ 1, 0, 0 });
+    try o.clipRaw(&path, .identity, .nonzero, rect);
+    try o.fill(.{ 0, 0, 1 });
+    _ = try o.destroy();
+
+    // Dentro de [2,6)x[2,6): azul (0, 0, 255, 255) tanto en data como en fdata
+    const in_idx = (3 * 8 + 3) * 4;
+    try std.testing.expectEqual(@as(u8, 0), dst.data[in_idx]);
+    try std.testing.expectEqual(@as(u8, 255), dst.data[in_idx + 2]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), fbuf[in_idx], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 255), fbuf[in_idx + 2], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 255), fbuf[in_idx + 3], 0.01);
+    // Fuera de [2,6)x[2,6): rojo (255, 0, 0, 255) en ambos buffers
+    const out_idx = (1 * 8 + 1) * 4;
+    try std.testing.expectEqual(@as(u8, 255), dst.data[out_idx]);
+    try std.testing.expectApproxEqAbs(@as(f32, 255), fbuf[out_idx], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), fbuf[out_idx + 2], 0.01);
 }

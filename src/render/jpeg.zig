@@ -242,7 +242,15 @@ const Dec = struct {
         for (d.planes[0..d.nc]) |p| if (p.len > 0) d.gpa.free(p);
     }
 
+    const MAX_MEM_BYTES: u64 = 512 << 20;
+    const MAX_SCANS: usize = 1024;
+
     fn ensureCoefs(d: *Dec) !void {
+        var total: u64 = 0;
+        for (d.comps[0..d.nc]) |c| {
+            total +|= @as(u64, c.bw) *| @as(u64, c.bh) *| (64 * @sizeOf(i16));
+        }
+        if (total > MAX_MEM_BYTES) return error.TooBig;
         for (d.comps[0..d.nc]) |*c| {
             if (c.coefs.len == 0) {
                 c.coefs = try d.gpa.alloc(i16, c.bw * c.bh * 64);
@@ -253,6 +261,11 @@ const Dec = struct {
 
     fn ensurePlanes(d: *Dec) !void {
         const bs: usize = @as(usize, 8) >> d.scale_shift;
+        var total: u64 = 0;
+        for (d.comps[0..d.nc]) |c| {
+            total +|= @as(u64, c.bw) *| @as(u64, bs) *| @as(u64, c.bh) *| @as(u64, bs);
+        }
+        if (total > MAX_MEM_BYTES) return error.TooBig;
         for (d.comps[0..d.nc], 0..) |c, i| {
             if (d.planes[i].len == 0) {
                 d.planes[i] = try d.gpa.alloc(u8, c.bw * bs * c.bh * bs);
@@ -999,6 +1012,7 @@ pub fn decodeScaled(gpa: std.mem.Allocator, data: []const u8, reduce: u8) !Image
                 }
             },
             0xDA => {
+                if (scans >= Dec.MAX_SCANS) return error.BadJpeg;
                 pos = d.scan(seg, data, pos) catch |e| {
                     if (scans > 0) break;
                     return e;
@@ -1045,6 +1059,7 @@ fn output(d: *Dec) !Image {
         parallel.forEach(nrows, &ij, IJob.run);
     }
 
+    if (@as(u64, out_w) *| @as(u64, out_h) *| @as(u64, d.nc) > Dec.MAX_MEM_BYTES) return error.TooBig;
     const out = try gpa.alloc(u8, out_w * out_h * d.nc);
     errdefer gpa.free(out);
     const ycc = (d.nc == 3 and (d.transform == 1 or (d.transform == -1 and !(d.comps[0].id == 'R' and d.comps[1].id == 'G' and d.comps[2].id == 'B')))) or
@@ -1238,4 +1253,18 @@ fn sampleRow(d: *const Dec, k: usize, plane: []const u8, y: usize, out_w: usize,
         const bot = @as(f32, @floatFromInt(rb[xa])) * (1 - wx) + @as(f32, @floatFromInt(rb[xb])) * wx;
         o.* = @intFromFloat(@min(255, @max(0, @round(top * (1 - wy) + bot * wy))));
     }
+}
+
+test "jpeg progresivo CMYK enorme rechaza reserva de coeficientes sin OOM" {
+    const gpa = std.testing.allocator;
+    // SOI + SOF2 (progresivo, 8-bit, 16384x16384, 4 componentes 1x1 -> coefs = 2 GiB > MAX_MEM_BYTES)
+    // + DHT mínimo + SOS
+    const data = [_]u8{
+        0xFF, 0xD8,
+        0xFF, 0xC2, 0x00, 0x14, 0x08, 0x40, 0x00, 0x40, 0x00, 0x04,
+        0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0x04, 0x11, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0xD9,
+    };
+    try std.testing.expectError(error.TooBig, decode(gpa, &data));
 }

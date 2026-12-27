@@ -1308,7 +1308,10 @@ pub fn inflateAlloc(gpa: std.mem.Allocator, data: []const u8, hint: usize, max_o
         if (r.status == .out_full) {
             if (buf.len >= max_out) break;
             const ncap = @min(buf.len * 2, max_out + 300);
-            buf = gpa.realloc(buf, ncap) catch return Error.OutOfMemory;
+            buf = gpa.realloc(buf, ncap) catch {
+                gpa.free(buf);
+                return Error.OutOfMemory;
+            };
         }
     }
     if (gpa.resize(buf, o)) return buf[0..o];

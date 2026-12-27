@@ -90,28 +90,35 @@ fn parseBoxes(a: Allocator, data: []const u8, j: *Jp2, depth: u32) Error!void {
             if (body.len < 3 or j.pclr != null) continue;
             const ne: usize = be16(body);
             const npc: usize = body[2];
-            if (npc == 0 or ne == 0 or ne > 1024 or body.len < 3 + npc) continue;
+            if (npc == 0 or npc > 64 or ne == 0 or ne > 1024 or body.len < 3 + npc) continue;
             var p = Pclr{ .ne = ne, .npc = npc, .vals = try a.alloc(u16, ne * npc) };
             var q: usize = 3 + npc;
             var ok = true;
-            for (0..npc) |k| p.depth[k] = (body[3 + k] & 0x7F) + 1;
-            outer: for (0..ne) |e| {
+            for (0..npc) |k| {
+                const dep: u8 = (body[3 + k] & 0x7F) + 1;
+                if (dep > 38) {
+                    ok = false;
+                    break;
+                }
+                p.depth[k] = dep;
+            }
+            if (ok) outer: for (0..ne) |e| {
                 for (0..npc) |k| {
                     const nb: usize = (@as(usize, p.depth[k]) + 7) / 8;
                     if (q + nb > body.len) {
                         ok = false;
                         break :outer;
                     }
-                    var v: u32 = 0;
+                    var v: u64 = 0;
                     for (0..nb) |b| v = (v << 8) | body[q + b];
                     q += nb;
                     p.vals[e * npc + k] = @intCast(@min(v, 0xFFFF));
                 }
-            }
+            };
             if (ok) j.pclr = p;
         } else if (std.mem.eql(u8, typ, "cmap")) {
             const n = body.len / 4;
-            if (n == 0) continue;
+            if (n == 0 or n > 64) continue;
             const m = try a.alloc(CmapEnt, n);
             for (m, 0..) |*e, k| e.* = .{ .cmp = be16(body[4 * k ..]), .mtyp = body[4 * k + 2], .pcol = body[4 * k + 3] };
             j.cmap = m;
@@ -267,6 +274,9 @@ pub fn decode(gpa: Allocator, data: []const u8, opts: Options) Error!Image {
     }
     if (alpha) |al| try order.append(a, al);
     const nc = order.items.len;
+    if (nc == 0 or nc > 64) return error.BadJpx;
+    const out_bytes = @as(u64, w) *| @as(u64, h) *| @as(u64, nc);
+    if (out_bytes == 0 or out_bytes > (256 << 20)) return error.TooLarge;
 
     // mapas de muestreo y tablas por canal
     const chans = try a.alloc(Chan, nc);
@@ -277,7 +287,8 @@ pub fn decode(gpa: Allocator, data: []const u8, opts: Options) Error!Image {
         if (p.w == 0 or p.h == 0) return error.BadJpx;
         if (s.pcol) |col| {
             const pc = j.pclr.?;
-            const lut = try a.alloc(u8, @as(usize, 1) << @intCast(p.info.prec));
+            const prec: u5 = @intCast(@min(@max(p.info.prec, 1), 16));
+            const lut = try a.alloc(u8, @as(usize, 1) << prec);
             const dl = try scaleLut(a, pc.depth[col]);
             for (lut, 0..) |*e, v| {
                 const idx = @min(v, pc.ne - 1);
@@ -403,4 +414,26 @@ test "datos basura no fallan" {
         buf[3] = 0x51;
         if (decode(gpa, &buf, .{})) |img| gpa.free(img.data) else |_| {}
     }
+}
+
+test "jp2 con pclr de profundidad extrema y cmap enorme no falla ni reserva de más" {
+    const gpa = std.testing.allocator;
+    // Caja jp2h con pclr de 1 entrada y profundidad 128 bits (inválida > 38) + cmap de 100 entradas (> 64)
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    // pclr: len=16, 'pclr', ne=1, npc=1, depth=127 (128 bits), 4 bytes
+    try buf.appendSlice(gpa, &.{ 0, 0, 0, 16, 'p', 'c', 'l', 'r', 0, 1, 1, 0x7F, 0, 0, 0, 0 });
+    // cmap: 8 + 100*4 = 408 bytes
+    try buf.appendSlice(gpa, &.{ 0, 0, 1, 0x98, 'c', 'm', 'a', 'p' });
+    try buf.appendNTimes(gpa, 0, 400);
+    // jp2c con flujo J2K puro válido (rgb_ll: 3 canales)
+    const clen: u32 = @intCast(8 + tv.rgb_ll.data.len);
+    try buf.appendSlice(gpa, &.{
+        @truncate(clen >> 24), @truncate(clen >> 16), @truncate(clen >> 8), @truncate(clen),
+        'j', 'p', '2', 'c',
+    });
+    try buf.appendSlice(gpa, &tv.rgb_ll.data);
+    const img = try decode(gpa, buf.items, .{});
+    defer gpa.free(img.data);
+    try std.testing.expectEqual(@as(usize, 3), img.nc);
 }

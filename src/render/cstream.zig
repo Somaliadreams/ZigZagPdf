@@ -130,6 +130,8 @@ const Shared = struct {
     }
 };
 
+const MAX_STREAM_OUT: usize = 4 << 30;
+
 /// Productor: llena bloques con los trozos, en orden, con un salto de línea entre trozos.
 fn produce(sh: *Shared, gpa: Allocator) void {
     defer sh.finish();
@@ -137,9 +139,11 @@ fn produce(sh: *Shared, gpa: Allocator) void {
     const tail = gpa.alloc(u8, WIN) catch return;
     defer gpa.free(tail);
     var cur: ?usize = null;
+    var total_out: usize = 0;
     // los primeros bloques, pequeños: el intérprete empieza antes
     var target: usize = 128 << 10;
     for (sh.pieces) |pc| {
+        if (total_out >= MAX_STREAM_OUT) break;
         // bloque ya lleno (el final del trozo anterior puede pasar un poco del objetivo)
         if (cur) |bi| {
             if (sh.blocks[bi].len >= target) {
@@ -150,7 +154,10 @@ fn produce(sh: *Shared, gpa: Allocator) void {
         }
         switch (pc) {
             .plain => |d| {
-                if (!appendBytes(sh, &cur, &target, d)) return;
+                const lim = @min(d.len, MAX_STREAM_OUT -| total_out);
+                total_out +|= lim;
+                if (!appendBytes(sh, &cur, &target, d[0..lim])) return;
+                if (lim < d.len) break;
             },
             .flate => |z| if (z.len >= PAR_MIN) {
                 // grande: los códigos en paralelo y las copias aquí, directas a los bloques
@@ -162,6 +169,7 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                     /// salida de este trozo justo antes de la posición de escritura (hasta WIN)
                     hl: usize = 0,
                     out_bytes: usize = 0,
+                    total_out: *usize,
                     bomb: bool = false,
                     pub fn space(k: *@This()) !symflate.Space {
                         const bi = k.cur.* orelse blk: {
@@ -176,8 +184,9 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                     }
                     pub fn wrote(k: *@This(), n: usize, z_pos: usize) !void {
                         k.out_bytes += n;
+                        k.total_out.* +|= n;
                         // (como abajo: contra lo leído hasta aquí, no contra todo el flujo)
-                        if (k.out_bytes > (64 << 20) and k.out_bytes > (z_pos + 1) * 200) {
+                        if (k.total_out.* > MAX_STREAM_OUT or (k.out_bytes > (64 << 20) and k.out_bytes > (z_pos + 1) * 200)) {
                             k.bomb = true;
                             return error.Stopped;
                         }
@@ -198,7 +207,7 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                         cur = null;
                     }
                 }
-                var sink = Sink{ .sh = sh, .cur = &cur, .target = &target, .tail = tail };
+                var sink = Sink{ .sh = sh, .cur = &cur, .target = &target, .tail = tail, .total_out = &total_out };
                 symflate.run(gpa, z, &sink) catch |e| {
                     if (e == error.Stopped and !sink.bomb) return;
                     // sin memoria: lo que haya salido se queda (como un flujo dañado)
@@ -231,9 +240,11 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                         b.len += inf.valid -| hl;
                         break;
                     };
-                    b.len += r.o - hl;
-                    out_bytes += r.o - hl;
-                    if (out_bytes > (32 << 20) and out_bytes > (inf.pos + 1) * 200) break;
+                    const delta = r.o - hl;
+                    b.len += delta;
+                    out_bytes += delta;
+                    total_out +|= delta;
+                    if (total_out > MAX_STREAM_OUT or (out_bytes > (32 << 20) and out_bytes > (inf.pos + 1) * 200)) break;
                     hl = r.o;
                     // a menudo: con 16 MB, en un flujo de 100 MB, hasta 17 MB del fichero contaban
                     if (inf.pos > released + (1 << 20)) {

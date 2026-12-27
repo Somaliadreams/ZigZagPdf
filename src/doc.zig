@@ -911,9 +911,9 @@ pub const Doc = struct {
                 next = try filters.lzw(alloc, cur, early, max_out);
                 if (parms) |p| next = try self.applyPredictor(alloc, next, p);
             } else if (eq(fname, "ASCII85Decode") or eq(fname, "A85")) {
-                next = try filters.ascii85(alloc, cur);
+                next = try filters.ascii85Limit(alloc, cur, max_out);
             } else if (eq(fname, "ASCIIHexDecode") or eq(fname, "AHx")) {
-                next = try filters.asciiHex(alloc, cur);
+                next = try filters.asciiHexLimit(alloc, cur, max_out);
             } else if (eq(fname, "RunLengthDecode") or eq(fname, "RL")) {
                 next = try filters.runLength(alloc, cur, max_out);
             } else if (eq(fname, "Crypt")) {
