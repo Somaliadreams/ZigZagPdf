@@ -41,6 +41,8 @@ const Allocator = std.mem.Allocator;
 pub const Clip = struct {
     mask: *Mask,
     rc: u32 = 1,
+    /// Profundidad de recortes sucesivos en esta máscara (para decidir cuándo abrir Onion en lienzos 4k).
+    depth: u16 = 1,
 };
 
 /// Recorte no rectangular pendiente de rasterizar: se materializa solo si se pinta dentro
@@ -1392,6 +1394,7 @@ pub const Renderer = struct {
     /// última malla rasterizada (se pinta a menudo dos veces: máscara y color)
     mesh_cache: [2]shading.MeshSlot = .{ .{}, .{} },
     mesh_tick: u64 = 0,
+    glyph_cache: text.GlyphCache = .{},
     contents: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     /// tokens de contenidos que se ejecutan varias veces (celdas, formularios, glifos Type3),
     /// por la dirección de los datos (de getContent: no se mueven ni se liberan)
@@ -1687,6 +1690,7 @@ pub const Renderer = struct {
         for (r.fonts_direct.items) |f| f.deinit();
         r.fonts_direct.deinit(r.gpa);
         r.fonts.deinit(r.gpa);
+        r.glyph_cache.deinit(r.gpa);
         r.fns.deinit(r.gpa);
         r.shadings.deinit(r.gpa);
         r.contents.deinit(r.gpa);
@@ -3320,6 +3324,32 @@ pub const Renderer = struct {
     fn compositeBuf(dst: *Pixmap, b: *SplatBuf, hi: ?[]u16) void {
         const Q = b.q.items;
         if (Q.len == 0) return;
+        // Pocas entradas: componerlas en este hilo evita poner a cero la tabla de casillas
+        // (hasta 8000 en 4000×4000 px) y despertar el pool de hilos por un solo elemento.
+        if (Q.len < 64 and b.fills.items.len < 16) {
+            if (prof_on) {
+                _ = qstat[0].fetchAdd(Q.len, .monotonic);
+                _ = qstat[1].fetchAdd(Q.len, .monotonic);
+                _ = qstat[2].fetchAdd(b.fills.items.len, .monotonic);
+                _ = qstat[3].fetchAdd(1, .monotonic);
+            }
+            const big = std.math.maxInt(i32);
+            var edges = raster.Edges{};
+            defer edges.deinit(@import("../heap.zig").gpa);
+            var sfa = std.heap.stackFallback(16 << 10, @import("../heap.zig").gpa);
+            const sgpa = sfa.get();
+            const all = IRect{ .x0 = -big, .y0 = -big, .x1 = big, .y1 = big };
+            for (Q) |e| {
+                if (hi) |h| {
+                    if (e.col != SPLAT_FILL) {
+                        compositeSplatHi(dst, h, b.cols.items, e, all);
+                        continue;
+                    }
+                }
+                compositeEntry(dst, b, e, all, &edges, sgpa);
+            }
+            return;
+        }
         const off = b.off;
         const nb = off.len - 1;
         const ntx = splatCols(dst.r.w());
@@ -3771,7 +3801,6 @@ pub const Renderer = struct {
         // directa, 2.ª+ en textura) mientras conserva las texturas ya construidas.
         var git = r.groups.valueIterator();
         while (git.next()) |ge| ge.count = 0;
-        if (r.img_cache.bytes > image.Cache.MAX_BYTES) r.img_cache.clear(r.gpa);
         const in_target = if (r.target) |t| t.len == rect.area() * 4 else false;
         // (sin el borrado a cero de Pixmap.init: se pinta de blanco entero justo después)
         var pix = if (in_target) Pixmap{ .r = rect, .data = r.target.? } else Pixmap{ .r = rect, .data = try r.gpa.alloc(u8, rect.area() * 4) };
@@ -4885,7 +4914,7 @@ pub const Ctx = struct {
         }
         if (r.splatPending()) switch (k) {
             // no escriben, o vacían la cola ellos mismos antes de escribir sin text.splat
-            K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("q"), K("Q"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*"), K("S"), K("s"), K("B"), K("B*"), K("b"), K("b*"), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k"), K("BT"), K("ET"), K("Tc"), K("Tw"), K("Tz"), K("TL"), K("Ts"), K("Tr"), K("Tf"), K("Td"), K("TD"), K("Tm"), K("T*"), K("Tj"), K("TJ"), K("'"), K("\""), K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX") => {},
+            K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("q"), K("Q"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("gs"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*"), K("S"), K("s"), K("B"), K("B*"), K("b"), K("b*"), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k"), K("BT"), K("ET"), K("Tc"), K("Tw"), K("Tz"), K("TL"), K("Ts"), K("Tr"), K("Tf"), K("Td"), K("TD"), K("Tm"), K("T*"), K("Tj"), K("TJ"), K("'"), K("\""), K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX") => {},
             else => c.flushSplats(),
         };
         if (r.white != null) switch (k) {
@@ -5251,7 +5280,7 @@ pub const Ctx = struct {
                     r.first_clip.fill_rgb = rec_fc_rgb;
                 };
                 if (c.fillTiny()) break :fill_blk;
-                if (c.queueSmallFill(rule)) break :fill_blk;
+                if (!stroke and c.queueSmallFill(rule)) break :fill_blk;
                 c.flushSplats();
                 r.edges.reset();
                 if (r.path.asRect()) |ur| {
@@ -7329,11 +7358,12 @@ pub const Ctx = struct {
     }
 
     /// ¿El relleno cubre de verdad mucho (no solo su caja)? Área del polígono (con signo, en
-    /// valor absoluto) recortada a lo sumo al área de la región.
+    /// valor absoluto, o suma de áreas absolutas de subpaths para marcos/anillos) recortada a la región.
     fn bigArea(edges: *const raster.Edges, region: IRect) bool {
         var a: f64 = 0;
         for (edges.lines.items) |l| a += @as(f64, l.x0) * l.y1 - @as(f64, l.x1) * l.y0;
-        return @min(@abs(a) * 0.5, @as(f64, @floatFromInt(region.area()))) >= (1 << 17);
+        const area = @max(@abs(a) * 0.5, edges.abs_area);
+        return @min(area, @as(f64, @floatFromInt(region.area()))) >= (1 << 17);
     }
 
     pub fn fillWith(c: *Ctx, edges_in: *raster.Edges, rule_in: raster.FillRule, p: canvas.Paint, alpha: f64) !void {
@@ -7459,8 +7489,16 @@ pub const Ctx = struct {
             const region_p = if (par_big) region else ereg;
             const BH: i32 = if (par_big) 32 else 16;
             const nb: usize = @intCast(@divTrunc(@as(i32, @intCast(region_p.h())) + BH - 1, BH));
+            const exact = !par_big and mode != .center;
+            const hg = @import("../heap.zig").gpa;
+            var buckets: ?raster.BandBuckets = if (exact and edges.lines.items.len *| nb >= 65536)
+                raster.BandBuckets.init(hg, edges, region_p, @intCast(BH)) catch null
+            else
+                null;
+            defer if (buckets) |*bk| bk.deinit(hg);
             const Job = struct {
                 edges: *const raster.Edges,
+                buckets: ?*const raster.BandBuckets,
                 rule: raster.FillRule,
                 mode: raster.CovMode,
                 region: IRect,
@@ -7473,13 +7511,14 @@ pub const Ctx = struct {
                     const band = IRect{ .x0 = j.region.x0, .y0 = y0, .x1 = j.region.x1, .y1 = @min(j.region.y1, y0 + j.bh) };
                     // (las bandas de un relleno de muchas aristas, con las cuentas del relleno
                     // entero: los mismos píxeles que en un solo hilo)
-                    const hg = @import("../heap.zig").gpa;
+                    const hga = @import("../heap.zig").gpa;
                     if (j.exact) {
-                        raster.fillRows(hg, j.edges, j.rule, j.mode, j.region, band.y0, band.y1, j.sink) catch j.failed.store(true, .monotonic);
-                    } else raster.fill(hg, j.edges, j.rule, j.mode, band, j.sink) catch j.failed.store(true, .monotonic);
+                        const idxs = if (j.buckets) |bk| bk.band(bi) else null;
+                        raster.fillRowsIndexed(hga, j.edges, idxs, j.rule, j.mode, j.region, band.y0, band.y1, j.sink) catch j.failed.store(true, .monotonic);
+                    } else raster.fill(hga, j.edges, j.rule, j.mode, band, j.sink) catch j.failed.store(true, .monotonic);
                 }
             };
-            var job = Job{ .edges = edges, .rule = rule, .mode = mode, .region = region_p, .bh = BH, .exact = !par_big and mode != .center, .sink = &sink };
+            var job = Job{ .edges = edges, .buckets = if (buckets) |*bk| bk else null, .rule = rule, .mode = mode, .region = region_p, .bh = BH, .exact = exact, .sink = &sink };
             parallel.forEach(nb, &job, Job.run);
             if (job.failed.load(.monotonic)) return error.OutOfMemory;
         } else {
@@ -7561,6 +7600,9 @@ pub const Ctx = struct {
         } else {
             if (!ok or !c.onionOk()) return false;
             const k = c.gs.clip.?;
+            // En lienzos > 4M px (p. ej. 4000×4000 = 16M px), Onion reserva 160 MB: solo merece
+            // la pena abrirlo a partir del 3.er recorte seguido (depth >= 2), no en pares sueltos.
+            if (k.mask.r.area() > (4 << 20) and k.depth < 2) return false;
             const box = c.gs.clip_box.intersect(c.dst.r);
             if (box.isEmpty() or !k.mask.r.containsRect(box) or !c.dst.r.containsRect(k.mask.r)) return false;
             // (lee el lienzo aquí y lo reescribe al terminar: el blanco de la página tiene que estar)
@@ -7907,24 +7949,94 @@ pub const Ctx = struct {
         errdefer m.deinit(r.gpa);
         const sink = canvas.MaskSink{ .m = m };
         try raster.fill(r.gpa, edges, rule, mode, region, &sink);
-        if (c.gs.clip) |old| {
-            // intersección con el recorte anterior
-            const w = region.w();
-            var y = region.y0;
-            while (y < region.y1) : (y += 1) {
-                const row = m.data[@as(usize, @intCast(y - region.y0)) * w ..][0..w];
-                for (row, 0..) |*v, i| {
-                    if (v.* == 0) continue;
-                    const o = old.mask.at(region.x0 + @as(i32, @intCast(i)), y);
-                    v.* = @intCast((@as(u32, v.*) * o + 127) / 255);
-                }
-            }
-        }
+        if (c.gs.clip) |old| intersectMask(m, old.mask);
         const k = try r.gpa.create(Clip);
-        k.* = .{ .mask = m };
+        k.* = .{ .mask = m, .depth = if (c.gs.clip) |old| old.depth +| 1 else 1 };
         c.releaseClip(c.gs.clip);
         c.gs.clip = k;
         c.gs.clip_box = region;
+    }
+
+    /// Interseca `m` con `old` en su sitio: `v = (v * o + 127) / 255`, vectorizado y en paralelo.
+    fn intersectMask(m: *Mask, old: *const Mask) void {
+        const reg = m.r;
+        const w = reg.w();
+        const h = reg.h();
+        if (w == 0 or h == 0) return;
+        const ov = reg.intersect(old.r);
+        const BH: usize = 64;
+        const nb = (h + BH - 1) / BH;
+        const Job = struct {
+            m: *Mask,
+            old: *const Mask,
+            ov: IRect,
+            fn run(j: *const @This(), bi: usize) void {
+                const w_m = j.m.r.w();
+                const w_o = j.old.r.w();
+                const ya = bi * BH;
+                const yb = @min(j.m.r.h(), ya + BH);
+                const out_v = j.old.outside;
+                const mulSlice = struct {
+                    inline fn withConst(dst: []u8, cval: u8) void {
+                        if (cval == 0) {
+                            @memset(dst, 0);
+                            return;
+                        }
+                        if (cval == 255) return;
+                        const vc: @Vector(16, u16) = @splat(cval);
+                        const v128: @Vector(16, u16) = @splat(128);
+                        var i: usize = 0;
+                        while (i + 16 <= dst.len) : (i += 16) {
+                            const va: @Vector(16, u16) = @as(@Vector(16, u8), dst[i..][0..16].*);
+                            const t = va * vc + v128;
+                            const out_v16: @Vector(16, u8) = @truncate((t + (t >> @splat(8))) >> @splat(8));
+                            dst[i..][0..16].* = out_v16;
+                        }
+                        while (i < dst.len) : (i += 1) {
+                            const t: u32 = @as(u32, dst[i]) * cval + 128;
+                            dst[i] = @intCast((t + (t >> 8)) >> 8);
+                        }
+                    }
+                    inline fn withSlice(dst: []u8, src: []const u8) void {
+                        const v128: @Vector(16, u16) = @splat(128);
+                        var i: usize = 0;
+                        while (i + 16 <= dst.len) : (i += 16) {
+                            const va: @Vector(16, u16) = @as(@Vector(16, u8), dst[i..][0..16].*);
+                            const vb: @Vector(16, u16) = @as(@Vector(16, u8), src[i..][0..16].*);
+                            const t = va * vb + v128;
+                            const out_v16: @Vector(16, u8) = @truncate((t + (t >> @splat(8))) >> @splat(8));
+                            dst[i..][0..16].* = out_v16;
+                        }
+                        while (i < dst.len) : (i += 1) {
+                            const t: u32 = @as(u32, dst[i]) * src[i] + 128;
+                            dst[i] = @intCast((t + (t >> 8)) >> 8);
+                        }
+                    }
+                };
+                for (ya..yb) |yi| {
+                    const y = j.m.r.y0 + @as(i32, @intCast(yi));
+                    const row = j.m.data[yi * w_m ..][0..w_m];
+                    if (j.ov.isEmpty() or y < j.ov.y0 or y >= j.ov.y1) {
+                        mulSlice.withConst(row, out_v);
+                        continue;
+                    }
+                    const lx: usize = @intCast(j.ov.x0 - j.m.r.x0);
+                    const rx: usize = @intCast(j.ov.x1 - j.m.r.x0);
+                    if (lx > 0) mulSlice.withConst(row[0..lx], out_v);
+                    const oyi: usize = @intCast(y - j.old.r.y0);
+                    const ox0: usize = @intCast(j.ov.x0 - j.old.r.x0);
+                    const orow = j.old.data[oyi * w_o + ox0 ..][0 .. rx - lx];
+                    mulSlice.withSlice(row[lx..rx], orow);
+                    if (rx < w_m) mulSlice.withConst(row[rx..w_m], out_v);
+                }
+            }
+        };
+        const job = Job{ .m = m, .old = old, .ov = ov };
+        if (w * h >= (1 << 16) and nb > 1 and parallel.threadCount() > 1) {
+            parallel.forEach(nb, &job, Job.run);
+        } else {
+            for (0..nb) |bi| job.run(bi);
+        }
     }
 
     pub const ClipRes = union(enum) { none, full, mask: *const Mask };
@@ -8003,21 +8115,10 @@ pub const Ctx = struct {
             errdefer m.deinit(r.gpa);
             const sink = canvas.MaskSink{ .m = m };
             try raster.fill(r.gpa, &cp.edges, cp.rule, cp.mode, build_reg, &sink);
-            if (c.gs.clip) |old| {
-                const w = build_reg.w();
-                var y = build_reg.y0;
-                while (y < build_reg.y1) : (y += 1) {
-                    const row = m.data[@as(usize, @intCast(y - build_reg.y0)) * w ..][0..w];
-                    for (row, 0..) |*v, i| {
-                        if (v.* == 0) continue;
-                        const o = old.mask.at(build_reg.x0 + @as(i32, @intCast(i)), y);
-                        v.* = @intCast((@as(u32, v.*) * o + 127) / 255);
-                    }
-                }
-            }
+            if (c.gs.clip) |old| intersectMask(m, old.mask);
         }
         const k = try r.gpa.create(Clip);
-        k.* = .{ .mask = m };
+        k.* = .{ .mask = m, .depth = if (c.gs.clip) |old| old.depth +| 1 else 1 };
         if (cache_full and cp.full_clip == null) {
             k.rc += 1;
             cp.full_clip = k;
@@ -8053,24 +8154,45 @@ pub const Ctx = struct {
         const m = try Mask.init(r.gpa, region, 0);
         errdefer m.deinit(r.gpa);
         const w = region.w();
+        const h = region.h();
         const old_m = if (c.gs.clip) |k| k.mask else null;
-        var y = region.y0;
-        while (y < region.y1) : (y += 1) {
-            const fy: f64 = @floatFromInt(y);
-            const cy: f32 = if (center)
-                (if (fy + 0.5 >= cr.y0 and fy + 0.5 < cr.y1) 1.0 else 0.0)
-            else
-                @floatCast(std.math.clamp(@min(fy + 1.0, cr.y1) - @max(fy, cr.y0), 0.0, 1.0));
-            if (!(cy > 0)) continue;
-            const row = m.data[@as(usize, @intCast(y - region.y0)) * w ..][0..w];
-            for (row, 0..) |*dst_v, i| {
-                const x = region.x0 + @as(i32, @intCast(i));
-                const cov = canvas.rectCovAt(cr, center, x, y);
-                if (!(cov > 0)) continue;
-                var v: u8 = @intFromFloat(std.math.clamp(cov * 255.0 + 0.5, 0.0, 255.0));
-                if (old_m) |om| v = @intCast((@as(u32, v) * om.at(x, y) + 127) / 255);
-                dst_v.* = v;
+        const BH: usize = 64;
+        const nb = (h + BH - 1) / BH;
+        const Job = struct {
+            m: *Mask,
+            cr: Rect,
+            center: bool,
+            old_m: ?*const Mask,
+            fn run(j: *const @This(), bi: usize) void {
+                const reg = j.m.r;
+                const wm = reg.w();
+                const ya = bi * BH;
+                const yb = @min(reg.h(), ya + BH);
+                for (ya..yb) |yi| {
+                    const y = reg.y0 + @as(i32, @intCast(yi));
+                    const fy: f64 = @floatFromInt(y);
+                    const cy: f32 = if (j.center)
+                        (if (fy + 0.5 >= j.cr.y0 and fy + 0.5 < j.cr.y1) 1.0 else 0.0)
+                    else
+                        @floatCast(std.math.clamp(@min(fy + 1.0, j.cr.y1) - @max(fy, j.cr.y0), 0.0, 1.0));
+                    if (!(cy > 0)) continue;
+                    const row = j.m.data[yi * wm ..][0..wm];
+                    for (row, 0..) |*dst_v, i| {
+                        const x = reg.x0 + @as(i32, @intCast(i));
+                        const cov = canvas.rectCovAt(j.cr, j.center, x, y);
+                        if (!(cov > 0)) continue;
+                        var v: u8 = @intFromFloat(std.math.clamp(cov * 255.0 + 0.5, 0.0, 255.0));
+                        if (j.old_m) |om| v = @intCast((@as(u32, v) * om.at(x, y) + 127) / 255);
+                        dst_v.* = v;
+                    }
+                }
             }
+        };
+        const job = Job{ .m = m, .cr = cr, .center = center, .old_m = old_m };
+        if (w * h >= (1 << 16) and nb > 1 and parallel.threadCount() > 1) {
+            parallel.forEach(nb, &job, Job.run);
+        } else {
+            for (0..nb) |bi| job.run(bi);
         }
         const k = try r.gpa.create(Clip);
         k.* = .{ .mask = m };

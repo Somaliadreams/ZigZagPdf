@@ -562,7 +562,7 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
     if (mode == .solape) return solape.fill(edges, rule, region, sink);
     const w = region.w();
     const h = region.h();
-    const big = edges.lines.items.len > 20_000 and h >= 64 and parallel.threadCount() > 1;
+    const big = (edges.lines.items.len > 20_000 or region.area() >= (1 << 18)) and h >= 64 and parallel.threadCount() > 1;
     if (!big) {
         // Evitar reservas enormes de `acc` (p. ej. 50 MB a 4000 px): se trocea en franjas que caben
         // en tl_scratch y en caché L2, manteniendo exactamente las mismas cuentas por fila (fillRows).
@@ -579,13 +579,20 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
         try fillBand(gpa, edges, rule, region, region.y0, region.y1, sink);
         return;
     }
-    // Bandas en paralelo: cada hilo recorre todas las aristas y se queda con las de su banda, con las
-    // cuentas del relleno entero (fillRows): los mismos píxeles que con un solo hilo.
+    // Bandas en paralelo: con muchas aristas se construyen cubetas por banda (en orden ascendente
+    // exacto de índice de arista: bit a bit idéntico a recorrer todas las aristas).
     const band_h: usize = 32;
     const nb = (h + band_h - 1) / band_h;
+    const hg = @import("../heap.zig").gpa;
+    var buckets: ?BandBuckets = if (edges.lines.items.len *| nb >= 65536)
+        BandBuckets.init(hg, edges, region, band_h) catch null
+    else
+        null;
+    defer if (buckets) |*bk| bk.deinit(hg);
     const Ctx = struct {
         gpa: std.mem.Allocator,
         edges: *const Edges,
+        buckets: ?*const BandBuckets,
         rule: FillRule,
         region: IRect,
         band_h: usize,
@@ -594,23 +601,105 @@ pub fn fill(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: C
         fn run(c: *@This(), i: usize) void {
             const y0 = c.region.y0 + @as(i32, @intCast(i * c.band_h));
             const y1 = @min(c.region.y1, y0 + @as(i32, @intCast(c.band_h)));
-            fillRows(c.gpa, c.edges, c.rule, .normal, c.region, y0, y1, c.sink) catch c.failed.store(true, .monotonic);
+            const idxs = if (c.buckets) |bk| bk.band(i) else null;
+            fillRowsIndexed(c.gpa, c.edges, idxs, c.rule, .normal, c.region, y0, y1, c.sink) catch c.failed.store(true, .monotonic);
         }
     };
-    var ctx = Ctx{ .gpa = @import("../heap.zig").gpa, .edges = edges, .rule = rule, .region = region, .band_h = band_h, .sink = sink };
+    var ctx = Ctx{ .gpa = hg, .edges = edges, .buckets = if (buckets) |*bk| bk else null, .rule = rule, .region = region, .band_h = band_h, .sink = sink };
     parallel.forEach(nb, &ctx, Ctx.run);
     if (ctx.failed.load(.monotonic)) return error.OutOfMemory;
 }
+
+/// Cubetas de índices de arista por banda vertical (en orden estrictamente ascendente dentro de
+/// cada banda, para que la suma de coma flotante sea bit a bit idéntica al barrido completo).
+pub const BandBuckets = struct {
+    off: []u32,
+    idx: []u32,
+
+    pub fn init(gpa: std.mem.Allocator, edges: *const Edges, region: IRect, band_h: usize) !?BandBuckets {
+        const h = region.h();
+        if (h == 0 or band_h == 0) return null;
+        const nb = (h + band_h - 1) / band_h;
+        if (nb <= 1) return null;
+        const off = try gpa.alloc(u32, nb + 1);
+        errdefer gpa.free(off);
+        @memset(off, 0);
+        const oy: f32 = @floatFromInt(region.y0);
+        const hf: f32 = @floatFromInt(h);
+        const inv_bh: f32 = 1.0 / @as(f32, @floatFromInt(band_h));
+        const nb_last: usize = nb - 1;
+        var total: usize = 0;
+        for (edges.lines.items) |l| {
+            const ly0 = l.y0 - oy;
+            const ly1 = l.y1 - oy;
+            if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
+            const ymin = @max(@as(f32, 0), @min(ly0, ly1));
+            const ymax = @min(hf, @max(ly0, ly1));
+            const b0 = @min(nb_last, @as(usize, @intFromFloat(@floor(ymin * inv_bh))));
+            const b1 = @min(nb_last, @as(usize, @intFromFloat(@floor(ymax * inv_bh))));
+            for (b0..b1 + 1) |b| off[b + 1] += 1;
+            total += b1 + 1 - b0;
+        }
+        // Si casi todas las aristas cruzan casi todas las bandas (o excede tope), no compensa
+        if (total == 0 or total > (16 << 20)) {
+            gpa.free(off);
+            return null;
+        }
+        var sum: u32 = 0;
+        for (0..nb) |b| {
+            const c = off[b + 1];
+            off[b] = sum;
+            sum += c;
+        }
+        off[nb] = sum;
+        const idx = try gpa.alloc(u32, sum);
+        errdefer gpa.free(idx);
+        // Llenado en orden ascendente de índice de arista; se restaura off[] al final
+        for (edges.lines.items, 0..) |l, ei| {
+            const ly0 = l.y0 - oy;
+            const ly1 = l.y1 - oy;
+            if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
+            const ymin = @max(@as(f32, 0), @min(ly0, ly1));
+            const ymax = @min(hf, @max(ly0, ly1));
+            const b0 = @min(nb_last, @as(usize, @intFromFloat(@floor(ymin * inv_bh))));
+            const b1 = @min(nb_last, @as(usize, @intFromFloat(@floor(ymax * inv_bh))));
+            for (b0..b1 + 1) |b| {
+                idx[off[b]] = @intCast(ei);
+                off[b] += 1;
+            }
+        }
+        var b = nb;
+        while (b > 0) : (b -= 1) off[b] = off[b - 1];
+        off[0] = 0;
+        return .{ .off = off, .idx = idx };
+    }
+
+    pub inline fn band(self: *const BandBuckets, bi: usize) []const u32 {
+        return self.idx[self.off[bi]..self.off[bi + 1]];
+    }
+
+    pub fn deinit(self: *BandBuckets, gpa: std.mem.Allocator) void {
+        gpa.free(self.idx);
+        gpa.free(self.off);
+    }
+};
 
 /// Como fill, pero solo las filas [by0, by1) del relleno: cada arista se recorre entera con las
 /// mismas cuentas y en el mismo orden que en fill (accLineT con las filas de la banda), así que
 /// varias llamadas que se repartan las filas dejan exactamente los mismos píxeles que una sola.
 pub fn fillRows(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mode: CovMode, clip: IRect, by0_in: i32, by1_in: i32, sink: anytype) !void {
+    return fillRowsIndexed(gpa, edges, null, rule, mode, clip, by0_in, by1_in, sink);
+}
+
+pub fn fillRowsIndexed(gpa: std.mem.Allocator, edges: *const Edges, indices: ?[]const u32, rule: FillRule, mode: CovMode, clip: IRect, by0_in: i32, by1_in: i32, sink: anytype) !void {
     std.debug.assert(mode == .normal);
     // el sumidero puede pedir el área con signo, sin la regla
     const raw = @hasDecl(@typeInfo(@TypeOf(sink)).pointer.child, "raw");
     const region = edges.bbox().intersect(clip);
     if (region.isEmpty() or edges.lines.items.len == 0) return;
+    if (indices) |ix| {
+        if (ix.len == 0) return;
+    }
     const by0 = @max(by0_in, region.y0);
     const by1 = @min(by1_in, region.y1);
     if (by1 <= by0) return;
@@ -654,13 +743,25 @@ pub fn fillRows(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, mod
         inline fn touch(_: @This(), _: usize, _: usize, _: usize) void {}
     };
     const tr = Tr{ .start = @intCast(by0 - region.y0), .end = @intCast(by1 - region.y0) };
-    for (edges.lines.items) |l| {
-        const ly0 = l.y0 - oy;
-        const ly1 = l.y1 - oy;
-        if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
-        // (las que no tocan las filas de la banda no dejan nada en ella)
-        if ((ly0 <= ra and ly1 <= ra) or (ly0 >= rb and ly1 >= rb)) continue;
-        accLineT(Tr, tr, acc, stride, w, hfull, rmin[0..h], rmax, l.x0 - ox, ly0, l.x1 - ox, ly1);
+    if (indices) |ix| {
+        const lines = edges.lines.items;
+        for (ix) |ei| {
+            const l = lines[ei];
+            const ly0 = l.y0 - oy;
+            const ly1 = l.y1 - oy;
+            if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
+            if ((ly0 <= ra and ly1 <= ra) or (ly0 >= rb and ly1 >= rb)) continue;
+            accLineT(Tr, tr, acc, stride, w, hfull, rmin[0..h], rmax, l.x0 - ox, ly0, l.x1 - ox, ly1);
+        }
+    } else {
+        for (edges.lines.items) |l| {
+            const ly0 = l.y0 - oy;
+            const ly1 = l.y1 - oy;
+            if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
+            // (las que no tocan las filas de la banda no dejan nada en ella)
+            if ((ly0 <= ra and ly1 <= ra) or (ly0 >= rb and ly1 >= rb)) continue;
+            accLineT(Tr, tr, acc, stride, w, hfull, rmin[0..h], rmax, l.x0 - ox, ly0, l.x1 - ox, ly1);
+        }
     }
     const cov = scratch[stride * h + h * 2 ..][0 .. w + 1];
     var y: usize = 0;

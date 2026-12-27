@@ -218,6 +218,99 @@ pub inline fn cmykPoly(c: f32, m: f32, y: f32, k: f32) @Vector(4, f32) {
     return @min(@max(acc, @as(@Vector(4, f32), @splat(0))), @as(@Vector(4, f32), @splat(1)));
 }
 
+/// Tabla 4D 16×16×16×16 (nodos exactos en múltiplos de 17: 0, 17, ..., 255 -> 0..1) construida
+/// una sola vez con `cmykPoly`, con interpolación simplicial 4D (5 lecturas frente a 66 monomios).
+const CMYK_N: usize = 16;
+var cmyk_lut_once = std.once(initCmykLut);
+var cmyk_lut: [CMYK_N * CMYK_N * CMYK_N * CMYK_N][4]u8 = undefined;
+
+fn initCmykLut() void {
+    const inv15: f32 = 1.0 / 15.0;
+    var idx: usize = 0;
+    for (0..CMYK_N) |ci| {
+        const c = @as(f32, @floatFromInt(ci)) * inv15;
+        for (0..CMYK_N) |mi| {
+            const m = @as(f32, @floatFromInt(mi)) * inv15;
+            for (0..CMYK_N) |yi| {
+                const y = @as(f32, @floatFromInt(yi)) * inv15;
+                for (0..CMYK_N) |ki| {
+                    const k = @as(f32, @floatFromInt(ki)) * inv15;
+                    const v = cmykPoly(c, m, y, k);
+                    const o: @Vector(4, u8) = @intFromFloat(v * @as(@Vector(4, f32), @splat(255.0)) + @as(@Vector(4, f32), @splat(0.5)));
+                    cmyk_lut[idx] = .{ o[0], o[1], o[2], 255 };
+                    idx += 1;
+                }
+            }
+        }
+    }
+}
+
+pub fn ensureCmykLut() void {
+    cmyk_lut_once.call();
+}
+
+/// Conversión rápida CMYK u8 -> RGBA u8 mediante la LUT 4D (llamar antes a `ensureCmykLut`).
+pub inline fn cmykU8ToRGBA(c: u8, m: u8, y: u8, k: u8) [4]u8 {
+    // 15 * 17 == 255: qi = x / 17 en 0..15, ri = x - qi * 17 en 0..16
+    const qc: usize = @intCast(c / 17);
+    const qm: usize = @intCast(m / 17);
+    const qy: usize = @intCast(y / 17);
+    const qk: usize = @intCast(k / 17);
+    const rc: u8 = c - @as(u8, @intCast(qc * 17));
+    const rm: u8 = m - @as(u8, @intCast(qm * 17));
+    const ry: u8 = y - @as(u8, @intCast(qy * 17));
+    const rk: u8 = k - @as(u8, @intCast(qk * 17));
+    const base: usize = (((qc << 4) | qm) << 8) | ((qy << 4) | qk);
+    if ((rc | rm | ry | rk) == 0) return cmyk_lut[base];
+    // Interpolación en el pentácoro (simplex 4D): ordenamos los 4 restos (red de 5 comparaciones)
+    // y acumulamos solo 5 vértices en lugar de 16.
+    var r = [4]u8{ rc, rm, ry, rk };
+    var st = [4]usize{ 4096, 256, 16, 1 };
+    const cmpSwap = struct {
+        inline fn f(ra: *[4]u8, sa: *[4]usize, comptime i: usize, comptime j: usize) void {
+            if (ra[i] < ra[j]) {
+                const tr = ra[i];
+                ra[i] = ra[j];
+                ra[j] = tr;
+                const ts = sa[i];
+                sa[i] = sa[j];
+                sa[j] = ts;
+            }
+        }
+    };
+    cmpSwap.f(&r, &st, 0, 1);
+    cmpSwap.f(&r, &st, 2, 3);
+    cmpSwap.f(&r, &st, 0, 2);
+    cmpSwap.f(&r, &st, 1, 3);
+    cmpSwap.f(&r, &st, 1, 2);
+    const V = @Vector(4, u32);
+    const w0: u32 = 17 - @as(u32, r[0]);
+    const w1: u32 = @as(u32, r[0]) - @as(u32, r[1]);
+    const w2: u32 = @as(u32, r[1]) - @as(u32, r[2]);
+    const w3: u32 = @as(u32, r[2]) - @as(u32, r[3]);
+    const w4: u32 = @as(u32, r[3]);
+    var idx = base;
+    var acc: V = @as(V, cmyk_lut[idx]) * @as(V, @splat(w0));
+    if (w1 != 0 or r[0] != 0) {
+        idx += st[0];
+        if (w1 != 0) acc += @as(V, cmyk_lut[idx]) * @as(V, @splat(w1));
+    }
+    if (w2 != 0 or r[1] != 0) {
+        idx += st[1];
+        if (w2 != 0) acc += @as(V, cmyk_lut[idx]) * @as(V, @splat(w2));
+    }
+    if (w3 != 0 or r[2] != 0) {
+        idx += st[2];
+        if (w3 != 0) acc += @as(V, cmyk_lut[idx]) * @as(V, @splat(w3));
+    }
+    if (w4 != 0) {
+        idx += st[3];
+        acc += @as(V, cmyk_lut[idx]) * @as(V, @splat(w4));
+    }
+    const res = (acc + @as(V, @splat(8))) / @as(V, @splat(17));
+    return .{ @intCast(res[0]), @intCast(res[1]), @intCast(res[2]), 255 };
+}
+
 pub fn cmykToRGB(c: f64, m: f64, y: f64, k: f64) [3]f32 {
     const v = cmykPoly(@floatCast(clamp01(c)), @floatCast(clamp01(m)), @floatCast(clamp01(y)), @floatCast(clamp01(k)));
     return .{ v[0], v[1], v[2] };

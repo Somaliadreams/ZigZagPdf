@@ -2,6 +2,7 @@
 const std = @import("std");
 const geom = @import("geom.zig");
 const heap = @import("../heap.zig");
+const parallel = @import("../parallel.zig");
 const IRect = geom.IRect;
 
 pub const Pixmap = struct {
@@ -62,7 +63,21 @@ pub const Mask = struct {
     pub fn init(gpa: std.mem.Allocator, r: IRect, outside: u8) !*Mask {
         const m = try gpa.create(Mask);
         const d = try gpa.alloc(u8, r.area());
-        if (!heap.freshZero(gpa, d.len)) @memset(d, 0);
+        if (!heap.freshZero(gpa, d.len)) {
+            if (d.len >= (1 << 18) and parallel.threadCount() > 1) {
+                const CH: usize = 1 << 18;
+                const Job = struct {
+                    buf: []u8,
+                    fn run(j: *const @This(), ci: usize) void {
+                        const a = ci * CH;
+                        const b = @min(j.buf.len, a + CH);
+                        @memset(j.buf[a..b], 0);
+                    }
+                };
+                const job = Job{ .buf = d };
+                parallel.forEach((d.len + CH - 1) / CH, &job, Job.run);
+            } else @memset(d, 0);
+        }
         m.* = .{ .r = r, .data = d, .outside = outside };
         return m;
     }

@@ -37,6 +37,72 @@ pub const GlyphInfo = struct {
     ink: f64 = 0, // área de tinta en (1/1000 em)²
     cx: f64 = 0, // centroide de la tinta
     cy: f64 = 0,
+    measured: bool = false,
+};
+
+/// Caché de máscaras alpha (u8) de glifos ya rasterizados (contornos y Type 3 con d1).
+/// Acotada en memoria (16 MiB) y reutilizada entre páginas y repeticiones dentro de la página.
+pub const GlyphCache = struct {
+    pub const MAX_DIM: usize = 160;
+    pub const MAX_BYTES: usize = 16 << 20;
+
+    pub const Key = struct {
+        font: usize,
+        gid: u32,
+        a: i32,
+        b: i32,
+        c: i32,
+        d: i32,
+        qxy: u8,
+        t3: bool,
+    };
+
+    pub const Entry = struct {
+        ox: i32,
+        oy: i32,
+        w: u16,
+        h: u16,
+        data: []u8,
+    };
+
+    map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
+    bytes: usize = 0,
+    edges: raster.Edges = .{},
+
+    pub fn clear(gc: *GlyphCache, gpa: Allocator) void {
+        var it = gc.map.valueIterator();
+        while (it.next()) |e| if (e.data.len > 0) gpa.free(e.data);
+        gc.map.clearRetainingCapacity();
+        gc.bytes = 0;
+    }
+
+    pub fn deinit(gc: *GlyphCache, gpa: Allocator) void {
+        gc.clear(gpa);
+        gc.map.deinit(gpa);
+        gc.edges.deinit(gpa);
+    }
+
+    fn put(gc: *GlyphCache, gpa: Allocator, key: Key, entry: Entry) ?*const Entry {
+        if (entry.data.len > MAX_BYTES) return null;
+        if (gc.bytes + entry.data.len > MAX_BYTES) gc.clear(gpa);
+        const res = gc.map.getOrPut(gpa, key) catch return null;
+        if (res.found_existing) {
+            if (res.value_ptr.data.len > 0) {
+                gc.bytes -= res.value_ptr.data.len;
+                gpa.free(res.value_ptr.data);
+            }
+        }
+        res.value_ptr.* = entry;
+        gc.bytes += entry.data.len;
+        return res.value_ptr;
+    }
+};
+
+const T3Info = struct {
+    content: []const u8,
+    is_d1: bool = false,
+    cache_ok: bool = false,
+    d1_box: ?Rect = null,
 };
 
 const Kind = enum { simple, type0, type3 };
@@ -80,9 +146,10 @@ pub const Font = struct {
     // Type3
     t3_procs: Dict = .{},
     t3_matrix: Matrix = .{ .a = 0.001, .d = 0.001 },
+    t3_bbox: ?Rect = null,
     t3_res: ?Dict = null,
     t3_names: [256]?[]const u8 = [_]?[]const u8{null} ** 256,
-    t3_cache: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    t3_cache: std.AutoHashMapUnmanaged(u32, T3Info) = .empty,
     /// fuentes simples: por código, {avance, tinta, cx, cy} (texto diminuto)
     tiny: ?*[256][4]f64 = null,
 
@@ -565,6 +632,15 @@ pub const Font = struct {
             };
         }
         f.t3_matrix = Matrix.fromArray(m);
+        if (doc.getDictKey(d, "FontBBox").getArray()) |ba| {
+            if (ba.len == 4) {
+                const x0 = doc.resolve(ba[0]).asNum() orelse 0;
+                const y0 = doc.resolve(ba[1]).asNum() orelse 0;
+                const x1 = doc.resolve(ba[2]).asNum() orelse 0;
+                const y1 = doc.resolve(ba[3]).asNum() orelse 0;
+                if (x1 > x0 and y1 > y0) f.t3_bbox = .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1 };
+            }
+        }
         f.loadWidths(r, d, m[0] * 1000);
         f.t3_procs = doc.getDictKey(d, "CharProcs").getDict() orelse .{};
         f.t3_res = doc.getDictKey(d, "Resources").getDict();
@@ -671,7 +747,6 @@ pub const Font = struct {
             const m = if (k == 0) ident else [6]f64{ @as(f64, @floatFromInt(k)) / 65536, 0, 0, 1, 0, 0 };
             tt.outline(f.gpa, if (f.substitute) gid & 0xFFFF else gid, &g.path, m, 0) catch {};
         }
-        measure(f.gpa, g);
         f.glyphs.put(f.gpa, gid, g) catch {
             g.path.deinit(f.gpa);
             f.gpa.destroy(g);
@@ -680,6 +755,13 @@ pub const Font = struct {
         return g;
     }
 };
+
+inline fn ensureMeasured(g: *GlyphInfo) void {
+    if (!g.measured) {
+        g.measured = true;
+        measure(undefined, g);
+    }
+}
 
 /// Caja, área de tinta (con signo sumado: los huecos restan) y centroide del contorno.
 fn measure(gpa: Allocator, g: *GlyphInfo) void {
@@ -1062,6 +1144,7 @@ pub fn tinyText(f: *Font, gs: *const interp.GState, tm: Matrix, s: []const u8, m
                 // el ancho ya dividido entre 1000 (la misma cuenta que abajo, hecha una vez)
                 t[k] = .{ w / 1000, 0, 0, 0 };
                 if (f.glyph(f.gidOf(code, code))) |g| {
+                    ensureMeasured(g);
                     if (g.ink > 0) t[k] = .{ w / 1000, g.ink, g.cx, g.cy };
                 }
             }
@@ -1089,6 +1172,7 @@ pub fn tinyText(f: *Font, gs: *const interp.GState, tm: Matrix, s: []const u8, m
         const cid = if (f.kind == .type0) f.cidOf(code, cl[1]) else code;
         const w = f.width(code, cid);
         if (f.glyph(f.gidOf(code, cid))) |g| {
+            ensureMeasured(g);
             if (g.ink > 0) {
                 ink += g.ink;
                 sx += g.ink * (x + g.cx * kx);
@@ -1120,6 +1204,7 @@ pub fn prepTiny(f: *Font) bool {
             const w = f.width(code, code);
             t[k] = .{ w / 1000, 0, 0, 0 };
             if (f.glyph(f.gidOf(code, code))) |g| {
+                ensureMeasured(g);
                 if (g.ink > 0) t[k] = .{ w / 1000, g.ink, g.cx, g.cy };
             }
         }
@@ -1166,6 +1251,7 @@ pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void 
     // glifo diminuto: se reparte su tinta
     const fill_mode = c.gs.tr == 0 or c.gs.tr == 2 or c.gs.tr == 4 or c.gs.tr == 6;
     if (em < 3.0 and fill_mode and c.gs.fill.cs.* != .pattern) {
+        ensureMeasured(g);
         const p = m.apply(g.cx, g.cy);
         const area = g.ink * det;
         splat(c, p[0], p[1], area, c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
@@ -1175,14 +1261,21 @@ pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void 
     if ((c.gs.tr == 2 or c.gs.tr == 6) and knockout.oneObject(c)) return knockout.glyph(c, f, gid, &g.path, m, trm);
     c.flushSplats();
     const r = c.r;
-    var e = raster.Edges{};
-    defer e.deinit(r.gpa);
     if (fill_mode) {
-        try raster.flattenPath(r.gpa, &g.path, m, &e);
-        try c.fillEdges(&e, .nonzero, &c.gs.fill, c.gs.ca);
+        const can_cache = em <= 128.0 and c.gs.fill.cs.* != .pattern and r.ss == 1 and !r.avg_all and
+            !c.center_mode and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and
+            c.dst.fdata == null and c.gs.cvx == null and c.gs.fill.cs.* != .pattern;
+        if (can_cache and try drawGlyphCached(c, f, gid, g, m, trm)) {
+            // ya compuesto desde la caché de glifos rasterizados
+        } else {
+            r.glyph_cache.edges.reset();
+            try raster.flattenPath(r.gpa, &g.path, m, &r.glyph_cache.edges);
+            try c.fillEdges(&r.glyph_cache.edges, .nonzero, &c.gs.fill, c.gs.ca);
+        }
     }
     if (c.gs.tr == 1 or c.gs.tr == 2 or c.gs.tr == 5 or c.gs.tr == 6) {
-        e.reset();
+        var e = raster.Edges{};
+        defer e.deinit(r.gpa);
         // el grosor de línea está en espacio de usuario: contorno en espacio de usuario
         const to_user = (Matrix{ .a = 0.001, .d = 0.001 }).mul((Matrix{ .a = c.gs.fsize * c.gs.th, .d = c.gs.fsize, .f = c.gs.rise }).mul(c.t.tm));
         var up = Path{};
@@ -1191,6 +1284,179 @@ pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void 
         const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = c.gs.dash, .dash_phase = c.gs.dash_phase };
         const ink = try raster.strokePath(r.gpa, &up, c.gs.ctm, style, &e);
         try c.fillEdges(&e, .nonzero, &c.gs.stroke, c.gs.CA * ink);
+    }
+}
+
+fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, t3: bool) ?struct { key: GlyphCache.Key, ix: i32, iy: i32, sx: f64, sy: f64 } {
+    const a_f = @round(mat2x2[0] * 64.0);
+    const b_f = @round(mat2x2[1] * 64.0);
+    const c_f = @round(mat2x2[2] * 64.0);
+    const d_f = @round(mat2x2[3] * 64.0);
+    if (!std.math.isFinite(a_f) or !std.math.isFinite(b_f) or !std.math.isFinite(c_f) or !std.math.isFinite(d_f)) return null;
+    if (@abs(a_f) > 1e8 or @abs(b_f) > 1e8 or @abs(c_f) > 1e8 or @abs(d_f) > 1e8) return null;
+    // Redondeo centrado: 8 fases en X (±1/16 px) y 32 en Y (±1/64 px), cabiendo en un u8:
+    // en líneas horizontales todas las letras comparten la misma fase Y (0 fallos extra de caché).
+    const rx = @floor(e_x * 8.0 + 0.5);
+    const ry = @floor(e_y * 32.0 + 0.5);
+    if (!std.math.isFinite(rx) or !std.math.isFinite(ry) or @abs(rx) > 1e9 or @abs(ry) > 1e9) return null;
+    const ixi: i64 = @intFromFloat(rx);
+    const iyi: i64 = @intFromFloat(ry);
+    const ix: i32 = @intCast(@divFloor(ixi, 8));
+    const iy: i32 = @intCast(@divFloor(iyi, 32));
+    const qx: u8 = @intCast(@mod(ixi, 8));
+    const qy: u8 = @intCast(@mod(iyi, 32));
+    return .{
+        .key = .{
+            .font = font_ptr,
+            .gid = gid,
+            .a = @intFromFloat(a_f),
+            .b = @intFromFloat(b_f),
+            .c = @intFromFloat(c_f),
+            .d = @intFromFloat(d_f),
+            .qxy = (qy << 3) | qx,
+            .t3 = t3,
+        },
+        .ix = ix,
+        .iy = iy,
+        .sx = @as(f64, @floatFromInt(qx)) / 8.0,
+        .sy = @as(f64, @floatFromInt(qy)) / 32.0,
+    };
+}
+
+fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo, m: Matrix, trm: Matrix) !bool {
+    const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, false) orelse return false;
+    const r = c.r;
+    const gc = &r.glyph_cache;
+    const entry: GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
+        const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };
+        gc.edges.reset();
+        try raster.flattenPath(r.gpa, &g.path, qm, &gc.edges);
+        const bb = gc.edges.bbox();
+        if (bb.isEmpty() or gc.edges.lines.items.len == 0) {
+            const empty = GlyphCache.Entry{ .ox = 0, .oy = 0, .w = 0, .h = 0, .data = &.{} };
+            _ = gc.put(r.gpa, kinfo.key, empty);
+            return true;
+        }
+        const bw = bb.w();
+        const bh = bb.h();
+        if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM) return false;
+        const data = try r.gpa.alloc(u8, bw * bh);
+        @memset(data, 0);
+        var mask = canvas.Mask{ .r = bb, .data = data, .outside = 0 };
+        const msink = canvas.MaskSink{ .m = &mask };
+        raster.fill(r.gpa, &gc.edges, .nonzero, .normal, bb, &msink) catch |err| {
+            r.gpa.free(data);
+            return err;
+        };
+        const ent = GlyphCache.Entry{
+            .ox = bb.x0,
+            .oy = bb.y0,
+            .w = @intCast(bw),
+            .h = @intCast(bh),
+            .data = data,
+        };
+        if (gc.put(r.gpa, kinfo.key, ent) == null) {
+            r.gpa.free(data);
+            return false;
+        }
+        break :blk ent;
+    };
+    if (entry.w == 0 or entry.h == 0) return true;
+    try blitGlyphAlpha(c, entry, kinfo.ix, kinfo.iy, c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
+    return true;
+}
+
+fn blitGlyphAlpha(c: *interp.Ctx, entry: GlyphCache.Entry, ix: i32, iy: i32, rgb: [3]f32, alpha: f64) !void {
+    const reg = c.gs.clip_box.intersect(c.dst.r);
+    if (reg.isEmpty()) return;
+    const gx0 = ix + entry.ox;
+    const gy0 = iy + entry.oy;
+    const grect = geom.IRect{ .x0 = gx0, .y0 = gy0, .x1 = gx0 + @as(i32, entry.w), .y1 = gy0 + @as(i32, entry.h) };
+    const vis = grect.intersect(reg);
+    if (vis.isEmpty()) return;
+    c.r.canvasReady(c.dst);
+    const cl_mask: ?*const canvas.Mask = switch (try c.clipMaskFor(vis)) {
+        .none => return,
+        .full => null,
+        .mask => |mk| mk,
+    };
+    const sm = c.smaskFor(vis);
+    const cr = if (c.clipRectCovers(vis)) null else c.gs.clip_rect;
+    const vw = vis.w();
+    const sx0: usize = @intCast(vis.x0 - gx0);
+    const ew: usize = entry.w;
+    if (cl_mask == null and cr == null and sm == null and c.gs.blend == .normal) {
+        const sr: u32 = @intFromFloat(std.math.clamp(rgb[0] * 255.0 + 0.5, 0.0, 255.0));
+        const sg: u32 = @intFromFloat(std.math.clamp(rgb[1] * 255.0 + 0.5, 0.0, 255.0));
+        const sb: u32 = @intFromFloat(std.math.clamp(rgb[2] * 255.0 + 0.5, 0.0, 255.0));
+        const au: u32 = @intFromFloat(std.math.clamp(alpha * 255.0 + 0.5, 0.0, 255.0));
+        if (au == 0) return;
+        const dx_off: usize = @intCast(vis.x0 - c.dst.r.x0);
+        var y = vis.y0;
+        while (y < vis.y1) : (y += 1) {
+            const sy: usize = @intCast(y - gy0);
+            const srow = entry.data[sy * ew + sx0 ..][0..vw];
+            const drow = c.dst.row(y)[dx_off * 4 ..][0 .. vw * 4];
+            if (au == 255) {
+                for (srow, 0..) |cov_b, i| {
+                    if (cov_b == 0) continue;
+                    const dp = drow[i * 4 ..][0..4];
+                    if (cov_b == 255) {
+                        dp[0] = @intCast(sr);
+                        dp[1] = @intCast(sg);
+                        dp[2] = @intCast(sb);
+                        dp[3] = 255;
+                    } else {
+                        const a: u32 = cov_b;
+                        const inv: u32 = 255 - a;
+                        const r0 = sr * a + @as(u32, dp[0]) * inv + 128;
+                        const g0 = sg * a + @as(u32, dp[1]) * inv + 128;
+                        const b0 = sb * a + @as(u32, dp[2]) * inv + 128;
+                        const a0 = 255 * a + @as(u32, dp[3]) * inv + 128;
+                        dp[0] = @intCast((r0 + (r0 >> 8)) >> 8);
+                        dp[1] = @intCast((g0 + (g0 >> 8)) >> 8);
+                        dp[2] = @intCast((b0 + (b0 >> 8)) >> 8);
+                        dp[3] = @intCast((a0 + (a0 >> 8)) >> 8);
+                    }
+                }
+            } else {
+                for (srow, 0..) |cov_b, i| {
+                    if (cov_b == 0) continue;
+                    const t = @as(u32, cov_b) * au + 128;
+                    const a: u32 = (t + (t >> 8)) >> 8;
+                    if (a == 0) continue;
+                    const dp = drow[i * 4 ..][0..4];
+                    const inv: u32 = 255 - a;
+                    const r0 = sr * a + @as(u32, dp[0]) * inv + 128;
+                    const g0 = sg * a + @as(u32, dp[1]) * inv + 128;
+                    const b0 = sb * a + @as(u32, dp[2]) * inv + 128;
+                    const a0 = 255 * a + @as(u32, dp[3]) * inv + 128;
+                    dp[0] = @intCast((r0 + (r0 >> 8)) >> 8);
+                    dp[1] = @intCast((g0 + (g0 >> 8)) >> 8);
+                    dp[2] = @intCast((b0 + (b0 >> 8)) >> 8);
+                    dp[3] = @intCast((a0 + (a0 >> 8)) >> 8);
+                }
+            }
+        }
+        return;
+    }
+    const sink = canvas.FillSink{
+        .dst = c.dst,
+        .paint = .{ .solid = rgb },
+        .alpha = @floatCast(alpha),
+        .clip = cl_mask,
+        .clip_rect = cr,
+        .clip_rect_center = c.gs.clip_rect_center,
+        .smask = sm,
+        .blend = c.gs.blend,
+    };
+    var cov_buf: [GlyphCache.MAX_DIM]f32 = undefined;
+    var y = vis.y0;
+    while (y < vis.y1) : (y += 1) {
+        const sy: usize = @intCast(y - gy0);
+        const srow = entry.data[sy * ew + sx0 ..][0..vw];
+        for (srow, 0..) |v, i| cov_buf[i] = @as(f32, @floatFromInt(v)) * (1.0 / 255.0);
+        sink.span(y, vis.x0, cov_buf[0..vw]);
     }
 }
 
@@ -1295,43 +1561,84 @@ pub inline fn splatAlphas(g: SplatGeom, area: f64, alpha: f64, box: geom.IRect) 
 
 /// Contenido de un glifo Type 3. Tras d1 el glifo es solo una forma que toma el color del texto:
 /// los operadores de color no cuentan (ISO 32000, 9.6.5) y aquí se quitan, una vez por glifo.
-fn type3Content(f: *Font, a: Allocator, code: u32, data: []const u8) []const u8 {
+fn type3Content(f: *Font, a: Allocator, code: u32, data: []const u8) T3Info {
     if (f.t3_cache.get(code)) |s| return s;
-    const out = dropColors(a, data) catch data;
-    f.t3_cache.put(f.gpa, code, out) catch {};
-    return out;
+    const info = dropColorsInfo(a, data) catch T3Info{ .content = data };
+    f.t3_cache.put(f.gpa, code, info) catch {};
+    return info;
 }
 
 fn dropColors(a: Allocator, data: []const u8) ![]const u8 {
+    return (try dropColorsInfo(a, data)).content;
+}
+
+fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
     var lex = syn.Lexer.init(data);
     var out: std.ArrayList(u8) = .empty;
     var done: usize = 0; // hasta dónde está copiado (o quitado)
     var op_start: usize = 0; // fin del operador anterior
     var d1 = false;
+    var cache_ok = true;
+    var d1_box: ?Rect = null;
+    var nums: [6]f64 = .{ 0, 0, 0, 0, 0, 0 };
+    var nnums: usize = 0;
     while (true) {
         switch (lex.next()) {
             .eof => break,
+            .int => |iv| {
+                if (!d1) {
+                    if (nnums < 6) {
+                        nums[nnums] = @floatFromInt(iv);
+                        nnums += 1;
+                    } else {
+                        for (0..5) |k| nums[k] = nums[k + 1];
+                        nums[5] = @floatFromInt(iv);
+                    }
+                }
+            },
+            .real => |rv| {
+                if (!d1) {
+                    if (nnums < 6) {
+                        nums[nnums] = rv;
+                        nnums += 1;
+                    } else {
+                        for (0..5) |k| nums[k] = nums[k + 1];
+                        nums[5] = rv;
+                    }
+                }
+            },
             .keyword => |kw| {
                 const eq = std.mem.eql;
                 if (!d1) {
-                    if (eq(u8, kw, "d1")) d1 = true else if (!eq(u8, kw, "q")) return data;
+                    if (eq(u8, kw, "d1")) {
+                        d1 = true;
+                        if (nnums == 6 and nums[4] > nums[2] and nums[5] > nums[3]) {
+                            d1_box = .{ .x0 = nums[2], .y0 = nums[3], .x1 = nums[4], .y1 = nums[5] };
+                        }
+                    } else if (!eq(u8, kw, "q")) return .{ .content = data };
+                    nnums = 0;
                 } else if (eq(u8, kw, "BI")) {
                     break; // datos binarios: lo que queda, tal cual
-                } else for ([_][]const u8{ "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN" }) |x| {
-                    if (!eq(u8, kw, x)) continue;
-                    try out.appendSlice(a, data[done..op_start]);
-                    try out.append(a, '\n');
-                    done = lex.pos;
-                    break;
+                } else {
+                    if (eq(u8, kw, "S") or eq(u8, kw, "s") or eq(u8, kw, "B") or eq(u8, kw, "B*") or eq(u8, kw, "b") or eq(u8, kw, "b*") or eq(u8, kw, "Do") or eq(u8, kw, "sh") or eq(u8, kw, "gs")) {
+                        cache_ok = false;
+                    }
+                    for ([_][]const u8{ "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN" }) |x| {
+                        if (!eq(u8, kw, x)) continue;
+                        try out.appendSlice(a, data[done..op_start]);
+                        try out.append(a, '\n');
+                        done = lex.pos;
+                        break;
+                    }
                 }
                 op_start = lex.pos;
             },
             else => {},
         }
     }
-    if (done == 0) return data;
+    if (done == 0) return .{ .content = data, .is_d1 = d1, .cache_ok = d1 and cache_ok, .d1_box = d1_box };
     try out.appendSlice(a, data[done..]);
-    return out.items;
+    return .{ .content = out.items, .is_d1 = d1, .cache_ok = d1 and cache_ok, .d1_box = d1_box };
 }
 
 test "cjkSystemFont: no confunde fuentes latinas con Gothic o Kai" {
@@ -1361,12 +1668,76 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
         .stream => |s| s,
         else => return,
     };
-    const content = type3Content(f, r.arena(), code, r.getContent(s));
+    const info = type3Content(f, r.arena(), code, r.getContent(s));
     const m = f.t3_matrix.mul(trm);
+    // Glifo Type 3 sin color propio (d1): cachear su máscara alpha (u8) por fuente/código/escala/fase
+    // para evitar re-interpretar el CharProc (y sus BI..EI) en cada aparición.
+    const t3_box = info.d1_box orelse f.t3_bbox;
+    if (info.cache_ok and t3_box != null and c.t3_depth == 0 and c.gs.tr == 0 and c.gs.fill.cs.* != .pattern and c.gs.stroke.cs.* != .pattern and
+        r.ss == 1 and !r.avg_all and !c.center_mode and r.rec == null and r.defer_dst != c.dst and
+        !c.dst.dither and c.dst.fdata == null and c.gs.cvx == null)
+    {
+        if (glyphCacheKey(@intFromPtr(f), code, .{ m.a * 1000.0, m.b * 1000.0, m.c * 1000.0, m.d * 1000.0 }, m.e, m.f, true)) |kinfo| {
+            const gc = &r.glyph_cache;
+            const entry_opt: ?GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
+                const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };
+                const bb = geom.IRect.fromRect(qm.transformRect(t3_box.?)).outset(2);
+                if (bb.isEmpty()) break :blk GlyphCache.Entry{ .ox = 0, .oy = 0, .w = 0, .h = 0, .data = &.{} };
+                const bw = bb.w();
+                const bh = bb.h();
+                if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM) break :blk null;
+                var pix = try canvas.Pixmap.init(r.gpa, bb);
+                defer pix.deinit(r.gpa);
+                var sub = interp.Ctx.init(r, &pix, f.t3_res orelse c.res, qm);
+                defer sub.finish();
+                const col_m = @import("color.zig");
+                var white_c = [_]f64{0} ** col_m.MAX_COMPS;
+                white_c[0] = 1;
+                white_c[1] = 1;
+                white_c[2] = 1;
+                sub.gs = .{
+                    .ctm = qm,
+                    .clip_box = bb,
+                    .fill = .{ .cs = &col_m.rgb_cs, .c = white_c },
+                    .stroke = .{ .cs = &col_m.rgb_cs, .c = white_c },
+                    .ca = 1,
+                    .CA = 1,
+                    .lw = c.gs.lw,
+                    .cap = c.gs.cap,
+                    .join = c.gs.join,
+                    .miter = c.gs.miter,
+                };
+                sub.t3_depth = 1;
+                try sub.runCached(info.content);
+                sub.flushSplats();
+                const data = try r.gpa.alloc(u8, bw * bh);
+                for (0..bw * bh) |pi| data[pi] = pix.data[pi * 4 + 3];
+                const ent = GlyphCache.Entry{
+                    .ox = bb.x0,
+                    .oy = bb.y0,
+                    .w = @intCast(bw),
+                    .h = @intCast(bh),
+                    .data = data,
+                };
+                if (gc.put(r.gpa, kinfo.key, ent) == null) {
+                    r.gpa.free(data);
+                    break :blk null;
+                }
+                break :blk ent;
+            };
+            if (entry_opt) |entry| {
+                if (entry.w > 0 and entry.h > 0) {
+                    c.flushSplats();
+                    try blitGlyphAlpha(c, entry, kinfo.ix, kinfo.iy, c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
+                }
+                return;
+            }
+        }
+    }
     var sub = interp.Ctx.init(r, c.dst, f.t3_res orelse c.res, m);
     defer sub.finish();
     sub.gs = c.childState();
     sub.gs.ctm = m;
     sub.t3_depth = c.t3_depth + 1;
-    try sub.runCached(content);
+    try sub.runCached(info.content);
 }

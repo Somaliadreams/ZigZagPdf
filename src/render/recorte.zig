@@ -441,8 +441,26 @@ pub const Onion = struct {
         errdefer gpa.free(work);
         for (work) |*wk| wk.* = .{};
         errdefer for (work) |*wk| wk.deinit(gpa);
-        @memset(sub, 0);
-        @memset(acc, .{ 0, 0, 0, 0 });
+        if (nt > 1 and npix >= (1 << 17)) {
+            const ZJob = struct {
+                sub: []u16,
+                acc: [][4]u16,
+                mw: usize,
+                mh: usize,
+                bh: usize,
+                fn run(j: *const @This(), bi: usize) void {
+                    const ya = bi * j.bh;
+                    const yb = @min(j.mh, ya + j.bh);
+                    @memset(j.sub[ya * j.mw .. yb * j.mw], 0);
+                    @memset(j.acc[ya * j.mw .. yb * j.mw], .{ 0, 0, 0, 0 });
+                }
+            };
+            const zjob = ZJob{ .sub = sub, .acc = acc, .mw = mw, .mh = mh, .bh = bh };
+            parallel.forEach((mh + bh - 1) / bh, &zjob, ZJob.run);
+        } else {
+            @memset(sub, 0);
+            @memset(acc, .{ 0, 0, 0, 0 });
+        }
         o.* = .{
             .gpa = gpa,
             .mask = mask,
@@ -533,72 +551,127 @@ pub const Onion = struct {
             o.batch_rgb = .{ pxb[0], pxb[1], pxb[2], 255 };
             const fill1_255 = [4]f32{ ic.fill_rgb[0] * 255.0, ic.fill_rgb[1] * 255.0, ic.fill_rgb[2] * 255.0, 255.0 };
             const x_off = R.x0 - dst.r.x0;
-            for (0..mh) |yi| {
-                const mrow = mask.data[yi * mw ..][0..mw];
-                const srow = o.sub[yi * mw ..][0..mw];
-                const arow = o.acc[yi * mw ..][0..mw];
-                const drow = dst.row(R.y0 + @as(i32, @intCast(yi)));
-                for (0..mw) |xi| {
-                    const m0 = mrow[xi];
-                    const s1 = srow[xi];
-                    if (m0 == 0 and s1 == 0) continue;
-                    if (s1 != 0 and m0 == 0) mrow[xi] = 1;
-                    const dead_cnt: u16 = 16 - @as(u16, @popCount(s1));
-                    if (dead_cnt == 0) continue;
-                    const d = drow[@as(usize, @intCast(x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
-                    var bg: [4]u16 = undefined;
-                    if (!ic.filled or m0 == 0 or m0 == 255) {
-                        bg = .{ d[0], d[1], d[2], d[3] };
-                    } else {
-                        const al: f32 = @as(f32, @floatFromInt(m0)) * (1.0 / 255.0);
-                        const inv_k: f32 = 1.0 / (1.0 - al);
-                        inline for (0..4) |ch| {
-                            const bg_f = (@as(f32, @floatFromInt(d[ch])) - al * fill1_255[ch]) * inv_k;
-                            bg[ch] = @intFromFloat(std.math.clamp(bg_f + 0.5, 0.0, 255.0));
+            const InitJob = struct {
+                o: *Onion,
+                filled: bool,
+                fill1_255: [4]f32,
+                x_off: i32,
+                fn run(j: *const @This(), bi: usize) void {
+                    const oo = j.o;
+                    const rr = oo.mask.r;
+                    const w = rr.w();
+                    const ya = bi * oo.bh;
+                    const yb = @min(rr.h(), ya + oo.bh);
+                    for (ya..yb) |yi| {
+                        const mrow = oo.mask.data[yi * w ..][0..w];
+                        const srow = oo.sub[yi * w ..][0..w];
+                        const arow = oo.acc[yi * w ..][0..w];
+                        const drow = oo.dst.row(rr.y0 + @as(i32, @intCast(yi)));
+                        for (0..w) |xi| {
+                            const m0 = mrow[xi];
+                            const s1 = srow[xi];
+                            if (m0 == 0 and s1 == 0) continue;
+                            if (s1 != 0 and m0 == 0) mrow[xi] = 1;
+                            const dead_cnt: u16 = 16 - @as(u16, @popCount(s1));
+                            if (dead_cnt == 0) continue;
+                            const d = drow[@as(usize, @intCast(j.x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
+                            var bg: [4]u16 = undefined;
+                            if (!j.filled or m0 == 0 or m0 == 255) {
+                                bg = .{ d[0], d[1], d[2], d[3] };
+                            } else {
+                                const al: f32 = @as(f32, @floatFromInt(m0)) * (1.0 / 255.0);
+                                const inv_k: f32 = 1.0 / (1.0 - al);
+                                inline for (0..4) |ch| {
+                                    const bg_f = (@as(f32, @floatFromInt(d[ch])) - al * j.fill1_255[ch]) * inv_k;
+                                    bg[ch] = @intFromFloat(std.math.clamp(bg_f + 0.5, 0.0, 255.0));
+                                }
+                            }
+                            arow[xi] = .{ dead_cnt * bg[0], dead_cnt * bg[1], dead_cnt * bg[2], dead_cnt * bg[3] };
                         }
                     }
-                    arow[xi] = .{ dead_cnt * bg[0], dead_cnt * bg[1], dead_cnt * bg[2], dead_cnt * bg[3] };
                 }
+            };
+            const ijob = InitJob{ .o = o, .filled = ic.filled, .fill1_255 = fill1_255, .x_off = x_off };
+            const nb_i = (mh + bh - 1) / bh;
+            if (o.par and npix >= (1 << 17) and nb_i > 1) {
+                parallel.forEach(nb_i, &ijob, InitJob.run);
+            } else {
+                for (0..nb_i) |bi| ijob.run(bi);
             }
         } else {
             const x_off = R.x0 - dst.r.x0;
-            for (0..mh) |yi| {
-                const mrow = mask.data[yi * mw ..][0..mw];
-                const srow = o.sub[yi * mw ..][0..mw];
-                const arow = o.acc[yi * mw ..][0..mw];
-                const drow = dst.row(R.y0 + @as(i32, @intCast(yi)));
-                for (0..mw) |xi| {
-                    const m0 = mrow[xi];
-                    if (m0 == 0) continue;
-                    if (m0 == 255) {
-                        srow[xi] = 0xFFFF;
-                    } else {
-                        const k: usize = (@as(usize, m0) * 16 + 127) / 255;
-                        srow[xi] = MASK16[k];
-                        if (k < 16) {
-                            const dead_cnt: u16 = @intCast(16 - k);
-                            const d = drow[@as(usize, @intCast(x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
-                            arow[xi] = .{ dead_cnt * d[0], dead_cnt * d[1], dead_cnt * d[2], dead_cnt * d[3] };
+            const ElseJob = struct {
+                o: *Onion,
+                x_off: i32,
+                fn run(j: *const @This(), bi: usize) void {
+                    const oo = j.o;
+                    const rr = oo.mask.r;
+                    const w = rr.w();
+                    const ya = bi * oo.bh;
+                    const yb = @min(rr.h(), ya + oo.bh);
+                    for (ya..yb) |yi| {
+                        const mrow = oo.mask.data[yi * w ..][0..w];
+                        const srow = oo.sub[yi * w ..][0..w];
+                        const arow = oo.acc[yi * w ..][0..w];
+                        const drow = oo.dst.row(rr.y0 + @as(i32, @intCast(yi)));
+                        for (0..w) |xi| {
+                            const m0 = mrow[xi];
+                            if (m0 == 0) continue;
+                            if (m0 == 255) {
+                                srow[xi] = 0xFFFF;
+                            } else {
+                                const k: usize = (@as(usize, m0) * 16 + 127) / 255;
+                                srow[xi] = MASK16[k];
+                                if (k < 16) {
+                                    const dead_cnt: u16 = @intCast(16 - k);
+                                    const d = drow[@as(usize, @intCast(j.x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
+                                    arow[xi] = .{ dead_cnt * d[0], dead_cnt * d[1], dead_cnt * d[2], dead_cnt * d[3] };
+                                }
+                            }
                         }
                     }
                 }
+            };
+            const ejob = ElseJob{ .o = o, .x_off = x_off };
+            const nb_e = (mh + bh - 1) / bh;
+            if (o.par and npix >= (1 << 17) and nb_e > 1) {
+                parallel.forEach(nb_e, &ejob, ElseJob.run);
+            } else {
+                for (0..nb_e) |bi| ejob.run(bi);
             }
             o.batch_has_fill = false;
         }
-        // tramos vivos de partida
-        for (0..mh) |yi| {
-            const srow = o.sub[yi * mw ..][0..mw];
-            var a: usize = 0;
-            while (a < mw and srow[a] == 0) a += 1;
-            var b: usize = mw;
-            while (b > a and srow[b - 1] == 0) b -= 1;
-            if (b <= a) {
-                o.nl[yi] = 0;
-                o.nr[yi] = 0;
-            } else {
-                o.nl[yi] = R.x0 + @as(i32, @intCast(a));
-                o.nr[yi] = R.x0 + @as(i32, @intCast(b));
+        // tramos vivos de partida (en paralelo si el lienzo es grande)
+        const SpanJob = struct {
+            o: *Onion,
+            fn run(j: *const @This(), bi: usize) void {
+                const oo = j.o;
+                const rr = oo.mask.r;
+                const w = rr.w();
+                const ya = bi * oo.bh;
+                const yb = @min(rr.h(), ya + oo.bh);
+                for (ya..yb) |yi| {
+                    const srow = oo.sub[yi * w ..][0..w];
+                    var a: usize = 0;
+                    while (a < w and srow[a] == 0) a += 1;
+                    var b: usize = w;
+                    while (b > a and srow[b - 1] == 0) b -= 1;
+                    if (b <= a) {
+                        oo.nl[yi] = 0;
+                        oo.nr[yi] = 0;
+                    } else {
+                        oo.nl[yi] = rr.x0 + @as(i32, @intCast(a));
+                        oo.nr[yi] = rr.x0 + @as(i32, @intCast(b));
+                    }
+                }
             }
+        };
+        const sjob = SpanJob{ .o = o };
+        const nb_s = (mh + bh - 1) / bh;
+        if (o.par and npix >= (1 << 17) and nb_s > 1) {
+            parallel.forEach(nb_s, &sjob, SpanJob.run);
+        } else {
+            for (0..nb_s) |bi| sjob.run(bi);
         }
         return o;
     }
@@ -635,29 +708,49 @@ pub const Onion = struct {
         const x_off = R.x0 - o.dst.r.x0;
         const has_fill = o.batch_has_fill;
         const brgb = o.batch_rgb;
-        for (0..mh) |yi| {
-            const mrow = o.mask.data[yi * mw ..][0..mw];
-            const srow = o.sub[yi * mw ..][0..mw];
-            const arow = o.acc[yi * mw ..][0..mw];
-            const drow = o.dst.row(R.y0 + @as(i32, @intCast(yi)));
-            for (0..mw) |xi| {
-                if (mrow[xi] == 0) continue;
-                const live_cnt: u16 = @popCount(srow[xi]);
-                var sum = arow[xi];
-                const d = drow[@as(usize, @intCast(x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
-                if (live_cnt > 0) {
-                    const col: [4]u16 = if (has_fill) brgb else .{ d[0], d[1], d[2], d[3] };
-                    sum[0] += live_cnt * col[0];
-                    sum[1] += live_cnt * col[1];
-                    sum[2] += live_cnt * col[2];
-                    sum[3] += live_cnt * col[3];
+        const FlushJob = struct {
+            o: *Onion,
+            x_off: i32,
+            has_fill: bool,
+            brgb: [4]u16,
+            fn run(j: *const @This(), bi: usize) void {
+                const oo = j.o;
+                const rr = oo.mask.r;
+                const w = rr.w();
+                const ya = bi * oo.bh;
+                const yb = @min(rr.h(), ya + oo.bh);
+                for (ya..yb) |yi| {
+                    const mrow = oo.mask.data[yi * w ..][0..w];
+                    const srow = oo.sub[yi * w ..][0..w];
+                    const arow = oo.acc[yi * w ..][0..w];
+                    const drow = oo.dst.row(rr.y0 + @as(i32, @intCast(yi)));
+                    for (0..w) |xi| {
+                        if (mrow[xi] == 0) continue;
+                        const live_cnt: u16 = @popCount(srow[xi]);
+                        var sum = arow[xi];
+                        const d = drow[@as(usize, @intCast(j.x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
+                        if (live_cnt > 0) {
+                            const col: [4]u16 = if (j.has_fill) j.brgb else .{ d[0], d[1], d[2], d[3] };
+                            sum[0] += live_cnt * col[0];
+                            sum[1] += live_cnt * col[1];
+                            sum[2] += live_cnt * col[2];
+                            sum[3] += live_cnt * col[3];
+                        }
+                        d[0] = @intCast((sum[0] + 8) >> 4);
+                        d[1] = @intCast((sum[1] + 8) >> 4);
+                        d[2] = @intCast((sum[2] + 8) >> 4);
+                        d[3] = @intCast((sum[3] + 8) >> 4);
+                        mrow[xi] = @intCast((@as(u32, live_cnt) * 255 + 8) >> 4);
+                    }
                 }
-                d[0] = @intCast((sum[0] + 8) >> 4);
-                d[1] = @intCast((sum[1] + 8) >> 4);
-                d[2] = @intCast((sum[2] + 8) >> 4);
-                d[3] = @intCast((sum[3] + 8) >> 4);
-                mrow[xi] = @intCast((@as(u32, live_cnt) * 255 + 8) >> 4);
             }
+        };
+        const fjob = FlushJob{ .o = o, .x_off = x_off, .has_fill = has_fill, .brgb = brgb };
+        const nb_f = (mh + o.bh - 1) / o.bh;
+        if (o.par and mw * mh >= (1 << 17) and nb_f > 1) {
+            parallel.forEach(nb_f, &fjob, FlushJob.run);
+        } else {
+            for (0..nb_f) |bi| fjob.run(bi);
         }
         return tb;
     }

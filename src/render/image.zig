@@ -49,24 +49,52 @@ pub const Reduced = struct {
 pub const Cache = struct {
     /// `cs`: el de los recursos al que se refiere la imagen por su nombre (csKey); 0 si va en ella
     const Key = struct { num: u32, kind: Kind, cs: usize, fx: usize, fy: usize, dhash: u64 };
-    const Entry = struct { img: Reduced, w: usize, h: usize };
+    const Entry = struct { img: Reduced, w: usize, h: usize, last_used: u64 };
     /// píxeles a partir de los que se guardan, y memoria como mucho
     pub const MIN_PX: usize = 64 << 10;
     pub const MAX_BYTES: usize = 64 << 20;
 
     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
     bytes: usize = 0,
+    clock: u64 = 0,
 
     pub fn clear(k: *Cache, gpa: Allocator) void {
         var it = k.map.valueIterator();
         while (it.next()) |e| gpa.free(e.img.px);
         k.map.clearRetainingCapacity();
         k.bytes = 0;
+        k.clock = 0;
     }
 
     pub fn deinit(k: *Cache, gpa: Allocator) void {
         k.clear(gpa);
         k.map.deinit(gpa);
+    }
+
+    /// Desaloja las entradas menos usadas recientemente hasta hacer sitio para `need` bytes,
+    /// sin tocar la entrada cuyo puntero sea `pin` (p. ej. la imagen principal al cargar su SMask).
+    fn evictFor(k: *Cache, gpa: Allocator, need: usize, pin: ?[*]const u8) bool {
+        if (need > MAX_BYTES) return false;
+        while (k.bytes + need > MAX_BYTES) {
+            var victim_key: ?Key = null;
+            var victim_t: u64 = std.math.maxInt(u64);
+            var it = k.map.iterator();
+            while (it.next()) |kv| {
+                if (pin) |p| {
+                    if (kv.value_ptr.img.px.ptr == p) continue;
+                }
+                if (kv.value_ptr.last_used < victim_t) {
+                    victim_t = kv.value_ptr.last_used;
+                    victim_key = kv.key_ptr.*;
+                }
+            }
+            const vk = victim_key orelse return false;
+            if (k.map.fetchRemove(vk)) |rem| {
+                k.bytes -= rem.value.img.px.len;
+                gpa.free(rem.value.img.px);
+            } else return false;
+        }
+        return true;
     }
 };
 
@@ -97,20 +125,23 @@ fn csKey(c: *interp.Ctx, d: Dict) usize {
 }
 
 /// decodeReduced, o lo que ya dio con la misma imagen y las mismas cajas.
-fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]usize) !?Reduced {
+fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]usize, pin: ?[*]const u8) !?Reduced {
     const gpa = c.r.gpa;
     const k = &c.r.img_cache;
     if (s.ref.num == 0 or info.w *| info.h < Cache.MIN_PX) return decodeReduced(c, d, s, info, f[0], f[1]);
     const key = Cache.Key{ .num = s.ref.num, .kind = info.kind, .cs = csKey(c, d), .fx = f[0], .fy = f[1], .dhash = decodeHash(info) };
-    if (k.map.get(key)) |e| {
+    if (k.map.getPtr(key)) |e| {
+        k.clock += 1;
+        e.last_used = k.clock;
         info.w = e.w;
         info.h = e.h;
         return e.img;
     }
     var img = try decodeReduced(c, d, s, info, f[0], f[1]) orelse return null;
-    if (k.bytes + img.px.len <= Cache.MAX_BYTES) {
+    if (k.evictFor(gpa, img.px.len, pin)) {
+        k.clock += 1;
         img.shared = true;
-        k.map.put(gpa, key, .{ .img = img, .w = info.w, .h = info.h }) catch {
+        k.map.put(gpa, key, .{ .img = img, .w = info.w, .h = info.h, .last_used = k.clock }) catch {
             img.shared = false;
             return img;
         };
@@ -147,8 +178,9 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const lx = vlen(ctm.applyVec(1, 0));
     const ly = vlen(ctm.applyVec(0, 1));
     const f = factors(info.w, info.h, lx, ly);
-    var img = try cachedReduced(c, d, s, &info, f) orelse return;
+    var img = try cachedReduced(c, d, s, &info, f, null) orelse return;
     defer img.deinit(r.gpa);
+    const img_pin: ?[*]const u8 = if (img.shared) img.px.ptr else null;
     var alpha: ?Reduced = null;
     defer if (alpha) |*a| a.deinit(r.gpa);
     if (!is_mask) {
@@ -159,7 +191,7 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
                 var ai = readInfo(c, sm.stream.dict, sm.stream, .alpha) catch null;
                 if (ai) |*aii| {
                     const fa = factors(aii.w, aii.h, lx, ly);
-                    alpha = cachedReduced(c, sm.stream.dict, sm.stream, aii, fa) catch null;
+                    alpha = cachedReduced(c, sm.stream.dict, sm.stream, aii, fa, img_pin) catch null;
                 }
             }
         } else if (d.get("Mask")) |mo| {
@@ -172,7 +204,7 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
                 var mi = readInfo(c, md, mm.stream, if (gray) .alpha else .stencil) catch null;
                 if (mi) |*mii| {
                     const fa = factors(mii.w, mii.h, lx, ly);
-                    alpha = cachedReduced(c, md, mm.stream, mii, fa) catch null;
+                    alpha = cachedReduced(c, md, mm.stream, mii, fa, img_pin) catch null;
                 }
             }
         }
@@ -747,6 +779,95 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
         parallel.forEach(h2, &job, Job.run);
         return .{ .w = w2, .h = h2, .px = out, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
     }
+    // Imagen en streaming (Flate con/sin predictor): decodificar en bloques de filas y convertir/reducir
+    // cada bloque en paralelo para no saturar un solo hilo en CMYK/Lab/RGB grandes.
+    if (fx <= SPAN and fy <= 64 and w * h >= (1 << 18) and parallel.threadCount() > 1) {
+        var conv = try Converter.init(gpa, info);
+        defer conv.deinit(gpa);
+        const raw_per_oy = src.row_bytes * fy;
+        const batch_oy: usize = @min(h2, @max(@as(usize, 16), (2 << 20) / @max(raw_per_oy, 1)));
+        const chunk_buf = try gpa.alloc(u8, batch_oy * fy * src.row_bytes);
+        defer gpa.free(chunk_buf);
+        const CJob = struct {
+            conv: *const Converter,
+            buf: []const u8,
+            row_bytes: usize,
+            w: usize,
+            fx: usize,
+            fy: usize,
+            w2: usize,
+            oy_base: usize,
+            rows_total: usize,
+            out: []u8,
+            fn run(j: *const @This(), bi: usize) void {
+                var acc_buf: [SPAN * 4]u32 = undefined;
+                var rgba_buf: [SPAN * 4]u8 = undefined;
+                const oy = j.oy_base + bi;
+                const ya = bi * j.fy;
+                const yb = @min(j.rows_total, ya + j.fy);
+                if (yb <= ya) return;
+                const span = SPAN - (SPAN % j.fx);
+                var x0: usize = 0;
+                while (x0 < j.w) : (x0 += span) {
+                    const x1 = @min(j.w, x0 + span);
+                    const ox0 = x0 / j.fx;
+                    const nox = (x1 - x0 + j.fx - 1) / j.fx;
+                    const acc = acc_buf[0 .. nox * 4];
+                    @memset(acc, 0);
+                    for (ya..yb) |y| {
+                        const row = j.buf[y * j.row_bytes ..][0..j.row_bytes];
+                        const rgba = rgba_buf[0 .. (x1 - x0) * 4];
+                        j.conv.convertRange(row, x0, x1, rgba);
+                        if (j.fx == 1) {
+                            for (0..(x1 - x0) * 4) |q| acc[q] += rgba[q];
+                        } else {
+                            for (0..x1 - x0) |k| {
+                                const o = (k / j.fx) * 4;
+                                inline for (0..4) |q| acc[o + q] += rgba[k * 4 + q];
+                            }
+                        }
+                    }
+                    const cnt_y = yb - ya;
+                    for (0..nox) |k| {
+                        const cx = @min(j.fx, x1 - (x0 + k * j.fx));
+                        const n: u32 = @intCast(cx * cnt_y);
+                        const o = j.out[(oy * j.w2 + ox0 + k) * 4 ..][0..4];
+                        inline for (0..4) |q| o[q] = @intCast((acc[k * 4 + q] + n / 2) / n);
+                    }
+                }
+            }
+        };
+        var oy_cur: usize = 0;
+        var y_cur: usize = 0;
+        while (oy_cur < h2 and y_cur < h) {
+            const want_oy = @min(batch_oy, h2 - oy_cur);
+            const want_rows = @min(want_oy * fy, h - y_cur);
+            var got: usize = 0;
+            while (got < want_rows) : (got += 1) {
+                const rrow = src.next() orelse break;
+                @memcpy(chunk_buf[got * src.row_bytes ..][0..src.row_bytes], rrow[0..src.row_bytes]);
+            }
+            if (got == 0) break;
+            const n_oy = (got + fy - 1) / fy;
+            const cjob = CJob{
+                .conv = &conv,
+                .buf = chunk_buf,
+                .row_bytes = src.row_bytes,
+                .w = w,
+                .fx = fx,
+                .fy = fy,
+                .w2 = w2,
+                .oy_base = oy_cur,
+                .rows_total = got,
+                .out = out,
+            };
+            parallel.forEach(n_oy, &cjob, CJob.run);
+            oy_cur += n_oy;
+            y_cur += got;
+            if (got < want_rows) break;
+        }
+        return .{ .w = w2, .h = h2, .px = out, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
+    }
     const acc = try gpa.alloc(u32, w2 * 4);
     defer gpa.free(acc);
     @memset(acc, 0);
@@ -1142,12 +1263,66 @@ const CalTab = struct {
     }
 };
 
+/// Lab con muestras de 8 bits: sustituye los 3 `pow(c, 1/2.4)` por píxel por la tabla sRGB `enc`.
+const LabTab = struct {
+    const N = 4096;
+    wp: [3]f32,
+    m: [9]f32,
+    l_fy: [256]f32,
+    a_off: [256]f32,
+    b_off: [256]f32,
+    enc: [N]u8,
+
+    fn create(gpa: Allocator, wp: [3]f64, m: [9]f64, range: [4]f64, decode: *const [2 * color.MAX_COMPS]f64) !*LabTab {
+        const t = try gpa.create(LabTab);
+        for (0..3) |i| t.wp[i] = @floatCast(wp[i]);
+        for (0..9) |i| t.m[i] = @floatCast(m[i]);
+        const d0 = decode[0];
+        const s0 = (decode[1] - decode[0]) / 255.0;
+        const d1 = decode[2];
+        const s1 = (decode[3] - decode[2]) / 255.0;
+        const d2 = decode[4];
+        const s2 = (decode[5] - decode[4]) / 255.0;
+        for (0..256) |v| {
+            const fv: f64 = @floatFromInt(v);
+            const l = std.math.clamp(d0 + fv * s0, 0.0, 100.0);
+            const a = std.math.clamp(d1 + fv * s1, range[0], range[1]);
+            const b = std.math.clamp(d2 + fv * s2, range[2], range[3]);
+            t.l_fy[v] = @floatCast((l + 16.0) / 116.0);
+            t.a_off[v] = @floatCast(a / 500.0);
+            t.b_off[v] = @floatCast(b / 200.0);
+        }
+        for (&t.enc, 0..) |*o, v| o.* = @intFromFloat(color.gamma(@as(f64, @floatFromInt(v)) / (N - 1)) * 255.0 + 0.5);
+        return t;
+    }
+
+    inline fn f3(x: f32) f32 {
+        return if (x >= 6.0 / 29.0) x * x * x else (108.0 / 841.0) * (x - 4.0 / 29.0);
+    }
+
+    inline fn get(t: *const LabTab, s: [3]u8) [4]u8 {
+        const fy = t.l_fy[s[0]];
+        const x = t.wp[0] * f3(fy + t.a_off[s[1]]);
+        const y = t.wp[1] * f3(fy);
+        const z = t.wp[2] * f3(fy - t.b_off[s[2]]);
+        const scale: f32 = @floatFromInt(N - 1);
+        const r = (t.m[0] * x + t.m[1] * y + t.m[2] * z) * scale + 0.5;
+        const g = (t.m[3] * x + t.m[4] * y + t.m[5] * z) * scale + 0.5;
+        const b = (t.m[6] * x + t.m[7] * y + t.m[8] * z) * scale + 0.5;
+        const ir: usize = @intFromFloat(std.math.clamp(r, 0.0, scale));
+        const ig: usize = @intFromFloat(std.math.clamp(g, 0.0, scale));
+        const ib: usize = @intFromFloat(std.math.clamp(b, 0.0, scale));
+        return .{ t.enc[ir], t.enc[ig], t.enc[ib], 255 };
+    }
+};
+
 /// Convierte filas de muestras a RGBA8 premultiplicado.
 const Converter = struct {
     info: *const Info,
     lut: ?[]u8 = null, // 1 componente de <= 8 bits: valor de muestra -> rgb
-    fast: enum { none, gray8, rgb8, cmyk8, cal8 } = .none,
+    fast: enum { none, gray8, rgb8, cmyk8, cmyk8_inv, cal8, lab8 } = .none,
     cal: ?*CalTab = null, // CalRGB de 8 bits por componente
+    lab: ?*LabTab = null, // Lab de 8 bits por componente
     maxv: f64,
 
     fn init(gpa: Allocator, info: *const Info) !Converter {
@@ -1158,16 +1333,34 @@ const Converter = struct {
             }
             break :blk true;
         };
-        if (info.kind == .color and info.bpc == 8 and dflt and info.key == null) {
-            switch (info.cs.?.*) {
-                .gray => cv.fast = .gray8,
-                .rgb => cv.fast = .rgb8,
-                .cmyk => cv.fast = .cmyk8,
-                .calrgb => |*k| {
-                    cv.cal = try CalTab.create(gpa, k);
-                    cv.fast = .cal8;
-                },
-                else => {},
+        if (info.kind == .color and info.bpc == 8 and info.key == null) {
+            if (dflt) {
+                switch (info.cs.?.*) {
+                    .gray => cv.fast = .gray8,
+                    .rgb => cv.fast = .rgb8,
+                    .cmyk => {
+                        color.ensureCmykLut();
+                        cv.fast = .cmyk8;
+                    },
+                    .calrgb => |*k| {
+                        cv.cal = try CalTab.create(gpa, k);
+                        cv.fast = .cal8;
+                    },
+                    else => {},
+                }
+            } else if (info.cs.?.* == .cmyk) {
+                // JPEG CMYK de Adobe con /Decode [1 0 1 0 1 0 1 0]
+                if (info.decode[0] == 1 and info.decode[1] == 0 and info.decode[2] == 1 and info.decode[3] == 0 and
+                    info.decode[4] == 1 and info.decode[5] == 0 and info.decode[6] == 1 and info.decode[7] == 0)
+                {
+                    color.ensureCmykLut();
+                    cv.fast = .cmyk8_inv;
+                }
+            }
+            if (cv.fast == .none and info.cs.?.* == .lab) {
+                const lb = info.cs.?.lab;
+                cv.lab = try LabTab.create(gpa, lb.wp, lb.rgb, lb.range, &info.decode);
+                cv.fast = .lab8;
             }
         }
         if (cv.fast == .none and info.kind != .stencil and info.nc == 1 and info.bpc <= 8) {
@@ -1186,6 +1379,7 @@ const Converter = struct {
     fn deinit(cv: *Converter, gpa: Allocator) void {
         if (cv.lut) |l| gpa.free(l);
         if (cv.cal) |t| gpa.destroy(t);
+        if (cv.lab) |t| gpa.destroy(t);
     }
 
     inline fn sample(row: []const u8, idx: usize, bpc: u32) u32 {
@@ -1227,18 +1421,26 @@ const Converter = struct {
                 return;
             },
             .cmyk8 => {
-                // los píxeles seguidos iguales (zonas lisas) reutilizan la conversión anterior
                 var last: [4]u8 = .{ 0, 0, 0, 0 };
-                const v0: @Vector(4, u8) = @intFromFloat(color.cmykPoly(0, 0, 0, 0) * @as(@Vector(4, f32), @splat(255)) + @as(@Vector(4, f32), @splat(0.5)));
-                var last_rgb: [4]u8 = .{ v0[0], v0[1], v0[2], 255 };
+                var last_rgb: [4]u8 = color.cmykU8ToRGBA(0, 0, 0, 0);
                 for (xa..xb) |x| {
                     const px = row[x * 4 ..][0..4].*;
                     if (!std.mem.eql(u8, &px, &last)) {
                         last = px;
-                        const s = 1.0 / 255.0;
-                        const v = color.cmykPoly(@as(f32, @floatFromInt(px[0])) * s, @as(f32, @floatFromInt(px[1])) * s, @as(f32, @floatFromInt(px[2])) * s, @as(f32, @floatFromInt(px[3])) * s);
-                        const o: @Vector(4, u8) = @intFromFloat(v * @as(@Vector(4, f32), @splat(255)) + @as(@Vector(4, f32), @splat(0.5)));
-                        last_rgb = .{ o[0], o[1], o[2], 255 };
+                        last_rgb = color.cmykU8ToRGBA(px[0], px[1], px[2], px[3]);
+                    }
+                    out[(x - xa) * 4 ..][0..4].* = last_rgb;
+                }
+                return;
+            },
+            .cmyk8_inv => {
+                var last: [4]u8 = .{ 255, 255, 255, 255 };
+                var last_rgb: [4]u8 = color.cmykU8ToRGBA(0, 0, 0, 0);
+                for (xa..xb) |x| {
+                    const px = row[x * 4 ..][0..4].*;
+                    if (!std.mem.eql(u8, &px, &last)) {
+                        last = px;
+                        last_rgb = color.cmykU8ToRGBA(255 - px[0], 255 - px[1], 255 - px[2], 255 - px[3]);
                     }
                     out[(x - xa) * 4 ..][0..4].* = last_rgb;
                 }
@@ -1246,6 +1448,11 @@ const Converter = struct {
             },
             .cal8 => {
                 const t = cv.cal.?;
+                for (xa..xb) |x| out[(x - xa) * 4 ..][0..4].* = t.get(row[x * 3 ..][0..3].*);
+                return;
+            },
+            .lab8 => {
+                const t = cv.lab.?;
                 for (xa..xb) |x| out[(x - xa) * 4 ..][0..4].* = t.get(row[x * 3 ..][0..3].*);
                 return;
             },
@@ -1324,8 +1531,8 @@ const ImgShader = struct {
         const v = std.math.clamp(1 - (s.inv.d * py + s.inv.f), 0, 1) * hf;
         const y0 = std.math.clamp(v - b[1] / 2, 0, hf);
         const y1 = std.math.clamp(v + b[1] / 2, 0, hf);
-        var rows: [6][]const u8 = undefined;
-        var wts: [6]f32 = undefined;
+        var rows: [10][]const u8 = undefined;
+        var wts: [10]f32 = undefined;
         var n: usize = 0;
         var y: usize = @intFromFloat(@floor(y0));
         while (n < rows.len and y < img.h and @as(f64, @floatFromInt(y)) < y1) : (y += 1) {
@@ -1363,8 +1570,8 @@ const ImgShader = struct {
         const wf, const hf = img.size();
         const v_norm = 1.0 - (s.inv.d * py + s.inv.f);
         const ys = boxSpan(v_norm * hf, b[1], hf);
-        var rows: [8][]const u8 = undefined;
-        var wts: [8]f32 = undefined;
+        var rows: [10][]const u8 = undefined;
+        var wts: [10]f32 = undefined;
         var n: usize = 0;
         var y: usize = @intFromFloat(@min(ys[0], @ceil(hf) - 1));
         const y1: usize = @min(img.h, @as(usize, @intFromFloat(@ceil(ys[1]))));
@@ -1473,16 +1680,179 @@ const ImgShader = struct {
         }
     }
 
+    /// Aplica la máscara alpha `a` (eje alineado, sin giro) multiplicando `out[i][3]` in-place.
+    fn applyAlphaRowAxis(s: *const ImgShader, a: *const Reduced, py: f64, x0: i32, out: [][4]f32) void {
+        const wf, const hf = a.size();
+        if (s.alpha_area) |b| {
+            const v_norm = 1.0 - (s.inv.d * py + s.inv.f);
+            const ys = boxSpan(v_norm * hf, b[1], hf);
+            const y0: usize = @intFromFloat(@min(ys[0], @ceil(hf) - 1.0));
+            const y1: usize = @min(a.h, @as(usize, @intFromFloat(@ceil(ys[1]))));
+            if (y1 - y0 <= 10) {
+                var rows: [10][]const u8 = undefined;
+                var wts: [10]f32 = undefined;
+                var n: usize = 0;
+                const inv_yh: f64 = 1.0 / ((ys[1] - ys[0]) * 255.0);
+                var y = y0;
+                while (y < y1) : (y += 1) {
+                    const fy: f64 = @floatFromInt(y);
+                    rows[n] = a.px[y * a.w * 4 ..][0 .. a.w * 4];
+                    wts[n] = @floatCast((@min(ys[1], fy + 1.0) - @max(ys[0], fy)) * inv_yh);
+                    n += 1;
+                }
+                const max_x_idx = @ceil(wf) - 1.0;
+                const u_step = s.inv.a * wf;
+                var uc = (s.inv.a * (@as(f64, @floatFromInt(x0)) + 0.5) + s.inv.e) * wf;
+                for (out) |*o| {
+                    const xs = boxSpan(uc, b[0], wf);
+                    uc += u_step;
+                    const xi0: usize = @intFromFloat(@min(xs[0], max_x_idx));
+                    const xi1: usize = @min(a.w, @as(usize, @intFromFloat(@ceil(xs[1]))));
+                    var sum: f32 = 0;
+                    for (xi0..xi1) |x| {
+                        var wx: f32 = 1.0;
+                        if (x == xi0 or x + 1 == xi1) {
+                            const fx: f64 = @floatFromInt(x);
+                            wx = @floatCast(@min(xs[1], fx + 1.0) - @max(xs[0], fx));
+                        }
+                        var col_a: f32 = 0;
+                        for (rows[0..n], wts[0..n]) |r, wy| col_a += @as(f32, @floatFromInt(r[x * 4 + 3])) * wy;
+                        sum += col_a * wx;
+                    }
+                    const m: f32 = @min(sum * @as(f32, @floatCast(1.0 / (xs[1] - xs[0]))), 1.0);
+                    o[3] *= m;
+                    if (o[3] <= 0) o.* = .{ 0, 0, 0, 0 };
+                }
+                return;
+            }
+            const u_step = s.inv.a;
+            var u_raw = s.inv.a * (@as(f64, @floatFromInt(x0)) + 0.5) + s.inv.e;
+            for (out) |*o| {
+                const m = boxColor(a, u_raw, v_norm, b)[3];
+                u_raw += u_step;
+                o[3] *= m;
+                if (o[3] <= 0) o.* = .{ 0, 0, 0, 0 };
+            }
+            return;
+        }
+        // Bilineal de 1 canal (alfa) con y fija en toda la fila
+        const v = std.math.clamp(1.0 - (s.inv.d * py + s.inv.f), 0.0, 1.0);
+        const fy = std.math.clamp(v * hf - 0.5, 0.0, @ceil(hf) - 1.0);
+        const y0: usize = @intFromFloat(@floor(fy));
+        const y1 = @min(y0 + 1, a.h - 1);
+        const ty: f32 = @floatCast(fy - @floor(fy));
+        const omy = 1.0 - ty;
+        const row0 = a.px[y0 * a.w * 4 ..][0 .. a.w * 4];
+        const row1 = a.px[y1 * a.w * 4 ..][0 .. a.w * 4];
+        const inv255: f32 = 1.0 / 255.0;
+        const max_xi = @ceil(wf) - 1.0;
+        const u_step = s.inv.a;
+        var u_raw = s.inv.a * (@as(f64, @floatFromInt(x0)) + 0.5) + s.inv.e;
+        for (out) |*o| {
+            const u = std.math.clamp(u_raw, 0.0, 1.0);
+            u_raw += u_step;
+            const fx = std.math.clamp(u * wf - 0.5, 0.0, max_xi);
+            const xi0: usize = @intFromFloat(@floor(fx));
+            const xi1 = @min(xi0 + 1, a.w - 1);
+            const tx: f32 = @floatCast(fx - @floor(fx));
+            const omx = 1.0 - tx;
+            const a00: f32 = @floatFromInt(row0[xi0 * 4 + 3]);
+            const a10: f32 = @floatFromInt(row0[xi1 * 4 + 3]);
+            const a01: f32 = @floatFromInt(row1[xi0 * 4 + 3]);
+            const a11: f32 = @floatFromInt(row1[xi1 * 4 + 3]);
+            const m = ((a00 * omx + a10 * tx) * omy + (a01 * omx + a11 * tx) * ty) * inv255;
+            o[3] *= m;
+            if (o[3] <= 0) o.* = .{ 0, 0, 0, 0 };
+        }
+    }
+
+    /// Fila rápida para rotación ortogonal 90°/270° (`inv.a == 0 and inv.d == 0`, sin `area`):
+    /// `u` es constante en toda la fila y `v` avanza linealmente.
+    fn sampleRowRot90(s: *const ImgShader, py: f64, x0: i32, out: [][4]f32) void {
+        const V = @Vector(4, f32);
+        const img = s.img;
+        const wf, const hf = img.size();
+        const u = std.math.clamp(s.inv.c * py + s.inv.e, 0.0, 1.0);
+        const v_step = -s.inv.b;
+        var v_raw = 1.0 - (s.inv.b * (@as(f64, @floatFromInt(x0)) + 0.5) + s.inv.f);
+        const inv255: V = @splat(1.0 / 255.0);
+        const max_yi = @ceil(hf) - 1.0;
+        const stride = img.w * 4;
+        if (!s.smooth) {
+            const xi: usize = @min(img.w - 1, @as(usize, @intFromFloat(std.math.clamp(@floor(u * wf), 0.0, @ceil(wf) - 1.0))));
+            for (out) |*o| {
+                const v = std.math.clamp(v_raw, 0.0, 1.0);
+                v_raw += v_step;
+                const yi: usize = @min(img.h - 1, @as(usize, @intFromFloat(std.math.clamp(@floor(v * hf), 0.0, max_yi))));
+                const p = @as(V, @floatFromInt(@as(@Vector(4, u8), img.px[yi * stride + xi * 4 ..][0..4].*))) * inv255;
+                if (s.stencil) |col| {
+                    o.* = .{ col[0], col[1], col[2], p[3] };
+                } else if (p[3] > 0) {
+                    if (p[3] >= 1.0) {
+                        o.* = .{ p[0], p[1], p[2], 1.0 };
+                    } else {
+                        const k = 1.0 / p[3];
+                        o.* = .{ p[0] * k, p[1] * k, p[2] * k, p[3] };
+                    }
+                } else o.* = .{ 0, 0, 0, 0 };
+            }
+            return;
+        }
+        const fx = std.math.clamp(u * wf - 0.5, 0.0, @ceil(wf) - 1.0);
+        const xi0: usize = @intFromFloat(@floor(fx));
+        const xi1 = @min(xi0 + 1, img.w - 1);
+        const tx: f32 = @floatCast(fx - @floor(fx));
+        const omx = 1.0 - tx;
+        const v_omx: V = @splat(omx);
+        const v_tx: V = @splat(tx);
+        for (out) |*o| {
+            const v = std.math.clamp(v_raw, 0.0, 1.0);
+            v_raw += v_step;
+            const fy = std.math.clamp(v * hf - 0.5, 0.0, max_yi);
+            const yi0: usize = @intFromFloat(@floor(fy));
+            const yi1 = @min(yi0 + 1, img.h - 1);
+            const ty: f32 = @floatCast(fy - @floor(fy));
+            const omy = 1.0 - ty;
+            const r0 = yi0 * stride;
+            const r1 = yi1 * stride;
+            const p00: V = @floatFromInt(@as(@Vector(4, u8), img.px[r0 + xi0 * 4 ..][0..4].*));
+            const p10: V = @floatFromInt(@as(@Vector(4, u8), img.px[r0 + xi1 * 4 ..][0..4].*));
+            const p01: V = @floatFromInt(@as(@Vector(4, u8), img.px[r1 + xi0 * 4 ..][0..4].*));
+            const p11: V = @floatFromInt(@as(@Vector(4, u8), img.px[r1 + xi1 * 4 ..][0..4].*));
+            const top = p00 * v_omx + p10 * v_tx;
+            const bot = p01 * v_omx + p11 * v_tx;
+            const p = (top * @as(V, @splat(omy)) + bot * @as(V, @splat(ty))) * inv255;
+            if (s.stencil) |col| {
+                o.* = .{ col[0], col[1], col[2], p[3] };
+            } else if (p[3] > 0) {
+                if (p[3] >= 1.0) {
+                    o.* = .{ p[0], p[1], p[2], 1.0 };
+                } else {
+                    const k = 1.0 / p[3];
+                    o.* = .{ p[0] * k, p[1] * k, p[2] * k, p[3] };
+                }
+            } else o.* = .{ 0, 0, 0, 0 };
+        }
+    }
+
     fn rowThunk(ctx: *const anyopaque, y: i32, x0: i32, out: [][4]f32) void {
         const s: *const ImgShader = @ptrCast(@alignCast(ctx));
         const py = @as(f64, @floatFromInt(y)) + 0.5;
-        if (s.alpha == null and s.inv.b == 0 and s.inv.c == 0) {
+        if (s.inv.b == 0 and s.inv.c == 0) {
             if (s.area) |b| {
-                if (s.stencil != null and @max(b[0], b[1]) < 4 and @min(b[0], b[1]) >= 1) return s.areaRow(b, py, x0, out);
-                if (s.stencil == null and b[1] <= 6.5) return s.areaRowColor(b, py, x0, out);
+                if (s.stencil != null and s.alpha == null and @max(b[0], b[1]) <= 8.5 and @min(b[0], b[1]) >= 1) return s.areaRow(b, py, x0, out);
+                if (s.stencil == null and b[1] <= 8.5) {
+                    s.areaRowColor(b, py, x0, out);
+                    if (s.alpha) |a| s.applyAlphaRowAxis(a, py, x0, out);
+                    return;
+                }
             } else {
-                return s.sampleRowFast(py, x0, out);
+                s.sampleRowFast(py, x0, out);
+                if (s.alpha) |a| s.applyAlphaRowAxis(a, py, x0, out);
+                return;
             }
+        } else if (s.alpha == null and s.area == null and s.inv.a == 0 and s.inv.d == 0) {
+            return s.sampleRowRot90(py, x0, out);
         }
         for (out, 0..) |*o, i| {
             const px = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
