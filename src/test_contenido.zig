@@ -1232,3 +1232,65 @@ test "contenido: operador s en segmentos diminutos coincide con serie" {
     defer gpa.free(img);
     try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
 }
+
+test "adversarial: cadena de 15 Forms con 10 alias cada uno dentro de un grupo grande no cuelga resMayHaveBlend" {
+    // 15 niveles (objs 5..19), cada nivel k tiene 10 nombres /A0../A9 apuntando al nivel k-1 (10^14 caminos).
+    // El grupo raíz (obj 20) lleva /Filter/FlateDecode con stream comprimido > STREAM_MIN_RAW? No hace falta
+    // 2 MB: un stream descomprimido con Flate que se llame desde un Form con /Group y /Filter/FlateDecode
+    // o directamente stream_big (> 2 MB de ceros comprimidos? Mejor: un stream de 2.1 MB sin comprimir? No,
+    // isStreamable pide FlateDecode >= 2 MB; usamos un payload con Flate de 2.1 MB de espacios? Aún más simple:
+    // probamos el Form raíz con un stream Flate de ceros/espacios si supera CONTENT_MEM_CAP o llamamos directamente
+    // a resMayHaveBlend a través de un Form grande en streaming).
+    // Comprimir ~2.1 MB de espacios o usar un stream sin comprimir? En interp.zig isStreamable requiere
+    // FlateDecode con raw.len >= 2 MiB; en cambio un stream Flate de ~4 KB que descomprime a > CONTENT_MEM_CAP
+    // (o una cadena de 15 niveles dentro de un grupo con /Filter/FlateDecode vacío? No, usamos deflate stored
+    // o simplemente 256 KB? Wait: CONTENT_MEM_CAP es 256 MiB, y zlib de 256 MiB de espacios ocupa ~260 KB!).
+    var objs: [16][]u8 = undefined;
+    var n_init: usize = 0;
+    defer for (objs[0..n_init]) |s| gpa.free(s);
+    objs[0] = try gpa.dupe(u8, "<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Resources<<>>/Length 0>>\nstream\n\nendstream");
+    n_init = 1;
+    for (1..15) |k| {
+        const child = 5 + k - 1;
+        var xos: std.ArrayList(u8) = .empty;
+        defer xos.deinit(gpa);
+        for (0..10) |a| try xos.print(gpa, "/A{d} {d} 0 R", .{ a, child });
+        objs[k] = try std.fmt.allocPrint(
+            gpa,
+            "<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Resources<</XObject<<{s}>>>>/Length 0>>\nstream\n\nendstream",
+            .{xos.items},
+        );
+        n_init = k + 1;
+    }
+    // obj 20: grupo de transparencia grande con /Filter/FlateDecode que falla/excede o tiene raw >= 2 MiB
+    // (un bloque sin comprimir/ruido en Flate de 2 MiB + 16 bytes activa isStreamable -> resMayHaveBlend al instante)
+    var raw_big = try gpa.alloc(u8, (2 << 20) + 16);
+    defer gpa.free(raw_big);
+    @memset(raw_big, 0);
+    // Cabecera zlib mínima (inválida tras 2 bytes -> runStreamedMin acaba al instante tras pasar resMayHaveBlend!)
+    raw_big[0] = 0x78;
+    raw_big[1] = 0x01;
+    var xos_top: std.ArrayList(u8) = .empty;
+    defer xos_top.deinit(gpa);
+    for (0..10) |a| try xos_top.print(gpa, "/A{d} 19 0 R", .{a});
+    const hdr = try std.fmt.allocPrint(
+        gpa,
+        "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/I false>>/Resources<</XObject<<{s}>>>>/Filter/FlateDecode/Length {d}>>\nstream\n",
+        .{ xos_top.items, raw_big.len },
+    );
+    defer gpa.free(hdr);
+    const tail = "\nendstream";
+    var top_obj = try gpa.alloc(u8, hdr.len + raw_big.len + tail.len);
+    @memcpy(top_obj[0..hdr.len], hdr);
+    @memcpy(top_obj[hdr.len .. hdr.len + raw_big.len], raw_big);
+    @memcpy(top_obj[hdr.len + raw_big.len ..], tail);
+    objs[15] = top_obj;
+    n_init = 16;
+    var ref_slices: [16][]const u8 = undefined;
+    for (objs, 0..) |s, i| ref_slices[i] = s;
+    var d = Doc{};
+    try d.add("/Top Do\n", .{});
+    const img = try d.check("/XObject<</Top 20 0 R>>", "", &ref_slices);
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}

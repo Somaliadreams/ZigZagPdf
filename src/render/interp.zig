@@ -4939,6 +4939,7 @@ pub const Renderer = struct {
         if (!try r.runStreamed(&ctx, c)) switch (c) {
             .stream => |s| {
                 if (r.getContentOrStream(s)) |data| {
+                    image.prefetchPage(r, page.resources, m, pix.r, data);
                     try ctx.run(data);
                 } else {
                     _ = try r.runStreamedMin(&ctx, c, 0);
@@ -5030,6 +5031,7 @@ pub const Renderer = struct {
                     }
                     _ = try r.runStreamedMin(&ctx, c, 0);
                 } else {
+                    image.prefetchPage(r, page.resources, m, pix.r, all.items);
                     try ctx.run(all.items);
                 }
             },
@@ -6649,6 +6651,27 @@ pub const Ctx = struct {
                 c.flushSplats();
                 r.edges.reset();
                 try c.paintNeedlesBig(b, region);
+                return;
+            }
+            // trazo fino puro (sin relleno ni recorte pendiente): su tinta ya se acumuló por bloques
+            if (fill == null and stroke and c.pending_clip == null and b.hasThin() and same) {
+                defer r.path.reset();
+                c.flushSplats();
+                const sink = canvas.FillSink{
+                    .dst = c.dst,
+                    .paint = .{ .solid = c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]) },
+                    .alpha = @floatCast(c.gs.CA),
+                    .clip = if (c.gs.clip) |k| k.mask else null,
+                    .clip_rect = if (c.clipRectCovers(b.p.region)) null else c.gs.clip_rect,
+                    .clip_rect_center = c.gs.clip_rect_center,
+                    .smask = c.smaskFor(b.p.region),
+                    .blend = c.gs.blend,
+                };
+                try c.preDirect();
+                c.recBad();
+                const tps = tnow();
+                try b.emitThin(&sink);
+                profAdd(6, tnow() - tps);
                 return;
             }
             // lo demás, con el path entero, como siempre
@@ -9698,7 +9721,7 @@ pub const Ctx = struct {
             if (r.doc.getDictKey(g, "S").isName("Transparency")) {
                 const iso = isolatedGroup(r.doc, g);
                 // no aislado y con mezclas dentro: hace falta el fondo (y no vale la caché)
-                const need_bd = if (stream_big) resMayHaveBlend(r, res, 0) else needsBackdrop(r, s, res, 0);
+                const need_bd = if (stream_big) resMayHaveBlend(r, res) else needsBackdrop(r, s, res, 0);
                 if (!iso and need_bd) {
                     try c.drawGroupBackdrop(s, m, bbox, res, content_opt, knockout.isKnockout(r.doc, d));
                     return;
@@ -9724,8 +9747,21 @@ pub const Ctx = struct {
 
     /// Comprobación conservadora sin descomprimir flujos grandes: ¿puede haber un modo de mezcla
     /// distinto de Normal en `res` o en los formularios no aislados que cuelgan de él?
-    fn resMayHaveBlend(r: *Renderer, res: Dict, depth: u32) bool {
-        if (depth > 16) return true;
+    fn resMayHaveBlend(r: *Renderer, res: Dict) bool {
+        var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        defer seen.deinit(r.gpa);
+        var left: usize = 4096;
+        return resMayHaveBlendRec(r, res, 0, &seen, &left);
+    }
+
+    fn resMayHaveBlendRec(r: *Renderer, res: Dict, depth: u32, seen: *std.AutoHashMapUnmanaged(usize, void), left: *usize) bool {
+        if (depth > 16 or left.* == 0) return true;
+        left.* -= 1;
+        const key = @intFromPtr(res.entries.ptr);
+        if (key != 0) {
+            const gop = seen.getOrPut(r.gpa, key) catch return true;
+            if (gop.found_existing) return false;
+        }
         if (anyBlendCached(r, res)) return true;
         const doc = r.doc;
         if (doc.getDictKey(res, "Font").getDict()) |fd| for (fd.entries) |e| {
@@ -9744,7 +9780,7 @@ pub const Ctx = struct {
                 if (doc.getDictKey(g, "S").isName("Transparency") and isolatedGroup(doc, g)) continue;
             }
             const fres = if (fs.dict.get("Resources")) |ro| (doc.resolve(ro).getDict() orelse continue) else continue;
-            if (resMayHaveBlend(r, fres, depth + 1)) return true;
+            if (resMayHaveBlendRec(r, fres, depth + 1, seen, left)) return true;
         };
         return false;
     }
@@ -9967,7 +10003,7 @@ pub const Ctx = struct {
         // recortado a `bbox`, ahorrando el lienzo intermedio y su composición.
         const no_partial_clip = c.gs.clip == null and c.gs.clip_pend == null and c.gs.cvx == null and
             (c.gs.clip_rect == null or c.clipRectCovers(dev));
-        const has_iso_blend = if (isolated) (if (content_opt == null) resMayHaveBlend(r, res, 0) else needsBackdrop(r, s, res, 0)) else false;
+        const has_iso_blend = if (isolated) (if (content_opt == null) resMayHaveBlend(r, res) else needsBackdrop(r, s, res, 0)) else false;
         if (c.gs.ca >= 1.0 and c.gs.blend == .normal and !c.hasSmask() and !is_ko and c.ko == null and
             no_partial_clip and !r.alpha_only and !r.shape_only and c.dst.fdata == null and
             r.rec == null and r.defer_dst == null and r.ss == 1 and !has_iso_blend)
@@ -10594,6 +10630,58 @@ pub const Ctx = struct {
                     if (j.tex.dirty) |d| {
                         if (d[@intCast(ty)] == 0) return;
                     }
+                    // Camino rápido entero para composición directa 1:1 en modo Normal con opacidad 1
+                    if (j.alpha >= 1.0 and j.clip_mask == null and j.clip_rect == null and j.smask == null and j.c.gs.blend == .normal) {
+                        const x0 = @max(j.dev.x0, j.tex.r.x0);
+                        const x1 = @min(j.dev.x1, j.tex.r.x1);
+                        if (x1 <= x0) return;
+                        const n: usize = @intCast(x1 - x0);
+                        const tx0: usize = @intCast(x0 - j.tex.r.x0);
+                        const dx0: usize = @intCast(x0 - j.c.dst.r.x0);
+                        const srow = j.tex.data[(@as(usize, @intCast(ty)) * j.tex.r.w() + tx0) * 4 ..][0 .. n * 4];
+                        const drow = j.c.dst.row(y)[dx0 * 4 ..][0 .. n * 4];
+                        const V4 = @Vector(4, u32);
+                        var i: usize = 0;
+                        while (i + 16 <= n) : (i += 16) {
+                            const v8: @Vector(8, u64) = @bitCast(srow[i * 4 ..][0..64].*);
+                            if (@reduce(.Or, v8) == 0) continue;
+                            for (0..16) |k| {
+                                const off = (i + k) * 4;
+                                const sp = srow[off..][0..4];
+                                const pa = sp[3];
+                                if (pa == 0) continue;
+                                const dp = drow[off..][0..4];
+                                if (pa == 255) {
+                                    dp.* = sp.*;
+                                } else {
+                                    const pv: V4 = @as(@Vector(4, u8), sp.*);
+                                    const inv_a: u32 = 255 - pa;
+                                    const dv: V4 = @as(@Vector(4, u8), dp.*);
+                                    const bg = dv * @as(V4, @splat(inv_a)) + @as(V4, @splat(128));
+                                    const bg8 = (bg + (bg >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8));
+                                    dp.* = @as(@Vector(4, u8), @intCast(@min(pv + bg8, @as(V4, @splat(255)))));
+                                }
+                            }
+                        }
+                        while (i < n) : (i += 1) {
+                            const off = i * 4;
+                            const sp = srow[off..][0..4];
+                            const pa = sp[3];
+                            if (pa == 0) continue;
+                            const dp = drow[off..][0..4];
+                            if (pa == 255) {
+                                dp.* = sp.*;
+                            } else {
+                                const pv: V4 = @as(@Vector(4, u8), sp.*);
+                                const inv_a: u32 = 255 - pa;
+                                const dv: V4 = @as(@Vector(4, u8), dp.*);
+                                const bg = dv * @as(V4, @splat(inv_a)) + @as(V4, @splat(128));
+                                const bg8 = (bg + (bg >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8));
+                                dp.* = @as(@Vector(4, u8), @intCast(@min(pv + bg8, @as(V4, @splat(255)))));
+                            }
+                        }
+                        return;
+                    }
                 }
                 const CH = 256;
                 var pl: [4][CH]f32 align(32) = undefined;
@@ -10720,6 +10808,53 @@ pub const Ctx = struct {
                 }
                 var anyv: LF = @splat(0);
                 const py = @as(f64, @floatFromInt(y)) + 0.5;
+                // Salto rápido SIMD de tramos completamente transparentes en texturas alineadas a ejes
+                if (j.map.b == 0 and j.map.c == 0 and t.r.w() > 0 and t.r.h() > 0) {
+                    const pad: f64 = if (j.cubic) 2.5 else 1.5;
+                    const fy = j.map.d * py + j.map.f;
+                    const ylo_f = @floor(fy - pad);
+                    const yhi_f = @ceil(fy + pad);
+                    const tw_i: i32 = @intCast(t.r.w());
+                    const th_i: i32 = @intCast(t.r.h());
+                    const ty0: i32 = @max(0, @as(i32, @intFromFloat(@max(-1e7, ylo_f))));
+                    const ty1: i32 = @min(th_i, @as(i32, @intFromFloat(@min(1e7, yhi_f))) + 1);
+                    if (ty1 <= ty0) return false;
+                    const fx0 = j.map.a * (@as(f64, @floatFromInt(x)) + 0.5) + j.map.e;
+                    const fx1 = j.map.a * (@as(f64, @floatFromInt(x + @as(i32, @intCast(n)) - 1)) + 0.5) + j.map.e;
+                    const tx0: i32 = @max(0, @as(i32, @intFromFloat(@max(-1e7, @floor(@min(fx0, fx1) - pad)))));
+                    const tx1: i32 = @min(tw_i, @as(i32, @intFromFloat(@min(1e7, @ceil(@max(fx0, fx1) + pad)))) + 1);
+                    if (tx1 <= tx0) return false;
+                    const tw: usize = t.r.w();
+                    const xlen: usize = @as(usize, @intCast(tx1 - tx0)) * 4;
+                    var non_zero: u64 = 0;
+                    var ty = ty0;
+                    outer_chk: while (ty < ty1) : (ty += 1) {
+                        const row = t.data[(@as(usize, @intCast(ty)) * tw + @as(usize, @intCast(tx0))) * 4 ..][0..xlen];
+                        var zi: usize = 0;
+                        while (zi + 64 <= row.len) : (zi += 64) {
+                            const v8: @Vector(8, u64) = @bitCast(row[zi..][0..64].*);
+                            const o = @reduce(.Or, v8);
+                            if (o != 0) {
+                                non_zero = o;
+                                break :outer_chk;
+                            }
+                        }
+                        while (zi + 8 <= row.len) : (zi += 8) {
+                            const w8 = std.mem.readInt(u64, row[zi..][0..8], .little);
+                            if (w8 != 0) {
+                                non_zero = w8;
+                                break :outer_chk;
+                            }
+                        }
+                        while (zi < row.len) : (zi += 1) {
+                            if (row[zi] != 0) {
+                                non_zero = 1;
+                                break :outer_chk;
+                            }
+                        }
+                    }
+                    if (non_zero == 0) return false;
+                }
                 if (j.cubic) {
                     var ic: usize = 0;
                     while (ic < n) {

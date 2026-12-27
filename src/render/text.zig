@@ -45,7 +45,7 @@ pub const GlyphInfo = struct {
 /// Caché de máscaras alpha (u8) de glifos ya rasterizados (contornos y Type 3 con d1).
 /// Acotada en memoria (16 MiB) y reutilizada entre páginas y repeticiones dentro de la página.
 pub const GlyphCache = struct {
-    pub const MAX_DIM: usize = 160;
+    pub const MAX_DIM: usize = 256;
     pub const MAX_BYTES: usize = 16 << 20;
 
     pub const Key = struct {
@@ -1345,7 +1345,7 @@ pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void 
     c.flushSplats();
     const r = c.r;
     if (fill_mode) {
-        const can_cache = em <= 128.0 and c.gs.fill.cs.* != .pattern and r.ss == 1 and !r.avg_all and
+        const can_cache = em <= 224.0 and c.gs.fill.cs.* != .pattern and r.ss == 1 and !r.avg_all and
             !c.center_mode and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and
             c.dst.fdata == null and c.gs.cvx == null;
         if (can_cache and try drawGlyphCached(c, f, gid, g, m, trm)) {
@@ -1368,7 +1368,7 @@ pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void 
         }
     }
     if (c.gs.tr == 1 or c.gs.tr == 2 or c.gs.tr == 5 or c.gs.tr == 6) {
-        const can_cache_s = em <= 128.0 and c.gs.dash.len == 0 and c.gs.stroke.cs.* != .pattern and r.ss == 1 and !r.avg_all and
+        const can_cache_s = em <= 224.0 and c.gs.dash.len == 0 and c.gs.stroke.cs.* != .pattern and r.ss == 1 and !r.avg_all and
             !c.center_mode and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and
             c.dst.fdata == null and c.gs.cvx == null;
         if (can_cache_s and try drawGlyphStrokeCached(c, f, gid, g, m, trm)) {
@@ -1395,11 +1395,11 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
     const d_f = @round(mat2x2[3] * 64.0);
     if (!std.math.isFinite(a_f) or !std.math.isFinite(b_f) or !std.math.isFinite(c_f) or !std.math.isFinite(d_f)) return null;
     if (@abs(a_f) > 1e8 or @abs(b_f) > 1e8 or @abs(c_f) > 1e8 or @abs(d_f) > 1e8) return null;
-    // Fases subpíxel adaptativas al tamaño del glifo: a 4000 px (em >= 24 px), 2 fases en X y 4 en Y
-    // reducen 4× los fallos de caché con error <= 0,25 px (< 1 % del glifo); a tamaño normal, 4×8.
+    // Fases subpíxel adaptativas al tamaño del glifo: a 4000 px (em >= 40 px), 2×2 fases
+    // (error <= 0,25 px < 0,6 % del glifo); entre 24 y 40 px, 2×4; a tamaño normal, 4×8.
     const em = @sqrt(@abs(mat2x2[0] * mat2x2[3] - mat2x2[1] * mat2x2[2]));
     const nx: i64 = if (em >= 24.0) 2 else 4;
-    const ny: i64 = if (em >= 24.0) 4 else 8;
+    const ny: i64 = if (em >= 40.0) 2 else if (em >= 24.0) 4 else 8;
     const nxf: f64 = @floatFromInt(nx);
     const nyf: f64 = @floatFromInt(ny);
     const rx = @floor(e_x * nxf + 0.5);
@@ -1413,7 +1413,7 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
     const qy: u8 = @intCast(@mod(iyi, ny));
     // Normalizar a rejilla común (qx en 1/4, qy en 1/8) para que el bitfield no colisione
     const qx4: u8 = if (nx == 2) qx * 2 else qx;
-    const qy8: u8 = if (ny == 4) qy * 2 else qy;
+    const qy8: u8 = if (ny == 2) qy * 4 else if (ny == 4) qy * 2 else qy;
     return .{
         .key = .{
             .font = font_ptr,
@@ -1567,20 +1567,54 @@ fn blitGlyphAlpha(c: *interp.Ctx, entry: GlyphCache.Entry, ix: i32, iy: i32, rgb
         const au: u32 = @intFromFloat(std.math.clamp(alpha * 255.0 + 0.5, 0.0, 255.0));
         if (au == 0) return;
         const dx_off: usize = @intCast(vis.x0 - c.dst.r.x0);
+        const dst_stride: usize = c.dst.r.w() * 4;
+        if (c.dst.dirty) |drt| {
+            const y0i: usize = @intCast(vis.y0 - c.dst.r.y0);
+            @memset(drt[y0i .. y0i + vis.h()], 1);
+        }
+        const solid_px = [4]u8{ @intCast(sr), @intCast(sg), @intCast(sb), 255 };
+        const solid_u32: u32 = @bitCast(solid_px);
+        const solid8: [32]u8 = @bitCast(@as(@Vector(8, u32), @splat(solid_u32)));
         var y = vis.y0;
         while (y < vis.y1) : (y += 1) {
             const sy: usize = @intCast(y - gy0);
             const srow = entry.data[sy * ew + sx0 ..][0..vw];
-            const drow = c.dst.row(y)[dx_off * 4 ..][0 .. vw * 4];
+            const drow = c.dst.data[@as(usize, @intCast(y - c.dst.r.y0)) * dst_stride + dx_off * 4 ..][0 .. vw * 4];
             if (au == 255) {
-                for (srow, 0..) |cov_b, i| {
+                var i: usize = 0;
+                while (i + 8 <= vw) : (i += 8) {
+                    const w8 = std.mem.readInt(u64, srow[i..][0..8], .little);
+                    if (w8 == 0) continue;
+                    if (w8 == std.math.maxInt(u64)) {
+                        drow[i * 4 ..][0..32].* = solid8;
+                        continue;
+                    }
+                    for (0..8) |k| {
+                        const cov_b = srow[i + k];
+                        if (cov_b == 0) continue;
+                        const dp = drow[(i + k) * 4 ..][0..4];
+                        if (cov_b == 255) {
+                            dp.* = solid_px;
+                        } else {
+                            const a: u32 = cov_b;
+                            const inv: u32 = 255 - a;
+                            const r0 = sr * a + @as(u32, dp[0]) * inv + 128;
+                            const g0 = sg * a + @as(u32, dp[1]) * inv + 128;
+                            const b0 = sb * a + @as(u32, dp[2]) * inv + 128;
+                            const a0 = 255 * a + @as(u32, dp[3]) * inv + 128;
+                            dp[0] = @intCast((r0 + (r0 >> 8)) >> 8);
+                            dp[1] = @intCast((g0 + (g0 >> 8)) >> 8);
+                            dp[2] = @intCast((b0 + (b0 >> 8)) >> 8);
+                            dp[3] = @intCast((a0 + (a0 >> 8)) >> 8);
+                        }
+                    }
+                }
+                while (i < vw) : (i += 1) {
+                    const cov_b = srow[i];
                     if (cov_b == 0) continue;
                     const dp = drow[i * 4 ..][0..4];
                     if (cov_b == 255) {
-                        dp[0] = @intCast(sr);
-                        dp[1] = @intCast(sg);
-                        dp[2] = @intCast(sb);
-                        dp[3] = 255;
+                        dp.* = solid_px;
                     } else {
                         const a: u32 = cov_b;
                         const inv: u32 = 255 - a;

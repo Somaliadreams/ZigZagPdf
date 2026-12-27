@@ -579,6 +579,19 @@ pub const Big = struct {
             b.tiled = blk.verbs.items[0] == .move and !p.no_tiles;
         } else {
             b.mode = .store;
+            // Si el path solo acaba trazándose fino (`S`), `piledUp` no afecta a la tinta del
+            // trazo: acumular `b.thin` por bloques evita materializar millones de vértices.
+            if (p.thin_ok and cheap and !p.region.isEmpty()) {
+                const acc = try gpa.alloc(f32, b.w * b.h);
+                errdefer gpa.free(acc);
+                const rows = try gpa.alloc(u8, b.h);
+                errdefer gpa.free(rows);
+                const mark = try gpa.alloc(u8, (b.h + TBH - 1) / TBH);
+                @memset(acc, 0);
+                @memset(rows, 0);
+                const r = p.region;
+                b.thin = .{ .acc = acc, .rows = rows, .mark = mark, .base = .{ .acc = acc, .rows = rows, .w = b.w, .h = b.h, .x0 = @floatFromInt(r.x0), .y0 = @floatFromInt(r.y0), .wd = p.wdev, .cap = p.cap, .band_lo = 0, .band_hi = @floatFromInt(b.h) } };
+            }
         }
         if (p.needle_ok and !p.region.isEmpty() and canBeNeedles(blk)) {
             const bits = nube.wordBits(p.region.area());
@@ -1188,6 +1201,11 @@ pub const Big = struct {
     /// ¿Sigue siendo una nube de agujas (y se ha acumulado su tinta)?
     pub fn hasNeedles(b: *const Big) bool {
         return b.ndl != null;
+    }
+
+    /// ¿Se ha acumulado la tinta del trazo fino por bloques?
+    pub fn hasThin(b: *const Big) bool {
+        return b.thin != null;
     }
 
     pub fn needleRegion(b: *const Big) IRect {

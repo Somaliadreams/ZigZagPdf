@@ -1280,7 +1280,102 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
             }
         }
     }
-    var st = Stroker{ .gpa = gpa, .m = m, .hw = hw, .style = style, .out = out, .tol = tol, .dash = dash, .thin = hw * sc < 0.1 and !(dash.len > 0 and style.cap == .round) };
+    const thin = hw * sc < 0.1 and !(dash.len > 0 and style.cap == .round);
+    const nverbs = path.verbs.items.len;
+    if (nverbs >= 8192 and parallel.threadCount() > 1) {
+        const MAX_CHUNKS = 32;
+        const nwant: usize = @min(MAX_CHUNKS, parallel.threadCount() * 2);
+        const target = @max(@as(usize, 2048), nverbs / nwant);
+        const Slice = struct { v0: usize, v1: usize, p0: usize };
+        var slices: [MAX_CHUNKS]Slice = undefined;
+        var ns: usize = 0;
+        var v0: usize = 0;
+        var p0: usize = 0;
+        var pi: usize = 0;
+        for (path.verbs.items, 0..) |v, vi| {
+            if (v == .move and vi > v0 and vi - v0 >= target and ns + 1 < nwant) {
+                slices[ns] = .{ .v0 = v0, .v1 = vi, .p0 = p0 };
+                ns += 1;
+                v0 = vi;
+                p0 = pi;
+            }
+            pi += switch (v) {
+                .move, .line => 1,
+                .curve => 3,
+                .close => 0,
+            };
+        }
+        slices[ns] = .{ .v0 = v0, .v1 = nverbs, .p0 = p0 };
+        ns += 1;
+        if (ns >= 2) {
+            const hg = @import("../heap.zig").gpa;
+            var outs: [MAX_CHUNKS]Edges = [_]Edges{.{}} ** MAX_CHUNKS;
+            defer for (outs[0..ns]) |*e| e.deinit(hg);
+            const dash_cap = @max(@as(usize, 1), @as(usize, 2_000_000) / ns);
+            const Job = struct {
+                path: *const Path,
+                slices: []const Slice,
+                outs: []Edges,
+                m: Matrix,
+                hw: f64,
+                style: StrokeStyle,
+                tol: f64,
+                dash: []const f64,
+                thin: bool,
+                dash_cap: usize,
+                failed: std.atomic.Value(bool) = .init(false),
+                fn run(j: *@This(), idx: usize) void {
+                    const sl = j.slices[idx];
+                    const hga = @import("../heap.zig").gpa;
+                    var st = Stroker{
+                        .gpa = hga,
+                        .m = j.m,
+                        .hw = j.hw,
+                        .style = j.style,
+                        .out = &j.outs[idx],
+                        .tol = j.tol,
+                        .dash = j.dash,
+                        .thin = j.thin,
+                        .dash_left = j.dash_cap,
+                    };
+                    st.runRange(j.path, sl.v0, sl.v1, sl.p0) catch {
+                        j.failed.store(true, .monotonic);
+                    };
+                }
+            };
+            var job = Job{
+                .path = path,
+                .slices = slices[0..ns],
+                .outs = outs[0..ns],
+                .m = m,
+                .hw = hw,
+                .style = style,
+                .tol = tol,
+                .dash = dash,
+                .thin = thin,
+                .dash_cap = dash_cap,
+            };
+            parallel.forEach(ns, &job, Job.run);
+            if (job.failed.load(.monotonic)) return error.OutOfMemory;
+            var total_lines: usize = 0;
+            for (outs[0..ns]) |*e| total_lines += e.lines.items.len;
+            try out.lines.ensureUnusedCapacity(gpa, total_lines);
+            for (outs[0..ns]) |*e| {
+                if (e.lines.items.len > 0) {
+                    out.lines.appendSliceAssumeCapacity(e.lines.items);
+                    out.minx = @min(out.minx, e.minx);
+                    out.miny = @min(out.miny, e.miny);
+                    out.maxx = @max(out.maxx, e.maxx);
+                    out.maxy = @max(out.maxy, e.maxy);
+                }
+                out.subpaths +|= e.subpaths;
+                out.abs_area += e.abs_area;
+                out.perim += e.perim;
+            }
+            return ink;
+        }
+    }
+    var st = Stroker{ .gpa = gpa, .m = m, .hw = hw, .style = style, .out = out, .tol = tol, .dash = dash, .thin = thin };
     try st.run(path);
     return ink;
 }
@@ -1294,6 +1389,8 @@ const Stroker = struct {
     tol: f64,
     dash: []const f64,
     poly: std.ArrayList([2]f64) = .empty,
+    buf: std.ArrayList([2]f64) = .empty,
+    cur: std.ArrayList([2]f64) = .empty,
     sign: f64 = 1,
     /// trazo mucho más fino que un píxel: uniones y extremos no se ven (área ~ ancho²)
     thin: bool = false,
@@ -1301,14 +1398,20 @@ const Stroker = struct {
     dash_left: usize = 2_000_000,
 
     fn run(s: *Stroker, path: *const Path) !void {
+        return s.runRange(path, 0, path.verbs.items.len, 0);
+    }
+
+    fn runRange(s: *Stroker, path: *const Path, v0: usize, v1: usize, p0_in: usize) !void {
         defer s.poly.deinit(s.gpa);
+        defer s.buf.deinit(s.gpa);
+        defer s.cur.deinit(s.gpa);
         s.sign = if (s.m.det() < 0) -1 else 1;
         var pts: std.ArrayList([2]f64) = .empty;
         defer pts.deinit(s.gpa);
         const p = path.pts.items;
-        var pi: usize = 0;
+        var pi: usize = p0_in;
         var closed = false;
-        for (path.verbs.items) |v| {
+        for (path.verbs.items[v0..v1]) |v| {
             switch (v) {
                 .move => {
                     try s.subpath(pts.items, closed);
@@ -1341,13 +1444,12 @@ const Stroker = struct {
 
     fn subpath(s: *Stroker, raw: []const [2]f64, closed: bool) !void {
         if (raw.len == 0) return;
-        // quitar puntos repetidos
-        var buf: std.ArrayList([2]f64) = .empty;
-        defer buf.deinit(s.gpa);
+        // quitar puntos repetidos (reutilizando `s.buf` sin reservar por subpath)
+        s.buf.clearRetainingCapacity();
         for (raw) |q| {
-            if (buf.items.len == 0 or !samePt(buf.items[buf.items.len - 1], q)) try buf.append(s.gpa, q);
+            if (s.buf.items.len == 0 or !samePt(s.buf.items[s.buf.items.len - 1], q)) try s.buf.append(s.gpa, q);
         }
-        var pts = buf.items;
+        var pts = s.buf.items;
         if (closed and pts.len > 1 and samePt(pts[0], pts[pts.len - 1])) pts = pts[0 .. pts.len - 1];
         if (pts.len == 1) {
             // Punto aislado: con extremo redondo o cuadrado se dibuja.
@@ -1383,8 +1485,8 @@ const Stroker = struct {
             on = !on;
         }
         var remain = @max(0.0, d[idx % d.len] - phase);
-        var cur: std.ArrayList([2]f64) = .empty;
-        defer cur.deinit(s.gpa);
+        s.cur.clearRetainingCapacity();
+        const cur = &s.cur;
         const n = if (closed) pts.len + 1 else pts.len;
         if (on) try cur.append(s.gpa, pts[0]);
         // zona donde un guion, con sus remates y uniones, puede dejar tinta
