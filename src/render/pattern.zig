@@ -93,6 +93,8 @@ pub const Inst = struct {
         const und: ?[3]f32 = if (tl.colored) null else (under orelse .{ 0, 0, 0 });
         const key = TexKey{ .tl = @intFromPtr(tl), .tw = @intFromFloat(tw), .th = @intFromFloat(th), .ss = @intFromFloat(@min(r.ss, 64)), .avg = r.avg_all };
         if (r.tile_tex.get(key)) |p| return .{ .pix = p, .map = map, .tw = tw, .th = th, .under = und };
+        if (r.patterns_left == 0) return error.TooDeep;
+        r.patterns_left -= 1;
         const pix = try r.gpa.create(Pixmap);
         errdefer r.gpa.destroy(pix);
         pix.* = try Pixmap.init(r.gpa, .{ .x1 = @intFromFloat(tw), .y1 = @intFromFloat(th) });

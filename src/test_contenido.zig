@@ -879,3 +879,70 @@ test "adversarial: cadena inversa de funciones Tipo 3 respeta límite de profund
     const func = @import("render/function.zig");
     try std.testing.expectError(error.Bad, func.load(doc, ar.allocator(), .{ .ref = .{ .num = 20 } }));
 }
+
+test "adversarial: doc.decodeStreamRaw aplica max_out en ASCII85Decode y ASCIIHexDecode" {
+    const docm = @import("doc.zig");
+    // Stream con 100 'z' en ASCII85 -> 400 bytes; con max_out = 64 debe fallar con error.BadData
+    const pdf =
+        \\%PDF-1.7
+        \\1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+        \\2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+        \\3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >> endobj
+        \\4 0 obj << /Filter /ASCII85Decode /Length 102 >>
+        \\stream
+        \\zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz~>
+        \\endstream
+        \\endobj
+        \\5 0 obj << /Filter /ASCIIHexDecode /Length 201 >>
+        \\stream
+        \\41414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141>
+        \\endstream
+        \\endobj
+        \\%%EOF
+    ;
+    const doc = try docm.Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    const s4 = doc.resolve(.{ .ref = .{ .num = 4 } }).stream;
+    try std.testing.expectError(error.BadData, doc.decodeStreamRaw(s4, gpa, 64));
+    const s5 = doc.resolve(.{ .ref = .{ .num = 5 } }).stream;
+    try std.testing.expectError(error.BadData, doc.decodeStreamRaw(s5, gpa, 32));
+}
+
+test "adversarial: grupo no aislado con mezcla (drawGroupBackdrop) y Form sin comprimir" {
+    // Fondo verde, encima grupo no aislado con /BM /Multiply pintando rojo sobre azul -> resultado negro en el solape
+    const form =
+        "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/I false>>" ++
+        "/Resources<</ExtGState<</M<</BM/Multiply>>>>>>/Length 42>>\nstream\n" ++
+        "/M gs 1 0 0 rg 100 100 400 400 re f       \nendstream";
+    var d = Doc{};
+    try d.add("0 1 0 rg 0 0 600 600 re f /G1 Do\n", .{});
+    const img = try d.check("/XObject<</G1 5 0 R>>", "", &.{form});
+    defer gpa.free(img);
+    // Fuera del Form: verde puro; dentro: rojo * verde = negro
+    try expectRgb(img, 10, 10, .{ 0, 255, 0 });
+    try expectRgb(img, 100, 100, .{ 0, 0, 0 });
+}
+
+test "adversarial: DAG exponencial de patrones anidados termina acotado por patterns_left" {
+    // 18 niveles binarios donde cada mosaico invoca dos veces al siguiente con distintas escalas/traslaciones:
+    // sin presupuesto de patrones serían 2^18 construcciones.
+    var objs: [18][]u8 = undefined;
+    var n_init: usize = 0;
+    defer for (objs[0..n_init]) |s| gpa.free(s);
+    // Nivel hoja (obj 5)
+    objs[0] = try gpa.dupe(u8, "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 10 10]/XStep 10/YStep 10/Resources<<>>/Length 27>>\nstream\n1 0 0 rg 0 0 10 10 re f    \nendstream");
+    n_init = 1;
+    for (1..18) |k| {
+        const child = 5 + k - 1;
+        const body = "q 0.5 0 0 0.5 0 0 cm /Pattern cs /P scn 0 0 10 10 re f Q q 0.45 0 0 0.45 5 0 cm /Pattern cs /P scn 0 0 10 10 re f Q";
+        objs[k] = try std.fmt.allocPrint(gpa, "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 10 10]/XStep 10/YStep 10/Resources<</Pattern<</P {d} 0 R>>>>/Length {d}>>\nstream\n{s}\nendstream", .{ child, body.len, body });
+        n_init = k + 1;
+    }
+    var ref_slices: [18][]const u8 = undefined;
+    for (objs, 0..) |s, i| ref_slices[i] = s;
+    var d = Doc{};
+    try d.add("/Pattern cs /Ptop scn 0 0 600 600 re f\n", .{});
+    const img = try d.check("/Pattern<</Ptop 22 0 R>>", "", &ref_slices);
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}

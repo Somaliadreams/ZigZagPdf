@@ -385,17 +385,18 @@ const TagTree = struct {
         if (w0 == 0 or h0 == 0) return t;
         var w = w0;
         var h = h0;
-        var total: u32 = 0;
+        var total: u64 = 0;
         while (true) {
             t.w[t.nlev] = w;
-            t.off[t.nlev] = total;
-            total += w * h;
+            t.off[t.nlev] = @intCast(total);
+            total +|= @as(u64, w) * @as(u64, h);
+            if (total > (1 << 24)) return error.TooLarge;
             t.nlev += 1;
             if ((w <= 1 and h <= 1) or t.nlev == 24) break;
             w = (w + 1) / 2;
             h = (h + 1) / 2;
         }
-        t.nodes = try a.alloc(Node, total);
+        t.nodes = try a.alloc(Node, @intCast(total));
         @memset(t.nodes, .{});
         return t;
     }

@@ -876,6 +876,9 @@ fn tnow() i128 {
 /// Forms dibujados como mucho por página. Con cada uno llamando dos veces al siguiente, unos pocos
 /// objetos piden 2^48 dibujos; los grupos repetidos se dibujan una vez y no gastan.
 pub const MAX_FORMS: usize = 1 << 20;
+pub const MAX_PATTERNS: usize = 4096;
+pub const MAX_TILE_EVALS: usize = 65_536;
+const CONTENT_MEM_CAP: usize = 256 << 20;
 
 pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
 pub fn dbg(comptime fmt: []const u8, args: anytype) void {
@@ -1480,6 +1483,10 @@ pub const Renderer = struct {
     depth: u32 = 0,
     /// Forms que se pueden dibujar aún en esta página (véase MAX_FORMS)
     forms_left: usize = MAX_FORMS,
+    /// Patrones (texturas / medias nuevas) que se pueden construir aún en esta página
+    patterns_left: usize = MAX_PATTERNS,
+    /// Evaluaciones directas de contenido de mosaico restantes en esta página (corta DAGs exponenciales)
+    tile_evals_left: usize = MAX_TILE_EVALS,
     /// muestras por píxel y eje del dibujo en curso (>1: muestreo por centro, sin suavizar)
     ss: f64 = 1,
     /// calculando la media de una celda: los mosaicos de dentro usan también su media
@@ -4092,7 +4099,26 @@ pub const Renderer = struct {
         if (s.ref.num != 0) {
             if (r.contents.get(s.ref.num)) |c| return c;
         }
-        const data = r.doc.decodeStreamRaw(s, r.arena(), 256 << 20) catch return "";
+        if (isUncompressed(r.doc, s.dict)) return s.raw;
+        const data = r.doc.decodeStreamRaw(s, r.arena(), CONTENT_MEM_CAP) catch return "";
+        if (s.ref.num != 0) r.contents.put(r.gpa, s.ref.num, data) catch {};
+        return data;
+    }
+
+    /// Devuelve el contenido decodificado en memoria, o `null` si debe ejecutarse en streaming
+    /// (por tamaño comprimido grande o porque al descomprimir alcanza el tope CONTENT_MEM_CAP).
+    fn getContentOrStream(r: *Renderer, s: *const Stream) ?[]const u8 {
+        if (isStreamable(r.doc, s)) return null;
+        if (isUncompressed(r.doc, s.dict)) return s.raw;
+        if (s.ref.num != 0) {
+            if (r.contents.get(s.ref.num)) |c| return c;
+        }
+        const streamable = isStreamableFilter(r.doc, s);
+        const data = r.doc.decodeStreamRaw(s, r.arena(), CONTENT_MEM_CAP) catch {
+            if (streamable) return null;
+            return "";
+        };
+        if (streamable and data.len >= CONTENT_MEM_CAP) return null;
         if (s.ref.num != 0) r.contents.put(r.gpa, s.ref.num, data) catch {};
         return data;
     }
@@ -4246,6 +4272,10 @@ pub const Renderer = struct {
     /// Contenido grande (Flate o ASCII85+Flate): se ejecuta por bloques mientras otro hilo descomprime.
     /// false: no aplica (pequeño, cifrado u otros filtros), que se use el camino normal.
     fn runStreamed(r: *Renderer, ctx: *Ctx, c: Obj) !bool {
+        return r.runStreamedMin(ctx, c, 2 << 20);
+    }
+
+    fn runStreamedMin(r: *Renderer, ctx: *Ctx, c: Obj, min_raw: usize) !bool {
         const doc = r.doc;
         if (doc.crypt != null) return false;
         var list: [1]Obj = undefined;
@@ -4271,7 +4301,7 @@ pub const Renderer = struct {
                 a85_total +|= s.raw.len;
             }
         }
-        if (raw_total < (2 << 20)) return false;
+        if (raw_total < min_raw) return false;
         const gpa = r.gpa;
         var pieces: std.ArrayList(cstream.Piece) = .empty;
         defer pieces.deinit(gpa);
@@ -4339,6 +4369,8 @@ pub const Renderer = struct {
                 try owned.append(gpa, dec);
                 const z = dec[inflate.skipZlibHeader(dec)..];
                 try pieces.append(gpa, .{ .flate = z });
+            } else if (isUncompressed(doc, s.dict)) {
+                try pieces.append(gpa, .{ .plain = s.raw });
             } else {
                 const d = doc.decodeStreamRaw(s, gpa, 512 << 20) catch continue;
                 try owned.append(gpa, d);
@@ -4381,8 +4413,22 @@ pub const Renderer = struct {
         return true;
     }
 
+    fn isUncompressed(doc: *Doc, d: Dict) bool {
+        if (doc.crypt != null) return false;
+        const fo = doc.resolve(d.get("Filter") orelse d.get("F") orelse return true);
+        return switch (fo) {
+            .null => true,
+            .array => |a| a.len == 0,
+            else => false,
+        };
+    }
+
+    fn isStreamableFilter(doc: *Doc, s: *const Stream) bool {
+        return doc.crypt == null and (isPlainFlate(doc, s.dict) or isAscii85Flate(doc, s.dict));
+    }
+
     fn isStreamable(doc: *Doc, s: *const Stream) bool {
-        return doc.crypt == null and s.raw.len >= (2 << 20) and (isPlainFlate(doc, s.dict) or isAscii85Flate(doc, s.dict));
+        return s.raw.len >= (2 << 20) and isStreamableFilter(doc, s);
     }
 
     fn setSplatDst(r: *Renderer, dst: ?*Pixmap) void {
@@ -4412,6 +4458,9 @@ pub const Renderer = struct {
     pub fn renderRect(r: *Renderer, page: docm.PageInfo, wpx: u32, hpx: u32, rect: geom.IRect) !Pixmap {
         r.ops_count = 0;
         r.forms_left = MAX_FORMS;
+        r.patterns_left = MAX_PATTERNS;
+        r.tile_evals_left = MAX_TILE_EVALS;
+        r.tile_copies = 0;
         // Reiniciar los contadores de uso de la caché de grupos por página: así un segundo dibujo
         // de la misma página con el documento abierto toma exactamente el mismo camino (1.ª vez
         // directa, 2.ª+ en textura) mientras conserva las texturas ya construidas.
@@ -4485,7 +4534,13 @@ pub const Renderer = struct {
             r.page_pix = null;
         }
         if (!try r.runStreamed(&ctx, c)) switch (c) {
-            .stream => |s| try ctx.run(r.getContent(s)),
+            .stream => |s| {
+                if (r.getContentOrStream(s)) |data| {
+                    try ctx.run(data);
+                } else {
+                    _ = try r.runStreamedMin(&ctx, c, 0);
+                }
+            },
             .array => |a| {
                 // los trozos se unen con un separador (los cortes caen entre tokens)
                 var all: std.ArrayList(u8) = .empty;
@@ -4500,7 +4555,7 @@ pub const Renderer = struct {
                     out: [MAXP]?[]u8 = .{null} ** MAXP,
                     fl: [MAXP]bool = .{false} ** MAXP,
                     fn run(p: *@This(), k: usize) void {
-                        if (p.fl[k]) p.out[k] = filters.flate(@import("../heap.zig").gpa, p.raw[k], 0, 1 << 34) catch null;
+                        if (p.fl[k]) p.out[k] = filters.flate(@import("../heap.zig").gpa, p.raw[k], 0, CONTENT_MEM_CAP) catch null;
                     }
                 };
                 var pp = P{};
@@ -4516,22 +4571,58 @@ pub const Renderer = struct {
                     }
                     if (tot >= (16 << 10)) parallel.forEach(a.len, &pp, P.run) else pp.fl = .{false} ** MAXP;
                 }
+                var need_stream = false;
                 for (a, 0..) |item, k| {
                     const so = r.doc.resolve(item);
                     if (so == .stream) {
                         if (k < MAXP and pp.fl[k]) {
-                            try all.appendSlice(r.gpa, pp.out[k] orelse continue);
+                            const chunk = pp.out[k] orelse {
+                                need_stream = true;
+                                break;
+                            };
+                            if (chunk.len >= CONTENT_MEM_CAP or all.items.len +| chunk.len > CONTENT_MEM_CAP) {
+                                need_stream = true;
+                                break;
+                            }
+                            try all.appendSlice(r.gpa, chunk);
                             try all.append(r.gpa, '\n');
                             continue;
                         }
-                        const d = r.doc.decodeStreamRaw(so.stream, r.gpa, 1 << 34) catch continue;
+                        if (isUncompressed(r.doc, so.stream.dict)) {
+                            if (all.items.len +| so.stream.raw.len > CONTENT_MEM_CAP) {
+                                need_stream = true;
+                                break;
+                            }
+                            try all.appendSlice(r.gpa, so.stream.raw);
+                            try all.append(r.gpa, '\n');
+                            continue;
+                        }
+                        const d = r.doc.decodeStreamRaw(so.stream, r.gpa, CONTENT_MEM_CAP) catch {
+                            if (isStreamableFilter(r.doc, so.stream)) {
+                                need_stream = true;
+                                break;
+                            }
+                            continue;
+                        };
                         defer r.gpa.free(d);
+                        if (d.len >= CONTENT_MEM_CAP or all.items.len +| d.len > CONTENT_MEM_CAP) {
+                            if (r.doc.crypt == null) {
+                                need_stream = true;
+                                break;
+                            }
+                        }
                         try all.appendSlice(r.gpa, d);
                         try all.append(r.gpa, '\n');
                     }
                 }
                 profAdd(7, tnow() - td);
-                try ctx.run(all.items);
+                if (need_stream and r.doc.crypt == null) {
+                    all.deinit(r.gpa);
+                    all = .empty;
+                    _ = try r.runStreamedMin(&ctx, c, 0);
+                } else {
+                    try ctx.run(all.items);
+                }
             },
             else => {},
         };
@@ -6484,7 +6575,8 @@ pub const Ctx = struct {
             r.depth += 1;
             defer r.depth -= 1;
             try sub.clipRect(tl.bbox);
-            if (!sub.gs.clip_box.isEmpty()) {
+            if (!sub.gs.clip_box.isEmpty() and r.tile_evals_left > 0) {
+                r.tile_evals_left -= 1;
                 _ = copies_drawn.fetchAdd(1, .monotonic);
                 r.tile_copies += 1;
                 try sub.runCached(tl.content);
@@ -6546,7 +6638,7 @@ pub const Ctx = struct {
         if (n.count() == 0) return true;
         if (n.count() > TILE_DIRECT_MAX) return false;
         if (r.ss > 1 and tex_small and @max(lx, ly) <= 64 and n.count() > 8) return false;
-        if (r.depth > 40) return true;
+        if (r.depth > 40 or r.tile_evals_left == 0) return true;
         if (!r.avg_all and r.ss == 1 and !r.no_ss and n.count() == 1 and !hasNestedTiling(r.doc, tl.res)) {
             if (try c.fillTilingSingle(edges, rule, tl, m, region, alpha)) return true;
         }
@@ -6612,6 +6704,7 @@ pub const Ctx = struct {
     /// por centro de píxel: las contiguas no dejan costuras).
     fn drawTileCopies(c: *Ctx, tl: *const pattern.Tiling, m: Matrix) !void {
         const r = c.r;
+        if (r.tile_evals_left == 0) return;
         const cr = tileCopyRange(tl, m, c.gs.clip_box) orelse return;
         if (cr.count() > TILE_DIRECT_MAX * 4) return;
         r.depth += 1;
@@ -6729,6 +6822,8 @@ pub const Ctx = struct {
                 var cst = Cvx{};
                 try sub.pushCvxRect(&cst, tl.bbox, ctm);
                 if (sub.gs.clip_box.isEmpty()) continue;
+                if (r.tile_evals_left == 0) return;
+                r.tile_evals_left -= 1;
                 _ = copies_drawn.fetchAdd(1, .monotonic);
                 r.tile_copies += 1;
                 if (interior and rec_state == .none) {
@@ -8043,6 +8138,8 @@ pub const Ctx = struct {
             profAdd(0, tnow() - tp);
         };
         if (r.depth > 60) return null;
+        if (r.patterns_left == 0) return null;
+        r.patterns_left -= 1;
         // (con áreas exactas por trapecios y la copia en coma flotante la media no depende del
         // tamaño del lienzo: basta uno pequeño)
         const S = 16;
@@ -8080,6 +8177,8 @@ pub const Ctx = struct {
                 // (también las que solo rozan el lienzo por redondeo: no aportan nada a la media)
                 const eps = 1e-9;
                 if (br.x1 <= eps or br.y1 <= eps or br.x0 >= S - eps or br.y0 >= S - eps) continue;
+                if (r.tile_evals_left == 0) break;
+                r.tile_evals_left -= 1;
                 var sub = Ctx.init(r, &pix, tl.res, ctm);
                 defer sub.finish();
                 sub.clipRect(tl.bbox) catch continue;
@@ -8310,7 +8409,7 @@ pub const Ctx = struct {
         const k = c.gs.clip orelse return false;
         return k.mask.outside == 0 and k.mask.r.area() <= (16 << 20) and !r.alpha_only and !r.shape_only and c.ko == null and
             r.ss == 1 and !r.avg_all and !c.clip_center and !c.center_mode and c.gs.cvx == null and r.rec == null and
-            r.defer_dst == null and c.dst.fdata == null and !c.dst.dither;
+            r.defer_dst == null and !c.dst.dither;
     }
 
     fn takeInitClip(c: *Ctx, mask: *Mask) ?recorte.InitClip {
@@ -8602,7 +8701,7 @@ pub const Ctx = struct {
             } else if (c.gs.clip_pend) |cp| {
                 if (cp.rc == 1 and cp.region.area() <= (16 << 20) and !r.alpha_only and !r.shape_only and c.ko == null and
                     r.ss == 1 and !r.avg_all and !c.clip_center and !c.center_mode and c.gs.cvx == null and r.rec == null and
-                    r.defer_dst == null and c.dst.fdata == null and !c.dst.dither)
+                    r.defer_dst == null and !c.dst.dither)
                 {
                     const fc = &r.first_clip;
                     fc.valid = true;
@@ -9149,7 +9248,8 @@ pub const Ctx = struct {
         if (!m.isFinite()) return;
         const bbox = readRect(r.doc, d.get("BBox") orelse .null) orelse return;
         const res = if (d.get("Resources")) |ro| (r.doc.resolve(ro).getDict() orelse c.res) else c.res;
-        const stream_big = Renderer.isStreamable(r.doc, s);
+        const content_opt = r.getContentOrStream(s);
+        const stream_big = content_opt == null;
         const grp = r.doc.getDictKey(d, "Group").getDict();
         if (grp) |g| {
             if (r.doc.getDictKey(g, "S").isName("Transparency")) {
@@ -9157,12 +9257,10 @@ pub const Ctx = struct {
                 // no aislado y con mezclas dentro: hace falta el fondo (y no vale la caché)
                 const need_bd = if (stream_big) resMayHaveBlend(r, res, 0) else needsBackdrop(r, s, res, 0);
                 if (!iso and need_bd) {
-                    const content = r.getContent(s);
-                    try c.drawGroupBackdrop(m, bbox, res, content, knockout.isKnockout(r.doc, d));
+                    try c.drawGroupBackdrop(s, m, bbox, res, content_opt, knockout.isKnockout(r.doc, d));
                     return;
                 }
-                const content: ?[]const u8 = if (stream_big) null else r.getContent(s);
-                try c.drawGroup(s, m, bbox, res, content, iso);
+                try c.drawGroup(s, m, bbox, res, content_opt, iso);
                 return;
             }
         }
@@ -9173,10 +9271,10 @@ pub const Ctx = struct {
         sub.t3_depth = c.t3_depth;
         sub.ko = c.ko;
         try sub.clipRect(bbox);
-        if (stream_big) {
-            _ = try r.runStreamed(&sub, .{ .stream = s });
+        if (content_opt) |content| {
+            try sub.runCached(content);
         } else {
-            try sub.runCached(r.getContent(s));
+            _ = try r.runStreamedMin(&sub, .{ .stream = s }, 0);
         }
         try sub.onionEnd();
     }
@@ -9442,7 +9540,7 @@ pub const Ctx = struct {
             if (content_opt) |content| {
                 try sub.runCached(content);
             } else {
-                _ = try r.runStreamed(&sub, .{ .stream = s });
+                _ = try r.runStreamedMin(&sub, .{ .stream = s }, 0);
             }
             try sub.onionEnd();
             return;
@@ -9468,7 +9566,7 @@ pub const Ctx = struct {
             if (content_opt) |content| {
                 try sub.runCached(content);
             } else {
-                _ = try r.runStreamed(&sub, .{ .stream = s });
+                _ = try r.runStreamedMin(&sub, .{ .stream = s }, 0);
             }
             try sub.onionEnd();
         }
@@ -9762,8 +9860,12 @@ pub const Ctx = struct {
     }
 
     /// Dibuja el contenido de un grupo en `pix` (transparente, o con el fondo ya puesto).
-    fn groupInto(c: *Ctx, pix: *Pixmap, m: Matrix, bbox: Rect, res: Dict, content: []const u8, ko: ?*knockout.Ko) !void {
-        var sub = Ctx.init(c.r, pix, res, m);
+    fn groupInto(c: *Ctx, pix: *Pixmap, s: *const Stream, m: Matrix, bbox: Rect, res: Dict, content_opt: ?[]const u8, ko: ?*knockout.Ko) !void {
+        const r = c.r;
+        const prev_splat = r.splat_dst;
+        if (content_opt == null and ko == null) r.setSplatDst(pix);
+        defer if (content_opt == null and ko == null) r.setSplatDst(prev_splat);
+        var sub = Ctx.init(r, pix, res, m);
         defer sub.finish();
         sub.gs = c.childState();
         sub.ko = ko;
@@ -9772,7 +9874,11 @@ pub const Ctx = struct {
         sub.gs.clip_box = pix.r;
         sub.t3_depth = c.t3_depth;
         try sub.clipRect(bbox);
-        try sub.runCached(content);
+        if (content_opt) |content| {
+            try sub.runCached(content);
+        } else {
+            _ = try r.runStreamedMin(&sub, .{ .stream = s }, 0);
+        }
         try sub.onionEnd();
     }
 
@@ -9783,7 +9889,7 @@ pub const Ctx = struct {
     /// con P0 el fondo y Pn el lienzo del grupo; en los demás modos hacen falta el color sin
     /// fondo y el alfa propio del grupo, que se saca dibujándolo otra vez aislado (el alfa no
     /// depende de los modos de mezcla).
-    fn drawGroupBackdrop(c: *Ctx, m: Matrix, bbox: Rect, res: Dict, content: []const u8, is_ko: bool) !void {
+    fn drawGroupBackdrop(c: *Ctx, s: *const Stream, m: Matrix, bbox: Rect, res: Dict, content_opt: ?[]const u8, is_ko: bool) !void {
         const r = c.r;
         // (solo alfa: sin fondo, que no cambia el alfa propio del grupo)
         var ko = knockout.Ko{};
@@ -9794,7 +9900,7 @@ pub const Ctx = struct {
         if (r.alpha_only) {
             var gp = try r.borrowGroupPix(dev);
             defer r.returnGroupPix(&gp.pix, gp.slot);
-            try c.groupInto(&gp.pix, m, bbox, res, content, pko);
+            try c.groupInto(&gp.pix, s, m, bbox, res, content_opt, pko);
             c.compositeTexture(&gp.pix, Matrix{}, dev, c.gs.ca);
             return;
         }
@@ -9818,7 +9924,11 @@ pub const Ctx = struct {
             sub.gs.clip_box = dev;
             sub.t3_depth = c.t3_depth;
             try sub.clipRect(bbox);
-            try sub.runCached(content);
+            if (content_opt) |content| {
+                try sub.runCached(content);
+            } else {
+                _ = try r.runStreamedMin(&sub, .{ .stream = s }, 0);
+            }
             try sub.onionEnd();
             return;
         }
@@ -9859,7 +9969,7 @@ pub const Ctx = struct {
             // el lienzo de debajo no cambia hasta componer el grupo: es el fondo inicial
             ko.back = c.dst;
             defer ko.back = null;
-            try c.groupInto(&bp.pix, m, bbox, res, content, pko);
+            try c.groupInto(&bp.pix, s, m, bbox, res, content_opt, pko);
         }
         if (c.gs.blend == .normal) {
             const cl_mask: ?*const Mask = switch (try c.clipMaskFor(dev)) {
@@ -9910,7 +10020,7 @@ pub const Ctx = struct {
         {
             r.alpha_only = true;
             defer r.alpha_only = false;
-            try c.groupInto(&ogp.pix, m, bbox, res, content, pko);
+            try c.groupInto(&ogp.pix, s, m, bbox, res, content_opt, pko);
         }
         const dw = dev.w();
         const dh = dev.h();

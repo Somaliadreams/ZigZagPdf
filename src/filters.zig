@@ -78,8 +78,23 @@ test "ascii85Limit rejects z-bomb" {
     try std.testing.expectEqual(@as(usize, 400), ok.len);
 }
 
+test "asciiHexLimit corta al superar el tope" {
+    const gpa = std.testing.allocator;
+    const hex_in = "41" ** 100;
+    try std.testing.expectError(error.BadData, asciiHexLimit(gpa, hex_in, 32));
+    const ok = try asciiHexLimit(gpa, hex_in, 100);
+    defer gpa.free(ok);
+    try std.testing.expectEqual(@as(usize, 100), ok.len);
+}
+
 pub fn asciiHex(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
-    var out = try gpa.alloc(u8, in.len / 2 + 1);
+    return asciiHexLimit(gpa, in, std.math.maxInt(usize));
+}
+
+pub fn asciiHexLimit(gpa: std.mem.Allocator, in: []const u8, max_out: usize) Error![]u8 {
+    const cap = @min(max_out, in.len / 2 + 1);
+    var out = try gpa.alloc(u8, cap);
+    errdefer gpa.free(out);
     var o: usize = 0;
     var hi: ?u8 = null;
     for (in) |c| {
@@ -91,12 +106,14 @@ pub fn asciiHex(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
             else => continue,
         };
         if (hi) |h| {
+            if (o >= max_out) return error.BadData;
             out[o] = h * 16 + v;
             o += 1;
             hi = null;
         } else hi = v;
     }
     if (hi) |h| {
+        if (o >= max_out) return error.BadData;
         out[o] = h * 16;
         o += 1;
     }
