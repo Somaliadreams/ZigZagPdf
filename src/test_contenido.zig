@@ -1021,3 +1021,214 @@ test "adversarial: DAG exponencial en fuentes Type 3 termina acotado por t3_left
     defer gpa.free(img);
     try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
 }
+
+test "adversarial: Stroker.dashed con dash_phase Inf, pérdida de precisión y miter_limit 1e308 no se cuelga" {
+    var d = Doc{};
+    // 1) dash_phase desbordado a Inf -> @mod(Inf, total) = NaN
+    try d.add("2 w [1 1] 1e309 d 0 0 m 600 600 l S\n", .{});
+    // 2) dash_phase negativo diminuto -> @mod(-1e-20, 1e5) == 1e5, phase - 1e-15 == phase
+    try d.add("[1e-15 1e5] -1e-20 d 0 0 m 600 600 l S\n", .{});
+    // 3) miter_limit descomunal + muchos subpaths con guiones > 1 px (entra en Stroker.dashed): acotado por dash_left y ml<=1000
+    try d.add("1e308 M [4 4] 0 d\n", .{});
+    for (0..40) |_| try d.add("-1e9 100 m 1e9 100 l ", .{});
+    try d.add("S\n", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}
+
+test "adversarial: DAG exponencial de /SMask (16 niveles binarios) termina acotado por smasks_left" {
+    // 16 niveles: cada nivel k (obj 5+k) es un Form /G que pinta dos cuadrados con SMask al nivel k-1.
+    // Sin smasks_left serían 2^16 = 65.536 makeSoftMask.
+    var objs: [16][]u8 = undefined;
+    var n_init: usize = 0;
+    defer for (objs[0..n_init]) |s| gpa.free(s);
+    objs[0] = try gpa.dupe(u8, "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/CS/DeviceRGB/I true>>/Length 25>>\nstream\n1 1 1 rg 0 0 600 600 re f\nendstream");
+    n_init = 1;
+    for (1..16) |k| {
+        const child = 5 + k - 1;
+        const body = "q /M gs 1 1 1 rg 0 0 300 600 re f Q q /M gs 1 1 1 rg 300 0 300 600 re f Q";
+        objs[k] = try std.fmt.allocPrint(
+            gpa,
+            "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/CS/DeviceRGB/I true>>" ++
+                "/Resources<</ExtGState<</M<</SMask<</Type/Mask/S/Luminosity/G {d} 0 R>>>>>>>>/Length {d}>>\nstream\n{s}\nendstream",
+            .{ child, body.len, body },
+        );
+        n_init = k + 1;
+    }
+    var ref_slices: [16][]const u8 = undefined;
+    for (objs, 0..) |s, i| ref_slices[i] = s;
+    var d = Doc{};
+    try d.add("/Top gs 1 0 0 rg 0 0 600 600 re f\n", .{});
+    const img = try d.check("/ExtGState<</Top<</SMask<</Type/Mask/S/Luminosity/G 20 0 R>>>>>>", "", &ref_slices);
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}
+
+test "adversarial: DAG exponencial de grupos no aislados con mezcla termina acotado por group_pix_left" {
+    // 14 niveles binarios de grupos no aislados con /BM /Multiply y ca=0.5 (fuerzan borrowBackdropPix)
+    var objs: [14][]u8 = undefined;
+    var n_init: usize = 0;
+    defer for (objs[0..n_init]) |s| gpa.free(s);
+    objs[0] = try gpa.dupe(
+        u8,
+        "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/I false>>" ++
+            "/Resources<</ExtGState<</B<</BM/Multiply/ca 0.5>>>>>>/Length 31>>\nstream\n/B gs 1 0 0 rg 0 0 600 600 re f\nendstream",
+    );
+    n_init = 1;
+    for (1..14) |k| {
+        const child = 5 + k - 1;
+        const body = "/B gs /C Do /C Do";
+        objs[k] = try std.fmt.allocPrint(
+            gpa,
+            "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/I false>>" ++
+                "/Resources<</ExtGState<</B<</BM/Multiply/ca 0.5>>>>/XObject<</C {d} 0 R>>>>/Length {d}>>\nstream\n{s}\nendstream",
+            .{ child, body.len, body },
+        );
+        n_init = k + 1;
+    }
+    var ref_slices: [14][]const u8 = undefined;
+    for (objs, 0..) |s, i| ref_slices[i] = s;
+    var d = Doc{};
+    try d.add("/B0 gs /Top Do\n", .{});
+    const img = try d.check("/ExtGState<</B0<</ca 0.5>>>>/XObject<</Top 18 0 R>>", "", &ref_slices);
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}
+
+test "adversarial: imagen DeviceN con función Tipo 4 cara queda acotada por tint_budget" {
+    // Función Tipo 4 (obj 5): 2 entradas -> 3 salidas, con 2.000 operaciones por píxel
+    var prog: std.ArrayList(u8) = .empty;
+    defer prog.deinit(gpa);
+    try prog.appendSlice(gpa, "{ ");
+    for (0..500) |_| try prog.appendSlice(gpa, "dup 0.5 mul add ");
+    try prog.appendSlice(gpa, "0.5 }");
+    const fn_obj = try std.fmt.allocPrint(
+        gpa,
+        "<</FunctionType 4/Domain[0 1 0 1]/Range[0 1 0 1 0 1]/Length {d}>>\nstream\n{s}\nendstream",
+        .{ prog.items.len, prog.items },
+    );
+    defer gpa.free(fn_obj);
+    // Imagen DeviceN 256x256 (obj 6): todos los píxeles distintos para forzar misses de caché
+    const W = 256;
+    const H = 256;
+    const px = try gpa.alloc(u8, W * H * 2);
+    defer gpa.free(px);
+    for (0..H) |y| {
+        for (0..W) |x| {
+            px[(y * W + x) * 2] = @truncate(x);
+            px[(y * W + x) * 2 + 1] = @truncate(y);
+        }
+    }
+    const img_obj = try std.fmt.allocPrint(
+        gpa,
+        "<</Type/XObject/Subtype/Image/Width {d}/Height {d}/BitsPerComponent 8" ++
+            "/ColorSpace[/DeviceN[/A/B]/DeviceRGB 5 0 R]/Length {d}>>\nstream\n{s}\nendstream",
+        .{ W, H, px.len, px },
+    );
+    defer gpa.free(img_obj);
+    var d = Doc{ .cached = true };
+    try d.add("600 0 0 600 0 0 cm /Im Do\n", .{});
+    const img = try d.check("/XObject<</Im 6 0 R>>", "", &.{ fn_obj, img_obj });
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}
+
+test "adversarial: operadores y coordenadas extremas (J/j/Tr, re, cm+curvas, malla 1e20) no hacen panic en ReleaseSafe" {
+    // Malla Tipo 4 (obj 5) con coordenadas hasta ±1e20
+    const mesh =
+        "<</ShadingType 4/ColorSpace/DeviceGray/BitsPerFlag 8/BitsPerCoordinate 8/BitsPerComponent 8" ++
+        "/Decode[-1e20 1e20 -1e20 1e20 0 1]/Length 12>>\nstream\n" ++
+        "\x00\x00\x00\xff\x00\xff\x00\xff\x00\x80\xff\xff" ++
+        "\nendstream";
+    var d = Doc{};
+    // 1) J/j/Tr con floats fuera de i64 y desbordados a Inf
+    try d.add("1e30 J 1e309 J -1e30 j 1e30 Tr 1e309 Tr\n", .{});
+    // 2) Rectángulo alineado a ejes con coordenadas ±1e20
+    try d.add("1 0 0 rg -1e20 0 2e20 600 re f\n", .{});
+    // 3) Curva Bézier con coordenadas 1e300 (flattenCubicUser y cubicSegments)
+    try d.add("1e300 0 m 1e300 1e300 -1e300 1e300 0 0 c S\n", .{});
+    // 4) Matriz 1e200 * coordenadas 1e200 -> +Inf / NaN
+    try d.add("q 1e200 0 0 1e200 0 0 cm 1e200 1e200 m 2e200 2e200 l 1e200 2e200 l B Q\n", .{});
+    // 5) Malla con vértices ±1e20
+    try d.add("/Sh sh\n", .{});
+    const img = try d.check("/Shading<</Sh 5 0 R>>", "", &.{mesh});
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}
+
+test "adversarial: rebuildXref deduplica y acota miles de /ObjStm falsos" {
+    const docm = @import("doc.zig");
+    var pdf: std.ArrayList(u8) = .empty;
+    defer pdf.deinit(gpa);
+    try pdf.appendSlice(gpa, "%PDF-1.7\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>> endobj\n");
+    for (0..5000) |_| {
+        try pdf.appendSlice(gpa, "4 0 obj <</Type/ObjStm/N 1/First 0/Length 0>> stream\n\nendstream endobj\n");
+    }
+    try pdf.appendSlice(gpa, "trailer <</Root 1 0 R>>\n%%EOF\n");
+    const doc = try docm.Doc.openMemory(gpa, pdf.items);
+    defer doc.close();
+    try std.testing.expectEqual(@as(usize, 1), doc.page_count);
+}
+
+test "adversarial: tiling pattern tras >MAX_Q_DEPTH q anidados no deja cvx colgando" {
+    // 4110 q superan MAX_Q_DEPTH (4096): fillTilingDirect/drawTileCopies deben guardar y restaurar
+    // c.gs incondicionalmente para que el puntero de pila `cst` en `c.gs.cvx` nunca escape.
+    var d = Doc{};
+    for (0..4110) |_| try d.add("q ", .{});
+    try d.add("\n/Pattern cs /P scn 0 0 600 600 re f\n", .{});
+    // Tras el patrón, pintar un rectángulo normal que lee c.gs.cvx (y cerrar con Q)
+    try d.add("0 0 1 rg 200 200 200 200 re f\n", .{});
+    for (0..10) |_| try d.add("Q ", .{});
+    try d.add("\n", .{});
+    const pat_body = "1 0 0 rg 0 0 50 50 re f";
+    var pat_buf: [512]u8 = undefined;
+    const pat = try std.fmt.bufPrint(
+        &pat_buf,
+        "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 100 100]/XStep 100/YStep 100/Resources<<>>/Length {d}>>\nstream\n{s}\nendstream",
+        .{ pat_body.len, pat_body },
+    );
+    const img = try d.check("/Pattern<</P 5 0 R>>", "", &.{pat});
+    defer gpa.free(img);
+    try expectRgb(img, 100, 100, .{ 0, 0, 255 });
+}
+
+test "adversarial: ppar con clip_pend y Tr 4 en el primer trozo no libera ni pisa la máscara" {
+    // Recorte triangular (crea clip_pend que ppar materializa con rc=1) + texto en modo 4 Tr en el
+    // primer trozo (que modifica/libera c.gs.clip en serie mientras otros hilos leen env2.clip_mask).
+    var d = Doc{};
+    try d.add("10 10 m 590 10 l 300 590 l h W n\n", .{});
+    try d.add("BT /F1 180 Tf 4 Tr 120 120 Td (A) Tj ET\n", .{});
+    try d.add("1 0 0 rg\n", .{});
+    for (0..3000) |i| {
+        const p = Pt.at(i);
+        try d.add("{d:.2} {d:.2} 0.40 0.40 re f\n", .{ p.x, p.y });
+    }
+    const font = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>";
+    const img = try d.check("/Font<</F1 5 0 R>>", "", &.{font});
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}
+
+test "adversarial: ppar re f con operando nombre no pinta rectángulo fantasma" {
+    // Plantilla repetida `100 100 /X 0.5 re f`: el ancho es un nombre, no número (serial lo toma como 0).
+    // El atajo de runRecords debe comprobar `.kind == .num` y no hacer @bitCast del offset de bytes.
+    var d = Doc{};
+    try d.add("1 0 0 rg\n", .{});
+    for (0..1200) |_| try d.add("100 100 /X 0.5 re f\n", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    try std.testing.expect(std.mem.allEqual(u8, img, 255));
+}
+
+test "contenido: operador s en segmentos diminutos coincide con serie" {
+    var d = Doc{};
+    try d.add("0 0 0 RG 0.5 w 1 J\n", .{});
+    for (0..2500) |i| {
+        const p = Pt.at(i);
+        try d.add("{d:.2} {d:.2} m {d:.2} {d:.2} l s\n", .{ p.x, p.y, p.x + 0.4, p.y + 0.3 });
+    }
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}

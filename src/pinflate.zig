@@ -142,7 +142,7 @@ pub fn findStart(gpa: Allocator, data: []const u8, from: u64, to: u64) ?u64 {
     // En bloques dinámicos normales hay un inicio cada ~16–64 KiB; acotar la búsqueda bit a bit a
     // los primeros 64 KiB del trozo evita quemar CPU recorriendo enteros bloques gigantes o fijos
     // donde no existe ninguna cabecera dinámica (si no hay inicio aquí, el trozo anterior sigue).
-    const dyn_end = @min(end, from + (64 * 1024 * 8));
+    const dyn_end = @min(end, from +| (64 * 1024 * 8));
     var b = from;
     while (b < dyn_end) : (b += 48) {
         // 48 posiciones de golpe: candidatas las que empiezan por BFINAL=0, BTYPE=10 (bits 0,0,1)

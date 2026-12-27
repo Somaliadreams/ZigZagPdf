@@ -1953,10 +1953,10 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
             }
         }
     }
-    var sub = interp.Ctx.init(r, c.dst, f.t3_res orelse c.res, m);
-    defer sub.finish();
     if (r.t3_left == 0) return;
     r.t3_left -= 1;
+    var sub = interp.Ctx.init(r, c.dst, f.t3_res orelse c.res, m);
+    defer sub.finish();
     sub.gs = c.childState();
     sub.gs.ctm = m;
     sub.t3_depth = c.t3_depth + 1;

@@ -4697,7 +4697,6 @@ fn compileStage(gpa: std.mem.Allocator, steps: []const StepMatch) Err!?ModStage 
     if (has_xor and !is_pow2) return null;
     if (is_pow2) {
         const kp2 = try gpa.alignedAlloc([4]u16, .@"16", len);
-        errdefer gpa.free(kp2);
         for (steps, 0..) |sm, q| {
             const a_field: u16 = if (small) (if (sm.a != 0) @as(u16, 0xFFFF) else 0) else @truncate(@as(u32, @intCast(sm.a)));
             kp2[q] = .{
@@ -4727,7 +4726,6 @@ fn compileStage(gpa: std.mem.Allocator, steps: []const StepMatch) Err!?ModStage 
     if (mont == null and !pure) return null;
 
     const keys_i32 = try gpa.alloc(i32, len);
-    errdefer gpa.free(keys_i32);
     for (steps, 0..) |sm, q| keys_i32[q] = sm.k;
 
     var st = ModStage{
@@ -4751,7 +4749,7 @@ fn compileStage(gpa: std.mem.Allocator, steps: []const StepMatch) Err!?ModStage 
         st.keys_m = km;
         const L: usize = if (jit.a64.exec_ok) 8 else 16;
         for ([3]i16{ @intCast(d), mt.qinv, mt.kred }, 0..) |v, q| @memset(st.consts_16[q * L ..][0..L], v);
-        if (jit.mod_qr_pix > 0 and !std.process.hasEnvVarConstant("ZPDF_NOJIT")) {
+        if (len >= 4 and jit.mod_qr_pix > 0 and !std.process.hasEnvVarConstant("ZPDF_NOJIT")) {
             if (jit.compileModMont(gpa)) |nat| {
                 if (verifyModNative(&st, nat, jit.mod_qr_pix)) {
                     st.native = nat;
@@ -4934,13 +4932,14 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
         for (st_list.items) |*st| st.deinit(gpa);
         st_list.deinit(gpa);
     };
+    try st_list.ensureTotalCapacity(gpa, 8);
     var seg0: usize = 0;
     while (seg0 < best_len) {
         if (st_list.items.len >= 8) return null;
         var seg1 = seg0 + 1;
         while (seg1 < best_len and steps[seg1].d == steps[seg0].d) : (seg1 += 1) {}
         const st = (try compileStage(gpa, steps[seg0..seg1])) orelse return null;
-        try st_list.append(gpa, st);
+        st_list.appendAssumeCapacity(st);
         seg0 = seg1;
     }
 
@@ -4972,6 +4971,7 @@ fn tryCompileModChain(gpa: std.mem.Allocator, b: *Builder, m: usize, n: usize, o
     keep_stages = true;
     keep_pre = true;
     keep_suf = true;
+    comptime std.debug.assert(jit.mod_qr_pix == 0 or jit.mod_qr_pix == 64);
     const mc = ModChain{
         .stages = stages_slice,
         .total_rounds = best_len,

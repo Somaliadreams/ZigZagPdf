@@ -1288,8 +1288,9 @@ pub fn skipZlibHeader(data: []const u8) usize {
 pub fn inflateAlloc(gpa: std.mem.Allocator, data: []const u8, hint: usize, max_out: usize) Error![]u8 {
     const start = skipZlibHeader(data);
     var inf = Inflater(u8).init(data[start..]);
-    var cap: usize = if (hint > 0) hint + 300 else @max(data.len * 4, 4096);
-    if (cap > max_out + 300) cap = max_out + 300;
+    const max_cap = max_out +| 300;
+    var cap: usize = if (hint > 0) hint +| 300 else @max(data.len *| 4, 4096);
+    if (cap > max_cap) cap = max_cap;
     var buf = try gpa.alloc(u8, cap);
     var o: usize = 0;
     while (true) {
@@ -1307,7 +1308,7 @@ pub fn inflateAlloc(gpa: std.mem.Allocator, data: []const u8, hint: usize, max_o
         if (r.status == .done) break;
         if (r.status == .out_full) {
             if (buf.len >= max_out) break;
-            const ncap = @min(buf.len * 2, max_out + 300);
+            const ncap = @min(buf.len *| 2, max_cap);
             buf = gpa.realloc(buf, ncap) catch {
                 gpa.free(buf);
                 return Error.OutOfMemory;
@@ -1315,7 +1316,10 @@ pub fn inflateAlloc(gpa: std.mem.Allocator, data: []const u8, hint: usize, max_o
         }
     }
     if (gpa.resize(buf, o)) return buf[0..o];
-    const exact = try gpa.alloc(u8, o);
+    const exact = gpa.alloc(u8, o) catch {
+        gpa.free(buf);
+        return Error.OutOfMemory;
+    };
     @memcpy(exact, buf[0..o]);
     gpa.free(buf);
     return exact;
@@ -1364,4 +1368,15 @@ test "inflate por trozos (salida llena a mitad de símbolo)" {
         }
         try std.testing.expectEqualSlices(u8, want, got.items);
     }
+}
+
+test "inflateAlloc con max_out cercano a maxInt no desborda ni fuga en OOM" {
+    const gpa = std.testing.allocator;
+    const z = [_]u8{ 0x78, 0xda, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x90, 0x00, 0x3a, 0x2e, 0x06, 0x7d };
+    const out = try inflateAlloc(gpa, &z, 0, std.math.maxInt(usize));
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings("hello hello hello", out);
+    // OOM en el último alloc (exact) tras descomprimir: no debe fugar buf
+    var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    try std.testing.expectError(Error.OutOfMemory, inflateAlloc(fa.allocator(), &z, 0, 1 << 20));
 }

@@ -882,6 +882,8 @@ pub const MAX_PATTERNS: usize = 4096;
 pub const MAX_TILE_EVALS: usize = 65_536;
 pub const MAX_T3_GLYPHS: usize = 250_000;
 pub const MAX_Q_DEPTH: usize = 4096;
+pub const MAX_SMASKS: usize = 4096;
+pub const MAX_GROUP_PIX: usize = 4096;
 const CONTENT_MEM_CAP: usize = 256 << 20;
 
 pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
@@ -1407,6 +1409,8 @@ pub const Renderer = struct {
     mesh_tick: u64 = 0,
     glyph_cache: text.GlyphCache = .{},
     contents: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    /// streams de contenido que alcanzaron CONTENT_MEM_CAP y deben ejecutarse siempre en streaming
+    stream_contents: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// tokens de contenidos que se ejecutan varias veces (celdas, formularios, glifos Type3),
     /// por la dirección de los datos (de getContent: no se mueven ni se liberan)
     tok_cache: std.AutoHashMapUnmanaged(usize, TokEntry) = .empty,
@@ -1495,6 +1499,10 @@ pub const Renderer = struct {
     tile_evals_left: usize = MAX_TILE_EVALS,
     /// Glifos Type 3 sin caché restantes en esta página (corta DAGs exponenciales en Type 3)
     t3_left: usize = MAX_T3_GLYPHS,
+    /// Máscaras suaves (/SMask) restantes en esta página (corta DAGs exponenciales de SMasks)
+    smasks_left: usize = MAX_SMASKS,
+    /// Grupos de transparencia sin caché (lienzo intermedio / fondo) restantes en esta página
+    group_pix_left: usize = MAX_GROUP_PIX,
     /// muestras por píxel y eje del dibujo en curso (>1: muestreo por centro, sin suavizar)
     ss: f64 = 1,
     /// calculando la media de una celda: los mosaicos de dentro usan también su media
@@ -1745,6 +1753,7 @@ pub const Renderer = struct {
         r.cspaces.deinit(r.gpa);
         r.shadings.deinit(r.gpa);
         r.contents.deinit(r.gpa);
+        r.stream_contents.deinit(r.gpa);
         r.patterns.deinit(r.gpa);
         r.tile_avg.deinit(r.gpa);
         r.freeTileTex();
@@ -2265,8 +2274,10 @@ pub const Renderer = struct {
             yb = @max(yb, ab[1]);
         }
         if (!(yb > ya)) return;
-        const y0: i32 = std.math.clamp(@as(i32, @intFromFloat(@floor(ya))), dst.r.y0, dst.r.y1);
-        const y1: i32 = std.math.clamp(@as(i32, @intFromFloat(@ceil(yb))), y0, dst.r.y1);
+        const fy0: f32 = @floatFromInt(dst.r.y0);
+        const fy1: f32 = @floatFromInt(dst.r.y1);
+        const y0: i32 = @intFromFloat(std.math.clamp(@floor(ya), fy0, fy1));
+        const y1: i32 = @intFromFloat(std.math.clamp(@ceil(yb), @as(f32, @floatFromInt(y0)), fy1));
         if (y1 <= y0) return;
         const h: usize = @intCast(y1 - y0);
         // Bandas de trabajo parecido (los rellenos de un lote suelen amontonarse en pocas
@@ -2501,6 +2512,7 @@ pub const Renderer = struct {
     }
 
     inline fn writeDitherSpan(row: [*]u32, off: usize, n: usize, ph: usize, drow: *const [8]u32) void {
+        std.debug.assert(n > 0);
         const dw = row[off..][0..n];
         switch (n) {
             1 => dw[0] = drow[ph],
@@ -2545,7 +2557,12 @@ pub const Renderer = struct {
         var plo: [MAXR + N]i32 = undefined;
         var phi: [MAXR + N]i32 = undefined;
         const pre = planes.len > 0 and reg.h() <= MAXR;
-        if (pre) planeRowsX(HX, planes, reg.y0, reg.y1, plo[0..MAXR], phi[0..MAXR]);
+        if (pre) {
+            planeRowsX(HX, planes, reg.y0, reg.y1, plo[0..MAXR], phi[0..MAXR]);
+            const rh: usize = @intCast(reg.h());
+            @memset(plo[rh..], 0);
+            @memset(phi[rh..], 0);
+        }
         const fry0: f32 = @floatFromInt(reg.y0);
         const fry1: f32 = @floatFromInt(reg.y1);
         // los de arriba de la zona, de una vez (búsqueda binaria por el y1 mayor hasta cada uno)
@@ -3213,6 +3230,7 @@ pub const Renderer = struct {
         const W: usize = @intCast(vr.w());
         const nb = (H + BH - 1) / BH;
         if (nb == 0 or W == 0 or shifts.len == 0) return;
+        std.debug.assert(HX * shifts.len <= 16);
         const Rng = struct {
             /// bandas [a, b] que puede tocar un relleno con desplazamiento |sy| < 0.5
             fn bands(f: *const DFill, vr_: IRect, nb_: usize) ?[2]usize {
@@ -4484,14 +4502,23 @@ pub const Renderer = struct {
         if (isStreamable(r.doc, s)) return null;
         if (isUncompressed(r.doc, s.dict)) return s.raw;
         if (s.ref.num != 0) {
+            if (r.stream_contents.contains(s.ref.num)) return null;
             if (r.contents.get(s.ref.num)) |c| return c;
         }
         const streamable = isStreamableFilter(r.doc, s);
-        const data = r.doc.decodeStreamRaw(s, r.arena(), CONTENT_MEM_CAP) catch {
-            if (streamable) return null;
+        const tmp = r.doc.decodeStreamRaw(s, r.gpa, CONTENT_MEM_CAP) catch {
+            if (streamable) {
+                if (s.ref.num != 0) r.stream_contents.put(r.gpa, s.ref.num, {}) catch {};
+                return null;
+            }
             return "";
         };
-        if (streamable and data.len >= CONTENT_MEM_CAP) return null;
+        defer r.gpa.free(tmp);
+        if (streamable and tmp.len >= CONTENT_MEM_CAP) {
+            if (s.ref.num != 0) r.stream_contents.put(r.gpa, s.ref.num, {}) catch {};
+            return null;
+        }
+        const data = r.arena().dupe(u8, tmp) catch return "";
         if (s.ref.num != 0) r.contents.put(r.gpa, s.ref.num, data) catch {};
         return data;
     }
@@ -4834,6 +4861,8 @@ pub const Renderer = struct {
         r.patterns_left = MAX_PATTERNS;
         r.tile_evals_left = MAX_TILE_EVALS;
         r.t3_left = MAX_T3_GLYPHS;
+        r.smasks_left = MAX_SMASKS;
+        r.group_pix_left = MAX_GROUP_PIX;
         r.tile_copies = 0;
         // Reiniciar los contadores de uso de la caché de grupos por página: así un segundo dibujo
         // de la misma página con el documento abierto toma exactamente el mismo camino (1.ª vez
@@ -4993,6 +5022,12 @@ pub const Renderer = struct {
                 if (need_stream and r.doc.crypt == null) {
                     all.deinit(r.gpa);
                     all = .empty;
+                    for (&pp.out) |*o| {
+                        if (o.*) |d| {
+                            hgpa.free(d);
+                            o.* = null;
+                        }
+                    }
                     _ = try r.runStreamedMin(&ctx, c, 0);
                 } else {
                     try ctx.run(all.items);
@@ -5185,6 +5220,7 @@ pub const Ctx = struct {
     pub fn finish(c: *Ctx) void {
         c.onionEnd() catch {};
         c.dropTextClip();
+        c.q_overflow = 0;
         while (c.stack.items.len > 0) c.popState();
         c.releaseState(&c.gs);
         c.stack.deinit(c.r.gpa);
@@ -5302,23 +5338,31 @@ pub const Ctx = struct {
     }
 
     fn pushState(c: *Ctx) !void {
-        if (c.stack.items.len >= MAX_Q_DEPTH) {
-            c.q_overflow +|= 1;
-            return;
-        }
         var g = c.gs;
         retainState(&g);
         try c.stack.append(c.r.gpa, g);
     }
 
     fn popState(c: *Ctx) void {
+        const g = c.stack.pop() orelse return;
+        c.releaseState(&c.gs);
+        c.gs = g;
+    }
+
+    fn pushStatePdf(c: *Ctx) !void {
+        if (c.stack.items.len >= MAX_Q_DEPTH) {
+            c.q_overflow +|= 1;
+            return;
+        }
+        try c.pushState();
+    }
+
+    fn popStatePdf(c: *Ctx) void {
         if (c.q_overflow > 0) {
             c.q_overflow -= 1;
             return;
         }
-        const g = c.stack.pop() orelse return;
-        c.releaseState(&c.gs);
-        c.gs = g;
+        c.popState();
     }
 
     /// Estado heredado por un contexto hijo (formularios): copia con referencias propias.
@@ -5991,6 +6035,7 @@ pub const Ctx = struct {
             K("q") => true,
             // Q, solo si deja el recorte que ya hay
             K("Q") => blk: {
+                if (c.q_overflow > 0) break :blk true;
                 const st = c.stack.items;
                 break :blk st.len == 0 or (st[st.len - 1].clip == c.gs.clip and st[st.len - 1].clip_pend == c.gs.clip_pend and
                     std.meta.eql(st[st.len - 1].clip_rect, c.gs.clip_rect) and st[st.len - 1].clip_box.eql(c.gs.clip_box));
@@ -6024,16 +6069,22 @@ pub const Ctx = struct {
         };
         switch (k) {
             // estado gráfico
-            K("q") => try c.pushState(),
-            K("Q") => c.popState(),
+            K("q") => try c.pushStatePdf(),
+            K("Q") => c.popStatePdf(),
             K("cm") => {
                 if (n < 6) return;
                 const m = Matrix{ .a = c.numBack(0, 6), .b = c.numBack(1, 6), .c = c.numBack(2, 6), .d = c.numBack(3, 6), .e = c.numBack(4, 6), .f = c.numBack(5, 6) };
                 c.gs.ctm = m.mul(c.gs.ctm);
             },
             K("w") => c.gs.lw = c.numBack(0, 1),
-            K("J") => c.gs.cap = @enumFromInt(@as(u8, @intCast(std.math.clamp(@as(i64, @intFromFloat(c.numBack(0, 1))), 0, 2)))),
-            K("j") => c.gs.join = @enumFromInt(@as(u8, @intCast(std.math.clamp(@as(i64, @intFromFloat(c.numBack(0, 1))), 0, 2)))),
+            K("J") => {
+                const v = c.numBack(0, 1);
+                c.gs.cap = @enumFromInt(if (std.math.isFinite(v)) @as(u8, @intFromFloat(std.math.clamp(@trunc(v), 0.0, 2.0))) else 0);
+            },
+            K("j") => {
+                const v = c.numBack(0, 1);
+                c.gs.join = @enumFromInt(if (std.math.isFinite(v)) @as(u8, @intFromFloat(std.math.clamp(@trunc(v), 0.0, 2.0))) else 0);
+            },
             K("M") => c.gs.miter = c.numBack(0, 1),
             K("d") => {
                 if (n < 2) return;
@@ -6127,7 +6178,10 @@ pub const Ctx = struct {
             K("Tz") => c.gs.th = c.numBack(0, 1) / 100,
             K("TL") => c.gs.tl = c.numBack(0, 1),
             K("Ts") => c.gs.rise = c.numBack(0, 1),
-            K("Tr") => c.gs.tr = @intCast(std.math.clamp(@as(i64, @intFromFloat(c.numBack(0, 1))), 0, 7)),
+            K("Tr") => {
+                const v = c.numBack(0, 1);
+                c.gs.tr = if (std.math.isFinite(v)) @intFromFloat(std.math.clamp(@trunc(v), 0.0, 7.0)) else 0;
+            },
             K("Tf") => {
                 c.gs.fsize = c.numBack(0, 1);
                 // caché del último nombre (mismo diccionario de recursos)
@@ -8402,14 +8456,16 @@ pub const Ctx = struct {
         const rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
         const af: f32 = @floatCast(alpha);
         const px = [4]u8{
-            @intFromFloat(std.math.clamp(rgb[0] * 255 + 0.5, 0, 255)),
-            @intFromFloat(std.math.clamp(rgb[1] * 255 + 0.5, 0, 255)),
-            @intFromFloat(std.math.clamp(rgb[2] * 255 + 0.5, 0, 255)),
+            if (std.math.isFinite(rgb[0])) @intFromFloat(std.math.clamp(rgb[0] * 255 + 0.5, 0, 255)) else 0,
+            if (std.math.isFinite(rgb[1])) @intFromFloat(std.math.clamp(rgb[1] * 255 + 0.5, 0, 255)) else 0,
+            if (std.math.isFinite(rgb[2])) @intFromFloat(std.math.clamp(rgb[2] * 255 + 0.5, 0, 255)) else 0,
             255,
         };
         const u32_val: u32 = @bitCast(px);
-        const ix0: i32 = @max(reg.x0, @as(i32, @intFromFloat(@ceil(dr.x0))));
-        const ix1: i32 = @min(reg.x1, @as(i32, @intFromFloat(@floor(dr.x1))));
+        const rx0f: f64 = @floatFromInt(reg.x0);
+        const rx1f: f64 = @floatFromInt(reg.x1);
+        const ix0: i32 = if (std.math.isFinite(dr.x0)) @intFromFloat(std.math.clamp(@ceil(dr.x0), rx0f, rx1f)) else reg.x0;
+        const ix1: i32 = if (std.math.isFinite(dr.x1)) @intFromFloat(std.math.clamp(@floor(dr.x1), rx0f, rx1f)) else reg.x1;
         const Job = struct {
             dst: *Pixmap,
             reg: IRect,
@@ -9932,6 +9988,8 @@ pub const Ctx = struct {
             try sub.onionEnd();
             return;
         }
+        if (r.group_pix_left == 0) return;
+        r.group_pix_left -= 1;
         const tpi = tnow();
         var gp = try r.borrowGroupPix(dev);
         profAdd(8, tnow() - tpi);
@@ -10285,6 +10343,8 @@ pub const Ctx = struct {
         const dev = IRect.fromRect(m.transformRect(bbox)).intersect(c.gs.clip_box).intersect(c.dst.r);
         if (dev.isEmpty()) return;
         if (r.alpha_only) {
+            if (r.group_pix_left == 0) return;
+            r.group_pix_left -= 1;
             var gp = try r.borrowGroupPix(dev);
             defer r.returnGroupPix(&gp.pix, gp.slot);
             try c.groupInto(&gp.pix, s, m, bbox, res, content_opt, pko);
@@ -10319,6 +10379,8 @@ pub const Ctx = struct {
             try sub.onionEnd();
             return;
         }
+        if (r.group_pix_left == 0) return;
+        r.group_pix_left -= 1;
         // se lee el lienzo: nada puede quedar aplazado
         try c.preDirect();
         c.recBad();
@@ -10741,6 +10803,8 @@ pub const Ctx = struct {
     /// que había al fijarla.
     fn makeSoftMask(c: *Ctx, smd: Dict, ctm: Matrix, region: IRect, cres: Dict) !*Clip {
         const r = c.r;
+        if (r.smasks_left == 0) return error.Bad;
+        r.smasks_left -= 1;
         const doc = r.doc;
         const go = doc.resolve(smd.get("G") orelse return error.Bad);
         const gs_ = switch (go) {

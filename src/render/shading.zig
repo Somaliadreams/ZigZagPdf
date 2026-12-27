@@ -1246,11 +1246,12 @@ fn rasterMesh(gpa: Allocator, sh: *const Shading, ctm: Matrix, region: IRect) ![
                 const maxy = @max(a[1], @max(b[1], c[1]));
                 const minx = @min(a[0], @min(b[0], c[0]));
                 const maxx = @max(a[0], @max(b[0], c[0]));
-                const ys = @max(by0, @as(i32, @intFromFloat(@ceil(miny - 0.5))));
-                const ye = @min(by1 - 1, @as(i32, @intFromFloat(@floor(maxy - 0.5))));
+                if (!(std.math.isFinite(miny) and std.math.isFinite(maxy) and std.math.isFinite(minx) and std.math.isFinite(maxx))) continue;
+                const ys = @max(by0, @as(i32, @intFromFloat(std.math.clamp(@ceil(miny - 0.5), -1e7, 1e7))));
+                const ye = @min(by1 - 1, @as(i32, @intFromFloat(std.math.clamp(@floor(maxy - 0.5), -1e7, 1e7))));
                 if (ys > ye) continue;
-                const xs = @max(reg.x0, @as(i32, @intFromFloat(@max(-1e7, @ceil(minx - 0.5)))));
-                const xe = @min(reg.x1 - 1, @as(i32, @intFromFloat(@min(1e7, @floor(maxx - 0.5)))));
+                const xs = @max(reg.x0, @as(i32, @intFromFloat(std.math.clamp(@ceil(minx - 0.5), -1e7, 1e7))));
+                const xe = @min(reg.x1 - 1, @as(i32, @intFromFloat(std.math.clamp(@floor(maxx - 0.5), -1e7, 1e7))));
                 if (xs > xe) continue;
                 const den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
                 if (den == 0 or !std.math.isFinite(den)) continue;

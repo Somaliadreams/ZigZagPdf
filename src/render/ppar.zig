@@ -400,10 +400,13 @@ const W = struct {
                     if (w.gs.dash.len != 0 or !isDevice(w.gs.stroke.cs)) return false;
                     const box = w.gs.clip_box.intersect(w.env.dst_r);
                     switch (interp.dotSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, box, w.env.clip_mask)) {
-                        .no => switch (interp.tinySegSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, box, w.env.clip_mask)) {
-                            .no => return false,
-                            .skip => {},
-                            .ok => |ds| try w.emitRaw(ds.x, ds.y, ds.a, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),
+                        .no => {
+                            if (k != K("S")) return false;
+                            switch (interp.tinySegSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, box, w.env.clip_mask)) {
+                                .no => return false,
+                                .skip => {},
+                                .ok => |ds| try w.emitRaw(ds.x, ds.y, ds.a, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),
+                            }
                         },
                         .skip => {},
                         .ok => |ds| try w.emitRaw(ds.x, ds.y, ds.a, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),
@@ -765,7 +768,18 @@ fn summarize(env: *const Env, r: Range) Sum {
                 K("Tz") => st.setLast(.th, k, ops),
                 K("TL"), K("TD") => st.setLast(.tl, k, ops),
                 K("Ts") => st.setLast(.rise, k, ops),
-                K("Tr") => st.setLast(.tr, k, ops),
+                K("Tr") => {
+                    if (ops.len != 1 or ops[0].kind != .num) {
+                        st.s.opaque_ = true;
+                        return false;
+                    }
+                    const mode: f64 = @bitCast(ops[0].val);
+                    if (!(mode >= 0 and mode < 4)) {
+                        st.s.opaque_ = true;
+                        return false;
+                    }
+                    st.setLast(.tr, k, ops);
+                },
                 K("Tf") => {
                     st.setLast(.font, k, ops);
                     if (ops.len == 2 and ops[0].kind == .name) st.s.addName(st.env.data[@intCast(ops[0].val)..][0..ops[0].len]);
@@ -1114,6 +1128,11 @@ pub fn execSlices(c: *Ctx, p: *Par, data: []const u8, slices: []const []const To
         batch[nbatch] = &sl.task;
         nbatch += 1;
     }
+    // Retener el recorte compartido mientras los hilos de trabajo leen `env2.clip_mask`
+    // (impide UAF y carrera si el trozo 0 modifica o libera `c.gs.clip`, p. ej. por `Tr` >= 4).
+    const held_clip = c.gs.clip;
+    if (held_clip) |cl| cl.rc += 1;
+    defer c.releaseClip(held_clip);
     if (nbatch > 0) parallel.Async.startBatch(batch[0..nbatch]);
     // 3. el primero, aquí y en serie
     var err: ?anyerror = null;
@@ -1396,7 +1415,9 @@ fn runRecords(w: *W, cache: *recs.Cache, data: []const u8, s0: usize) !usize {
         // Atajo directo para `x y w h re f` diminuto: área y centroide exactos sin construir Path
         if (t.nops == 2 and t.ops[0].k == K("re") and t.ops[0].b - t.ops[0].a == 4 and
             (t.ops[1].k == K("f") or t.ops[1].k == K("F")) and t.ops[1].b == t.ops[1].a and
-            w.path.isEmpty() and isDevice(w.gs.fill.cs))
+            w.path.isEmpty() and isDevice(w.gs.fill.cs) and
+            t.toks[t.ops[0].a].kind == .num and t.toks[t.ops[0].a + 1].kind == .num and
+            t.toks[t.ops[0].a + 2].kind == .num and t.toks[t.ops[0].a + 3].kind == .num)
         {
             const a0 = t.ops[0].a;
             const rx: f64 = @bitCast(t.toks[a0].val);

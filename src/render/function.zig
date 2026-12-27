@@ -26,6 +26,19 @@ pub const Function = struct {
         postscript: struct { prog: ps.Program, compiled: ?*psc.Compiled },
     },
 
+    /// Coste estimado en operaciones de una evaluación escalar de `f` (para acotar tint transforms en imágenes).
+    pub fn cost(f: *const Function) usize {
+        return switch (f.kind) {
+            .sampled, .exponential => 1,
+            .stitching => |s| blk: {
+                var mx: usize = 1;
+                for (s.fns) |sub| mx = @max(mx, sub.cost());
+                break :blk 1 +| mx;
+            },
+            .postscript => |p| @max(1, p.prog.code.len),
+        };
+    }
+
     /// Escribe las `n` salidas en `out`; si `out` es más corto, solo las que caben (el número de
     /// salidas lo dice el fichero y puede no ser el que espera quien llama).
     pub fn eval(f: *const Function, in: []const f64, out: []f64) void {

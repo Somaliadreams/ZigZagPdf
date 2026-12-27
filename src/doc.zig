@@ -588,6 +588,8 @@ pub const Doc = struct {
         var last_trailer: ?Dict = null;
         var stms: std.ArrayList(u32) = .empty;
         defer stms.deinit(self.gpa);
+        var seen_stms: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen_stms.deinit(self.gpa);
         var xrefs: std.ArrayList(usize) = .empty; // xref streams
         defer xrefs.deinit(self.gpa);
         var pos: usize = 0;
@@ -615,7 +617,10 @@ pub const Doc = struct {
             self.xref.put(num, xFile(ns)); // el último gana (actualizaciones incrementales)
             // ¿object stream?
             const look = d[p + 3 .. @min(d.len, p + 3 + 200)];
-            if (std.mem.indexOf(u8, look, "/ObjStm") != null) try stms.append(self.gpa, num);
+            if (std.mem.indexOf(u8, look, "/ObjStm") != null and stms.items.len < 4096) {
+                const gop = try seen_stms.getOrPut(self.gpa, num);
+                if (!gop.found_existing) try stms.append(self.gpa, num);
+            }
             if (std.mem.indexOf(u8, look, "/XRef") != null) try xrefs.append(self.gpa, ns);
         }
         // Vale el último trailer con /Root y, si no hay, el último xref stream. Desde el final y con un

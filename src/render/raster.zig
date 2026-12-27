@@ -360,9 +360,9 @@ pub inline fn cubicSegments(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64
     const ddx = @max(@abs(x0 - 2 * x1 + x2), @abs(x1 - 2 * x2 + x3));
     const ddy = @max(@abs(y0 - 2 * y1 + y2), @abs(y1 - 2 * y2 + y3));
     const dd = @sqrt(ddx * ddx + ddy * ddy);
-    var n: usize = @intFromFloat(@min(@ceil(@sqrt(0.75 * dd / tol)), 500));
-    if (n < 1 or !std.math.isFinite(dd)) n = 1;
-    return n;
+    if (!std.math.isFinite(dd) or !(dd > 0) or !(tol > 0)) return 1;
+    const n: usize = @intFromFloat(@min(@ceil(@sqrt(0.75 * dd / tol)), 500));
+    return @max(n, 1);
 }
 
 /// Transforma un path de usuario a aristas de dispositivo (aplanando curvas con tolerancia `tol`).
@@ -415,6 +415,7 @@ pub inline fn accLine(acc: []f32, stride: usize, w: usize, h: usize, rmin: []u32
 /// `tr.skip(k, c0)` o más allá no se guardan (no cuentan para nada a su izquierda); rmin y rmax,
 /// sí. Las cuentas son las mismas, en el mismo orden.
 pub inline fn accLineT(comptime Tr: type, tr: Tr, acc: []f32, stride: usize, w: usize, h: usize, rmin: []u32, rmax: []u32, lx0: f32, ly0: f32, lx1: f32, ly1: f32) void {
+    if (!(std.math.isFinite(lx0) and std.math.isFinite(ly0) and std.math.isFinite(lx1) and std.math.isFinite(ly1))) return;
     var xa = lx0;
     var ya = ly0;
     var xb = lx1;
@@ -1296,6 +1297,8 @@ const Stroker = struct {
     sign: f64 = 1,
     /// trazo mucho más fino que un píxel: uniones y extremos no se ven (área ~ ancho²)
     thin: bool = false,
+    /// presupuesto global de guiones en todo el path (evita N subpaths × 2M guiones)
+    dash_left: usize = 2_000_000,
 
     fn run(s: *Stroker, path: *const Path) !void {
         defer s.poly.deinit(s.gpa);
@@ -1357,15 +1360,21 @@ const Stroker = struct {
     }
 
     fn dashed(s: *Stroker, pts: []const [2]f64, closed: bool) !void {
+        if (s.dash_left == 0) return;
         const d = s.dash;
         var total: f64 = 0;
         for (d) |x| total += x;
         if (d.len % 2 == 1) total *= 2;
+        if (!(total > 0) or !std.math.isFinite(total)) return;
         var idx: usize = 0;
-        var phase = @mod(s.style.dash_phase, total);
+        const raw_phase = if (std.math.isFinite(s.style.dash_phase)) s.style.dash_phase else 0;
+        var phase = @mod(raw_phase, total);
+        if (!std.math.isFinite(phase) or phase < 0 or phase >= total) phase = 0;
         var on = true;
-        // posición inicial dentro del patrón
-        while (true) {
+        // posición inicial dentro del patrón (acotada: la precisión float puede hacer phase - seg == phase)
+        const max_init = d.len * 2;
+        var init_iters: usize = 0;
+        while (init_iters < max_init) : (init_iters += 1) {
             const seg = d[idx % d.len];
             // (un guion de longitud 0 justo al empezar también se pinta: es un punto)
             if (phase < seg or (on and phase == 0)) break;
@@ -1373,27 +1382,29 @@ const Stroker = struct {
             idx += 1;
             on = !on;
         }
-        var remain = d[idx % d.len] - phase;
+        var remain = @max(0.0, d[idx % d.len] - phase);
         var cur: std.ArrayList([2]f64) = .empty;
         defer cur.deinit(s.gpa);
         const n = if (closed) pts.len + 1 else pts.len;
         if (on) try cur.append(s.gpa, pts[0]);
         // zona donde un guion, con sus remates y uniones, puede dejar tinta
         const view: ?geom.Rect = if (s.style.view) |v| blk: {
-            const g = s.hw * s.m.maxScale() * @max(2, s.style.miter_limit) + 1;
+            const ml = if (std.math.isFinite(s.style.miter_limit)) std.math.clamp(s.style.miter_limit, 2.0, 1000.0) else 10.0;
+            const g_raw = s.hw * s.m.maxScale() * ml + 1;
+            const g = if (std.math.isFinite(g_raw)) @min(g_raw, 1e6) else 1e6;
             const r = v.toRect();
             break :blk .{ .x0 = r.x0 - g, .y0 = r.y0 - g, .x1 = r.x1 + g, .y1 = r.y1 + g };
         } else null;
-        var count: usize = 0;
         var i: usize = 1;
         while (i < n) : (i += 1) {
             var a = pts[i - 1];
             const b = pts[i % pts.len];
             var len = dist(a, b);
+            if (!std.math.isFinite(len)) continue;
             while (len > remain) {
                 if (!on and len > 4 * total) if (view) |v| {
                     const skip = @floor(s.hidden(a, b, v) * len / total - 2) * total;
-                    if (skip > 0) {
+                    if (skip > 0 and std.math.isFinite(skip)) {
                         const t = skip / len;
                         a = .{ a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t };
                         len -= skip;
@@ -1420,8 +1431,8 @@ const Stroker = struct {
                 a = q;
                 idx += 1;
                 remain = d[idx % d.len];
-                count += 1;
-                if (count > 2_000_000) return; // patrón degenerado
+                s.dash_left -= 1;
+                if (s.dash_left == 0) return; // patrón degenerado
             }
             remain -= len;
             if (on) try cur.append(s.gpa, b);
@@ -1594,8 +1605,7 @@ pub fn flattenCubicUser(gpa: std.mem.Allocator, out: *std.ArrayList([2]f64), q0:
     const ddx = @max(@abs(x0 - 2 * x1 + x2), @abs(x1 - 2 * x2 + x3));
     const ddy = @max(@abs(y0 - 2 * y1 + y2), @abs(y1 - 2 * y2 + y3));
     const dd = @sqrt(ddx * ddx + ddy * ddy);
-    var n: usize = @intFromFloat(@min(@ceil(@sqrt(0.75 * dd / tol)), 500));
-    if (n < 1 or !std.math.isFinite(dd)) n = 1;
+    const n: usize = if (!std.math.isFinite(dd) or !(dd > 0) or !(tol > 0)) 1 else @max(1, @as(usize, @intFromFloat(@min(@ceil(@sqrt(0.75 * dd / tol)), 500))));
     try out.ensureUnusedCapacity(gpa, n);
     const inv = 1.0 / @as(f64, @floatFromInt(n));
     var i: usize = 1;
@@ -1857,7 +1867,7 @@ fn thinStrokeSparse(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev:
         }
 
         fn dot(a: *@This(), cx: f64, cy: f64) void {
-            if (a.cap != .round or !(a.wd > 0) or !std.math.isFinite(cx) or !std.math.isFinite(cy)) return;
+            if (a.cap != .round or !(a.wd > 0) or !std.math.isFinite(a.wd) or !std.math.isFinite(cx) or !std.math.isFinite(cy)) return;
             const rad = a.wd * 0.5;
             const lx = cx - a.x0;
             const ly = cy - a.y0;
@@ -1913,7 +1923,7 @@ fn thinStrokeSparse(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev:
                 const tt = (@as(f64, @floatFromInt(k)) + 0.5) * inv;
                 const px = ax + dx * tt - a.x0;
                 const py = ay + dy * tt - a.y0;
-                if (px < 0 or py < 0 or px >= wf or py >= hf) continue;
+                if (!(px >= 0 and px < wf and py >= 0 and py < hf)) continue;
                 const ix: usize = @intFromFloat(px);
                 const iy: usize = @intFromFloat(py);
                 a.push(ix, iy, ink);

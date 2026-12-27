@@ -91,8 +91,8 @@ fn parseBoxes(a: Allocator, data: []const u8, j: *Jp2, depth: u32) Error!void {
             const ne: usize = be16(body);
             const npc: usize = body[2];
             if (npc == 0 or npc > 64 or ne == 0 or ne > 1024 or body.len < 3 + npc) continue;
-            var p = Pclr{ .ne = ne, .npc = npc, .vals = try a.alloc(u16, ne * npc) };
-            var q: usize = 3 + npc;
+            var depths: [64]u8 = undefined;
+            var row_bytes: usize = 0;
             var ok = true;
             for (0..npc) |k| {
                 const dep: u8 = (body[3 + k] & 0x7F) + 1;
@@ -100,22 +100,23 @@ fn parseBoxes(a: Allocator, data: []const u8, j: *Jp2, depth: u32) Error!void {
                     ok = false;
                     break;
                 }
-                p.depth[k] = dep;
+                depths[k] = dep;
+                row_bytes += (@as(usize, dep) + 7) / 8;
             }
-            if (ok) outer: for (0..ne) |e| {
+            if (!ok or body.len - (3 + npc) < ne * row_bytes) continue;
+            var p = Pclr{ .ne = ne, .npc = npc, .vals = try a.alloc(u16, ne * npc) };
+            @memcpy(p.depth[0..npc], depths[0..npc]);
+            var q: usize = 3 + npc;
+            for (0..ne) |e| {
                 for (0..npc) |k| {
                     const nb: usize = (@as(usize, p.depth[k]) + 7) / 8;
-                    if (q + nb > body.len) {
-                        ok = false;
-                        break :outer;
-                    }
                     var v: u64 = 0;
                     for (0..nb) |b| v = (v << 8) | body[q + b];
                     q += nb;
                     p.vals[e * npc + k] = @intCast(@min(v, 0xFFFF));
                 }
-            };
-            if (ok) j.pclr = p;
+            }
+            j.pclr = p;
         } else if (std.mem.eql(u8, typ, "cmap")) {
             const n = body.len / 4;
             if (n == 0 or n > 64) continue;
@@ -436,4 +437,22 @@ test "jp2 con pclr de profundidad extrema y cmap enorme no falla ni reserva de m
     const img = try decode(gpa, buf.items, .{});
     defer gpa.free(img.data);
     try std.testing.expectEqual(@as(usize, 3), img.nc);
+}
+
+test "jp2: repetición de pclr inválidos no amplifica arena" {
+    const gpa = std.testing.allocator;
+    // 200 cajas pclr inválidas (ne=1024, npc=64, dep=128 > 38): antes reservaba 200*128 KiB = 25.6 MiB en la arena
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    for (0..200) |_| {
+        // len = 8 (cabecera) + 3 + 64 = 75 bytes
+        try buf.appendSlice(gpa, &.{ 0, 0, 0, 75, 'p', 'c', 'l', 'r', 0x04, 0x00, 64 });
+        try buf.appendNTimes(gpa, 0x7F, 64);
+    }
+    var fba_mem: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fba_mem);
+    var j = Jp2{};
+    try parseBoxes(fba.allocator(), buf.items, &j, 0);
+    try std.testing.expect(j.pclr == null);
+    try std.testing.expectEqual(@as(usize, 0), fba.end_index);
 }
