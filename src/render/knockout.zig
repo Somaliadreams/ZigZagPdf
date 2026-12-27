@@ -42,12 +42,16 @@ pub const Ko = struct {
     /// lienzos de paso, a cero entre elementos: el elemento opaco y su forma
     elem: ?Pixmap = null,
     shape: ?Pixmap = null,
+    elem_dirty: []u8 = &.{},
+    shape_dirty: []u8 = &.{},
     /// un solo operador (fillStroke): los lienzos de paso cubren solo la región del elemento
     tight: bool = false,
 
     pub fn deinit(ko: *Ko, gpa: std.mem.Allocator) void {
         if (ko.elem) |*p| p.deinit(gpa);
         if (ko.shape) |*p| p.deinit(gpa);
+        if (ko.elem_dirty.len > 0) gpa.free(ko.elem_dirty);
+        if (ko.shape_dirty.len > 0) gpa.free(ko.shape_dirty);
     }
 };
 
@@ -288,8 +292,18 @@ fn element(c: *Ctx, w: What, alpha: f64, inner: bool, region: IRect) anyerror!vo
 
     const dst = c.dst;
     const er = if (ko.tight) region else dst.r;
-    if (ko.elem == null) ko.elem = try Pixmap.init(r.gpa, er);
-    if (inner and ko.shape == null) ko.shape = try Pixmap.init(r.gpa, er);
+    if (ko.elem == null) {
+        ko.elem = try Pixmap.init(r.gpa, er);
+        ko.elem_dirty = try r.gpa.alloc(u8, er.h());
+        @memset(ko.elem_dirty, 0);
+        ko.elem.?.dirty = ko.elem_dirty;
+    }
+    if (inner and ko.shape == null) {
+        ko.shape = try Pixmap.init(r.gpa, er);
+        ko.shape_dirty = try r.gpa.alloc(u8, er.h());
+        @memset(ko.shape_dirty, 0);
+        ko.shape.?.dirty = ko.shape_dirty;
+    }
     const old = .{ .ca = gs.ca, .CA = gs.CA, .smask = gs.smask, .pend = gs.smask_pend };
     gs.ca = 1;
     gs.CA = 1;
@@ -391,6 +405,11 @@ const Merge = struct {
         var bg: V4 = j.bg;
         var y = y0;
         while (y < y1) : (y += 1) {
+            const eyi: usize = @intCast(y - j.elem.r.y0);
+            if (j.elem.dirty) |ed| {
+                const sd_zero = if (j.shape) |s| (if (s.dirty) |sd| sd[eyi] == 0 else false) else true;
+                if (ed[eyi] == 0 and sd_zero) continue;
+            }
             const er = j.elem.row(y)[eoff..][0 .. n * 4];
             const dr = j.dst.row(y)[off..][0 .. n * 4];
             const sr = if (j.shape) |s| s.row(y)[eoff..][0 .. n * 4] else er;
@@ -429,7 +448,11 @@ const Merge = struct {
                 d.* = @as(@Vector(4, u8), @intFromFloat(cl));
             }
             @memset(er, 0);
-            if (j.shape != null) @memset(sr, 0);
+            if (j.elem.dirty) |ed| ed[eyi] = 0;
+            if (j.shape) |s| {
+                @memset(sr, 0);
+                if (s.dirty) |sd| sd[eyi] = 0;
+            }
         }
     }
 };

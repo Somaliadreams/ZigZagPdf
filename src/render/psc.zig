@@ -28,6 +28,16 @@ const Ins = ps.Ins;
 
 pub const W = 8;
 const V = @Vector(W, f64);
+
+var env_nomask_once = std.once(initEnvNomask);
+var env_nomask_val: bool = false;
+fn initEnvNomask() void {
+    env_nomask_val = std.process.hasEnvVarConstant("ZPDF_NOMASK");
+}
+inline fn envNoMask() bool {
+    env_nomask_once.call();
+    return env_nomask_val;
+}
 const VU = @Vector(W, u64);
 const MAX_STACK = 256;
 const MAX_NODES = 4 << 20;
@@ -1901,7 +1911,7 @@ pub const Compiled = struct {
         var newst: [if (WL == W) MAX_STACK else 64]VW = undefined;
         var prevst: [64]VW = undefined;
         // máscaras de "sin cambios" sin bucle nativo (si el análisis repartió todas las variables)
-        const sw_masks = nat == null and D <= prevst.len and ph.core.len + ph.counters.len == D and !std.process.hasEnvVarConstant("ZPDF_NOMASK");
+        const sw_masks = nat == null and D <= prevst.len and ph.core.len + ph.counters.len == D and !envNoMask();
         var next: usize = 0;
         var active: usize = 0;
         const nc = if (ph.detect) ph.core.len else 0;
@@ -3754,7 +3764,7 @@ pub fn compileSegs(gpa: std.mem.Allocator, code: []const Ins, psegs: []const ps.
         try analyzeStep(gpa, ph, &b, st.items);
         // máscaras de "sin cambios" en el bucle nativo (con el núcleo de la detección)
         var cflags: [64]bool = undefined;
-        const use_masks = depth <= cflags.len and !std.process.hasEnvVarConstant("ZPDF_NOMASK");
+        const use_masks = depth <= cflags.len and !envNoMask();
         if (use_masks) {
             @memset(cflags[0..depth], false);
             for (ph.core) |kk| cflags[kk] = true;

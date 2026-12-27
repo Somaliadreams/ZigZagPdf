@@ -39,9 +39,39 @@ pub const Pixmap = struct {
     pub fn fill(p: *Pixmap, rgba: [4]u8) void {
         if (p.dirty) |d| @memset(d, 1);
         // un solo valor (el blanco de cada página): memset, que va a lo ancho de la memoria
-        if (rgba[0] == rgba[1] and rgba[1] == rgba[2] and rgba[2] == rgba[3]) return @memset(p.data, rgba[0]);
-        var i: usize = 0;
-        while (i < p.data.len) : (i += 4) @memcpy(p.data[i .. i + 4], &rgba);
+        if (rgba[0] == rgba[1] and rgba[1] == rgba[2] and rgba[2] == rgba[3]) {
+            if (p.data.len >= (1 << 18) and parallel.threadCount() > 1) {
+                const CH: usize = 1 << 18;
+                const Job = struct {
+                    buf: []u8,
+                    v: u8,
+                    fn run(j: *const @This(), ci: usize) void {
+                        const a = ci * CH;
+                        const b = @min(j.buf.len, a + CH);
+                        @memset(j.buf[a..b], j.v);
+                    }
+                };
+                const job = Job{ .buf = p.data, .v = rgba[0] };
+                parallel.forEach((p.data.len + CH - 1) / CH, &job, Job.run);
+            } else @memset(p.data, rgba[0]);
+            return;
+        }
+        const w4: u32 = @bitCast(rgba);
+        const words: []u32 = @as([*]u32, @ptrCast(@alignCast(p.data.ptr)))[0 .. p.data.len / 4];
+        if (p.data.len >= (1 << 18) and parallel.threadCount() > 1) {
+            const CH: usize = 1 << 16;
+            const Job = struct {
+                buf: []u32,
+                v: u32,
+                fn run(j: *const @This(), ci: usize) void {
+                    const a = ci * CH;
+                    const b = @min(j.buf.len, a + CH);
+                    @memset(j.buf[a..b], j.v);
+                }
+            };
+            const job = Job{ .buf = words, .v = w4 };
+            parallel.forEach((words.len + CH - 1) / CH, &job, Job.run);
+        } else @memset(words, w4);
     }
     pub inline fn row(p: *const Pixmap, y: i32) []u8 {
         const yi: usize = @intCast(y - p.r.y0);
@@ -337,33 +367,39 @@ fn compositeRowT(comptime m: Blend, dst: []u8, src: []const [4]f32) void {
     }
 }
 
-/// Composición con color sólido y alfa por píxel (camino rápido para el modo Normal).
+/// Composición con color sólido y alfa por píxel (camino rápido para el modo Normal y SIMD 8x en mezclas).
 pub fn compositeSolid(dst: []u8, rgb: [3]f32, alpha: []const f32, mode: Blend) void {
     if (mode == .normal) {
-        const r = rgb[0] * 255;
-        const g = rgb[1] * 255;
-        const b = rgb[2] * 255;
+        const sv = V4{ rgb[0] * 255, rgb[1] * 255, rgb[2] * 255, 255 };
+        const solid = [4]u8{
+            @intFromFloat(sv[0] + 0.5),
+            @intFromFloat(sv[1] + 0.5),
+            @intFromFloat(sv[2] + 0.5),
+            255,
+        };
+        const half: V4 = @splat(0.5);
         for (alpha, 0..) |a, i| {
             if (!(a > 0)) continue;
             const d = dst[i * 4 ..][0..4];
             if (a >= 1) {
-                d.* = .{ @intFromFloat(r + 0.5), @intFromFloat(g + 0.5), @intFromFloat(b + 0.5), 255 };
+                d.* = solid;
                 continue;
             }
-            const k = 1 - a;
-            d[0] = @intFromFloat(r * a + @as(f32, @floatFromInt(d[0])) * k + 0.5);
-            d[1] = @intFromFloat(g * a + @as(f32, @floatFromInt(d[1])) * k + 0.5);
-            d[2] = @intFromFloat(b * a + @as(f32, @floatFromInt(d[2])) * k + 0.5);
-            d[3] = @intFromFloat(a * 255 + @as(f32, @floatFromInt(d[3])) * k + 0.5);
+            const dv: V4 = @floatFromInt(@as(@Vector(4, u8), d.*));
+            const out = sv * @as(V4, @splat(a)) + dv * @as(V4, @splat(1 - a)) + half;
+            d.* = @as(@Vector(4, u8), @intFromFloat(out));
         }
         return;
     }
-    var buf: [256][4]f32 = undefined;
+    const CH = 256;
+    const sr: [CH]f32 = @splat(rgb[0]);
+    const sg: [CH]f32 = @splat(rgb[1]);
+    const sb: [CH]f32 = @splat(rgb[2]);
+    const sa: [CH]f32 = @splat(1.0);
     var i: usize = 0;
     while (i < alpha.len) {
-        const n: usize = @min(256, alpha.len - i);
-        for (0..n) |k| buf[k] = .{ rgb[0], rgb[1], rgb[2], alpha[i + k] };
-        compositeRow(dst[i * 4 .. (i + n) * 4], buf[0..n], mode);
+        const n: usize = @min(CH, alpha.len - i);
+        compositePremul(dst[i * 4 .. (i + n) * 4], sr[0..n], sg[0..n], sb[0..n], sa[0..n], alpha[i..][0..n], mode);
         i += n;
     }
 }

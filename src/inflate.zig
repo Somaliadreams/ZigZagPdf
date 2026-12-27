@@ -1274,7 +1274,7 @@ pub fn skipZlibHeader(data: []const u8) usize {
         const cmf = data[0];
         const flg = data[1];
         if ((cmf & 0x0F) == 8 and (cmf >> 4) <= 7 and ((@as(u16, cmf) << 8) | flg) % 31 == 0) {
-            if ((flg & 0x20) != 0) return 6; // diccionario preestablecido (raro)
+            if ((flg & 0x20) != 0) return if (data.len >= 6) 6 else 0; // diccionario preestablecido (raro)
             return 2;
         }
     }

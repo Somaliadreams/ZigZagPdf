@@ -139,52 +139,103 @@ pub const Inst = struct {
     }
 
     fn rowThunk(ctx: *const anyopaque, y: i32, x0: i32, out: [][4]f32) void {
+        const V = @Vector(4, f32);
         const inst: *const Inst = @ptrCast(@alignCast(ctx));
+        const pix = inst.pix;
+        const w = pix.r.w();
+        const h = pix.r.h();
+        if (w == 0 or h == 0) {
+            @memset(out, .{ 0, 0, 0, 0 });
+            return;
+        }
+        const wf: f64 = @floatFromInt(w);
+        const hf: f64 = @floatFromInt(h);
         const py = @as(f64, @floatFromInt(y)) + 0.5;
-        for (out, 0..) |*o, i| {
-            const px = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
-            const p = inst.map.apply(px, py);
-            const s = sampleWrap(inst.pix, p[0], p[1]);
+        const px0 = @as(f64, @floatFromInt(x0)) + 0.5;
+        const p0 = inst.map.apply(px0, py);
+        if (!std.math.isFinite(p0[0]) or !std.math.isFinite(p0[1]) or !std.math.isFinite(inst.map.a) or !std.math.isFinite(inst.map.b)) {
+            @memset(out, .{ 0, 0, 0, 0 });
+            return;
+        }
+        const inv255: V = @splat(1.0 / 255.0);
+        const stride = w * 4;
+        const dx = inst.map.a;
+        const dy = inst.map.b;
+        const fx_step = @mod(dx, wf);
+        var fx = @mod(p0[0] - 0.5, wf);
+        // Vía rápida alineada con el eje (dy == 0): y0, y1 y filas de textura fijas en toda la fila
+        if (dy == 0) {
+            const fy = @mod(p0[1] - 0.5, hf);
+            const y0f = @floor(fy);
+            const ty: f32 = @floatCast(fy - y0f);
+            const omy: V = @splat(1.0 - ty);
+            const vty: V = @splat(ty);
+            const y0: usize = @intFromFloat(y0f);
+            const y1: usize = if (y0 + 1 >= h) 0 else y0 + 1;
+            const row0 = pix.data[y0 * stride ..][0..stride];
+            const row1 = pix.data[y1 * stride ..][0..stride];
+            for (out) |*o| {
+                const x0f = @floor(fx);
+                const tx: f32 = @floatCast(fx - x0f);
+                const xi0: usize = @intFromFloat(x0f);
+                const xi1: usize = if (xi0 + 1 >= w) 0 else xi0 + 1;
+                fx += fx_step;
+                if (fx >= wf) fx -= wf;
+                const p00: V = @floatFromInt(@as(@Vector(4, u8), row0[xi0 * 4 ..][0..4].*));
+                const p10: V = @floatFromInt(@as(@Vector(4, u8), row0[xi1 * 4 ..][0..4].*));
+                const p01: V = @floatFromInt(@as(@Vector(4, u8), row1[xi0 * 4 ..][0..4].*));
+                const p11: V = @floatFromInt(@as(@Vector(4, u8), row1[xi1 * 4 ..][0..4].*));
+                const top = p00 * @as(V, @splat(1.0 - tx)) + p10 * @as(V, @splat(tx));
+                const bot = p01 * @as(V, @splat(1.0 - tx)) + p11 * @as(V, @splat(tx));
+                const s = (top * omy + bot * vty) * inv255;
+                if (s[3] <= 0) {
+                    o.* = .{ 0, 0, 0, 0 };
+                } else if (inst.under) |u| {
+                    o.* = .{ u[0], u[1], u[2], s[3] };
+                } else if (s[3] >= 1.0) {
+                    o.* = .{ @min(1.0, s[0]), @min(1.0, s[1]), @min(1.0, s[2]), 1.0 };
+                } else {
+                    const k = 1.0 / s[3];
+                    o.* = .{ s[0] * k, s[1] * k, s[2] * k, s[3] };
+                }
+            }
+            return;
+        }
+        // General (con giro/inclinación): paso incremental en [0, wf) × [0, hf) sin fmod ni @mod por píxel
+        const fy_step = @mod(dy, hf);
+        var fy = @mod(p0[1] - 0.5, hf);
+        for (out) |*o| {
+            const x0f = @floor(fx);
+            const y0f = @floor(fy);
+            const tx: f32 = @floatCast(fx - x0f);
+            const ty: f32 = @floatCast(fy - y0f);
+            const xi0: usize = @intFromFloat(x0f);
+            const yi0: usize = @intFromFloat(y0f);
+            const xi1: usize = if (xi0 + 1 >= w) 0 else xi0 + 1;
+            const yi1: usize = if (yi0 + 1 >= h) 0 else yi0 + 1;
+            fx += fx_step;
+            if (fx >= wf) fx -= wf;
+            fy += fy_step;
+            if (fy >= hf) fy -= hf;
+            const r0 = yi0 * stride;
+            const r1 = yi1 * stride;
+            const p00: V = @floatFromInt(@as(@Vector(4, u8), pix.data[r0 + xi0 * 4 ..][0..4].*));
+            const p10: V = @floatFromInt(@as(@Vector(4, u8), pix.data[r0 + xi1 * 4 ..][0..4].*));
+            const p01: V = @floatFromInt(@as(@Vector(4, u8), pix.data[r1 + xi0 * 4 ..][0..4].*));
+            const p11: V = @floatFromInt(@as(@Vector(4, u8), pix.data[r1 + xi1 * 4 ..][0..4].*));
+            const top = p00 * @as(V, @splat(1.0 - tx)) + p10 * @as(V, @splat(tx));
+            const bot = p01 * @as(V, @splat(1.0 - tx)) + p11 * @as(V, @splat(tx));
+            const s = (top * @as(V, @splat(1.0 - ty)) + bot * @as(V, @splat(ty))) * inv255;
             if (s[3] <= 0) {
                 o.* = .{ 0, 0, 0, 0 };
-                continue;
-            }
-            if (inst.under) |u| {
+            } else if (inst.under) |u| {
                 o.* = .{ u[0], u[1], u[2], s[3] };
+            } else if (s[3] >= 1.0) {
+                o.* = .{ @min(1.0, s[0]), @min(1.0, s[1]), @min(1.0, s[2]), 1.0 };
             } else {
-                const k = 1 / s[3];
+                const k = 1.0 / s[3];
                 o.* = .{ s[0] * k, s[1] * k, s[2] * k, s[3] };
             }
         }
     }
 };
-
-/// Muestra bilineal con repetición (premultiplicada, 0..1).
-fn sampleWrap(p: *const Pixmap, x: f64, y: f64) [4]f32 {
-    const w: i64 = @intCast(p.r.w());
-    const h: i64 = @intCast(p.r.h());
-    const wf: f64 = @floatFromInt(w);
-    const hf: f64 = @floatFromInt(h);
-    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return .{ 0, 0, 0, 0 };
-    const fx = @mod(x - 0.5, wf);
-    const fy = @mod(y - 0.5, hf);
-    const x0f = @floor(fx);
-    const y0f = @floor(fy);
-    const tx: f32 = @floatCast(fx - x0f);
-    const ty: f32 = @floatCast(fy - y0f);
-    const x0: i64 = @intFromFloat(x0f);
-    const y0: i64 = @intFromFloat(y0f);
-    var acc = [4]f32{ 0, 0, 0, 0 };
-    const ws = [2]f32{ 1 - tx, tx };
-    const hs = [2]f32{ 1 - ty, ty };
-    for (0..2) |j| {
-        const yy: usize = @intCast(@mod(y0 + @as(i64, @intCast(j)), h));
-        for (0..2) |i| {
-            const xx: usize = @intCast(@mod(x0 + @as(i64, @intCast(i)), w));
-            const wt = ws[i] * hs[j] * (1.0 / 255.0);
-            const px = p.data[(yy * @as(usize, @intCast(w)) + xx) * 4 ..][0..4];
-            inline for (0..4) |k| acc[k] += @as(f32, @floatFromInt(px[k])) * wt;
-        }
-    }
-    return acc;
-}

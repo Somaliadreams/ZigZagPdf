@@ -1539,7 +1539,7 @@ pub const Renderer = struct {
     }
 
     const GroupBuf = struct { data: []u8, dirty: []u8 };
-    const GROUP_POOL_MAX_BYTES: usize = 64 << 20;
+    const GROUP_POOL_MAX_BYTES: usize = 192 << 20;
 
     fn borrowGroupPix(r: *Renderer, dev: IRect) !struct { pix: Pixmap, slot: GroupBuf } {
         const need = dev.area() * 4;
@@ -1565,7 +1565,7 @@ pub const Renderer = struct {
         } else {
             const d = try r.gpa.alloc(u8, need);
             errdefer r.gpa.free(d);
-            if (!@import("../heap.zig").freshZero(r.gpa, need)) @memset(d, 0);
+            if (!@import("../heap.zig").freshZero(r.gpa, need)) parallelSet(d, 0);
             const dirty = try r.gpa.alloc(u8, h);
             slot = .{ .data = d, .dirty = dirty };
         }
@@ -1578,8 +1578,27 @@ pub const Renderer = struct {
             const wb = pix.r.w() * 4;
             const h = pix.r.h();
             const d = slot.dirty[0..h];
-            for (0..h) |yi| {
-                if (d[yi] != 0) @memset(slot.data[yi * wb ..][0..wb], 0);
+            if (wb * h >= (1 << 18) and h >= 64 and parallel.threadCount() > 1) {
+                const BH: usize = 64;
+                const Job = struct {
+                    data: []u8,
+                    dirty: []const u8,
+                    wb: usize,
+                    h: usize,
+                    fn run(j: *const @This(), bi: usize) void {
+                        const ya = bi * BH;
+                        const yb = @min(j.h, ya + BH);
+                        for (ya..yb) |yi| {
+                            if (j.dirty[yi] != 0) @memset(j.data[yi * j.wb ..][0..j.wb], 0);
+                        }
+                    }
+                };
+                const job = Job{ .data = slot.data, .dirty = d, .wb = wb, .h = h };
+                parallel.forEach((h + BH - 1) / BH, &job, Job.run);
+            } else {
+                for (0..h) |yi| {
+                    if (d[yi] != 0) @memset(slot.data[yi * wb ..][0..wb], 0);
+                }
             }
             r.group_pool[r.group_pool_n] = slot;
             r.group_pool_n += 1;
@@ -3816,8 +3835,13 @@ pub const Renderer = struct {
         // La página es un grupo aislado: su fondo es transparente, y el papel se pone al final (ISO
         // 32000-1, 11.4.7). Solo se nota si se mezcla con un modo en el que el blanco no es neutro.
         const iso = r.pageBlends(page.resources, 0);
-        var top = if (iso) try Pixmap.init(r.gpa, rect) else pix;
-        defer if (iso) top.deinit(r.gpa);
+        var top_slot: ?GroupBuf = null;
+        var top = if (iso) blk: {
+            const g = try r.borrowGroupPix(rect);
+            top_slot = g.slot;
+            break :blk g.pix;
+        } else pix;
+        defer if (top_slot) |s| r.returnGroupPix(&top, s);
         // (a partir de aquí, el lienzo es `cv`: todas las rutas rápidas llevan también el alfa)
         const cv = if (iso) &top else &pix;
         var ctx = Ctx.init(r, cv, page.resources, m);
@@ -6880,7 +6904,7 @@ pub const Ctx = struct {
         if (!(@abs(vx[1]) < 1e-6 and @abs(vy[0]) < 1e-6)) return false;
         const sx_dev = @abs(vx[0]);
         const sy_dev = @abs(vy[1]);
-        if (!(sx_dev >= 2.0 and sy_dev >= 2.0 and sx_dev < 2048 and sy_dev < 2048)) return false;
+        if (!(sx_dev >= 2.0 and sy_dev >= 2.0 and sx_dev < 4096 and sy_dev < 4096)) return false;
         const cell = m.transformRect(tl.bbox);
         if (!std.math.isFinite(cell.x0 + cell.y0 + cell.x1 + cell.y1)) return false;
         const cell_w = cell.x1 - cell.x0;
@@ -6898,9 +6922,9 @@ pub const Ctx = struct {
             tl.res.get("Font") != null or tl.content.len > 4096 or
             std.mem.indexOf(u8, tl.content, "BI") != null;
         if (!non_recordable) return false;
-        const huge_cell = area >= (1 << 20) and sx_dev * sy_dev >= 65536.0;
+        const huge_cell = area >= (1 << 19) and sx_dev * sy_dev >= 65536.0;
         const huge_region = area >= (1 << 21) and ncopies >= 4;
-        const many_copies = area >= (1 << 18) and ncopies >= 16;
+        const many_copies = (area >= (1 << 18) and ncopies >= 16) or ncopies >= 64;
         if (!huge_cell and !huge_region and !many_copies) return false;
         // Preferir 4x (16 muestras/px) siempre que la textura quepa; bajar a 2x o 1x en celdas enormes.
         const S: usize = blk: {
@@ -6911,7 +6935,8 @@ pub const Ctx = struct {
         const Sf: f64 = @floatFromInt(S);
         const cw: usize = @intFromFloat(@max(2.0, @round(sx_dev * Sf)));
         const ch: usize = @intFromFloat(@max(2.0, @round(sy_dev * Sf)));
-        if (cw > 4096 or ch > 4096 or cw * ch > (4 << 20)) return false;
+        const max_tex_px: usize = if (S == 1) (8 << 20) else (4 << 20);
+        if (cw > 4096 or ch > 4096 or cw * ch > max_tex_px) return false;
         const kx = @as(f64, @floatFromInt(cw)) / sx_dev;
         const ky = @as(f64, @floatFromInt(ch)) / sy_dev;
         const exact_step = @abs(sx_dev * Sf - @as(f64, @floatFromInt(cw))) < 1e-4 and
@@ -6956,6 +6981,7 @@ pub const Ctx = struct {
         }
         if (!any_ink) return true;
         const Sh = struct {
+            const V = @Vector(4, f32);
             tex: *const Pixmap,
             cw: usize,
             ch: usize,
@@ -6965,49 +6991,41 @@ pub const Ctx = struct {
             ky: f64,
             S: usize,
             exact_step: bool,
-            inline fn bilinSample(r0: []const u8, r1: []const u8, px: f64, cwi: i64, wy0: f32, wy1: f32) [4]f32 {
-                const fx0 = @floor(px);
-                const tx: f32 = @floatCast(px - fx0);
-                const wx0: f32 = 1.0 - tx;
-                const wx1: f32 = tx;
-                const ix0: usize = @intCast(@mod(@as(i64, @intFromFloat(fx0)), cwi));
-                const ix1: usize = if (ix0 + 1 == @as(usize, @intCast(cwi))) 0 else ix0 + 1;
-                const p00 = r0[ix0 * 4 ..][0..4];
-                const p10 = r0[ix1 * 4 ..][0..4];
-                const p01 = r1[ix0 * 4 ..][0..4];
-                const p11 = r1[ix1 * 4 ..][0..4];
-                const w00 = wx0 * wy0;
-                const w10 = wx1 * wy0;
-                const w01 = wx0 * wy1;
-                const w11 = wx1 * wy1;
-                return .{
-                    @as(f32, @floatFromInt(p00[0])) * w00 + @as(f32, @floatFromInt(p10[0])) * w10 + @as(f32, @floatFromInt(p01[0])) * w01 + @as(f32, @floatFromInt(p11[0])) * w11,
-                    @as(f32, @floatFromInt(p00[1])) * w00 + @as(f32, @floatFromInt(p10[1])) * w10 + @as(f32, @floatFromInt(p01[1])) * w01 + @as(f32, @floatFromInt(p11[1])) * w11,
-                    @as(f32, @floatFromInt(p00[2])) * w00 + @as(f32, @floatFromInt(p10[2])) * w10 + @as(f32, @floatFromInt(p01[2])) * w01 + @as(f32, @floatFromInt(p11[2])) * w11,
-                    @as(f32, @floatFromInt(p00[3])) * w00 + @as(f32, @floatFromInt(p10[3])) * w10 + @as(f32, @floatFromInt(p01[3])) * w01 + @as(f32, @floatFromInt(p11[3])) * w11,
-                };
+            inline fn bilinVec(r0: []const u8, r1: []const u8, ix0: usize, ix1: usize, wx0: V, wx1: V, wy0: V, wy1: V) V {
+                const p00: V = @floatFromInt(@as(@Vector(4, u8), r0[ix0 * 4 ..][0..4].*));
+                const p10: V = @floatFromInt(@as(@Vector(4, u8), r0[ix1 * 4 ..][0..4].*));
+                const p01: V = @floatFromInt(@as(@Vector(4, u8), r1[ix0 * 4 ..][0..4].*));
+                const p11: V = @floatFromInt(@as(@Vector(4, u8), r1[ix1 * 4 ..][0..4].*));
+                return (p00 * wx0 + p10 * wx1) * wy0 + (p01 * wx0 + p11 * wx1) * wy1;
             }
             fn row(ctx: *const anyopaque, y: i32, x0: i32, out: [][4]f32) void {
                 const sh: *const @This() = @ptrCast(@alignCast(ctx));
-                const cwi: i64 = @intCast(sh.cw);
+                const cwf: f64 = @floatFromInt(sh.cw);
                 const chi: i64 = @intCast(sh.ch);
                 const stride = sh.cw * 4;
                 const yf: f64 = @floatFromInt(y);
+                const x0f: f64 = @floatFromInt(x0);
+                const px_step = @mod(sh.kx, cwf);
                 if (sh.S == 1) {
                     const py = (yf + 0.5 - sh.oy) * sh.ky - 0.5;
                     const fy0 = @floor(py);
                     const ty: f32 = @floatCast(py - fy0);
-                    const wy0: f32 = 1.0 - ty;
-                    const wy1: f32 = ty;
+                    const wy0: V = @splat(1.0 - ty);
+                    const wy1: V = @splat(ty);
                     const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(fy0)), chi));
                     const iy1: usize = if (iy0 + 1 == sh.ch) 0 else iy0 + 1;
                     const r0 = sh.tex.data[iy0 * stride ..][0..stride];
                     const r1 = sh.tex.data[iy1 * stride ..][0..stride];
                     const inv255: f32 = 1.0 / 255.0;
-                    for (out, 0..) |*o, k| {
-                        const xf: f64 = @floatFromInt(x0 + @as(i32, @intCast(k)));
-                        const px = (xf + 0.5 - sh.ox) * sh.kx - 0.5;
-                        const s = bilinSample(r0, r1, px, cwi, wy0, wy1);
+                    var px = @mod((x0f + 0.5 - sh.ox) * sh.kx - 0.5, cwf);
+                    for (out) |*o| {
+                        const fx0 = @floor(px);
+                        const tx: f32 = @floatCast(px - fx0);
+                        const ix0: usize = @intFromFloat(fx0);
+                        const ix1: usize = if (ix0 + 1 == sh.cw) 0 else ix0 + 1;
+                        px += px_step;
+                        if (px >= cwf) px -= cwf;
+                        const s = bilinVec(r0, r1, ix0, ix1, @splat(1.0 - tx), @splat(tx), wy0, wy1);
                         if (!(s[3] > 0)) {
                             o.* = .{ 0, 0, 0, 0 };
                             continue;
@@ -7020,39 +7038,55 @@ pub const Ctx = struct {
                 if (sh.S == 2) {
                     var r0s: [2][]const u8 = undefined;
                     var r1s: [2][]const u8 = undefined;
-                    var wy0s: [2]f32 = undefined;
-                    var wy1s: [2]f32 = undefined;
+                    var wy0s: [2]V = undefined;
+                    var wy1s: [2]V = undefined;
                     inline for (0..2) |sy| {
                         const py = (yf + (@as(f64, @floatFromInt(sy)) + 0.5) * 0.5 - sh.oy) * sh.ky - 0.5;
                         const fy0 = @floor(py);
                         const ty: f32 = @floatCast(py - fy0);
-                        wy0s[sy] = 1.0 - ty;
-                        wy1s[sy] = ty;
+                        wy0s[sy] = @splat(1.0 - ty);
+                        wy1s[sy] = @splat(ty);
                         const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(fy0)), chi));
                         const iy1: usize = if (iy0 + 1 == sh.ch) 0 else iy0 + 1;
                         r0s[sy] = sh.tex.data[iy0 * stride ..][0..stride];
                         r1s[sy] = sh.tex.data[iy1 * stride ..][0..stride];
                     }
                     const inv_a: f32 = 1.0 / (4.0 * 255.0);
-                    for (out, 0..) |*o, k| {
-                        const xf: f64 = @floatFromInt(x0 + @as(i32, @intCast(k)));
-                        const px0 = (xf + 0.25 - sh.ox) * sh.kx - 0.5;
-                        const px1 = (xf + 0.75 - sh.ox) * sh.kx - 0.5;
-                        const s00 = bilinSample(r0s[0], r1s[0], px0, cwi, wy0s[0], wy1s[0]);
-                        const s10 = bilinSample(r0s[0], r1s[0], px1, cwi, wy0s[0], wy1s[0]);
-                        const s01 = bilinSample(r0s[1], r1s[1], px0, cwi, wy0s[1], wy1s[1]);
-                        const s11 = bilinSample(r0s[1], r1s[1], px1, cwi, wy0s[1], wy1s[1]);
-                        const sa = s00[3] + s10[3] + s01[3] + s11[3];
-                        if (!(sa > 0)) {
+                    var px0 = @mod((x0f + 0.25 - sh.ox) * sh.kx - 0.5, cwf);
+                    var px1 = @mod((x0f + 0.75 - sh.ox) * sh.kx - 0.5, cwf);
+                    for (out) |*o| {
+                        const fx0 = @floor(px0);
+                        const tx0: f32 = @floatCast(px0 - fx0);
+                        const ix00: usize = @intFromFloat(fx0);
+                        const ix01: usize = if (ix00 + 1 == sh.cw) 0 else ix00 + 1;
+                        const wx00: V = @splat(1.0 - tx0);
+                        const wx01: V = @splat(tx0);
+                        px0 += px_step;
+                        if (px0 >= cwf) px0 -= cwf;
+
+                        const fx1 = @floor(px1);
+                        const tx1: f32 = @floatCast(px1 - fx1);
+                        const ix10: usize = @intFromFloat(fx1);
+                        const ix11: usize = if (ix10 + 1 == sh.cw) 0 else ix10 + 1;
+                        const wx10: V = @splat(1.0 - tx1);
+                        const wx11: V = @splat(tx1);
+                        px1 += px_step;
+                        if (px1 >= cwf) px1 -= cwf;
+
+                        const sum = bilinVec(r0s[0], r1s[0], ix00, ix01, wx00, wx01, wy0s[0], wy1s[0]) +
+                            bilinVec(r0s[0], r1s[0], ix10, ix11, wx10, wx11, wy0s[0], wy1s[0]) +
+                            bilinVec(r0s[1], r1s[1], ix00, ix01, wx00, wx01, wy0s[1], wy1s[1]) +
+                            bilinVec(r0s[1], r1s[1], ix10, ix11, wx10, wx11, wy0s[1], wy1s[1]);
+                        if (!(sum[3] > 0)) {
                             o.* = .{ 0, 0, 0, 0 };
                             continue;
                         }
-                        const ia: f32 = 1.0 / sa;
+                        const ia: f32 = 1.0 / sum[3];
                         o.* = .{
-                            @min(1.0, (s00[0] + s10[0] + s01[0] + s11[0]) * ia),
-                            @min(1.0, (s00[1] + s10[1] + s01[1] + s11[1]) * ia),
-                            @min(1.0, (s00[2] + s10[2] + s01[2] + s11[2]) * ia),
-                            @min(1.0, sa * inv_a),
+                            @min(1.0, sum[0] * ia),
+                            @min(1.0, sum[1] * ia),
+                            @min(1.0, sum[2] * ia),
+                            @min(1.0, sum[3] * inv_a),
                         };
                     }
                 } else if (sh.exact_step) {
@@ -7063,74 +7097,75 @@ pub const Ctx = struct {
                         rows[sy] = sh.tex.data[iy * stride ..][0..stride];
                     }
                     const inv_a: f32 = 1.0 / (16.0 * 255.0);
-                    for (out, 0..) |*o, k| {
-                        const xf: f64 = @floatFromInt(x0 + @as(i32, @intCast(k)));
+                    var pxs: [4]f64 = undefined;
+                    inline for (0..4) |sx| pxs[sx] = @mod((x0f + (@as(f64, @floatFromInt(sx)) + 0.5) * 0.25 - sh.ox) * sh.kx, cwf);
+                    for (out) |*o| {
                         var ixs: [4]usize = undefined;
                         inline for (0..4) |sx| {
-                            const px = (xf + (@as(f64, @floatFromInt(sx)) + 0.5) * 0.25 - sh.ox) * sh.kx;
-                            ixs[sx] = @intCast(@mod(@as(i64, @intFromFloat(@floor(px))), cwi));
+                            ixs[sx] = @intFromFloat(@floor(pxs[sx]));
+                            pxs[sx] += px_step;
+                            if (pxs[sx] >= cwf) pxs[sx] -= cwf;
                         }
-                        var sr: u32 = 0;
-                        var sg: u32 = 0;
-                        var sb: u32 = 0;
-                        var sa: u32 = 0;
+                        var sum: @Vector(4, u32) = @splat(0);
                         inline for (0..4) |sy| {
                             const rw = rows[sy];
                             inline for (0..4) |sx| {
-                                const p = rw[ixs[sx] * 4 ..][0..4];
-                                sr += p[0];
-                                sg += p[1];
-                                sb += p[2];
-                                sa += p[3];
+                                sum += @as(@Vector(4, u32), @as(@Vector(4, u8), rw[ixs[sx] * 4 ..][0..4].*));
                             }
                         }
-                        if (sa == 0) {
+                        if (sum[3] == 0) {
                             o.* = .{ 0, 0, 0, 0 };
                             continue;
                         }
-                        const ia: f32 = 1.0 / @as(f32, @floatFromInt(sa));
-                        o.* = .{ @as(f32, @floatFromInt(sr)) * ia, @as(f32, @floatFromInt(sg)) * ia, @as(f32, @floatFromInt(sb)) * ia, @as(f32, @floatFromInt(sa)) * inv_a };
+                        const ia: f32 = 1.0 / @as(f32, @floatFromInt(sum[3]));
+                        o.* = .{ @as(f32, @floatFromInt(sum[0])) * ia, @as(f32, @floatFromInt(sum[1])) * ia, @as(f32, @floatFromInt(sum[2])) * ia, @as(f32, @floatFromInt(sum[3])) * inv_a };
                     }
                 } else {
                     var r0s: [4][]const u8 = undefined;
                     var r1s: [4][]const u8 = undefined;
-                    var wy0s: [4]f32 = undefined;
-                    var wy1s: [4]f32 = undefined;
+                    var wy0s: [4]V = undefined;
+                    var wy1s: [4]V = undefined;
                     inline for (0..4) |sy| {
                         const py = (yf + (@as(f64, @floatFromInt(sy)) + 0.5) * 0.25 - sh.oy) * sh.ky - 0.5;
                         const fy0 = @floor(py);
                         const ty: f32 = @floatCast(py - fy0);
-                        wy0s[sy] = 1.0 - ty;
-                        wy1s[sy] = ty;
+                        wy0s[sy] = @splat(1.0 - ty);
+                        wy1s[sy] = @splat(ty);
                         const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(fy0)), chi));
                         const iy1: usize = if (iy0 + 1 == sh.ch) 0 else iy0 + 1;
                         r0s[sy] = sh.tex.data[iy0 * stride ..][0..stride];
                         r1s[sy] = sh.tex.data[iy1 * stride ..][0..stride];
                     }
                     const inv_a: f32 = 1.0 / (16.0 * 255.0);
-                    for (out, 0..) |*o, k| {
-                        const xf: f64 = @floatFromInt(x0 + @as(i32, @intCast(k)));
-                        var pxs: [4]f64 = undefined;
-                        inline for (0..4) |sx| pxs[sx] = (xf + (@as(f64, @floatFromInt(sx)) + 0.5) * 0.25 - sh.ox) * sh.kx - 0.5;
-                        var sr: f32 = 0;
-                        var sg: f32 = 0;
-                        var sb: f32 = 0;
-                        var sa: f32 = 0;
+                    var pxs: [4]f64 = undefined;
+                    inline for (0..4) |sx| pxs[sx] = @mod((x0f + (@as(f64, @floatFromInt(sx)) + 0.5) * 0.25 - sh.ox) * sh.kx - 0.5, cwf);
+                    for (out) |*o| {
+                        var ix0s: [4]usize = undefined;
+                        var ix1s: [4]usize = undefined;
+                        var wx0s: [4]V = undefined;
+                        var wx1s: [4]V = undefined;
+                        inline for (0..4) |sx| {
+                            const fx0 = @floor(pxs[sx]);
+                            const tx: f32 = @floatCast(pxs[sx] - fx0);
+                            ix0s[sx] = @intFromFloat(fx0);
+                            ix1s[sx] = if (ix0s[sx] + 1 == sh.cw) 0 else ix0s[sx] + 1;
+                            wx0s[sx] = @splat(1.0 - tx);
+                            wx1s[sx] = @splat(tx);
+                            pxs[sx] += px_step;
+                            if (pxs[sx] >= cwf) pxs[sx] -= cwf;
+                        }
+                        var sum: V = @splat(0);
                         inline for (0..4) |sy| {
                             inline for (0..4) |sx| {
-                                const s = bilinSample(r0s[sy], r1s[sy], pxs[sx], cwi, wy0s[sy], wy1s[sy]);
-                                sr += s[0];
-                                sg += s[1];
-                                sb += s[2];
-                                sa += s[3];
+                                sum += bilinVec(r0s[sy], r1s[sy], ix0s[sx], ix1s[sx], wx0s[sx], wx1s[sx], wy0s[sy], wy1s[sy]);
                             }
                         }
-                        if (!(sa > 0)) {
+                        if (!(sum[3] > 0)) {
                             o.* = .{ 0, 0, 0, 0 };
                             continue;
                         }
-                        const ia: f32 = 1.0 / sa;
-                        o.* = .{ @min(1.0, sr * ia), @min(1.0, sg * ia), @min(1.0, sb * ia), @min(1.0, sa * inv_a) };
+                        const ia: f32 = 1.0 / sum[3];
+                        o.* = .{ @min(1.0, sum[0] * ia), @min(1.0, sum[1] * ia), @min(1.0, sum[2] * ia), @min(1.0, sum[3] * inv_a) };
                     }
                 }
             }
@@ -9014,8 +9049,29 @@ pub const Ctx = struct {
         const wb = dev.w() * 4;
         var bp = try r.borrowBackdropPix(dev);
         defer r.returnBackdropPix(&bp.pix, bp.slot);
-        var y = dev.y0;
-        while (y < dev.y1) : (y += 1) @memcpy(bp.pix.row(y), c.dst.row(y)[x0..][0..wb]);
+        if (dev.area() >= (1 << 16) and dev.h() >= 64 and parallel.threadCount() > 1) {
+            const BH: usize = 64;
+            const CJob = struct {
+                bp: *Pixmap,
+                dst: *const Pixmap,
+                dev: IRect,
+                x0: usize,
+                wb: usize,
+                fn run(j: *const @This(), bi: usize) void {
+                    const ya = bi * BH;
+                    const yb = @min(j.dev.h(), ya + BH);
+                    for (ya..yb) |yi| {
+                        const yy = j.dev.y0 + @as(i32, @intCast(yi));
+                        @memcpy(j.bp.data[yi * j.wb ..][0..j.wb], j.dst.row(yy)[j.x0..][0..j.wb]);
+                    }
+                }
+            };
+            const cjob = CJob{ .bp = &bp.pix, .dst = c.dst, .dev = dev, .x0 = x0, .wb = wb };
+            parallel.forEach((dev.h() + BH - 1) / BH, &cjob, CJob.run);
+        } else {
+            var y = dev.y0;
+            while (y < dev.y1) : (y += 1) @memcpy(bp.pix.row(y), c.dst.row(y)[x0..][0..wb]);
+        }
         @memset(bp.slot.dirty[0..dev.h()], 0);
         bp.pix.dirty = bp.slot.dirty[0..dev.h()];
         {
@@ -9076,10 +9132,35 @@ pub const Ctx = struct {
             try c.groupInto(&ogp.pix, m, bbox, res, content, pko);
         }
         const dw = dev.w();
-        for (0..dev.h()) |yi| {
-            if (ogp.pix.dirty) |d| if (d[yi] == 0) continue;
-            const yy = dev.y0 + @as(i32, @intCast(yi));
-            canvas.removeBackdrop(ogp.pix.data[yi * dw * 4 ..][0 .. dw * 4], bp.pix.data[yi * dw * 4 ..][0 .. dw * 4], c.dst.row(yy)[x0..][0..wb]);
+        const dh = dev.h();
+        if (dev.area() >= (1 << 16) and dh >= 64 and parallel.threadCount() > 1) {
+            const BH: usize = 64;
+            const RJob = struct {
+                ogp: *Pixmap,
+                bp: *const Pixmap,
+                dst: *const Pixmap,
+                dev: IRect,
+                x0: usize,
+                wb: usize,
+                dw: usize,
+                fn run(j: *const @This(), bi: usize) void {
+                    const ya = bi * BH;
+                    const yb = @min(j.dev.h(), ya + BH);
+                    for (ya..yb) |yi| {
+                        if (j.ogp.dirty) |d| if (d[yi] == 0) continue;
+                        const yy = j.dev.y0 + @as(i32, @intCast(yi));
+                        canvas.removeBackdrop(j.ogp.data[yi * j.dw * 4 ..][0 .. j.dw * 4], j.bp.data[yi * j.dw * 4 ..][0 .. j.dw * 4], j.dst.row(yy)[j.x0..][0..j.wb]);
+                    }
+                }
+            };
+            const rjob = RJob{ .ogp = &ogp.pix, .bp = &bp.pix, .dst = c.dst, .dev = dev, .x0 = x0, .wb = wb, .dw = dw };
+            parallel.forEach((dh + BH - 1) / BH, &rjob, RJob.run);
+        } else {
+            for (0..dh) |yi| {
+                if (ogp.pix.dirty) |d| if (d[yi] == 0) continue;
+                const yy = dev.y0 + @as(i32, @intCast(yi));
+                canvas.removeBackdrop(ogp.pix.data[yi * dw * 4 ..][0 .. dw * 4], bp.pix.data[yi * dw * 4 ..][0 .. dw * 4], c.dst.row(yy)[x0..][0..wb]);
+            }
         }
         c.compositeTexture(&ogp.pix, Matrix{}, dev, c.gs.ca);
     }
@@ -9460,25 +9541,57 @@ pub const Ctx = struct {
             const mw = region.w();
             const mh = region.h();
             const dirty_rows = gp.pix.dirty;
-            for (0..mh) |yi| {
-                if (!lum and tr == null) {
-                    if (dirty_rows) |dr| if (dr[yi] == 0) continue;
-                }
-                const mrow = mask.data[yi * mw ..][0..mw];
-                const prow = gp.pix.data[yi * mw * 4 ..][0 .. mw * 4];
-                for (mrow, 0..) |*v, xi| {
-                    const p = prow[xi * 4 ..][0..4];
-                    var val: f32 = if (lum)
-                        (0.3 * @as(f32, @floatFromInt(p[0])) + 0.59 * @as(f32, @floatFromInt(p[1])) + 0.11 * @as(f32, @floatFromInt(p[2]))) / 255.0
-                    else
-                        @as(f32, @floatFromInt(p[3])) / 255.0;
-                    if (tr) |f| {
-                        var o: [1]f64 = .{0};
-                        f.eval(&.{val}, &o);
-                        val = @floatCast(o[0]);
+            const MJob = struct {
+                mask: *Mask,
+                pix: *const Pixmap,
+                dirty_rows: ?[]const u8,
+                mw: usize,
+                mh: usize,
+                lum: bool,
+                tr: ?*const function.Function,
+                fn run(j: *const @This(), bi: usize) void {
+                    const BH: usize = 64;
+                    const ya = bi * BH;
+                    const yb = @min(j.mh, ya + BH);
+                    for (ya..yb) |yi| {
+                        if (!j.lum and j.tr == null) {
+                            if (j.dirty_rows) |dr| if (dr[yi] == 0) continue;
+                        }
+                        const mrow = j.mask.data[yi * j.mw ..][0..j.mw];
+                        const prow = j.pix.data[yi * j.mw * 4 ..][0 .. j.mw * 4];
+                        if (j.tr == null) {
+                            if (j.lum) {
+                                for (mrow, 0..) |*v, xi| {
+                                    const p = prow[xi * 4 ..][0..4];
+                                    const val: f32 = (0.3 * @as(f32, @floatFromInt(p[0])) + 0.59 * @as(f32, @floatFromInt(p[1])) + 0.11 * @as(f32, @floatFromInt(p[2]))) / 255.0;
+                                    v.* = to8(val);
+                                }
+                            } else {
+                                for (mrow, 0..) |*v, xi| v.* = prow[xi * 4 + 3];
+                            }
+                        } else {
+                            const f = j.tr.?;
+                            for (mrow, 0..) |*v, xi| {
+                                const p = prow[xi * 4 ..][0..4];
+                                var val: f32 = if (j.lum)
+                                    (0.3 * @as(f32, @floatFromInt(p[0])) + 0.59 * @as(f32, @floatFromInt(p[1])) + 0.11 * @as(f32, @floatFromInt(p[2]))) / 255.0
+                                else
+                                    @as(f32, @floatFromInt(p[3])) / 255.0;
+                                var o: [1]f64 = .{0};
+                                f.eval(&.{val}, &o);
+                                val = @floatCast(o[0]);
+                                v.* = to8(val);
+                            }
+                        }
                     }
-                    v.* = to8(val);
                 }
+            };
+            const mjob = MJob{ .mask = mask, .pix = &gp.pix, .dirty_rows = dirty_rows, .mw = mw, .mh = mh, .lum = lum, .tr = tr };
+            const nb_m = (mh + 63) / 64;
+            if (mw * mh >= (1 << 16) and nb_m > 1 and parallel.threadCount() > 1) {
+                parallel.forEach(nb_m, &mjob, MJob.run);
+            } else {
+                for (0..nb_m) |bi| mjob.run(bi);
             }
         }
         const k = try r.gpa.create(Clip);

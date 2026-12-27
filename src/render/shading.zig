@@ -607,10 +607,47 @@ pub const Inst = struct {
                 const dx = c[2] - c[0];
                 const dy = c[3] - c[1];
                 const den = dx * dx + dy * dy;
-                for (out, 0..) |*o, j| {
-                    const px = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(j)))) + 0.5;
-                    const p = inst.inv.apply(px, py);
-                    var s = if (den > 0) ((p[0] - c[0]) * dx + (p[1] - c[1]) * dy) / den else 0;
+                const inv_den = if (den > 0) 1.0 / den else 0.0;
+                const m = inst.inv;
+                // s(x) = s0 + (x - x0) * ds (lineal en x: 8 píxeles a la vez con SIMD)
+                const px0 = @as(f64, @floatFromInt(x0)) + 0.5;
+                const p0 = m.apply(px0, py);
+                const s0 = ((p0[0] - c[0]) * dx + (p0[1] - c[1]) * dy) * inv_den;
+                const ds = (m.a * dx + m.b * dy) * inv_den;
+                const zero: RF = @splat(0);
+                const one: RF = @splat(1);
+                const scale_lut: RF = @splat(LUT_N - 1);
+                const offs = RF{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                const ds_v: RF = @splat(ds);
+                var jb: usize = 0;
+                while (jb + RL <= out.len) : (jb += RL) {
+                    const base_s: RF = @splat(s0 + @as(f64, @floatFromInt(jb)) * ds);
+                    const sv = base_s + offs * ds_v;
+                    const lt = sv < zero;
+                    const gt = sv > one;
+                    const sc = @max(zero, @min(sv, one));
+                    const fi = sc * scale_lut;
+                    const fl = @floor(fi);
+                    const fr: @Vector(RL, f32) = @floatCast(fi - fl);
+                    inline for (0..RL) |k| {
+                        if ((lt[k] and !sh.extend[0]) or (gt[k] and !sh.extend[1])) {
+                            inst.setBg(&out[jb + k]);
+                        } else {
+                            const idx_l: usize = @intFromFloat(fl[k]);
+                            if (idx_l >= LUT_N - 1) {
+                                const l = sh.lut[LUT_N - 1];
+                                out[jb + k] = .{ l[0], l[1], l[2], 1 };
+                            } else {
+                                const la = sh.lut[idx_l];
+                                const lb = sh.lut[idx_l + 1];
+                                const fv = fr[k];
+                                out[jb + k] = .{ la[0] + (lb[0] - la[0]) * fv, la[1] + (lb[1] - la[1]) * fv, la[2] + (lb[2] - la[2]) * fv, 1 };
+                            }
+                        }
+                    }
+                }
+                for (out[jb..], jb..) |*o, j| {
+                    var s = s0 + @as(f64, @floatFromInt(j)) * ds;
                     if (s < 0) {
                         if (!sh.extend[0]) {
                             inst.setBg(o);
@@ -624,8 +661,17 @@ pub const Inst = struct {
                         }
                         s = 1;
                     }
-                    const rgb = sh.lutAt(sh.domain[0] + s * (sh.domain[1] - sh.domain[0]));
-                    o.* = .{ rgb[0], rgb[1], rgb[2], 1 };
+                    const fi = s * (LUT_N - 1);
+                    const idx_l: usize = @intFromFloat(@floor(fi));
+                    if (idx_l >= LUT_N - 1) {
+                        const l = sh.lut[LUT_N - 1];
+                        o.* = .{ l[0], l[1], l[2], 1 };
+                    } else {
+                        const la = sh.lut[idx_l];
+                        const lb = sh.lut[idx_l + 1];
+                        const fv: f32 = @floatCast(fi - @floor(fi));
+                        o.* = .{ la[0] + (lb[0] - la[0]) * fv, la[1] + (lb[1] - la[1]) * fv, la[2] + (lb[2] - la[2]) * fv, 1 };
+                    }
                 }
             },
             3 => {
@@ -674,7 +720,6 @@ fn radialRow8(inst: *const Inst, py: f64, x0: i32, out: *[RL][4]f32) bool {
     const dr = c[5] - c[2];
     const r0 = c[2];
     const a = cdx * cdx + cdy * cdy - dr * dr;
-    if (@abs(a) < 1e-12) return false;
     var px: RF = undefined;
     inline for (0..RL) |k| px[k] = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(k)))) + 0.5;
     const m = inst.inv;
@@ -686,31 +731,45 @@ fn radialRow8(inst: *const Inst, py: f64, x0: i32, out: *[RL][4]f32) bool {
     const pdy = y - @as(RF, @splat(c[1]));
     const b = pdx * @as(RF, @splat(cdx)) + pdy * @as(RF, @splat(cdy)) + @as(RF, @splat(r0 * dr));
     const cc = pdx * pdx + pdy * pdy - @as(RF, @splat(r0 * r0));
-    const av: RF = @splat(a);
-    const disc = b * b - av * cc;
     const zero: RF = @splat(0);
     const one: RF = @splat(1);
-    const real = notB(disc < zero);
-    const sq = @sqrt(@select(f64, real, disc, zero));
-    const s1 = (b + sq) / av;
-    const s2 = (b - sq) / av;
-    const cand = [2]RF{ @max(s1, s2), @min(s1, s2) };
     var res: RF = zero;
     var done: RB = @splat(false);
-    inline for (cand) |sv| {
+    if (@abs(a) < 1e-12) {
+        // Caso tangente (|c1 - c0| == |r1 - r0|): 2*b*s = cc -> s = cc / (2*b)
+        const b_ok = @abs(b) > @as(RF, @splat(1e-12));
+        const sv = @select(f64, b_ok, cc / (@as(RF, @splat(2.0)) * b), zero);
         const back = @as(RF, @splat(r0)) + sv * @as(RF, @splat(dr)) < zero;
         const lt = sv < zero;
         const gt = sv > one;
-        const mid = andB(notB(lt), notB(gt));
-        var take = mid;
+        var take = andB(notB(lt), notB(gt));
         if (sh.extend[0]) take = orB(take, lt);
         if (sh.extend[1]) take = orB(take, gt);
-        take = andB(andB(take, notB(back)), notB(done));
-        const val = @select(f64, lt, zero, @select(f64, gt, one, sv));
-        res = @select(f64, take, val, res);
-        done = orB(done, take);
+        done = andB(andB(take, notB(back)), b_ok);
+        res = @select(f64, lt, zero, @select(f64, gt, one, sv));
+    } else {
+        const av: RF = @splat(a);
+        const disc = b * b - av * cc;
+        const real = notB(disc < zero);
+        const sq = @sqrt(@select(f64, real, disc, zero));
+        const s1 = (b + sq) / av;
+        const s2 = (b - sq) / av;
+        const cand = [2]RF{ @max(s1, s2), @min(s1, s2) };
+        inline for (cand) |sv| {
+            const back = @as(RF, @splat(r0)) + sv * @as(RF, @splat(dr)) < zero;
+            const lt = sv < zero;
+            const gt = sv > one;
+            const mid = andB(notB(lt), notB(gt));
+            var take = mid;
+            if (sh.extend[0]) take = orB(take, lt);
+            if (sh.extend[1]) take = orB(take, gt);
+            take = andB(andB(take, notB(back)), notB(done));
+            const val = @select(f64, lt, zero, @select(f64, gt, one, sv));
+            res = @select(f64, take, val, res);
+            done = orB(done, take);
+        }
+        done = andB(done, real);
     }
-    done = andB(done, real);
     // lutAt con t = d0 + s*(d1-d0)
     const t0 = sh.domain[0];
     const t1 = sh.domain[1];
@@ -804,15 +863,24 @@ fn evalPoints(sh: *const Shading, pts: []const f64, idx: []const u16, out: [][4]
             out[idx[j]] = .{ rgb[0], rgb[1], rgb[2], 1 };
         }
     } else {
-        var comps: [color.MAX_COMPS]f64 = undefined;
-        for (0..k) |j| {
-            for (sh.funcs, 0..) |f, fi| {
-                if (fi >= color.MAX_COMPS) break;
+        // Evaluar cada función del array por lotes con evalMany (SIMD/JIT) en lugar de 1 píxel a la vez.
+        const nf = @min(sh.funcs.len, color.MAX_COMPS);
+        var comps_all: [128][color.MAX_COMPS]f64 = undefined;
+        var fbuf: [128 * color.MAX_COMPS]f64 = undefined;
+        for (sh.funcs[0..nf], 0..) |f, fi| {
+            if (f.n * k <= fbuf.len) {
+                f.evalMany(pts, fbuf[0 .. f.n * k], k);
+                for (0..k) |j| comps_all[j][fi] = fbuf[j * f.n];
+            } else {
                 var o: [color.MAX_COMPS]f64 = undefined;
-                f.eval(pts[2 * j ..][0..2], o[0..f.n]);
-                comps[fi] = o[0];
+                for (0..k) |j| {
+                    f.eval(pts[2 * j ..][0..2], o[0..f.n]);
+                    comps_all[j][fi] = o[0];
+                }
             }
-            const rgb = sh.cs.toRGB(comps[0..ncs]);
+        }
+        for (0..k) |j| {
+            const rgb = sh.cs.toRGB(comps_all[j][0..ncs]);
             out[idx[j]] = .{ rgb[0], rgb[1], rgb[2], 1 };
         }
     }

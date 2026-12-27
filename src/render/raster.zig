@@ -880,7 +880,44 @@ pub var stat_fills = std.atomic.Value(usize).init(0);
 pub var stat_px = std.atomic.Value(usize).init(0);
 pub var stat_rows = std.atomic.Value(usize).init(0);
 /// Relleno por muestreo del centro de cada píxel: lista de aristas activas por fila.
+/// Para regiones grandes (>= 128K px y >= 64 filas), reparte por bandas de 64 filas en paralelo
+/// (cada fila se evalúa igual con cy = y + 0.5: bit a bit idéntico a un solo hilo).
 fn fillCenter(gpa_in: std.mem.Allocator, edges: *const Edges, rule: FillRule, region: IRect, sink: anytype) !void {
+    const h = region.h();
+    if (region.area() >= (1 << 17) and h >= 64 and parallel.threadCount() > 1) {
+        const BH: usize = 64;
+        const nb = (h + BH - 1) / BH;
+        const hg = @import("../heap.zig").gpa;
+        var buckets: ?BandBuckets = if (edges.lines.items.len > SMALL_EDGES and edges.lines.items.len *| nb >= 65536)
+            BandBuckets.init(hg, edges, region, BH) catch null
+        else
+            null;
+        defer if (buckets) |*bk| bk.deinit(hg);
+        const Ctx = struct {
+            gpa: std.mem.Allocator,
+            edges: *const Edges,
+            buckets: ?*const BandBuckets,
+            rule: FillRule,
+            region: IRect,
+            sink: @TypeOf(sink),
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(c: *@This(), i: usize) void {
+                const y0 = c.region.y0 + @as(i32, @intCast(i * BH));
+                const y1 = @min(c.region.y1, y0 + @as(i32, @intCast(BH)));
+                const sub = IRect{ .x0 = c.region.x0, .y0 = y0, .x1 = c.region.x1, .y1 = y1 };
+                const idxs = if (c.buckets) |bk| bk.band(i) else null;
+                fillCenterSerial(c.gpa, c.edges, idxs, c.rule, sub, c.sink) catch c.failed.store(true, .monotonic);
+            }
+        };
+        var ctx = Ctx{ .gpa = hg, .edges = edges, .buckets = if (buckets) |*bk| bk else null, .rule = rule, .region = region, .sink = sink };
+        parallel.forEach(nb, &ctx, Ctx.run);
+        if (ctx.failed.load(.monotonic)) return error.OutOfMemory;
+        return;
+    }
+    return fillCenterSerial(gpa_in, edges, null, rule, region, sink);
+}
+
+fn fillCenterSerial(gpa_in: std.mem.Allocator, edges: *const Edges, indices: ?[]const u32, rule: FillRule, region: IRect, sink: anytype) !void {
     // (contadores solo con ZPDF_PROF: compartidos entre hilos, cuestan más que un relleno pequeño)
     var npx: usize = 0;
     defer if (stat_on) {
@@ -888,9 +925,12 @@ fn fillCenter(gpa_in: std.mem.Allocator, edges: *const Edges, rule: FillRule, re
         _ = stat_rows.fetchAdd(@intCast(region.h()), .monotonic);
         _ = stat_px.fetchAdd(npx, .monotonic);
     };
-    if (edges.lines.items.len <= SMALL_EDGES) {
+    if (indices == null and edges.lines.items.len <= SMALL_EDGES) {
         npx = fillCenterSmall(edges, rule, region, sink);
         return;
+    }
+    if (indices) |ix| {
+        if (ix.len == 0) return;
     }
     // rellenos pequeños (lo normal): memoria de la pila
     // (construido en su sitio, sin copiar el búfer)
@@ -899,20 +939,39 @@ fn fillCenter(gpa_in: std.mem.Allocator, edges: *const Edges, rule: FillRule, re
     if (std.debug.runtime_safety) sfa.get_called = false;
     const gpa = sfa.get();
     const L = edges.lines.items;
-    // aristas no horizontales ordenadas por su y mínima
+    const fy0: f32 = @as(f32, @floatFromInt(region.y0)) + 0.5;
+    const fy1: f32 = @as(f32, @floatFromInt(region.y1)) - 0.5;
+    // aristas no horizontales ordenadas por su y mínima (filtradas a la banda)
     const Ed = struct { ymin: f32, ymax: f32, x0: f32, dxdy: f32, dir: i32 };
     var es: std.ArrayList(Ed) = .empty;
     defer es.deinit(gpa);
-    try es.ensureTotalCapacity(gpa, L.len);
-    for (L) |l| {
-        if (l.y0 == l.y1) continue;
-        const up = l.y0 < l.y1;
-        const ya = if (up) l.y0 else l.y1;
-        const yb = if (up) l.y1 else l.y0;
-        const xa = if (up) l.x0 else l.x1;
-        const xb = if (up) l.x1 else l.x0;
-        es.appendAssumeCapacity(.{ .ymin = ya, .ymax = yb, .x0 = xa, .dxdy = (xb - xa) / (yb - ya), .dir = if (up) 1 else -1 });
+    const n_in = if (indices) |ix| ix.len else L.len;
+    try es.ensureTotalCapacity(gpa, n_in);
+    if (indices) |ix| {
+        for (ix) |ei| {
+            const l = L[ei];
+            if (l.y0 == l.y1) continue;
+            const up = l.y0 < l.y1;
+            const ya = if (up) l.y0 else l.y1;
+            const yb = if (up) l.y1 else l.y0;
+            if (yb <= fy0 or ya > fy1) continue;
+            const xa = if (up) l.x0 else l.x1;
+            const xb = if (up) l.x1 else l.x0;
+            es.appendAssumeCapacity(.{ .ymin = ya, .ymax = yb, .x0 = xa, .dxdy = (xb - xa) / (yb - ya), .dir = if (up) 1 else -1 });
+        }
+    } else {
+        for (L) |l| {
+            if (l.y0 == l.y1) continue;
+            const up = l.y0 < l.y1;
+            const ya = if (up) l.y0 else l.y1;
+            const yb = if (up) l.y1 else l.y0;
+            if (yb <= fy0 or ya > fy1) continue;
+            const xa = if (up) l.x0 else l.x1;
+            const xb = if (up) l.x1 else l.x0;
+            es.appendAssumeCapacity(.{ .ymin = ya, .ymax = yb, .x0 = xa, .dxdy = (xb - xa) / (yb - ya), .dir = if (up) 1 else -1 });
+        }
     }
+    if (es.items.len < 2) return;
     std.mem.sort(Ed, es.items, {}, struct {
         fn lt(_: void, a: Ed, b: Ed) bool {
             return a.ymin < b.ymin;
@@ -1656,14 +1715,31 @@ pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f
     if (region.isEmpty()) return;
     const w = region.w();
     const h = region.h();
+    const nverbs = path.verbs.items.len;
+    // Trazos finos dispersos en lienzos grandes (p. ej. líneas diagonales a 4000×4000 px):
+    // acumular muestras en una lista compacta (~100 KB) evita reservar y poner a cero 64 MB.
+    if (nverbs < THIN_PAR_MIN and w * h > 65536) {
+        if (try thinStrokeSparse(gpa, path, m, w_dev, cap, region, sink)) return;
+    }
     const acc = try gpa.alloc(f32, w * h);
     defer gpa.free(acc);
-    @memset(acc, 0);
+    if (w * h >= (1 << 18) and parallel.threadCount() > 1) {
+        const CH: usize = 1 << 16;
+        const ZJob = struct {
+            buf: []f32,
+            fn run(j: *const @This(), ci: usize) void {
+                const a = ci * CH;
+                const b = @min(j.buf.len, a + CH);
+                @memset(j.buf[a..b], 0);
+            }
+        };
+        const zjob = ZJob{ .buf = acc };
+        parallel.forEach((acc.len + CH - 1) / CH, &zjob, ZJob.run);
+    } else @memset(acc, 0);
     const rows = try gpa.alloc(u8, h);
     defer gpa.free(rows);
     @memset(rows, 0);
     const base = ThinAcc{ .acc = acc, .rows = rows, .w = w, .h = h, .x0 = @floatFromInt(region.x0), .y0 = @floatFromInt(region.y0), .wd = w_dev, .cap = cap, .band_lo = 0, .band_hi = @floatFromInt(h) };
-    const nverbs = path.verbs.items.len;
     const crowded = blk: {
         if (nverbs < THIN_PAR_MIN) break :blk false;
         var ds = DirStats{};
@@ -1734,6 +1810,239 @@ pub fn thinStroke(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f
 
 /// Verbos como mínimo para repartir thinStroke en bandas; tamaño de trozo y de banda.
 const THIN_PAR_MIN = 16384;
+
+/// Acumulación dispersa para `thinStroke` cuando el lienzo es grande y hay pocos verbos.
+/// Agrupa las muestras por fila en O(N + h) preservando el orden original de suma (idéntico bit a bit
+/// a la matriz densa) y evita reservar/poner a cero decenas de megabytes. Devuelve `false` si la
+/// cantidad de muestras supera el límite y conviene pasar al camino denso.
+fn thinStrokeSparse(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev: f64, cap: Cap, region: IRect, sink: anytype) !bool {
+    const w = region.w();
+    const h = region.h();
+    const max_samples: usize = @min(w * h / 4, 524288);
+    const Sample = struct { x: u32, y: u32, ink: f32 };
+    const Entry = struct { x: u32, ink: f32 };
+
+    const Acc = struct {
+        gpa: std.mem.Allocator,
+        samples: std.ArrayList(Sample),
+        max_samples: usize,
+        overflow: bool = false,
+        oom: bool = false,
+        w: usize,
+        h: usize,
+        x0: f64,
+        y0: f64,
+        wd: f64,
+        cap: Cap,
+
+        inline fn push(a: *@This(), ix: usize, iy: usize, ink: f32) void {
+            if (!(ink > 0) or a.overflow or a.oom) return;
+            const ux: u32 = @intCast(ix);
+            const uy: u32 = @intCast(iy);
+            const items = a.samples.items;
+            if (items.len > 0) {
+                const last = &items[items.len - 1];
+                if (last.x == ux and last.y == uy) {
+                    last.ink += ink;
+                    return;
+                }
+            }
+            if (items.len >= a.max_samples) {
+                a.overflow = true;
+                return;
+            }
+            a.samples.append(a.gpa, .{ .x = ux, .y = uy, .ink = ink }) catch {
+                a.oom = true;
+            };
+        }
+
+        fn dot(a: *@This(), cx: f64, cy: f64) void {
+            if (a.cap != .round or !(a.wd > 0) or !std.math.isFinite(cx) or !std.math.isFinite(cy)) return;
+            const rad = a.wd * 0.5;
+            const lx = cx - a.x0;
+            const ly = cy - a.y0;
+            const x_min = lx - rad;
+            const x_max = lx + rad;
+            const y_min = ly - rad;
+            const y_max = ly + rad;
+            const wf: f64 = @floatFromInt(a.w);
+            const hf: f64 = @floatFromInt(a.h);
+            if (x_max <= 0 or y_max <= 0 or x_min >= wf or y_min >= hf) return;
+            const ix0: usize = @intFromFloat(@max(0.0, @floor(x_min)));
+            const ix1: usize = @intFromFloat(@min(wf - 1.0, @floor(x_max)));
+            const iy0: usize = @intFromFloat(@max(0.0, @floor(y_min)));
+            const iy1: usize = @intFromFloat(@min(hf - 1.0, @floor(y_max)));
+            const area = std.math.pi * rad * rad;
+            const inv_d = 1.0 / a.wd;
+            var iy = iy0;
+            while (iy <= iy1) : (iy += 1) {
+                const fy: f64 = @floatFromInt(iy);
+                const oy = (@min(fy + 1.0, y_max) - @max(fy, y_min)) * inv_d;
+                if (!(oy > 0)) continue;
+                var ix = ix0;
+                while (ix <= ix1) : (ix += 1) {
+                    const fx: f64 = @floatFromInt(ix);
+                    const ox = (@min(fx + 1.0, x_max) - @max(fx, x_min)) * inv_d;
+                    if (!(ox > 0)) continue;
+                    a.push(ix, iy, @floatCast(area * ox * oy));
+                    if (a.overflow or a.oom) return;
+                }
+            }
+        }
+
+        fn seg(a: *@This(), ax: f64, ay: f64, bx: f64, by: f64) void {
+            if (a.overflow or a.oom) return;
+            const dx = bx - ax;
+            const dy = by - ay;
+            const len = @sqrt(dx * dx + dy * dy);
+            if (!(len > 0) or !std.math.isFinite(len)) return;
+            const wf: f64 = @floatFromInt(a.w);
+            const hf: f64 = @floatFromInt(a.h);
+            const lx = @min(ax, bx) - a.x0;
+            const hx = @max(ax, bx) - a.x0;
+            const ly = @min(ay, by) - a.y0;
+            const hy = @max(ay, by) - a.y0;
+            if (hx < 0 or hy < 0 or lx >= wf or ly >= hf) return;
+            const n: usize = @intFromFloat(@min(@ceil(len * 2), 1e6));
+            const nn = @max(n, 1);
+            const ink: f32 = @floatCast(a.wd * len / @as(f64, @floatFromInt(nn)));
+            if (!(ink > 0)) return;
+            const inv = 1.0 / @as(f64, @floatFromInt(nn));
+            var k: usize = 0;
+            while (k < nn) : (k += 1) {
+                const tt = (@as(f64, @floatFromInt(k)) + 0.5) * inv;
+                const px = ax + dx * tt - a.x0;
+                const py = ay + dy * tt - a.y0;
+                if (px < 0 or py < 0 or px >= wf or py >= hf) continue;
+                const ix: usize = @intFromFloat(px);
+                const iy: usize = @intFromFloat(py);
+                a.push(ix, iy, ink);
+                if (a.overflow or a.oom) return;
+            }
+        }
+    };
+
+    var a = Acc{
+        .gpa = gpa,
+        .samples = .empty,
+        .max_samples = max_samples,
+        .w = w,
+        .h = h,
+        .x0 = @floatFromInt(region.x0),
+        .y0 = @floatFromInt(region.y0),
+        .wd = w_dev,
+        .cap = cap,
+    };
+    defer a.samples.deinit(gpa);
+
+    const pts = path.pts.items;
+    var pi: usize = 0;
+    var cur: [2]f64 = .{ 0, 0 };
+    var start: [2]f64 = .{ 0, 0 };
+    var has_seg = false;
+    var saw_zero = false;
+    for (path.verbs.items) |v| {
+        if (a.overflow or a.oom) break;
+        switch (v) {
+            .move => {
+                if (saw_zero and !has_seg) a.dot(cur[0], cur[1]);
+                cur = m.apply(pts[pi][0], pts[pi][1]);
+                start = cur;
+                pi += 1;
+                has_seg = false;
+                saw_zero = false;
+            },
+            .line => {
+                const q = m.apply(pts[pi][0], pts[pi][1]);
+                pi += 1;
+                if (q[0] == cur[0] and q[1] == cur[1]) {
+                    saw_zero = true;
+                } else {
+                    has_seg = true;
+                    a.seg(cur[0], cur[1], q[0], q[1]);
+                }
+                cur = q;
+            },
+            .curve => {
+                const p1 = m.apply(pts[pi][0], pts[pi][1]);
+                const p2 = m.apply(pts[pi + 1][0], pts[pi + 1][1]);
+                const p3 = m.apply(pts[pi + 2][0], pts[pi + 2][1]);
+                pi += 3;
+                has_seg = true;
+                const est = @sqrt((p1[0] - cur[0]) * (p1[0] - cur[0]) + (p1[1] - cur[1]) * (p1[1] - cur[1])) +
+                    @sqrt((p2[0] - p1[0]) * (p2[0] - p1[0]) + (p2[1] - p1[1]) * (p2[1] - p1[1])) +
+                    @sqrt((p3[0] - p2[0]) * (p3[0] - p2[0]) + (p3[1] - p2[1]) * (p3[1] - p2[1]));
+                const ns: usize = @intFromFloat(std.math.clamp(@ceil(est / 2), 1, 256));
+                var prev = cur;
+                for (1..ns + 1) |k| {
+                    const u = @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(ns));
+                    const mu = 1 - u;
+                    const ca = mu * mu * mu;
+                    const cb = 3 * mu * mu * u;
+                    const cc = 3 * mu * u * u;
+                    const cd = u * u * u;
+                    const q = [2]f64{ ca * cur[0] + cb * p1[0] + cc * p2[0] + cd * p3[0], ca * cur[1] + cb * p1[1] + cc * p2[1] + cd * p3[1] };
+                    a.seg(prev[0], prev[1], q[0], q[1]);
+                    if (a.overflow or a.oom) break;
+                    prev = q;
+                }
+                cur = p3;
+            },
+            .close => {
+                if (cur[0] == start[0] and cur[1] == start[1] and !has_seg) {
+                    saw_zero = true;
+                } else {
+                    has_seg = true;
+                    a.seg(cur[0], cur[1], start[0], start[1]);
+                }
+                cur = start;
+            },
+        }
+    }
+    if (!a.overflow and !a.oom and saw_zero and !has_seg) a.dot(cur[0], cur[1]);
+    if (a.oom) return error.OutOfMemory;
+    if (a.overflow) return false;
+    if (a.samples.items.len == 0) return true;
+
+    const counts = try gpa.alloc(u32, h + 1);
+    defer gpa.free(counts);
+    @memset(counts, 0);
+    for (a.samples.items) |s| counts[s.y + 1] += 1;
+    for (1..h + 1) |i| counts[i] += counts[i - 1];
+
+    const bucketed = try gpa.alloc(Entry, a.samples.items.len);
+    defer gpa.free(bucketed);
+    const cur_pos = try gpa.alloc(u32, h);
+    defer gpa.free(cur_pos);
+    @memcpy(cur_pos, counts[0..h]);
+    for (a.samples.items) |s| {
+        const idx = cur_pos[s.y];
+        bucketed[idx] = .{ .x = s.x, .ink = s.ink };
+        cur_pos[s.y] = idx + 1;
+    }
+
+    const row_acc = try gpa.alloc(f32, w);
+    defer gpa.free(row_acc);
+    for (0..h) |y| {
+        const lo = counts[y];
+        const hi = counts[y + 1];
+        if (lo == hi) continue;
+        const slice = bucketed[lo..hi];
+        var x0: usize = slice[0].x;
+        var x1: usize = slice[0].x;
+        for (slice[1..]) |e| {
+            if (e.x < x0) x0 = e.x;
+            if (e.x > x1) x1 = e.x;
+        }
+        const len = x1 - x0 + 1;
+        const buf = row_acc[0..len];
+        @memset(buf, 0);
+        for (slice) |e| buf[e.x - x0] += e.ink;
+        for (buf) |*v| v.* = @min(1.0, v.*);
+        sink.span(region.y0 + @as(i32, @intCast(y)), region.x0 + @as(i32, @intCast(x0)), buf);
+    }
+    return true;
+}
 pub const THIN_CHUNK = 512;
 const THIN_BH = 16;
 

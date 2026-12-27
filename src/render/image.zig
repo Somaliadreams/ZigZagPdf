@@ -258,22 +258,48 @@ fn fillStencil(c: *interp.Ctx, sh: *const ImgShader, dev: IRect, edges: *raster.
     };
     k.* = .{ .mask = m };
     const w = dev.w();
+    const h = dev.h();
     const old = c.gs.clip;
-    var y = dev.y0;
-    while (y < dev.y1) : (y += 1) {
-        const row = m.data[@as(usize, @intCast(y - dev.y0)) * w ..][0..w];
-        var i: usize = 0;
-        while (i < w) {
+    const BH: usize = 32;
+    const nb = (h + BH - 1) / BH;
+    const Job = struct {
+        sh: *const ImgShader,
+        m: *canvas.Mask,
+        old: ?*const canvas.Mask,
+        dev: IRect,
+        fn run(j: *const @This(), bi: usize) void {
+            const wm = j.dev.w();
+            const ya = bi * BH;
+            const yb = @min(j.dev.h(), ya + BH);
             var buf: [256][4]f32 = undefined;
-            const n = @min(buf.len, w - i);
-            const x0 = dev.x0 + @as(i32, @intCast(i));
-            sh.shader().row(y, x0, buf[0..n]);
-            for (row[i..][0..n], buf[0..n], 0..) |*v, px, q| {
-                const o: f32 = if (old) |ok| @floatFromInt(ok.mask.at(x0 + @as(i32, @intCast(q)), y)) else 255;
-                v.* = @intFromFloat(std.math.clamp(px[3] * o + 0.5, 0, 255));
+            for (ya..yb) |yi| {
+                const y = j.dev.y0 + @as(i32, @intCast(yi));
+                const row = j.m.data[yi * wm ..][0..wm];
+                var i: usize = 0;
+                while (i < wm) {
+                    const n = @min(buf.len, wm - i);
+                    const x0 = j.dev.x0 + @as(i32, @intCast(i));
+                    j.sh.shader().row(y, x0, buf[0..n]);
+                    if (j.old) |ok| {
+                        for (row[i..][0..n], buf[0..n], 0..) |*v, px, q| {
+                            const o: f32 = @floatFromInt(ok.at(x0 + @as(i32, @intCast(q)), y));
+                            v.* = @intFromFloat(std.math.clamp(px[3] * o + 0.5, 0, 255));
+                        }
+                    } else {
+                        for (row[i..][0..n], buf[0..n]) |*v, px| {
+                            v.* = @intFromFloat(std.math.clamp(px[3] * 255.0 + 0.5, 0, 255));
+                        }
+                    }
+                    i += n;
+                }
             }
-            i += n;
         }
+    };
+    const job = Job{ .sh = sh, .m = m, .old = if (old) |ok| ok.mask else null, .dev = dev };
+    if (w * h >= (1 << 16) and nb > 1 and parallel.threadCount() > 1) {
+        parallel.forEach(nb, &job, Job.run);
+    } else {
+        for (0..nb) |bi| job.run(bi);
     }
     const box = c.gs.clip_box;
     c.gs.clip = k;
