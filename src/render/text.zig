@@ -1903,6 +1903,8 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
                 const bw = bb.w();
                 const bh = bb.h();
                 if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM) break :blk null;
+                if (r.t3_left == 0) break :blk null;
+                r.t3_left -= 1;
                 var pix = try canvas.Pixmap.init(r.gpa, bb);
                 defer pix.deinit(r.gpa);
                 var sub = interp.Ctx.init(r, &pix, f.t3_res orelse c.res, qm);
@@ -1953,6 +1955,8 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
     }
     var sub = interp.Ctx.init(r, c.dst, f.t3_res orelse c.res, m);
     defer sub.finish();
+    if (r.t3_left == 0) return;
+    r.t3_left -= 1;
     sub.gs = c.childState();
     sub.gs.ctm = m;
     sub.t3_depth = c.t3_depth + 1;

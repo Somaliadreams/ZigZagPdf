@@ -267,6 +267,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
             return .{ s.dec[0] + @as(f64, @floatFromInt(xv)) * s.sx, s.dec[2] + @as(f64, @floatFromInt(yv)) * s.sy };
         }
     };
+    const MAX_MESH_VERTS: usize = 32_000_000;
     const rd = Rd{ .br = &br, .bpcoord = bpcoord, .bpcomp = bpcomp, .ncomp = ncomp, .dec = dec[0..nd], .sx = sx, .sy = sy, .kmax = kmax, .sh = sh };
     var tris: std.ArrayList(Vertex) = .empty;
     switch (sh.kind) {
@@ -276,6 +277,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
             var cc: Vertex = undefined;
             var have: usize = 0;
             while (true) {
+                if (tris.items.len + 3 > MAX_MESH_VERTS) break;
                 const flag = br.read(bpflag) orelse break;
                 const v = rd.vertex() orelse break;
                 br.alignByte();
@@ -305,9 +307,14 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
         },
         5 => {
             const vpr: usize = @intCast(std.math.clamp(doc.getInt(d, "VerticesPerRow", 2), 2, 1 << 24));
-            const bits_v = 2 * bpcoord + @as(u32, @intCast(ncomp)) * bpcomp;
-            const rows = (data.len * 8) / (bits_v * vpr);
-            const total = rows * vpr;
+            const bits_v: u64 = 2 * @as(u64, bpcoord) + @as(u64, ncomp) * @as(u64, bpcomp);
+            if (bits_v == 0) return error.Bad;
+            const denom: u64 = bits_v *| @as(u64, vpr);
+            if (denom == 0) return error.Bad;
+            const rows: u64 = (@as(u64, data.len) *| 8) / denom;
+            const total_u64: u64 = rows *| @as(u64, vpr);
+            if (total_u64 > MAX_MESH_VERTS) return error.Bad;
+            const total: usize = @intCast(total_u64);
             const out = try alloc.alloc(Vertex, total);
             // cada vértice ocupa bits_v bits: se leen por tramos en paralelo
             const Job = struct {
@@ -325,7 +332,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                     for (a..b) |i| j.out[i] = lrd.vertex() orelse Vertex{ .x = 0, .y = 0, .c = .{ 0, 0, 0 } };
                 }
             };
-            const job = Job{ .rd = &rd, .data = data, .bits_v = bits_v, .out = out };
+            const job = Job{ .rd = &rd, .data = data, .bits_v = @intCast(bits_v), .out = out };
             parallel.forEach((total + Job.STEP - 1) / Job.STEP, &job, Job.run);
             sh.lattice_w = vpr;
             return out;
@@ -336,6 +343,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
             var cl: [4][4]f32 = undefined;
             var have = false;
             patches: while (true) {
+                if (tris.items.len + 384 > MAX_MESH_VERTS) break :patches;
                 const flag = br.read(bpflag) orelse break :patches;
                 var np: [16][2]f64 = undefined;
                 var nc: [4][4]f32 = undefined;

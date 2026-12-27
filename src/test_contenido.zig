@@ -946,3 +946,78 @@ test "adversarial: DAG exponencial de patrones anidados termina acotado por patt
     defer gpa.free(img);
     try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
 }
+
+test "regresión: SMask de luminosidad con malla Tipo 4 y /TR multi-salida no deja página en blanco" {
+    // Malla Tipo 4 (obj 5): 2 triángulos blancos que cubren [0,600]x[0,600] (24 bytes)
+    const mesh =
+        "<</ShadingType 4/ColorSpace/DeviceGray/BitsPerFlag 8/BitsPerCoordinate 8/BitsPerComponent 8" ++
+        "/Decode[0 600 0 600 0 1]/Length 24>>\nstream\n" ++
+        "\x00\x00\x00\xff\x00\xff\x00\xff\x00\xff\xff\xff" ++
+        "\x00\x00\x00\xff\x00\xff\xff\xff\x00\x00\xff\xff" ++
+        "\nendstream";
+    // Grupo /G de la SMask (obj 6) que solo dibuja la malla
+    const form =
+        "<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/CS/DeviceRGB/I true>>" ++
+        "/Resources<</Shading<</Sh 5 0 R>>>>/Length 6>>\nstream\n/Sh sh\nendstream";
+    // /TR con 4 salidas (obj 7): identidad en la 1.ª salida, verifica que maskVal no desborda [1]f64
+    const tr = "<</FunctionType 2/Domain[0 1]/C0[0 0 0 0]/C1[1 1 1 1]/N 1>>";
+    var d = Doc{};
+    try d.add("/GS1 gs 1 0 0 rg 0 0 600 600 re f\n", .{});
+    const img = try d.check("/ExtGState<</GS1<</SMask<</Type/Mask/S/Luminosity/G 6 0 R/TR 7 0 R>>>>>>", "", &.{ mesh, form, tr });
+    defer gpa.free(img);
+    try expectRgb(img, 100, 100, .{ 255, 0, 0 });
+}
+
+test "conformidad y adversarial: OCMD /VE (/Not, /And, /Or) y DAG cíclico 8^16" {
+    // obj 5 = OCG_ON, obj 6 = OCG_OFF, obj 7 = OCMD [/Not 5], obj 8 = OCMD [/And 5 [/Not 6]],
+    // obj 9 = VE cíclica de 8 ramas a sí misma, obj 10 = OCMD con /VE 9 0 R
+    const ocg_on = "<</Type/OCG/Name(On)>>";
+    const ocg_off = "<</Type/OCG/Name(Off)>>";
+    const ocmd_hide = "<</Type/OCMD/VE[/Not 5 0 R]>>";
+    const ocmd_show = "<</Type/OCMD/VE[/And 5 0 R[/Not 6 0 R]]>>";
+    const ve_cycle = "[/And 9 0 R 9 0 R 9 0 R 9 0 R 9 0 R 9 0 R 9 0 R 9 0 R]";
+    const ocmd_cycle = "<</Type/OCMD/VE 9 0 R>>";
+    var d = Doc{};
+    // Fondo verde bajo ocmd_show (visible), encima cuadrado azul bajo ocmd_hide (oculto por /Not OCG_ON),
+    // más bloque bajo ocmd_cycle (no debe colgarse).
+    try d.add("/OC /P1 BDC 0 1 0 rg 0 0 600 600 re f EMC\n", .{});
+    try d.add("/OC /P0 BDC 0 0 1 rg 0 0 600 600 re f EMC\n", .{});
+    try d.add("/OC /P2 BDC 0 0 0 rg 0 0 10 10 re f EMC\n", .{});
+    const img = try d.check(
+        "/Properties<</P0 7 0 R/P1 8 0 R/P2 10 0 R>>",
+        "/OCProperties<</OCGs[5 0 R 6 0 R]/D<</OFF[6 0 R]>>>>",
+        &.{ ocg_on, ocg_off, ocmd_hide, ocmd_show, ve_cycle, ocmd_cycle },
+    );
+    defer gpa.free(img);
+    try expectRgb(img, 100, 100, .{ 0, 255, 0 });
+}
+
+test "adversarial: pila q/Q por encima de MAX_Q_DEPTH mantiene el equilibrio sin OOM" {
+    var d = Doc{};
+    try d.add("1 0 0 rg\n", .{});
+    for (0..5000) |_| try d.add("q ", .{});
+    try d.add("0 1 0 rg\n", .{});
+    for (0..5000) |_| try d.add("Q ", .{});
+    try d.add("0 0 600 600 re f\n", .{});
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    try expectRgb(img, 100, 100, .{ 255, 0, 0 });
+}
+
+test "adversarial: DAG exponencial en fuentes Type 3 termina acotado por t3_left" {
+    // 4 niveles de Type 3 donde cada glifo 'a' emite 60 glifos del nivel siguiente (60^4 = 12,96M)
+    const cp0 = "<</Length 32>>\nstream\n10 0 d0 1 0 0 rg 0 0 10 10 re f \nendstream";
+    const call = "10 0 d0 BT /F 1 Tf (" ++ ("a" ** 60) ++ ") Tj ET";
+    const cp_call = try std.fmt.allocPrint(gpa, "<</Length {d}>>\nstream\n{s}\nendstream", .{ call.len, call });
+    defer gpa.free(cp_call);
+    // obj 5 = cp0, obj 6 = cp_call, obj 7 = F0, obj 8 = F1, obj 9 = F2, obj 10 = F3
+    const f0 = "<</Type/Font/Subtype/Type3/FontBBox[0 0 10 10]/FontMatrix[0.1 0 0 0.1 0 0]/CharProcs<</a 5 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>/FirstChar 97/LastChar 97/Widths[10]>>";
+    const f1 = "<</Type/Font/Subtype/Type3/FontBBox[0 0 10 10]/FontMatrix[0.1 0 0 0.1 0 0]/Resources<</Font<</F 7 0 R>>>>/CharProcs<</a 6 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>/FirstChar 97/LastChar 97/Widths[10]>>";
+    const f2 = "<</Type/Font/Subtype/Type3/FontBBox[0 0 10 10]/FontMatrix[0.1 0 0 0.1 0 0]/Resources<</Font<</F 8 0 R>>>>/CharProcs<</a 6 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>/FirstChar 97/LastChar 97/Widths[10]>>";
+    const f3 = "<</Type/Font/Subtype/Type3/FontBBox[0 0 10 10]/FontMatrix[0.1 0 0 0.1 0 0]/Resources<</Font<</F 9 0 R>>>>/CharProcs<</a 6 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>/FirstChar 97/LastChar 97/Widths[10]>>";
+    var d = Doc{};
+    try d.add("BT /F3 10 Tf 10 10 Td (" ++ ("a" ** 10) ++ ") Tj ET\n", .{});
+    const img = try d.check("/Font<</F3 10 0 R>>", "", &.{ cp0, cp_call, f0, f1, f2, f3 });
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}
