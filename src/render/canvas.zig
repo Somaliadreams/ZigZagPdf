@@ -738,15 +738,78 @@ pub const FillSink = struct {
 
     /// Tramo de cobertura 1. Devuelve false si no hay camino rápido (usar span).
     pub fn canFull(self: *const FillSink) bool {
-        return self.paint == .solid and self.alpha >= 1 and self.clip == null and self.clip_rect == null and self.smask == null and self.blend == .normal and self.dst.fdata == null;
+        return self.paint == .solid and self.alpha >= 1 and self.clip == null and self.smask == null and self.blend == .normal and self.dst.fdata == null and (self.clip_rect == null or !self.dst.dither);
     }
     pub fn spanFull(self: *const FillSink, y: i32, x0_in: i32, n_in: usize) bool {
         if (!self.canFull()) return false;
         if (y < self.dst.r.y0 or y >= self.dst.r.y1) return true;
-        const xa = @max(x0_in, self.dst.r.x0);
-        const xb = @min(x0_in + @as(i32, @intCast(n_in)), self.dst.r.x1);
+        var xa = @max(x0_in, self.dst.r.x0);
+        var xb = @min(x0_in + @as(i32, @intCast(n_in)), self.dst.r.x1);
         if (xb <= xa) return true;
         const c = self.paint.solid;
+        if (self.clip_rect) |cr| {
+            const fy: f64 = @floatFromInt(y);
+            if (self.clip_rect_center) {
+                const cy = fy + 0.5;
+                if (!(cy >= cr.y0 and cy < cr.y1)) return true;
+                const xaf: f64 = @floatFromInt(xa);
+                const xbf: f64 = @floatFromInt(xb);
+                const lx: i32 = @intFromFloat(std.math.clamp(@ceil(cr.x0 - 0.5), xaf, xbf));
+                const rx: i32 = @intFromFloat(std.math.clamp(@ceil(cr.x1 - 0.5), xaf, xbf));
+                xa = lx;
+                xb = rx;
+                if (xb <= xa) return true;
+            } else {
+                const cy_f = std.math.clamp(@min(fy + 1.0, cr.y1) - @max(fy, cr.y0), 0.0, 1.0);
+                if (!(cy_f > 0.0)) return true;
+                if (cy_f < 1.0) {
+                    // Solo las 2 filas de borde vertical del recorte rectangular: delegar a span.
+                    const ones = [_]f32{1.0} ** 512;
+                    var cur = xa;
+                    while (cur < xb) {
+                        const m: usize = @min(ones.len, @as(usize, @intCast(xb - cur)));
+                        self.span(y, cur, ones[0..m]);
+                        cur += @intCast(m);
+                    }
+                    return true;
+                }
+                const xaf: f64 = @floatFromInt(xa);
+                const xbf: f64 = @floatFromInt(xb);
+                if (!(cr.x1 > xaf and cr.x0 < xbf)) return true;
+                const ix0: i32 = @intFromFloat(std.math.clamp(@ceil(cr.x0), xaf, xbf));
+                const ix1: i32 = @intFromFloat(std.math.clamp(@floor(cr.x1), xaf, xbf));
+                const row_all = self.dst.row(y);
+                // Borde izquierdo parcial (máximo 1 píxel)
+                const lx_f = @floor(cr.x0);
+                var painted_l: ?i32 = null;
+                if (lx_f >= xaf and lx_f < xbf) {
+                    const px_l: i32 = @intFromFloat(lx_f);
+                    if (px_l < ix0) {
+                        var a1 = [1]f32{rectCovAt(cr, false, px_l, y)};
+                        if (a1[0] > 0) {
+                            const off_l: usize = @intCast((px_l - self.dst.r.x0) * 4);
+                            compositeSolid(row_all[off_l .. off_l + 4], c, &a1, .normal);
+                        }
+                        painted_l = px_l;
+                    }
+                }
+                // Borde derecho parcial (máximo 1 píxel)
+                const rx_f = @floor(cr.x1);
+                if (rx_f >= xaf and rx_f < xbf) {
+                    const px_r: i32 = @intFromFloat(rx_f);
+                    if (px_r >= ix1 and (painted_l == null or painted_l.? != px_r)) {
+                        var a1 = [1]f32{rectCovAt(cr, false, px_r, y)};
+                        if (a1[0] > 0) {
+                            const off_r: usize = @intCast((px_r - self.dst.r.x0) * 4);
+                            compositeSolid(row_all[off_r .. off_r + 4], c, &a1, .normal);
+                        }
+                    }
+                }
+                if (ix1 <= ix0) return true;
+                xa = ix0;
+                xb = ix1;
+            }
+        }
         const off: usize = @intCast((xa - self.dst.r.x0) * 4);
         const n: usize = @intCast(xb - xa);
         const bytes = self.dst.row(y)[off .. off + n * 4];
@@ -946,4 +1009,33 @@ test "Pixmap.fill admite búfer vacío y desalineado" {
     unaligned.fill(.{ 10, 20, 30, 255 });
     try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 255 }, unaligned.data[0..4]);
     try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 255 }, unaligned.data[12..16]);
+}
+
+test "FillSink.spanFull con clip_rect coincide byte a byte con span" {
+    const gpa = std.testing.allocator;
+    const rect = IRect{ .x0 = 0, .y0 = 0, .x1 = 24, .y1 = 12 };
+    const cases = [_]struct { cr: geom.Rect, center: bool }{
+        .{ .cr = .{ .x0 = 2.3, .y0 = 1.4, .x1 = 19.7, .y1 = 9.6 }, .center = false },
+        .{ .cr = .{ .x0 = 5.2, .y0 = 3.1, .x1 = 5.8, .y1 = 3.9 }, .center = false },
+        .{ .cr = .{ .x0 = -1e12, .y0 = -1e12, .x1 = 1e12, .y1 = 1e12 }, .center = false },
+        .{ .cr = .{ .x0 = 2.3, .y0 = 1.4, .x1 = 19.7, .y1 = 9.6 }, .center = true },
+    };
+    const ones = [_]f32{1.0} ** 24;
+    for (cases) |cs| {
+        var pa = try Pixmap.init(gpa, rect);
+        defer pa.deinit(gpa);
+        var pb = try Pixmap.init(gpa, rect);
+        defer pb.deinit(gpa);
+        pa.fill(.{ 200, 150, 100, 255 });
+        pb.fill(.{ 200, 150, 100, 255 });
+        const sa = FillSink{ .dst = &pa, .paint = .{ .solid = .{ 0.2, 0.5, 0.8 } }, .alpha = 1.0, .clip_rect = cs.cr, .clip_rect_center = cs.center };
+        const sb = FillSink{ .dst = &pb, .paint = .{ .solid = .{ 0.2, 0.5, 0.8 } }, .alpha = 1.0, .clip_rect = cs.cr, .clip_rect_center = cs.center };
+        try std.testing.expect(sa.canFull());
+        for (0..12) |yi| {
+            const y: i32 = @intCast(yi);
+            try std.testing.expect(sa.spanFull(y, 0, 24));
+            sb.span(y, 0, &ones);
+        }
+        try std.testing.expectEqualSlices(u8, pb.data, pa.data);
+    }
 }

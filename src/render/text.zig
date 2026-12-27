@@ -45,7 +45,7 @@ pub const GlyphInfo = struct {
 /// Caché de máscaras alpha (u8) de glifos ya rasterizados (contornos y Type 3 con d1).
 /// Acotada en memoria (16 MiB) y reutilizada entre páginas y repeticiones dentro de la página.
 pub const GlyphCache = struct {
-    pub const MAX_DIM: usize = 160;
+    pub const MAX_DIM: usize = 256;
     pub const MAX_BYTES: usize = 16 << 20;
 
     pub const Key = struct {
@@ -1395,11 +1395,13 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
     const d_f = @round(mat2x2[3] * 64.0);
     if (!std.math.isFinite(a_f) or !std.math.isFinite(b_f) or !std.math.isFinite(c_f) or !std.math.isFinite(d_f)) return null;
     if (@abs(a_f) > 1e8 or @abs(b_f) > 1e8 or @abs(c_f) > 1e8 or @abs(d_f) > 1e8) return null;
-    // Fases subpíxel adaptativas al tamaño del glifo: a 4000 px (em >= 24 px), 2 fases en X y 4 en Y
-    // reducen 4× los fallos de caché con error <= 0,25 px (< 1 % del glifo); a tamaño normal, 4×8.
+    // Fases subpíxel adaptativas al tamaño del glifo:
+    // - a 4000 px (em >= 40 px): 1×1 (error <= 0,5 px, ~1 % del glifo; 8× menos misses en caché)
+    // - tamaño medio (24..40 px): 2×2 (error <= 0,25 px)
+    // - tamaño normal (< 24 px): 4×8 (precisión subpíxel completa)
     const em = @sqrt(@abs(mat2x2[0] * mat2x2[3] - mat2x2[1] * mat2x2[2]));
-    const nx: i64 = if (em >= 24.0) 2 else 4;
-    const ny: i64 = if (em >= 24.0) 4 else 8;
+    const nx: i64 = if (em >= 40.0) 1 else if (em >= 24.0) 2 else 4;
+    const ny: i64 = if (em >= 40.0) 1 else if (em >= 24.0) 2 else 8;
     const nxf: f64 = @floatFromInt(nx);
     const nyf: f64 = @floatFromInt(ny);
     const rx = @floor(e_x * nxf + 0.5);
@@ -1412,8 +1414,8 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
     const qx: u8 = @intCast(@mod(ixi, nx));
     const qy: u8 = @intCast(@mod(iyi, ny));
     // Normalizar a rejilla común (qx en 1/4, qy en 1/8) para que el bitfield no colisione
-    const qx4: u8 = if (nx == 2) qx * 2 else qx;
-    const qy8: u8 = if (ny == 4) qy * 2 else qy;
+    const qx4: u8 = if (nx == 1) 0 else if (nx == 2) qx * 2 else qx;
+    const qy8: u8 = if (ny == 1) 0 else if (ny == 2) qy * 4 else qy;
     return .{
         .key = .{
             .font = font_ptr,
@@ -1441,7 +1443,6 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
     const sx = std.math.hypot(c.gs.ctm.a, c.gs.ctm.b);
     const sy = std.math.hypot(c.gs.ctm.c, c.gs.ctm.d);
     if (!std.math.isFinite(sx) or !std.math.isFinite(sy) or !(sx > 0 and sy > 0) or @abs(sx - sy) > 0.02 * @max(sx, sy)) return false;
-    if (lw_dev < 0.75) return false;
     const lw_q: u32 = @intFromFloat(std.math.clamp(@round(lw_dev * 64.0), 1.0, 65535.0));
     const mit = if (std.math.isFinite(c.gs.miter)) c.gs.miter else 10.0;
     const mit_q: u32 = @intFromFloat(std.math.clamp(@round(mit * 4.0), 0.0, 255.0));
@@ -1567,20 +1568,87 @@ fn blitGlyphAlpha(c: *interp.Ctx, entry: GlyphCache.Entry, ix: i32, iy: i32, rgb
         const au: u32 = @intFromFloat(std.math.clamp(alpha * 255.0 + 0.5, 0.0, 255.0));
         if (au == 0) return;
         const dx_off: usize = @intCast(vis.x0 - c.dst.r.x0);
+        const solid_px = [4]u8{ @intCast(sr), @intCast(sg), @intCast(sb), 255 };
+        const solid_u32: u32 = @bitCast(solid_px);
+        const V16u16 = @Vector(16, u16);
+        const V16u8 = @Vector(16, u8);
+        const src4: V16u16 = .{
+            @intCast(sr), @intCast(sg), @intCast(sb), 255,
+            @intCast(sr), @intCast(sg), @intCast(sb), 255,
+            @intCast(sr), @intCast(sg), @intCast(sb), 255,
+            @intCast(sr), @intCast(sg), @intCast(sb), 255,
+        };
+        const v255: V16u16 = @splat(255);
+        const v128: V16u16 = @splat(128);
+        const v8: @Vector(16, u4) = @splat(8);
+        const au16: @Vector(4, u16) = @splat(@intCast(au));
+        const a128_4: @Vector(4, u16) = @splat(128);
+        const a8_4: @Vector(4, u4) = @splat(8);
         var y = vis.y0;
         while (y < vis.y1) : (y += 1) {
             const sy: usize = @intCast(y - gy0);
             const srow = entry.data[sy * ew + sx0 ..][0..vw];
             const drow = c.dst.row(y)[dx_off * 4 ..][0 .. vw * 4];
             if (au == 255) {
-                for (srow, 0..) |cov_b, i| {
+                var i: usize = 0;
+                while (i + 16 <= vw) : (i += 16) {
+                    const c16: V16u8 = srow[i..][0..16].*;
+                    if (@reduce(.Or, c16) == 0) continue;
+                    if (@reduce(.And, c16) == 255) {
+                        drow[i * 4 ..][0..64].* = @bitCast(@as(@Vector(16, u32), @splat(solid_u32)));
+                        continue;
+                    }
+                    inline for (0..4) |g| {
+                        const gi = i + g * 4;
+                        const c4 = srow[gi..][0..4].*;
+                        const c4u: u32 = @bitCast(c4);
+                        if (c4u != 0) {
+                            if (c4u == 0xFFFFFFFF) {
+                                drow[gi * 4 ..][0..16].* = @bitCast(@as(@Vector(4, u32), @splat(solid_u32)));
+                            } else {
+                                const av: V16u16 = .{
+                                    c4[0], c4[0], c4[0], c4[0],
+                                    c4[1], c4[1], c4[1], c4[1],
+                                    c4[2], c4[2], c4[2], c4[2],
+                                    c4[3], c4[3], c4[3], c4[3],
+                                };
+                                const inv = v255 - av;
+                                const dst_b: V16u8 = drow[gi * 4 ..][0..16].*;
+                                const dv: V16u16 = dst_b;
+                                const t = src4 * av + dv * inv + v128;
+                                const res: V16u8 = @intCast((t + (t >> v8)) >> v8);
+                                drow[gi * 4 ..][0..16].* = res;
+                            }
+                        }
+                    }
+                }
+                while (i + 4 <= vw) : (i += 4) {
+                    const c4 = srow[i..][0..4].*;
+                    const c4u: u32 = @bitCast(c4);
+                    if (c4u == 0) continue;
+                    if (c4u == 0xFFFFFFFF) {
+                        drow[i * 4 ..][0..16].* = @bitCast(@as(@Vector(4, u32), @splat(solid_u32)));
+                    } else {
+                        const av: V16u16 = .{
+                            c4[0], c4[0], c4[0], c4[0],
+                            c4[1], c4[1], c4[1], c4[1],
+                            c4[2], c4[2], c4[2], c4[2],
+                            c4[3], c4[3], c4[3], c4[3],
+                        };
+                        const inv = v255 - av;
+                        const dst_b: V16u8 = drow[i * 4 ..][0..16].*;
+                        const dv: V16u16 = dst_b;
+                        const t = src4 * av + dv * inv + v128;
+                        const res: V16u8 = @intCast((t + (t >> v8)) >> v8);
+                        drow[i * 4 ..][0..16].* = res;
+                    }
+                }
+                while (i < vw) : (i += 1) {
+                    const cov_b = srow[i];
                     if (cov_b == 0) continue;
                     const dp = drow[i * 4 ..][0..4];
                     if (cov_b == 255) {
-                        dp[0] = @intCast(sr);
-                        dp[1] = @intCast(sg);
-                        dp[2] = @intCast(sb);
-                        dp[3] = 255;
+                        dp.* = solid_px;
                     } else {
                         const a: u32 = cov_b;
                         const inv: u32 = 255 - a;
@@ -1595,7 +1663,28 @@ fn blitGlyphAlpha(c: *interp.Ctx, entry: GlyphCache.Entry, ix: i32, iy: i32, rgb
                     }
                 }
             } else {
-                for (srow, 0..) |cov_b, i| {
+                var i: usize = 0;
+                while (i + 4 <= vw) : (i += 4) {
+                    const c4 = srow[i..][0..4].*;
+                    if (@as(u32, @bitCast(c4)) == 0) continue;
+                    const c4v: @Vector(4, u16) = c4;
+                    const ta = c4v * au16 + a128_4;
+                    const a4 = (ta + (ta >> a8_4)) >> a8_4;
+                    const av: V16u16 = .{
+                        a4[0], a4[0], a4[0], a4[0],
+                        a4[1], a4[1], a4[1], a4[1],
+                        a4[2], a4[2], a4[2], a4[2],
+                        a4[3], a4[3], a4[3], a4[3],
+                    };
+                    const inv = v255 - av;
+                    const dst_b: V16u8 = drow[i * 4 ..][0..16].*;
+                    const dv: V16u16 = dst_b;
+                    const t = src4 * av + dv * inv + v128;
+                    const res: V16u8 = @intCast((t + (t >> v8)) >> v8);
+                    drow[i * 4 ..][0..16].* = res;
+                }
+                while (i < vw) : (i += 1) {
+                    const cov_b = srow[i];
                     if (cov_b == 0) continue;
                     const t = @as(u32, cov_b) * au + 128;
                     const a: u32 = (t + (t >> 8)) >> 8;

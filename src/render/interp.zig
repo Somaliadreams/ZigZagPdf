@@ -8216,16 +8216,151 @@ pub const Ctx = struct {
             try sub.runCached(tl.content);
             try sub.onionEnd();
         }
-        // ¿celda vacía?
+        // ¿celda vacía o totalmente opaca?
         var any_ink = false;
+        var all_opaque = true;
         var bi: usize = 3;
         while (bi < tex.data.len) : (bi += 4) {
-            if (tex.data[bi] != 0) {
-                any_ink = true;
-                break;
-            }
+            const av = tex.data[bi];
+            if (av != 0) any_ink = true;
+            if (av != 255) all_opaque = false;
         }
         if (!any_ink) return true;
+        // Camino rápido directo en enteros (S == 1, región cubierta al 100 %, sin máscaras ni fusión):
+        // evita FillSink.span ([512][4]f32), división 1/alpha y reconversión f32->u8 en 10M px a 4000 px.
+        if (S == 1 and alpha >= 1.0 and c.gs.blend == .normal and c.gs.clip == null and c.gs.clip_pend == null and
+            !c.hasSmask() and c.gs.cvx == null and r.rec == null and r.defer_dst != c.dst and
+            !c.dst.dither and c.dst.fdata == null and c.clipRectCovers(region) and
+            raster.regionCoverage(edges, rule, region) == .full)
+        {
+            const cwf: f64 = @floatFromInt(cw);
+            const step_d = @mod(kx, cwf);
+            if (std.math.isFinite(step_d) and step_d >= 0 and step_d < cwf and
+                std.math.isFinite(ox) and std.math.isFinite(oy) and cw <= (1 << 20) and ch <= (1 << 20))
+            {
+                c.flushSplats();
+                r.canvasReady(c.dst);
+                const cw_fp: u64 = @as(u64, cw) << 32;
+                const scale32: f64 = 4294967296.0;
+                var step_fp: u64 = @intFromFloat(step_d * scale32 + 0.5);
+                if (step_fp >= cw_fp) step_fp -= cw_fp;
+                const BH: i32 = 32;
+                const nb: usize = @intCast(@divTrunc(@as(i32, @intCast(region.h())) + BH - 1, BH));
+                const DirectJob = struct {
+                    dst: *Pixmap,
+                    tex: *const Pixmap,
+                    region: IRect,
+                    cw: usize,
+                    ch: usize,
+                    cw_fp: u64,
+                    step_fp: u64,
+                    ox: f64,
+                    oy: f64,
+                    kx: f64,
+                    ky: f64,
+                    all_opaque: bool,
+                    fn run(j: *const @This(), b_idx: usize) void {
+                        const V4 = @Vector(4, u32);
+                        const y_start = j.region.y0 + @as(i32, @intCast(b_idx)) * BH;
+                        const y_end = @min(j.region.y1, y_start + BH);
+                        const w = j.region.w();
+                        const dx_off: usize = @intCast((j.region.x0 - j.dst.r.x0) * 4);
+                        const stride = j.cw * 4;
+                        const cwf_: f64 = @floatFromInt(j.cw);
+                        const chi: i64 = @intCast(j.ch);
+                        const x0f: f64 = @floatFromInt(j.region.x0);
+                        var px0_d = @mod((x0f + 0.5 - j.ox) * j.kx - 0.5, cwf_);
+                        if (!(px0_d >= 0 and px0_d < cwf_)) px0_d = 0;
+                        const px0_fp: u64 = @intFromFloat(std.math.clamp(px0_d * 4294967296.0, 0.0, @as(f64, @floatFromInt(j.cw_fp - 1))));
+                        var y = y_start;
+                        while (y < y_end) : (y += 1) {
+                            const yf: f64 = @floatFromInt(y);
+                            const py = (yf + 0.5 - j.oy) * j.ky - 0.5;
+                            const fy0 = @floor(py);
+                            const ty = py - fy0;
+                            const wy1: u32 = @intFromFloat(std.math.clamp(ty * 256.0 + 0.5, 0.0, 256.0));
+                            const wy0: u32 = 256 - wy1;
+                            const wy0v: V4 = @splat(wy0);
+                            const wy1v: V4 = @splat(wy1);
+                            const iy0: usize = @intCast(@mod(@as(i64, @intFromFloat(fy0)), chi));
+                            const iy1: usize = if (iy0 + 1 >= j.ch) 0 else iy0 + 1;
+                            const r0 = j.tex.data[iy0 * stride ..][0..stride];
+                            const r1 = j.tex.data[iy1 * stride ..][0..stride];
+                            const drow = j.dst.row(y)[dx_off .. dx_off + w * 4];
+                            var px_fp = px0_fp;
+                            if (j.all_opaque) {
+                                for (0..w) |xi| {
+                                    const ix0: usize = @intCast(px_fp >> 32);
+                                    const ix1: usize = if (ix0 + 1 >= j.cw) 0 else ix0 + 1;
+                                    const wx1: u32 = @intCast(((px_fp & 0xFFFFFFFF) + (1 << 23)) >> 24);
+                                    const wx0: u32 = 256 - wx1;
+                                    px_fp += j.step_fp;
+                                    if (px_fp >= j.cw_fp) px_fp -= j.cw_fp;
+                                    const p00: V4 = @as(@Vector(4, u8), r0[ix0 * 4 ..][0..4].*);
+                                    const p10: V4 = @as(@Vector(4, u8), r0[ix1 * 4 ..][0..4].*);
+                                    const p01: V4 = @as(@Vector(4, u8), r1[ix0 * 4 ..][0..4].*);
+                                    const p11: V4 = @as(@Vector(4, u8), r1[ix1 * 4 ..][0..4].*);
+                                    const top = p00 * @as(V4, @splat(wx0)) + p10 * @as(V4, @splat(wx1));
+                                    const bot = p01 * @as(V4, @splat(wx0)) + p11 * @as(V4, @splat(wx1));
+                                    const v4 = (top * wy0v + bot * wy1v + @as(V4, @splat(32768))) >> @as(@Vector(4, u5), @splat(16));
+                                    drow[xi * 4 ..][0..4].* = .{ @intCast(v4[0]), @intCast(v4[1]), @intCast(v4[2]), 255 };
+                                }
+                            } else {
+                                for (0..w) |xi| {
+                                    const ix0: usize = @intCast(px_fp >> 32);
+                                    const ix1: usize = if (ix0 + 1 >= j.cw) 0 else ix0 + 1;
+                                    const wx1: u32 = @intCast(((px_fp & 0xFFFFFFFF) + (1 << 23)) >> 24);
+                                    const wx0: u32 = 256 - wx1;
+                                    px_fp += j.step_fp;
+                                    if (px_fp >= j.cw_fp) px_fp -= j.cw_fp;
+                                    const p00: V4 = @as(@Vector(4, u8), r0[ix0 * 4 ..][0..4].*);
+                                    const p10: V4 = @as(@Vector(4, u8), r0[ix1 * 4 ..][0..4].*);
+                                    const p01: V4 = @as(@Vector(4, u8), r1[ix0 * 4 ..][0..4].*);
+                                    const p11: V4 = @as(@Vector(4, u8), r1[ix1 * 4 ..][0..4].*);
+                                    const top = p00 * @as(V4, @splat(wx0)) + p10 * @as(V4, @splat(wx1));
+                                    const bot = p01 * @as(V4, @splat(wx0)) + p11 * @as(V4, @splat(wx1));
+                                    const v4 = (top * wy0v + bot * wy1v + @as(V4, @splat(32768))) >> @as(@Vector(4, u5), @splat(16));
+                                    const sa = v4[3];
+                                    if (sa == 0) continue;
+                                    const dp = drow[xi * 4 ..][0..4];
+                                    if (sa >= 255) {
+                                        dp.* = .{ @intCast(v4[0]), @intCast(v4[1]), @intCast(v4[2]), 255 };
+                                    } else {
+                                        const inv: V4 = @splat(255 - sa);
+                                        const dv: V4 = @as(@Vector(4, u8), dp.*);
+                                        const t = dv * inv + @as(V4, @splat(128));
+                                        const o = @min(@as(V4, @splat(255)), v4 + ((t + (t >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8))));
+                                        dp.* = .{ @intCast(o[0]), @intCast(o[1]), @intCast(o[2]), @intCast(o[3]) };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                const djob = DirectJob{
+                    .dst = c.dst,
+                    .tex = &tex,
+                    .region = region,
+                    .cw = cw,
+                    .ch = ch,
+                    .cw_fp = cw_fp,
+                    .step_fp = step_fp,
+                    .ox = ox,
+                    .oy = oy,
+                    .kx = kx,
+                    .ky = ky,
+                    .all_opaque = all_opaque,
+                };
+                const t0_dir = tnow();
+                if (nb > 1 and parallel.threadCount() > 1 and region.area() >= (1 << 16)) {
+                    parallel.forEach(nb, &djob, DirectJob.run);
+                } else {
+                    for (0..nb) |b_idx| djob.run(b_idx);
+                }
+                profAdd(4, tnow() - t0_dir);
+                return true;
+            }
+        }
         const Sh = struct {
             const V = @Vector(4, f32);
             tex: *const Pixmap,
@@ -8438,14 +8573,22 @@ pub const Ctx = struct {
         if (if (r.defer_dst) |dd| dd == c.dst else false) return false;
         const m = c.gs.ctm;
         if (!((m.b == 0 and m.c == 0) or (m.a == 0 and m.d == 0))) return false;
-        const dr = m.transformRect(ur);
+        var dr = m.transformRect(ur);
         if (!std.math.isFinite(dr.x0 + dr.y0 + dr.x1 + dr.y1)) return false;
         if (!(@abs(dr.x0) < 1e8 and @abs(dr.y0) < 1e8 and @abs(dr.x1) < 1e8 and @abs(dr.y1) < 1e8)) return false;
+        if (c.gs.clip_rect) |cr| {
+            if (c.gs.clip_rect_center) {
+                const reg0 = c.gs.clip_box.intersect(c.dst.r).intersect(IRect.fromRect(dr));
+                if (reg0.isEmpty()) return true;
+                if (!c.clipRectCovers(reg0)) return false;
+            } else {
+                dr = dr.intersect(cr);
+            }
+        }
         if (!(dr.x1 > dr.x0 and dr.y1 > dr.y0)) return true;
         if (!(alpha > 0)) return true;
         const reg = c.gs.clip_box.intersect(c.dst.r).intersect(IRect.fromRect(dr));
         if (reg.isEmpty()) return true;
-        if (!c.clipRectCovers(reg)) return false;
         switch (try c.clipMaskFor(reg)) {
             .none => return true,
             .mask => return false,
