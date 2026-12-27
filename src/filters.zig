@@ -7,17 +7,45 @@ const heap = @import("heap.zig");
 pub const Error = error{ OutOfMemory, BadData, Unsupported };
 
 pub fn ascii85(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
+    return ascii85Limit(gpa, in, std.math.maxInt(usize));
+}
+
+pub fn ascii85Limit(gpa: std.mem.Allocator, in: []const u8, max_out: usize) Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, in.len * 4 / 5 + 8);
+    const est = @min(max_out, (in.len / 5) *| 4 +| 8);
+    try out.ensureTotalCapacity(gpa, est);
     var tuple: u32 = 0;
     var n: u32 = 0;
     var i: usize = 0;
     if (in.len >= 2 and in[0] == '<' and in[1] == '~') i = 2;
-    while (i < in.len) : (i += 1) {
+    while (i < in.len) {
+        // Camino rápido: bloque de 5 bytes ASCII85 contiguos sin blancos ni 'z'/'~'.
+        if (n == 0 and i + 5 <= in.len) {
+            const c0 = in[i];
+            const c1 = in[i + 1];
+            const c2 = in[i + 2];
+            const c3 = in[i + 3];
+            const c4 = in[i + 4];
+            if (c0 >= '!' and c0 <= 'u' and
+                c1 >= '!' and c1 <= 'u' and
+                c2 >= '!' and c2 <= 'u' and
+                c3 >= '!' and c3 <= 'u' and
+                c4 >= '!' and c4 <= 'u')
+            {
+                if (out.items.len +| 4 > max_out) return error.BadData;
+                const t: u32 = ((((@as(u32, c0 - '!') *% 85 +% (c1 - '!')) *% 85 +% (c2 - '!')) *% 85 +% (c3 - '!')) *% 85 +% (c4 - '!'));
+                try out.ensureUnusedCapacity(gpa, 4);
+                out.appendSliceAssumeCapacity(&[_]u8{ @truncate(t >> 24), @truncate(t >> 16), @truncate(t >> 8), @truncate(t) });
+                i += 5;
+                continue;
+            }
+        }
         const c = in[i];
+        i += 1;
         if (c == '~') break;
         if (c == 'z' and n == 0) {
+            if (out.items.len +| 4 > max_out) return error.BadData;
             try out.appendSlice(gpa, &[_]u8{ 0, 0, 0, 0 });
             continue;
         }
@@ -25,18 +53,29 @@ pub fn ascii85(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
         tuple = tuple *% 85 +% (c - '!');
         n += 1;
         if (n == 5) {
+            if (out.items.len +| 4 > max_out) return error.BadData;
             try out.appendSlice(gpa, &[_]u8{ @truncate(tuple >> 24), @truncate(tuple >> 16), @truncate(tuple >> 8), @truncate(tuple) });
             tuple = 0;
             n = 0;
         }
     }
     if (n > 1) {
+        if (out.items.len +| (n - 1) > max_out) return error.BadData;
         var k = n;
         while (k < 5) : (k += 1) tuple = tuple *% 85 +% 84;
         const bytes = [4]u8{ @truncate(tuple >> 24), @truncate(tuple >> 16), @truncate(tuple >> 8), @truncate(tuple) };
         try out.appendSlice(gpa, bytes[0 .. n - 1]);
     }
     return out.toOwnedSlice(gpa);
+}
+
+test "ascii85Limit rejects z-bomb" {
+    const gpa = std.testing.allocator;
+    const z_in = "z" ** 100;
+    try std.testing.expectError(error.BadData, ascii85Limit(gpa, z_in, 64));
+    const ok = try ascii85Limit(gpa, z_in, 400);
+    defer gpa.free(ok);
+    try std.testing.expectEqual(@as(usize, 400), ok.len);
 }
 
 pub fn asciiHex(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {

@@ -1,12 +1,14 @@
 //! TrueType: tablas cmap, hmtx, loca/glyf (con glifos compuestos) y post.
 const std = @import("std");
 const geom = @import("geom.zig");
+const ttvm = @import("ttvm.zig");
 const Path = geom.Path;
 const Allocator = std.mem.Allocator;
 
 pub const Font = struct {
     data: []const u8,
     units: f64 = 1000,
+    units_raw: u16 = 1000,
     num_glyphs: u32 = 0,
     loca_long: bool = false,
     loca: []const u8 = &.{},
@@ -15,6 +17,13 @@ pub const Font = struct {
     num_hmetrics: u32 = 0,
     cmap: []const u8 = &.{},
     post: []const u8 = &.{},
+    fpgm: []const u8 = &.{},
+    prep: []const u8 = &.{},
+    cvt: []const u8 = &.{},
+    name_tab: []const u8 = &.{},
+    max_fdefs: u32 = 0,
+    max_storage: u32 = 0,
+    tricky: bool = false,
     // subtablas de cmap elegidas (desplazamientos dentro de cmap)
     cmap_31: ?usize = null, // Unicode BMP (3,1) o (0,x)
     cmap_310: ?usize = null, // Unicode completo (3,10)
@@ -57,11 +66,16 @@ pub const Font = struct {
                     // sin unidades por em la tabla no está donde dice el directorio (o está rota):
                     // la fuente no sirve y quien llama busca otra
                     if (rd16(t, 18) == 0) return error.Bad;
-                    f.units = @floatFromInt(@max(16, rd16(t, 18)));
+                    f.units_raw = @max(16, rd16(t, 18));
+                    f.units = @floatFromInt(f.units_raw);
                     f.loca_long = rd16(t, 50) != 0;
                 }
             } else if (std.mem.eql(u8, tag, "maxp")) {
                 if (t.len >= 6) f.num_glyphs = rd16(t, 4);
+                if (t.len >= 22) {
+                    f.max_storage = rd16(t, 18);
+                    f.max_fdefs = rd16(t, 20);
+                }
             } else if (std.mem.eql(u8, tag, "loca")) {
                 f.loca = t;
             } else if (std.mem.eql(u8, tag, "glyf")) {
@@ -74,11 +88,20 @@ pub const Font = struct {
                 f.cmap = t;
             } else if (std.mem.eql(u8, tag, "post")) {
                 f.post = t;
+            } else if (std.mem.eql(u8, tag, "fpgm")) {
+                f.fpgm = t;
+            } else if (std.mem.eql(u8, tag, "prep")) {
+                f.prep = t;
+            } else if (std.mem.eql(u8, tag, "cvt ")) {
+                f.cvt = t;
+            } else if (std.mem.eql(u8, tag, "name")) {
+                f.name_tab = t;
             }
         }
         // (algunas dicen loca larga y la llevan corta)
         const nl = @as(usize, f.num_glyphs) + 1;
         if (f.loca_long and f.num_glyphs > 1 and f.loca.len <= nl * 2 + 3 and f.loca.len >= nl * 2) f.loca_long = false;
+        f.tricky = f.fpgm.len > 0 and ttvm.isTrickyName(f.name_tab);
         f.pickCmaps();
         return f;
     }
@@ -225,6 +248,241 @@ pub const Font = struct {
     pub fn outline(f: *const Font, gpa: Allocator, gid: u32, p: *Path, m: [6]f64, depth: u32) Allocator.Error!void {
         var left: u32 = 256;
         return f.outlinePart(gpa, gid, p, m, depth, &left);
+    }
+
+    fn hmetricsRaw(f: *const Font, gid: u32) struct { adv: i32, lsb: i32 } {
+        if (f.num_hmetrics == 0 or f.hmtx.len < 4) return .{ .adv = @intCast(f.units_raw), .lsb = 0 };
+        const g_u: usize = gid;
+        const nh_u: usize = f.num_hmetrics;
+        if (g_u < nh_u and g_u *| 4 +| 4 <= f.hmtx.len) {
+            return .{
+                .adv = rd16(f.hmtx, g_u * 4),
+                .lsb = @as(i16, @bitCast(rd16(f.hmtx, g_u * 4 + 2))),
+            };
+        }
+        const adv: i32 = rd16(f.hmtx, (nh_u - 1) * 4);
+        const lsb_off = nh_u *| 4 +| (g_u -| nh_u) *| 2;
+        const lsb: i32 = if (lsb_off +| 2 <= f.hmtx.len) @as(i16, @bitCast(rd16(f.hmtx, lsb_off))) else 0;
+        return .{ .adv = adv, .lsb = lsb };
+    }
+
+    /// Contorno ejecutando bytecode TrueType (`ttvm.Program`) para fuentes CJK «tricky».
+    pub fn outlineHinted(f: *const Font, gpa: Allocator, gid: u32, p: *Path, m: [6]f64, prog: *const ttvm.Program) Allocator.Error!void {
+        const g = f.glyphRange(gid) orelse return;
+        if (g.len < 10) return;
+        const nc: i16 = @bitCast(rd16(g, 0));
+        const xmin: i32 = @as(i16, @bitCast(rd16(g, 2)));
+        var pts: std.ArrayList([2]i32) = .empty;
+        defer pts.deinit(gpa);
+        var on_c: std.ArrayList(bool) = .empty;
+        defer on_c.deinit(gpa);
+        var ends: std.ArrayList(u16) = .empty;
+        defer ends.deinit(gpa);
+        var instr: []const u8 = &.{};
+        if (nc >= 0) {
+            const ncont: usize = @intCast(nc);
+            if (ncont == 0 or 10 + ncont * 2 + 2 > g.len) return;
+            const ilen: usize = rd16(g, 10 + ncont * 2);
+            if (ilen == 0) return f.outline(gpa, gid, p, m, 0);
+            if (12 + ncont * 2 + ilen <= g.len) instr = g[12 + ncont * 2 ..][0..ilen];
+            var left: u32 = 256;
+            try f.collectRawPoints(gpa, gid, .{ 1, 0, 0, 1, 0, 0 }, 0, &left, &pts, &on_c, &ends);
+        } else {
+            // Compuesto: recorrer componentes para hallar sus instrucciones y recolectar puntos
+            var pos: usize = 10;
+            var has_instr = false;
+            while (pos + 4 <= g.len) {
+                const fl = rd16(g, pos);
+                pos += 4;
+                pos += if (fl & 1 != 0) @as(usize, 4) else 2;
+                if (fl & 8 != 0) {
+                    pos += 2;
+                } else if (fl & 0x40 != 0) {
+                    pos += 4;
+                } else if (fl & 0x80 != 0) {
+                    pos += 8;
+                }
+                if (fl & 0x100 != 0) has_instr = true;
+                if (fl & 0x20 == 0) break;
+            }
+            if (!has_instr or pos + 2 > g.len) return f.outline(gpa, gid, p, m, 0);
+            const ilen: usize = rd16(g, pos);
+            if (ilen == 0 or pos + 2 + ilen > g.len) return f.outline(gpa, gid, p, m, 0);
+            instr = g[pos + 2 ..][0..ilen];
+            var left: u32 = 256;
+            try f.collectRawPoints(gpa, gid, .{ 1, 0, 0, 1, 0, 0 }, 0, &left, &pts, &on_c, &ends);
+        }
+        if (pts.items.len == 0 or ends.items.len == 0) return;
+        const hm = f.hmetricsRaw(gid);
+        try prog.runGlyph(gpa, instr, pts.items, on_c.items, ends.items, xmin, hm.adv, hm.lsb);
+        // Convertir F26.6 -> 1/1000 em y emitir contornos
+        const s = 1000.0 / (f.units * 64.0);
+        const xs = try gpa.alloc(f64, pts.items.len);
+        defer gpa.free(xs);
+        const ys = try gpa.alloc(f64, pts.items.len);
+        defer gpa.free(ys);
+        const fls = try gpa.alloc(u8, pts.items.len);
+        defer gpa.free(fls);
+        for (pts.items, on_c.items, 0..) |pt, oc, i| {
+            xs[i] = @floatFromInt(pt[0]);
+            ys[i] = @floatFromInt(pt[1]);
+            fls[i] = if (oc) 1 else 0;
+        }
+        var start: usize = 0;
+        for (ends.items) |ep| {
+            const end: usize = @as(usize, ep) + 1;
+            if (end > pts.items.len or end <= start) {
+                start = end;
+                continue;
+            }
+            try emitContour(gpa, p, fls[start..end], xs[start..end], ys[start..end], m, s);
+            start = end;
+        }
+    }
+
+    fn collectRawPoints(
+        f: *const Font,
+        gpa: Allocator,
+        gid: u32,
+        cm_in: [6]f64,
+        depth: u32,
+        left: *u32,
+        pts: *std.ArrayList([2]i32),
+        on_c: *std.ArrayList(bool),
+        ends: *std.ArrayList(u16),
+    ) Allocator.Error!void {
+        if (depth > 8 or left.* == 0 or pts.items.len > 4000) return;
+        left.* -= 1;
+        const g = f.glyphRange(gid) orelse return;
+        if (g.len < 10) return;
+        const nc: i16 = @bitCast(rd16(g, 0));
+        if (nc >= 0) {
+            const ncont: usize = @intCast(nc);
+            if (ncont == 0 or 10 + ncont * 2 + 2 > g.len) return;
+            const npts: usize = @as(usize, rd16(g, 10 + (ncont - 1) * 2)) + 1;
+            const ilen: usize = rd16(g, 10 + ncont * 2);
+            var pos: usize = 12 + ncont * 2 + ilen;
+            if (npts > 4000 or pts.items.len + npts > 4092) return;
+            const flags = try gpa.alloc(u8, npts);
+            defer gpa.free(flags);
+            const xs = try gpa.alloc(i32, npts);
+            defer gpa.free(xs);
+            const ys = try gpa.alloc(i32, npts);
+            defer gpa.free(ys);
+            var i: usize = 0;
+            while (i < npts) {
+                if (pos >= g.len) return;
+                const fl = g[pos];
+                pos += 1;
+                flags[i] = fl;
+                i += 1;
+                if (fl & 8 != 0) {
+                    if (pos >= g.len) return;
+                    var rep = g[pos];
+                    pos += 1;
+                    while (rep > 0 and i < npts) : (rep -= 1) {
+                        flags[i] = fl;
+                        i += 1;
+                    }
+                }
+            }
+            var v: i32 = 0;
+            for (0..npts) |k| {
+                const fl = flags[k];
+                if (fl & 2 != 0) {
+                    if (pos >= g.len) return;
+                    const d: i32 = g[pos];
+                    pos += 1;
+                    v += if (fl & 16 != 0) d else -d;
+                } else if (fl & 16 == 0) {
+                    if (pos + 2 > g.len) return;
+                    v += @as(i16, @bitCast(rd16(g, pos)));
+                    pos += 2;
+                }
+                if (v != @as(i16, @truncate(v))) return;
+                xs[k] = v;
+            }
+            v = 0;
+            for (0..npts) |k| {
+                const fl = flags[k];
+                if (fl & 4 != 0) {
+                    if (pos >= g.len) return;
+                    const d: i32 = g[pos];
+                    pos += 1;
+                    v += if (fl & 32 != 0) d else -d;
+                } else if (fl & 32 == 0) {
+                    if (pos + 2 > g.len) return;
+                    v += @as(i16, @bitCast(rd16(g, pos)));
+                    pos += 2;
+                }
+                if (v != @as(i16, @truncate(v))) return;
+                ys[k] = v;
+            }
+            const base_pt: usize = pts.items.len;
+            for (0..npts) |k| {
+                const xf: f64 = @floatFromInt(xs[k]);
+                const yf: f64 = @floatFromInt(ys[k]);
+                const rxf = @round(cm_in[0] * xf + cm_in[2] * yf + cm_in[4]);
+                const ryf = @round(cm_in[1] * xf + cm_in[3] * yf + cm_in[5]);
+                const tx: i32 = if (std.math.isFinite(rxf)) @intFromFloat(std.math.clamp(rxf, -1_000_000.0, 1_000_000.0)) else 0;
+                const ty: i32 = if (std.math.isFinite(ryf)) @intFromFloat(std.math.clamp(ryf, -1_000_000.0, 1_000_000.0)) else 0;
+                try pts.append(gpa, .{ tx, ty });
+                try on_c.append(gpa, (flags[k] & 1) != 0);
+            }
+            for (0..ncont) |ci| {
+                const ep: usize = base_pt + @as(usize, rd16(g, 10 + ci * 2));
+                if (ep <= std.math.maxInt(u16)) try ends.append(gpa, @intCast(ep));
+            }
+            return;
+        }
+        var pos: usize = 10;
+        while (pos + 4 <= g.len) {
+            const fl = rd16(g, pos);
+            const sub = rd16(g, pos + 2);
+            pos += 4;
+            var dx: f64 = 0;
+            var dy: f64 = 0;
+            if (fl & 1 != 0) {
+                if (pos + 4 > g.len) return;
+                dx = @floatFromInt(@as(i16, @bitCast(rd16(g, pos))));
+                dy = @floatFromInt(@as(i16, @bitCast(rd16(g, pos + 2))));
+                pos += 4;
+            } else {
+                if (pos + 2 > g.len) return;
+                dx = @floatFromInt(@as(i8, @bitCast(g[pos])));
+                dy = @floatFromInt(@as(i8, @bitCast(g[pos + 1])));
+                pos += 2;
+            }
+            var a: f64 = 1;
+            var b: f64 = 0;
+            var c: f64 = 0;
+            var d: f64 = 1;
+            if (fl & 8 != 0) {
+                if (pos + 2 > g.len) return;
+                a = f2dot14(rd16(g, pos));
+                d = a;
+                pos += 2;
+            } else if (fl & 0x40 != 0) {
+                if (pos + 4 > g.len) return;
+                a = f2dot14(rd16(g, pos));
+                d = f2dot14(rd16(g, pos + 2));
+                pos += 4;
+            } else if (fl & 0x80 != 0) {
+                if (pos + 8 > g.len) return;
+                a = f2dot14(rd16(g, pos));
+                b = f2dot14(rd16(g, pos + 2));
+                c = f2dot14(rd16(g, pos + 4));
+                d = f2dot14(rd16(g, pos + 6));
+                pos += 8;
+            }
+            if (fl & 2 == 0) {
+                dx = 0;
+                dy = 0;
+            }
+            const mm = mulM(.{ a, b, c, d, dx, dy }, cm_in);
+            try f.collectRawPoints(gpa, sub, mm, depth + 1, left, pts, on_c, ends);
+            if (fl & 0x20 == 0) break;
+        }
     }
 
     /// Puntos de un glifo compuesto a partir de los que no se añade nada más (fuentes dañadas).

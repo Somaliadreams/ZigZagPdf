@@ -501,9 +501,16 @@ pub const Parser = struct {
                     if (tt == .dict_close) break; // dañado
                     if (tt == .keyword) {
                         const k = tt.keyword;
-                        if (std.mem.eql(u8, k, "endobj") or std.mem.eql(u8, k, "stream")) {
+                        if (std.mem.eql(u8, k, "endobj") or std.mem.eql(u8, k, "stream") or
+                            std.mem.eql(u8, k, "endstream") or std.mem.eql(u8, k, "xref") or std.mem.eql(u8, k, "trailer"))
+                        {
                             self.lex.pos -= k.len;
                             break;
+                        }
+                        // Operador suelto dentro de un array (p. ej. [(txt) 0 Tc -250 (txt)] TJ):
+                        // ignorar palabras clave que no son literales válidos en un array.
+                        if (!std.mem.eql(u8, k, "true") and !std.mem.eql(u8, k, "false") and !std.mem.eql(u8, k, "null") and !std.mem.eql(u8, k, "R")) {
+                            continue;
                         }
                     }
                     const o = try self.parseFrom(tt);

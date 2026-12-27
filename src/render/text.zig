@@ -17,9 +17,11 @@ const canvas = @import("canvas.zig");
 const knockout = @import("knockout.zig");
 const interp = @import("interp.zig");
 const ttf = @import("ttf.zig");
+const ttvm = @import("ttvm.zig");
 const type1 = @import("type1.zig");
 const cff = @import("cff.zig");
 const enc = @import("encodings.zig");
+const cjk_cmap = @import("cjk_cmap.zig");
 const vmetrics = @import("vmetrics.zig");
 const dingbats = @import("dingbats.zig");
 const tounicode = @import("../textx/fonts.zig");
@@ -53,6 +55,8 @@ pub const GlyphCache = struct {
         b: i32,
         c: i32,
         d: i32,
+        /// 0: relleno normal; != 0: trazo (grosor/cap/join/miter)
+        stroke: u32 = 0,
         qxy: u8,
         t3: bool,
     };
@@ -135,6 +139,8 @@ pub const Font = struct {
     cid_to_gid: ?[]const u8 = null,
     // contornos
     tt: ?ttf.Font = null,
+    tt_prog: ?ttvm.Program = null,
+    tt_prog_tried: bool = false,
     t1: ?type1.Font = null, // Type 1 incrustada (FontFile)
     cf: ?cff.Font = null, // CFF incrustada (FontFile3: Type1C, CIDFontType0C u OpenType con CFF)
     /// La CFF venía en un FontFile2 (CIDFontType2): el CID pasa por CIDToGIDMap, no por el charset.
@@ -147,6 +153,11 @@ pub const Font = struct {
     /// /Encoding es un CMap predefinido Unicode (UniJIS-UTF16-H, UniGB-UCS2-H, etc.): el código
     /// ya es el punto de código Unicode (UTF-16BE).
     uni_direct: bool = false,
+    /// CMap CJK predefinido (EUC-H/V, 90ms-RKSJ-H/V, GBK-EUC-H/V, o Identity + Japan1).
+    cjk_enc: cjk_cmap.Enc = .none,
+    /// CIDFontType2 sin incrustar con /Encoding Identity y fuente exacta del sistema:
+    /// si no hay /ToUnicode, CID > 97 se interpreta directamente como GID de la fuente.
+    direct_gid: bool = false,
     code_gid: [256]u32 = [_]u32{0} ** 256,
     glyphs: std.AutoHashMapUnmanaged(u32, *GlyphInfo) = .empty,
     // Type3
@@ -160,6 +171,7 @@ pub const Font = struct {
     tiny: ?*[256][4]f64 = null,
 
     pub fn deinit(f: *Font) void {
+        if (f.tt_prog) |*p| p.deinit(f.gpa);
         if (f.tiny) |t| f.gpa.destroy(t);
         var it = f.glyphs.valueIterator();
         while (it.next()) |g| {
@@ -430,7 +442,9 @@ pub const Font = struct {
     fn loadType0(f: *Font, r: *interp.Renderer, d: Dict) !void {
         const doc = r.doc;
         const e = doc.getDictKey(d, "Encoding");
+        var enc_name: []const u8 = "";
         if (e.getName()) |n| {
+            enc_name = n;
             f.vertical = vmetrics.verticalName(n);
             f.identity = true;
             f.uni_direct = isUnicodeCMap(n);
@@ -440,6 +454,8 @@ pub const Font = struct {
         const desc = doc.getDictKey(d, "DescendantFonts").getArray() orelse return;
         if (desc.len == 0) return;
         const cd = doc.resolve(desc[0]).getDict() orelse return;
+        const ord = if (doc.getDictKey(cd, "CIDSystemInfo").getDict()) |csi| doc.getDictKey(csi, "Ordering").getString() orelse "" else "";
+        f.cjk_enc = cjk_cmap.detect(enc_name, ord, f.identity and !f.uni_direct and enc_name.len > 0);
         f.dw = doc.getNum(cd, "DW", 1000);
         if (f.vertical) f.vm = vmetrics.VMetrics.load(r.arena(), doc, cd);
         if (doc.getDictKey(cd, "W").getArray()) |w| {
@@ -506,8 +522,9 @@ pub const Font = struct {
             defer tmp.deinit();
             tounicode.parseToUnicode(m, r.arena(), tmp.allocator(), doc, tu.stream, 0) catch {};
         }
-        // sin /ToUnicode ni CMap Unicode, solo queda el orden de glifos habitual de TrueType (gidOf)
-        if (m.isEmpty() and !f.uni_direct and !(f.identity and doc.getDictKey(cd, "Subtype").isName("CIDFontType2"))) return;
+        // sin /ToUnicode ni CMap Unicode/CJK, solo queda el orden de glifos habitual de TrueType (gidOf)
+        const is_cid_tt = doc.getDictKey(cd, "Subtype").isName("CIDFontType2");
+        if (m.isEmpty() and !f.uni_direct and f.cjk_enc == .none and !(f.identity and is_cid_tt)) return;
         const base = doc.getDictKey(cd, "BaseFont").getName() orelse doc.getDictKey(d, "BaseFont").getName() orelse "";
         var flags: i64 = 0;
         if (doc.getDictKey(cd, "FontDescriptor").getDict()) |fd| flags = doc.getInt(fd, "Flags", 0);
@@ -517,9 +534,26 @@ pub const Font = struct {
             f.tt = cjk;
         } else {
             f.tt = systemFont(base, flags);
+            if (m.isEmpty() and !f.uni_direct and f.cjk_enc == .none and f.identity and is_cid_tt and isExactSysFont(base)) {
+                f.direct_gid = true;
+            }
         }
         f.substitute = f.tt != null;
         f.uni = m;
+    }
+
+    fn isExactSysFont(base: []const u8) bool {
+        const name = if (base.len > 7 and base[6] == '+') base[7..] else base;
+        const families = [_][]const u8{
+            "Arial",      "TimesNewRoman", "Times New Roman", "CourierNew",
+            "Courier New", "Verdana",       "Tahoma",          "Georgia",
+            "Trebuchet",  "Calibri",       "Consolas",        "ComicSans",
+            "Impact",     "Wingdings",
+        };
+        for (families) |fam| {
+            if (std.mem.startsWith(u8, name, fam)) return true;
+        }
+        return false;
     }
 
     fn substituteGid(f: *const Font, code: u32, cid: u32) u32 {
@@ -536,9 +570,15 @@ pub const Font = struct {
         if (u == 0) {
             if (f.uni_direct) {
                 u = code;
+            } else if (f.cjk_enc != .none) {
+                u = cjk_cmap.toUnicode(f.cjk_enc, code);
             } else if (f.uni == null or f.uni.?.isEmpty()) {
                 // orden estándar de Macintosh (tabla post 1.0 de OpenType): 3 es el espacio
-                if (cid >= 3 and cid <= 97) u = cid + 29;
+                if (cid >= 3 and cid <= 97) {
+                    u = cid + 29;
+                } else if (f.direct_gid and cid > 97 and cid <= 0xFFFF and cid < tt.num_glyphs) {
+                    return if (f.vertical) cid else narrowed(tt, cid, f.width(code, cid));
+                }
             }
         }
         if (u <= ' ' or u == 0x3000) return 0;
@@ -667,6 +707,9 @@ pub const Font = struct {
                 }
             }
         }
+        if (f.cjk_enc != .none and f.cjk_enc != .aj1_cid) {
+            return cjk_cmap.nextCode(f.cjk_enc, s, i);
+        }
         if (i + 2 <= s.len) {
             const hi: u32 = (@as(u32, s[i]) << 8) | s[i + 1];
             if (f.uni_direct and hi >= 0xD800 and hi <= 0xDBFF and i + 4 <= s.len) {
@@ -711,6 +754,23 @@ pub const Font = struct {
                 }
                 return if (code < 0x80) 500 else f.dw;
             }
+            if (f.cjk_enc == .euc_jp or f.cjk_enc == .sjis) {
+                if (code >= 0x20 and code <= 0x7E) {
+                    if (f.wmap.get(231 + (code - 0x20))) |w| return w;
+                    if (f.wmap.get(code - 31)) |w| return w;
+                    return 500;
+                }
+                if ((code >= 0xA1 and code <= 0xDF) or (code >> 8) == 0x8E) return 500;
+                return f.dw;
+            }
+            if (f.cjk_enc == .gbk) {
+                if (code >= 0x20 and code <= 0x7E) {
+                    if (f.wmap.get(code - 31)) |w| return w;
+                    if (f.wmap.get(code + 782)) |w| return w;
+                    return 500;
+                }
+                return f.dw;
+            }
             return f.wmap.get(cid) orelse f.dw;
         }
         if (code < 256 and f.has_width[code]) return f.widths[code];
@@ -751,7 +811,20 @@ pub const Font = struct {
         } else if (f.tt) |*tt| {
             const k = if (f.substitute) gid >> 16 else 0;
             const m = if (k == 0) ident else [6]f64{ @as(f64, @floatFromInt(k)) / 65536, 0, 0, 1, 0, 0 };
-            tt.outline(f.gpa, if (f.substitute) gid & 0xFFFF else gid, &g.path, m, 0) catch {};
+            const raw_gid = if (f.substitute) gid & 0xFFFF else gid;
+            if (tt.tricky) {
+                if (!f.tt_prog_tried) {
+                    f.tt_prog_tried = true;
+                    f.tt_prog = ttvm.Program.init(f.gpa, tt.units_raw, tt.fpgm, tt.prep, tt.cvt, tt.max_fdefs, tt.max_storage) catch null;
+                }
+                if (f.tt_prog) |*prog| {
+                    tt.outlineHinted(f.gpa, raw_gid, &g.path, m, prog) catch {};
+                } else {
+                    tt.outline(f.gpa, raw_gid, &g.path, m, 0) catch {};
+                }
+            } else {
+                tt.outline(f.gpa, raw_gid, &g.path, m, 0) catch {};
+            }
         }
         f.glyphs.put(f.gpa, gid, g) catch {
             g.path.deinit(f.gpa);
@@ -955,6 +1028,8 @@ fn sysAltNames(file: []const u8) [2][]const u8 {
 /// CJK conocido). Solo acepta ficheros con contornos TrueType (`glyf.len > 0`).
 fn cjkSystemFont(ordering: []const u8, enc_name: []const u8, base: []const u8, flags: i64) ?ttf.Font {
     const is_jp = std.mem.eql(u8, ordering, "Japan1") or std.mem.startsWith(u8, enc_name, "UniJIS") or
+        std.mem.eql(u8, enc_name, "EUC-H") or std.mem.eql(u8, enc_name, "EUC-V") or
+        std.mem.indexOf(u8, enc_name, "RKSJ-") != null or
         std.mem.indexOf(u8, base, "Mincho") != null or std.mem.indexOf(u8, base, "MSGothic") != null or
         std.mem.indexOf(u8, base, "MS-Gothic") != null or std.mem.indexOf(u8, base, "MS-PGothic") != null or
         std.mem.indexOf(u8, base, "MSPGothic") != null or std.mem.indexOf(u8, base, "MS-UIGothic") != null or
@@ -966,6 +1041,8 @@ fn cjkSystemFont(ordering: []const u8, enc_name: []const u8, base: []const u8, f
         std.mem.indexOf(u8, base, "KozMin") != null or std.mem.indexOf(u8, base, "KozGo") != null or
         std.mem.indexOf(u8, base, "Ryumin") != null or std.mem.indexOf(u8, base, "Heisei") != null;
     const is_sc = std.mem.eql(u8, ordering, "GB1") or std.mem.startsWith(u8, enc_name, "UniGB") or
+        std.mem.startsWith(u8, enc_name, "GBK") or std.mem.startsWith(u8, enc_name, "GB-") or
+        std.mem.startsWith(u8, enc_name, "GBpc") or
         std.mem.indexOf(u8, base, "SimSun") != null or std.mem.indexOf(u8, base, "SimHei") != null or
         std.mem.indexOf(u8, base, "STSong") != null or std.mem.indexOf(u8, base, "STHeiti") != null or
         std.mem.indexOf(u8, base, "Songti") != null or std.mem.indexOf(u8, base, "PingFang") != null or
@@ -1291,37 +1368,52 @@ pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void 
         }
     }
     if (c.gs.tr == 1 or c.gs.tr == 2 or c.gs.tr == 5 or c.gs.tr == 6) {
-        var e = raster.Edges{};
-        defer e.deinit(r.gpa);
-        // el grosor de línea está en espacio de usuario: contorno en espacio de usuario
-        const to_user = (Matrix{ .a = 0.001, .d = 0.001 }).mul((Matrix{ .a = c.gs.fsize * c.gs.th, .d = c.gs.fsize, .f = c.gs.rise }).mul(c.t.tm));
-        var up = Path{};
-        defer up.deinit(r.gpa);
-        try transformPath(r.gpa, &g.path, to_user, &up);
-        const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = c.gs.dash, .dash_phase = c.gs.dash_phase };
-        const ink = try raster.strokePath(r.gpa, &up, c.gs.ctm, style, &e);
-        try c.fillEdges(&e, .nonzero, &c.gs.stroke, c.gs.CA * ink);
+        const can_cache_s = em <= 128.0 and c.gs.dash.len == 0 and c.gs.stroke.cs.* != .pattern and r.ss == 1 and !r.avg_all and
+            !c.center_mode and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and
+            c.dst.fdata == null and c.gs.cvx == null;
+        if (can_cache_s and try drawGlyphStrokeCached(c, f, gid, g, m, trm)) {
+            // ya compuesto desde la caché de glifos trazados
+        } else {
+            var e = raster.Edges{};
+            defer e.deinit(r.gpa);
+            // el grosor de línea está en espacio de usuario: contorno en espacio de usuario
+            const to_user = (Matrix{ .a = 0.001, .d = 0.001 }).mul((Matrix{ .a = c.gs.fsize * c.gs.th, .d = c.gs.fsize, .f = c.gs.rise }).mul(c.t.tm));
+            var up = Path{};
+            defer up.deinit(r.gpa);
+            try transformPath(r.gpa, &g.path, to_user, &up);
+            const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = c.gs.dash, .dash_phase = c.gs.dash_phase };
+            const ink = try raster.strokePath(r.gpa, &up, c.gs.ctm, style, &e);
+            try c.fillEdges(&e, .nonzero, &c.gs.stroke, c.gs.CA * ink);
+        }
     }
 }
 
-fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, t3: bool) ?struct { key: GlyphCache.Key, ix: i32, iy: i32, sx: f64, sy: f64 } {
+fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, stroke: u32, t3: bool) ?struct { key: GlyphCache.Key, ix: i32, iy: i32, sx: f64, sy: f64 } {
     const a_f = @round(mat2x2[0] * 64.0);
     const b_f = @round(mat2x2[1] * 64.0);
     const c_f = @round(mat2x2[2] * 64.0);
     const d_f = @round(mat2x2[3] * 64.0);
     if (!std.math.isFinite(a_f) or !std.math.isFinite(b_f) or !std.math.isFinite(c_f) or !std.math.isFinite(d_f)) return null;
     if (@abs(a_f) > 1e8 or @abs(b_f) > 1e8 or @abs(c_f) > 1e8 or @abs(d_f) > 1e8) return null;
-    // Redondeo centrado: 8 fases en X (±1/16 px) y 32 en Y (±1/64 px), cabiendo en un u8:
-    // en líneas horizontales todas las letras comparten la misma fase Y (0 fallos extra de caché).
-    const rx = @floor(e_x * 8.0 + 0.5);
-    const ry = @floor(e_y * 32.0 + 0.5);
+    // Fases subpíxel adaptativas al tamaño del glifo: a 4000 px (em >= 24 px), 2 fases en X y 4 en Y
+    // reducen 4× los fallos de caché con error <= 0,25 px (< 1 % del glifo); a tamaño normal, 4×8.
+    const em = @sqrt(@abs(mat2x2[0] * mat2x2[3] - mat2x2[1] * mat2x2[2]));
+    const nx: i64 = if (em >= 24.0) 2 else 4;
+    const ny: i64 = if (em >= 24.0) 4 else 8;
+    const nxf: f64 = @floatFromInt(nx);
+    const nyf: f64 = @floatFromInt(ny);
+    const rx = @floor(e_x * nxf + 0.5);
+    const ry = @floor(e_y * nyf + 0.5);
     if (!std.math.isFinite(rx) or !std.math.isFinite(ry) or @abs(rx) > 1e9 or @abs(ry) > 1e9) return null;
     const ixi: i64 = @intFromFloat(rx);
     const iyi: i64 = @intFromFloat(ry);
-    const ix: i32 = @intCast(@divFloor(ixi, 8));
-    const iy: i32 = @intCast(@divFloor(iyi, 32));
-    const qx: u8 = @intCast(@mod(ixi, 8));
-    const qy: u8 = @intCast(@mod(iyi, 32));
+    const ix: i32 = @intCast(@divFloor(ixi, nx));
+    const iy: i32 = @intCast(@divFloor(iyi, ny));
+    const qx: u8 = @intCast(@mod(ixi, nx));
+    const qy: u8 = @intCast(@mod(iyi, ny));
+    // Normalizar a rejilla común (qx en 1/4, qy en 1/8) para que el bitfield no colisione
+    const qx4: u8 = if (nx == 2) qx * 2 else qx;
+    const qy8: u8 = if (ny == 4) qy * 2 else qy;
     return .{
         .key = .{
             .font = font_ptr,
@@ -1330,18 +1422,82 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
             .b = @intFromFloat(b_f),
             .c = @intFromFloat(c_f),
             .d = @intFromFloat(d_f),
-            .qxy = (qy << 3) | qx,
+            .stroke = stroke,
+            .qxy = (qy8 << 2) | qx4,
             .t3 = t3,
         },
         .ix = ix,
         .iy = iy,
-        .sx = @as(f64, @floatFromInt(qx)) / 8.0,
-        .sy = @as(f64, @floatFromInt(qy)) / 32.0,
+        .sx = @as(f64, @floatFromInt(qx)) / nxf,
+        .sy = @as(f64, @floatFromInt(qy)) / nyf,
     };
 }
 
+fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo, m: Matrix, trm: Matrix) !bool {
+    // Clave de estilo: grosor en espacio de dispositivo (o usuario si ctm es uniforme)
+    const lw_dev = c.gs.lw * c.gs.ctm.maxScale();
+    if (!std.math.isFinite(lw_dev) or lw_dev <= 0 or lw_dev > 64.0) return false;
+    // Solo cuando el grosor efectivo no se atenúa (ink == 1) y el ctm es casi uniforme
+    const sx = std.math.hypot(c.gs.ctm.a, c.gs.ctm.b);
+    const sy = std.math.hypot(c.gs.ctm.c, c.gs.ctm.d);
+    if (!std.math.isFinite(sx) or !std.math.isFinite(sy) or !(sx > 0 and sy > 0) or @abs(sx - sy) > 0.02 * @max(sx, sy)) return false;
+    if (lw_dev < 0.75) return false;
+    const lw_q: u32 = @intFromFloat(std.math.clamp(@round(lw_dev * 64.0), 1.0, 65535.0));
+    const mit = if (std.math.isFinite(c.gs.miter)) c.gs.miter else 10.0;
+    const mit_q: u32 = @intFromFloat(std.math.clamp(@round(mit * 4.0), 0.0, 255.0));
+    const skey: u32 = (lw_q << 12) | (@as(u32, @intFromEnum(c.gs.cap)) << 10) | (@as(u32, @intFromEnum(c.gs.join)) << 8) | mit_q;
+    const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, skey, false) orelse return false;
+    const r = c.r;
+    const gc = &r.glyph_cache;
+    const entry: GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
+        // Mismo cálculo de contorno en espacio de usuario trasladado exactamente a la fase (sx, sy)
+        const to_user = (Matrix{ .a = 0.001, .d = 0.001 }).mul((Matrix{ .a = c.gs.fsize * c.gs.th, .d = c.gs.fsize, .f = c.gs.rise }).mul(c.t.tm));
+        var up = Path{};
+        defer up.deinit(r.gpa);
+        try transformPath(r.gpa, &g.path, to_user, &up);
+        const shift = Matrix.translate(kinfo.sx - m.e, kinfo.sy - m.f);
+        const ctm_q = c.gs.ctm.mul(shift);
+        const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = &.{}, .dash_phase = 0 };
+        gc.edges.reset();
+        const ink = try raster.strokePath(r.gpa, &up, ctm_q, style, &gc.edges);
+        if (ink < 0.999) return false;
+        const bb = gc.edges.bbox();
+        if (bb.isEmpty() or gc.edges.lines.items.len == 0) {
+            const empty = GlyphCache.Entry{ .ox = 0, .oy = 0, .w = 0, .h = 0, .data = &.{} };
+            _ = gc.put(r.gpa, kinfo.key, empty);
+            return true;
+        }
+        const bw = bb.w();
+        const bh = bb.h();
+        if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM) return false;
+        const data = try r.gpa.alloc(u8, bw * bh);
+        @memset(data, 0);
+        var mask = canvas.Mask{ .r = bb, .data = data, .outside = 0 };
+        const msink = canvas.MaskSink{ .m = &mask };
+        raster.fill(r.gpa, &gc.edges, .nonzero, .normal, bb, &msink) catch |err| {
+            r.gpa.free(data);
+            return err;
+        };
+        const ent = GlyphCache.Entry{
+            .ox = bb.x0,
+            .oy = bb.y0,
+            .w = @intCast(bw),
+            .h = @intCast(bh),
+            .data = data,
+        };
+        if (gc.put(r.gpa, kinfo.key, ent) == null) {
+            r.gpa.free(data);
+            return false;
+        }
+        break :blk ent;
+    };
+    if (entry.w == 0 or entry.h == 0) return true;
+    try blitGlyphAlpha(c, entry, kinfo.ix, kinfo.iy, c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]), c.gs.CA);
+    return true;
+}
+
 fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo, m: Matrix, trm: Matrix) !bool {
-    const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, false) orelse return false;
+    const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, 0, false) orelse return false;
     const r = c.r;
     const gc = &r.glyph_cache;
     const entry: GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
@@ -1724,7 +1880,7 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
         r.ss == 1 and !r.avg_all and !c.center_mode and r.rec == null and r.defer_dst != c.dst and
         !c.dst.dither and c.dst.fdata == null and c.gs.cvx == null)
     {
-        if (glyphCacheKey(@intFromPtr(f), code, .{ m.a * 1000.0, m.b * 1000.0, m.c * 1000.0, m.d * 1000.0 }, m.e, m.f, true)) |kinfo| {
+        if (glyphCacheKey(@intFromPtr(f), code, .{ m.a * 1000.0, m.b * 1000.0, m.c * 1000.0, m.d * 1000.0 }, m.e, m.f, 0, true)) |kinfo| {
             const gc = &r.glyph_cache;
             const entry_opt: ?GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
                 const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };

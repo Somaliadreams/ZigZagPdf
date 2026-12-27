@@ -171,11 +171,11 @@ fn csKey(c: *interp.Ctx, d: Dict) usize {
 }
 
 /// decodeReduced, o lo que ya dio con la misma imagen y las mismas cajas.
-fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]usize, pin: ?[*]const u8) !?Reduced {
+fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]usize, codec_reduce: u8, pin: ?[*]const u8) !?Reduced {
     const gpa = c.r.gpa;
     const k = &c.r.img_cache;
-    if (s.ref.num == 0 or info.w *| info.h < Cache.MIN_PX) return decodeReduced(c, d, s, info, f[0], f[1]);
-    const key = Cache.Key{ .num = s.ref.num, .kind = info.kind, .cs = csKey(c, d), .fx = f[0], .fy = f[1], .dhash = decodeHash(info) };
+    if (s.ref.num == 0 or info.w *| info.h < Cache.MIN_PX) return decodeReduced(c, d, s, info, f[0], f[1], codec_reduce);
+    const key = Cache.Key{ .num = s.ref.num, .kind = info.kind, .cs = csKey(c, d), .fx = f[0], .fy = f[1], .dhash = decodeHash(info) ^ (@as(u64, codec_reduce) *% 0x9e3779b97f4a7c15) };
     if (k.map.getPtr(key)) |e| {
         k.clock += 1;
         e.last_used = k.clock;
@@ -184,7 +184,7 @@ fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]u
         info.h = e.h;
         return e.img;
     }
-    var img = try decodeReduced(c, d, s, info, f[0], f[1]) orelse return null;
+    var img = try decodeReduced(c, d, s, info, f[0], f[1], codec_reduce) orelse return null;
     if (k.evictFor(gpa, img.px.len, pin)) {
         k.clock += 1;
         img.shared = true;
@@ -227,11 +227,13 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const lx = vlen(ctm.applyVec(1, 0));
     const ly = vlen(ctm.applyVec(0, 1));
     const f = factors(info.w, info.h, lx, ly);
-    var img = try cachedReduced(c, d, s, &info, f, null) orelse return;
+    const cr = codecReduce(info.w, info.h, lx, ly);
+    var img = try cachedReduced(c, d, s, &info, f, cr, null) orelse return;
     defer img.deinit(&r.img_cache, r.gpa);
     const img_pin: ?[*]const u8 = if (img.shared) img.px.ptr else null;
     var alpha: ?Reduced = null;
     defer if (alpha) |*a| a.deinit(&r.img_cache, r.gpa);
+    var matte: ?[3]f32 = null;
     if (!is_mask) {
         if (d.get("SMask")) |so| {
             const sm = doc.resolve(so);
@@ -240,7 +242,20 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
                 var ai = readInfo(c, sm.stream.dict, sm.stream, .alpha) catch null;
                 if (ai) |*aii| {
                     const fa = factors(aii.w, aii.h, lx, ly);
-                    alpha = cachedReduced(c, sm.stream.dict, sm.stream, aii, fa, img_pin) catch null;
+                    const cra = codecReduce(aii.w, aii.h, lx, ly);
+                    alpha = cachedReduced(c, sm.stream.dict, sm.stream, aii, fa, cra, img_pin) catch null;
+                }
+                if (alpha != null and info.cs != null) {
+                    if (doc.getDictKey(sm.stream.dict, "Matte").getArray()) |ma| {
+                        if (ma.len >= info.nc and info.nc <= color.MAX_COMPS) {
+                            var mv: [color.MAX_COMPS]f64 = .{0} ** color.MAX_COMPS;
+                            for (0..info.nc) |ki| mv[ki] = doc.resolve(ma[ki]).asNum() orelse 0;
+                            const rgb = info.cs.?.toRGB(mv[0..info.nc]);
+                            if (std.math.isFinite(rgb[0]) and std.math.isFinite(rgb[1]) and std.math.isFinite(rgb[2])) {
+                                matte = .{ std.math.clamp(rgb[0], 0.0, 1.0), std.math.clamp(rgb[1], 0.0, 1.0), std.math.clamp(rgb[2], 0.0, 1.0) };
+                            }
+                        }
+                    }
                 }
             }
         } else if (d.get("Mask")) |mo| {
@@ -253,7 +268,8 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
                 var mi = readInfo(c, md, mm.stream, if (gray) .alpha else .stencil) catch null;
                 if (mi) |*mii| {
                     const fa = factors(mii.w, mii.h, lx, ly);
-                    alpha = cachedReduced(c, md, mm.stream, mii, fa, img_pin) catch null;
+                    const crm = codecReduce(mii.w, mii.h, lx, ly);
+                    alpha = cachedReduced(c, md, mm.stream, mii, fa, crm, img_pin) catch null;
                 }
             }
         }
@@ -268,6 +284,7 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const sh = ImgShader{
         .img = &img,
         .alpha = if (alpha) |*a| a else null,
+        .matte = matte,
         .inv = inv,
         .smooth = interpolate,
         .area = area,
@@ -378,6 +395,17 @@ const MAX_REDUCED: usize = 1 << 25;
 
 /// Cajas de la primera reducción: que queden al menos 4 por píxel de dispositivo y eje (los bordes de
 /// los píxeles no caen entre cajas), o menos si serían demasiadas.
+fn codecReduce(w: usize, h: usize, lx: f64, ly: f64) u8 {
+    // Reducción nativa en frecuencia/wavelet (JPEG IDCT 1/2, 1/4, 1/8; JPX):
+    // siempre conserva >= 1,0 texel por píxel de dispositivo (sin pérdida de detalle).
+    if (!(lx >= 1 and ly >= 1) or w *| h < (256 * 256)) return 0;
+    const ratio = @min(@as(f64, @floatFromInt(w)) / lx, @as(f64, @floatFromInt(h)) / ly);
+    if (!(ratio >= 2.0)) return 0;
+    var r: u8 = 0;
+    while (r < 3 and (@as(f64, @floatFromInt(@as(usize, 2) << @intCast(r))) <= ratio)) r += 1;
+    return r;
+}
+
 fn factors(w: usize, h: usize, lx: f64, ly: f64) [2]usize {
     var k: f64 = 4;
     while (true) : (k -= 1) {
@@ -422,7 +450,7 @@ fn readInfo(c: *interp.Ctx, d: Dict, s: *const Stream, kind: Kind) !Info {
     } else {
         const cso = d.get("ColorSpace") orelse Obj{ .name = "DeviceGray" };
         const res_cs = if (c.res.get("ColorSpace")) |o| doc.resolve(o).getDict() else null;
-        info.cs = color.load(doc, c.r.arena(), cso, res_cs, 0) catch &color.gray_cs;
+        info.cs = c.r.loadColorSpace(cso, res_cs);
     }
     info.nc = info.cs.?.ncomps();
     if (info.nc == 0) return error.Bad;
@@ -615,28 +643,38 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
         }
     }
     if (flate_only and doc.crypt == null) {
-        rs.streaming = true;
-        const start = inflate.skipZlibHeader(s.raw);
-        rs.inf = inflate.Inflater(u8).init(s.raw[start..]);
-        const est = (row_bytes +| 1) *| info.h +| 1024;
-        const chunk = @min(RowSource.CHUNK, @max(@as(usize, 4096), est));
-        rs.buf = try gpa.alloc(u8, RowSource.WIN + chunk);
+        // Si /DecodeParms indica un predictor con ancho de fila distinto al de la imagen
+        // (p. ej. BPC=1 en DecodeParms sobre una imagen de 8 bits), no sirve el streaming fila a fila.
+        var stream_ok = true;
         if (parms) |p| {
-            rs.pred = doc.getInt(p, "Predictor", 1);
-            rs.colors = @intCast(std.math.clamp(doc.getInt(p, "Colors", 1), 1, 32));
-            rs.bpc = @intCast(std.math.clamp(doc.getInt(p, "BitsPerComponent", 8), 1, 16));
-            const cols: usize = @intCast(std.math.clamp(doc.getInt(p, "Columns", 1), 1, 1 << 24));
-            if (rs.pred >= 10) {
-                const prb = (cols * rs.colors * rs.bpc + 7) / 8;
-                if (prb != row_bytes) rs.pred = 1; // filas del predictor distintas: sin streaming fino
+            const pred = doc.getInt(p, "Predictor", 1);
+            if (pred > 1) {
+                const pcols: usize = @intCast(@max(1, doc.getInt(p, "Columns", 1)));
+                const pcolors: usize = @intCast(@max(1, doc.getInt(p, "Colors", 1)));
+                const pbpc: usize = @intCast(@max(1, doc.getInt(p, "BitsPerComponent", 8)));
+                const pred_rb = (pcols *| pcolors *| pbpc +| 7) / 8;
+                if (pred_rb != row_bytes) stream_ok = false;
             }
         }
-        if (rs.pred >= 10) {
-            rs.prev = try gpa.alloc(u8, row_bytes);
-            @memset(rs.prev, 0);
-            rs.praw = try gpa.alloc(u8, row_bytes + 1);
+        if (stream_ok) {
+            rs.streaming = true;
+            const start = inflate.skipZlibHeader(s.raw);
+            rs.inf = inflate.Inflater(u8).init(s.raw[start..]);
+            const est = (row_bytes +| 1) *| info.h +| 1024;
+            const chunk = @min(RowSource.CHUNK, @max(@as(usize, 4096), est));
+            rs.buf = try gpa.alloc(u8, RowSource.WIN + chunk);
+            if (parms) |p| {
+                rs.pred = doc.getInt(p, "Predictor", 1);
+                rs.colors = @intCast(std.math.clamp(doc.getInt(p, "Colors", 1), 1, 32));
+                rs.bpc = @intCast(std.math.clamp(doc.getInt(p, "BitsPerComponent", 8), 1, 16));
+            }
+            if (rs.pred >= 10) {
+                rs.prev = try gpa.alloc(u8, row_bytes);
+                @memset(rs.prev, 0);
+                rs.praw = try gpa.alloc(u8, row_bytes + 1);
+            }
+            return rs;
         }
-        return rs;
     }
     // con holgura para el predictor y para los datos de los filtros de imagen
     const max_out = @min(@max(2 * row_bytes * info.h, 64 << 20), 1 << 33);
@@ -798,11 +836,11 @@ fn boxRows(fx: usize, fy: usize) usize {
 }
 
 /// Decodifica la imagen y la reduce por cajas de fx×fy píxeles.
-fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: usize, fy_in: usize) !?Reduced {
+fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: usize, fy_in: usize, codec_reduce: u8) !?Reduced {
     const gpa = c.r.gpa;
     if (try decodeReducedParallel(c, d, s, info, fx_in, fy_in)) |red| return red;
-    // reducción que puede hacer el propio códec (JPEG 2000: potencias de 2)
-    var reduce: u8 = 0;
+    // reducción que puede hacer el propio códec (JPEG/JPX: potencias de 2)
+    var reduce: u8 = codec_reduce;
     while (reduce < 8 and (@as(usize, 2) << @intCast(reduce)) <= @min(fx_in, fy_in)) reduce += 1;
     const w_old = info.w;
     const h_old = info.h;
@@ -811,13 +849,12 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     const w = info.w;
     const h = info.h;
     // si el códec cambió el tamaño, los factores se escalan en proporción
-    const fx = @max(1, @min(if (w != w_old) fx_in * w / w_old else fx_in, w));
-    const fy = boxRows(fx, @max(1, @min(if (h != h_old) fy_in * h / h_old else fy_in, h)));
+    const fx = @max(1, @min(if (w != w_old) fx_in *| w / @max(w_old, 1) else fx_in, w));
+    const fy = boxRows(fx, @max(1, @min(if (h != h_old) fy_in *| h / @max(h_old, 1) else fy_in, h)));
     const w2 = (w + fx - 1) / fx;
     const h2 = (h + fy - 1) / fy;
     const out = try gpa.alloc(u8, w2 * h2 * 4);
     errdefer gpa.free(out);
-    @memset(out, 0);
     // imagen entera en memoria (JPEG, otros filtros) y grande: conversión y reducción en
     // paralelo por filas de salida
     // (las cajas de más columnas que el búfer de la pila, por el camino de abajo)
@@ -837,6 +874,11 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
             w2: usize,
             out: []u8,
             fn run(j: *const @This(), oy: usize) void {
+                if (j.fx == 1 and j.fy == 1) {
+                    const row = j.full[oy * j.row_bytes ..][0..j.row_bytes];
+                    j.conv.convertRange(row, 0, j.w, j.out[oy * j.w2 * 4 ..][0 .. j.w * 4]);
+                    return;
+                }
                 var acc_buf: [SPAN * 4]u32 = undefined;
                 var rgba_buf: [SPAN * 4]u8 = undefined;
                 const ya = oy * j.fy;
@@ -894,12 +936,20 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
             rows_total: usize,
             out: []u8,
             fn run(j: *const @This(), bi: usize) void {
-                var acc_buf: [SPAN * 4]u32 = undefined;
-                var rgba_buf: [SPAN * 4]u8 = undefined;
                 const oy = j.oy_base + bi;
                 const ya = bi * j.fy;
                 const yb = @min(j.rows_total, ya + j.fy);
-                if (yb <= ya) return;
+                if (yb <= ya) {
+                    @memset(j.out[oy * j.w2 * 4 ..][0 .. j.w2 * 4], 0);
+                    return;
+                }
+                if (j.fx == 1 and j.fy == 1) {
+                    const row = j.buf[ya * j.row_bytes ..][0..j.row_bytes];
+                    j.conv.convertRange(row, 0, j.w, j.out[oy * j.w2 * 4 ..][0 .. j.w * 4]);
+                    return;
+                }
+                var acc_buf: [SPAN * 4]u32 = undefined;
+                var rgba_buf: [SPAN * 4]u8 = undefined;
                 const span = SPAN - (SPAN % j.fx);
                 var x0: usize = 0;
                 while (x0 < j.w) : (x0 += span) {
@@ -960,8 +1010,10 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
             y_cur += got;
             if (got < want_rows) break;
         }
+        if (oy_cur < h2) @memset(out[oy_cur * w2 * 4 ..], 0);
         return .{ .w = w2, .h = h2, .px = out, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
     }
+    @memset(out, 0);
     const acc = try gpa.alloc(u32, w2 * 4);
     defer gpa.free(acc);
     @memset(acc, 0);
@@ -1611,12 +1663,28 @@ const Converter = struct {
 const ImgShader = struct {
     img: *const Reduced,
     alpha: ?*const Reduced,
+    matte: ?[3]f32 = null,
     inv: Matrix,
     smooth: bool,
     /// media de una caja de estos píxeles de imagen, en vez de una muestra
     area: ?[2]f64 = null,
     alpha_area: ?[2]f64 = null,
     stencil: ?[3]f32,
+
+    inline fn applyAlphaMatte(o: *[4]f32, m: f32, matte: ?[3]f32) void {
+        const na = o[3] * m;
+        if (!(na > 1e-6) or !(m > 1e-6)) {
+            o.* = .{ 0, 0, 0, 0 };
+            return;
+        }
+        if (matte) |mt| {
+            const inv_m = 1.0 / m;
+            o[0] = std.math.clamp(mt[0] + (o[0] - mt[0]) * inv_m, 0.0, 1.0);
+            o[1] = std.math.clamp(mt[1] + (o[1] - mt[1]) * inv_m, 0.0, 1.0);
+            o[2] = std.math.clamp(mt[2] + (o[2] - mt[2]) * inv_m, 0.0, 1.0);
+        }
+        o[3] = na;
+    }
 
     fn shader(s: *const ImgShader) canvas.Shader {
         return .{ .ctx = s, .rowFn = rowThunk };
@@ -1818,8 +1886,7 @@ const ImgShader = struct {
                         sum += col_a * wx;
                     }
                     const m: f32 = @min(sum * @as(f32, @floatCast(1.0 / (xs[1] - xs[0]))), 1.0);
-                    o[3] *= m;
-                    if (o[3] <= 0) o.* = .{ 0, 0, 0, 0 };
+                    applyAlphaMatte(o, m, s.matte);
                 }
                 return;
             }
@@ -1828,8 +1895,7 @@ const ImgShader = struct {
             for (out) |*o| {
                 const m = boxColor(a, u_raw, v_norm, b)[3];
                 u_raw += u_step;
-                o[3] *= m;
-                if (o[3] <= 0) o.* = .{ 0, 0, 0, 0 };
+                applyAlphaMatte(o, m, s.matte);
             }
             return;
         }
@@ -1859,8 +1925,7 @@ const ImgShader = struct {
             const a01: f32 = @floatFromInt(row1[xi0 * 4 + 3]);
             const a11: f32 = @floatFromInt(row1[xi1 * 4 + 3]);
             const m = ((a00 * omx + a10 * tx) * omy + (a01 * omx + a11 * tx) * ty) * inv255;
-            o[3] *= m;
-            if (o[3] <= 0) o.* = .{ 0, 0, 0, 0 };
+            applyAlphaMatte(o, m, s.matte);
         }
     }
 
@@ -1957,17 +2022,17 @@ const ImgShader = struct {
             const uv = s.inv.apply(px, py);
             const u = std.math.clamp(uv[0], 0, 1);
             const v = std.math.clamp(1 - uv[1], 0, 1);
-            var p = if (s.area) |b| boxColor(s.img, uv[0], 1 - uv[1], b) else sampleImg(s.img, u, v, s.smooth);
-            if (s.alpha) |a| {
-                const m = if (s.alpha_area) |b| boxColor(a, uv[0], 1 - uv[1], b)[3] else sampleImg(a, u, v, true)[3];
-                p = .{ p[0] * m, p[1] * m, p[2] * m, p[3] * m };
-            }
+            const p = if (s.area) |b| boxColor(s.img, uv[0], 1 - uv[1], b) else sampleImg(s.img, u, v, s.smooth);
             if (s.stencil) |col| {
                 o.* = .{ col[0], col[1], col[2], p[3] };
             } else if (p[3] > 0) {
                 const k = 1 / p[3];
                 o.* = .{ p[0] * k, p[1] * k, p[2] * k, p[3] };
             } else o.* = .{ 0, 0, 0, 0 };
+            if (s.alpha) |a| {
+                const m = if (s.alpha_area) |b| boxColor(a, uv[0], 1 - uv[1], b)[3] else sampleImg(a, u, v, true)[3];
+                applyAlphaMatte(o, m, s.matte);
+            }
         }
     }
 };

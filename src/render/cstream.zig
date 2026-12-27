@@ -253,11 +253,22 @@ fn produce(sh: *Shared, gpa: Allocator) void {
             },
         }
         // separador entre trozos
+        if (cur) |bi0| {
+            if (sh.blocks[bi0].len >= BLOCK) {
+                sh.pushFull(bi0);
+                cur = null;
+            }
+        }
         const bi = cur orelse (sh.takeFree() orelse return);
         cur = bi;
         const b = &sh.blocks[bi];
         b.mem[PREFIX + b.len] = '\n';
         b.len += 1;
+        if (b.len >= target) {
+            sh.pushFull(bi);
+            cur = null;
+            target = @min(BLOCK, target * 2);
+        }
     }
     if (cur) |bi| sh.pushFull(bi);
 }

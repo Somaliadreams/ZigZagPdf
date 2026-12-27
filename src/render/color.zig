@@ -479,10 +479,14 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, d
             if (std.mem.eql(u8, fam, "ICCBased")) {
                 const s = doc.resolve(a[1]);
                 const d = s.getDict() orelse return &rgb_cs;
+                const n = doc.getInt(d, "N", 3);
+                if (n == 3 and s == .stream) {
+                    if (loadIccRgb(doc, alloc, s.stream)) |cs| return cs;
+                }
                 if (d.get("Alternate")) |alt| {
                     if (load(doc, alloc, alt, res_cs, depth + 1)) |cs| return cs else |_| {}
                 }
-                return switch (doc.getInt(d, "N", 3)) {
+                return switch (n) {
                     1 => &gray_cs,
                     4 => &cmyk_cs,
                     else => &rgb_cs,
@@ -534,6 +538,85 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, d
         },
         else => return error.Bad,
     }
+}
+
+fn be32(b: []const u8, off: usize) u32 {
+    return (@as(u32, b[off]) << 24) | (@as(u32, b[off + 1]) << 16) | (@as(u32, b[off + 2]) << 8) | b[off + 3];
+}
+
+fn s15f16(b: []const u8, off: usize) f64 {
+    const v: i32 = @bitCast(be32(b, off));
+    return @as(f64, @floatFromInt(v)) / 65536.0;
+}
+
+/// Perfil ICC RGB matriz+TRC (p. ej. Generic HDR gamma 1.0, Adobe RGB 1998): lo convierte a CalRGB.
+/// Perfiles sRGB con curva tabulada o perfiles enormes (>256 KiB, CLUTs/hostiles) devuelven null
+/// para usar el camino rápido `&rgb_cs` o `/Alternate`.
+fn loadIccRgb(doc: *Doc, alloc: std.mem.Allocator, s: *const syn.Stream) ?*const CS {
+    if (s.raw.len > (2 << 20)) return null;
+    const icc = doc.decodeStreamRaw(s, doc.gpa, 256 << 10) catch return null;
+    defer doc.gpa.free(icc);
+    if (icc.len < 132) return null;
+    if (!std.mem.eql(u8, icc[16..20], "RGB ") or !std.mem.eql(u8, icc[20..24], "XYZ ")) return null;
+    const ntags = @min(be32(icc, 128), 64);
+    var xyz_off = [3]usize{ 0, 0, 0 };
+    var trc_off = [3]usize{ 0, 0, 0 };
+    var trc_len = [3]usize{ 0, 0, 0 };
+    for (0..ntags) |i| {
+        const rec = 132 + i * 12;
+        if (rec + 12 > icc.len) break;
+        const tag = icc[rec .. rec + 4];
+        const off: usize = be32(icc, rec + 4);
+        const ln: usize = be32(icc, rec + 8);
+        if (off > icc.len or ln > icc.len - off) continue;
+        if (std.mem.eql(u8, tag, "rXYZ") and ln >= 20) xyz_off[0] = off;
+        if (std.mem.eql(u8, tag, "gXYZ") and ln >= 20) xyz_off[1] = off;
+        if (std.mem.eql(u8, tag, "bXYZ") and ln >= 20) xyz_off[2] = off;
+        if (std.mem.eql(u8, tag, "rTRC") and ln >= 12) {
+            trc_off[0] = off;
+            trc_len[0] = ln;
+        }
+        if (std.mem.eql(u8, tag, "gTRC") and ln >= 12) {
+            trc_off[1] = off;
+            trc_len[1] = ln;
+        }
+        if (std.mem.eql(u8, tag, "bTRC") and ln >= 12) {
+            trc_off[2] = off;
+            trc_len[2] = ln;
+        }
+    }
+    if (xyz_off[0] == 0 or xyz_off[1] == 0 or xyz_off[2] == 0) return null;
+    if (trc_off[0] == 0 or trc_off[1] == 0 or trc_off[2] == 0) return null;
+    var g: [3]f64 = undefined;
+    for (0..3) |c| {
+        const o = trc_off[c];
+        if (!std.mem.eql(u8, icc[o .. o + 4], "curv")) return null;
+        const cnt = be32(icc, o + 8);
+        if (cnt == 0) {
+            g[c] = 1.0;
+        } else if (cnt == 1 and trc_len[c] >= 14) {
+            const u8f8: u16 = (@as(u16, icc[o + 12]) << 8) | icc[o + 13];
+            g[c] = validGamma(@as(f64, @floatFromInt(u8f8)) / 256.0);
+        } else {
+            return null;
+        }
+    }
+    var m: [9]f64 = undefined;
+    for (0..3) |col| {
+        const o = xyz_off[col];
+        if (!std.mem.eql(u8, icc[o .. o + 4], "XYZ ")) return null;
+        const x = s15f16(icc, o + 8);
+        const y = s15f16(icc, o + 12);
+        const z = s15f16(icc, o + 16);
+        if (!(@abs(x) < 10 and @abs(y) < 10 and @abs(z) < 10)) return null;
+        m[0 * 3 + col] = x;
+        m[1 * 3 + col] = y;
+        m[2 * 3 + col] = z;
+    }
+    // PCS de ICC es D50 (0.9642, 1.0, 0.8249)
+    const cs = alloc.create(CS) catch return null;
+    cs.* = .{ .calrgb = .{ .g = g, .m = mulMat(&xyzToRGB(.{ 0.9642, 1.0, 0.8249 }), &m) } };
+    return cs;
 }
 
 fn eqlAny(n: []const u8, list: []const []const u8) bool {
