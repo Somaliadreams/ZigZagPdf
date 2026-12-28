@@ -316,6 +316,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
         fx: usize,
         fy: usize,
         reduce: u8,
+        work_bytes: usize = 0,
         out: ?Reduced = null,
         out_w: usize = 0,
         out_h: usize = 0,
@@ -326,15 +327,15 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
         page_box: IRect,
         jobs: std.ArrayList(Job) = .empty,
         seen: std.AutoHashMapUnmanaged(Cache.Key, void) = .empty,
-        seen_num: std.AutoHashMapUnmanaged(u32, void) = .empty,
-        budget: usize = 32 << 20,
+        budget: usize = 64 << 20,
         forms_scanned: usize = 0,
         need_cmyk: bool = false,
 
         fn csSafe(cs: *const CS) bool {
             return switch (cs.*) {
-                .gray, .rgb, .cmyk, .calrgb, .lab => true,
+                .gray, .calgray, .rgb, .cmyk, .calrgb, .lab => true,
                 .indexed => |ix| csSafe(ix.base),
+                .sep => |sp| sp.n == 1 and csSafe(sp.alt),
                 else => false,
             };
         }
@@ -343,6 +344,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
             return switch (cs.*) {
                 .cmyk => true,
                 .indexed => |ix| csUsesCmyk(ix.base),
+                .sep => |sp| csUsesCmyk(sp.alt),
                 else => false,
             };
         }
@@ -406,7 +408,6 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
         fn queueOne(col: *@This(), res_: Dict, s: *const Stream, kind: Kind, lx: f64, ly: f64) void {
             if (col.jobs.items.len >= 128 or col.budget < 4096) return;
             if (s.ref.num == 0 or s.raw.len == 0 or s.raw.len >= (4 << 20)) return;
-            if (col.seen_num.contains(s.ref.num)) return;
             const d = s.dict;
             const info = readInfoRes(col.r, res_, d, kind) orelse return;
             if (info.w > 65536 or info.w *| info.h < Cache.MIN_PX or info.w *| info.h > 16_000_000) return;
@@ -430,7 +431,10 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
             const est_w = (info.w + f[0] - 1) / f[0];
             const est_h = (info.h + f[1] - 1) / f[1];
             const est_bytes = est_w *| est_h *| 4;
-            if (est_bytes == 0 or est_bytes > (12 << 20)) return;
+            // Imágenes CMYK muy grandes (> 12 MiB) rinden mejor en `decodeReduced` usando todos los
+            // hilos para IDCT + conversión CMYK en paralelo en vez de serializarse en un hilo del prefetch.
+            const max_img_bytes: usize = if (info.cs != null and info.cs.?.* == .cmyk) (12 << 20) else (26 << 20);
+            if (est_bytes == 0 or est_bytes > max_img_bytes) return;
             const doc_ = col.r.doc;
             const fo = doc_.resolve(d.get("Filter") orelse .null);
             var fk: FilterKind = .none;
@@ -519,9 +523,8 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                 const dh = (dim[1] + (@as(usize, 1) << sh) - 1) >> sh;
                 work_bytes = @max(est_bytes, dw *| dh *| dim[2]);
             }
-            if (work_bytes > (12 << 20) or work_bytes > col.budget) return;
+            if (work_bytes > (26 << 20) or work_bytes > col.budget) return;
             col.seen.put(col.r.gpa, key, {}) catch return;
-            col.seen_num.put(col.r.gpa, s.ref.num, {}) catch return;
             col.jobs.append(col.r.gpa, .{
                 .key = key,
                 .raw = s.raw,
@@ -534,6 +537,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                 .fx = f[0],
                 .fy = f[1],
                 .reduce = reduce,
+                .work_bytes = work_bytes,
             }) catch return;
             col.budget -= work_bytes;
         }
@@ -688,10 +692,15 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
     var col = Collect{ .r = r, .page_box = page_box };
     defer col.jobs.deinit(gpa);
     defer col.seen.deinit(gpa);
-    defer col.seen_num.deinit(gpa);
     col.scan(res, base_ctm, data, 0, false);
     if (col.jobs.items.len < 2) return;
     if (col.need_cmyk) color.ensureCmykLut();
+    // Planificación LPT (imágenes más pesadas primero) para evitar colas largas en el último hilo.
+    std.mem.sort(Job, col.jobs.items, {}, struct {
+        fn gt(_: void, a: Job, b: Job) bool {
+            return a.work_bytes > b.work_bytes;
+        }
+    }.gt);
 
     const PJob = struct {
         gpa: Allocator,
@@ -737,7 +746,14 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                         if (dim[0] > 65536 or dim[0] *| dim[1] > 16_000_000 or dim[2] > 4) return;
                         break :blk dec_fl;
                     } else jb.raw;
-                    const jinfo = jpeg.decodeScaled(g, jraw, if (indexed) 0 else jb.reduce) catch return;
+                    const j_red: u8 = if (indexed) 0 else jb.reduce;
+                    const max_f = @as(usize, 1) << @intCast(@min(j_red, 3));
+                    const direct_rgba = info.kind == .color and info.key == null and info.cs.?.* == .rgb and
+                        jb.fx <= max_f and jb.fy <= max_f and
+                        info.decode[0] == 0 and info.decode[1] == 1 and
+                        info.decode[2] == 0 and info.decode[3] == 1 and
+                        info.decode[4] == 0 and info.decode[5] == 1;
+                    const jinfo = (if (direct_rgba) jpeg.decodeScaledRgba(g, jraw, j_red) else jpeg.decodeScaled(g, jraw, j_red)) catch return;
                     if (info.kind != .color and jinfo.nc != 1) {
                         g.free(jinfo.data);
                         return;
@@ -745,6 +761,25 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                     info.w = jinfo.w;
                     info.h = jinfo.h;
                     info.bpc = 8;
+                    if (jinfo.rgba) {
+                        const fx_j = @max(1, @min(if (info.w != w_old) jb.fx *| info.w / @max(w_old, 1) else jb.fx, info.w));
+                        const fy_j = boxRows(fx_j, @max(1, @min(if (info.h != h_old) jb.fy *| info.h / @max(h_old, 1) else jb.fy, info.h)));
+                        if (fx_j == 1 and fy_j == 1) {
+                            jb.out = .{
+                                .w = info.w,
+                                .h = info.h,
+                                .px = jinfo.data,
+                                .opaque_all = true,
+                                .fw = @floatFromInt(info.w),
+                                .fh = @floatFromInt(info.h),
+                            };
+                            jb.out_w = info.w;
+                            jb.out_h = info.h;
+                            return;
+                        }
+                        g.free(jinfo.data);
+                        return;
+                    }
                     if (jinfo.nc != info.nc and info.kind == .color) {
                         info.cs = switch (jinfo.nc) {
                             1 => &color.gray_cs,
@@ -1095,7 +1130,7 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
     if (!use_area0 and interp_opt) return false;
 
     var info_local = info.*;
-    var src = (try openSource(c, d, s, &info_local, 0)) orelse return false;
+    var src = (try openSource(c, d, s, &info_local, 0, false)) orelse return false;
     defer src.deinit();
     if (src.streaming or src.pred >= 10 or info_local.bpc != 1 or info_local.nc != 1 or info_local.cs == null) return false;
     const w = info_local.w;
@@ -2621,6 +2656,7 @@ const RowSource = struct {
     // modo completo
     full: []const u8 = &.{},
     full_owned: ?[]u8 = null,
+    full_rgba: bool = false,
     pos: usize = 0,
     // modo flate en streaming
     streaming: bool = false,
@@ -2907,7 +2943,7 @@ fn paeth(a: u32, b: u32, c: u32) u32 {
     return c;
 }
 
-fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hint: u8) !?RowSource {
+fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hint: u8, want_rgba: bool) !?RowSource {
     const r = c.r;
     const doc = r.doc;
     const gpa = r.gpa;
@@ -2973,12 +3009,24 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
         defer gpa.free(dec.data);
         if (std.mem.eql(u8, f, "DCTDecode") or std.mem.eql(u8, f, "DCT")) {
             const indexed = info.kind == .color and info.cs.?.* == .indexed;
-            var jinfo = jpeg.decodeScaled(gpa, dec.data, if (indexed) 0 else reduce_hint) catch return null;
+            const j_red: u8 = if (indexed) 0 else reduce_hint;
+            const ok_dim = if (want_rgba and !indexed) blk: {
+                const dim = peekJpegDim(dec.data) orelse break :blk false;
+                break :blk dim[0] <= info.w and dim[1] <= info.h and dim[2] == 3;
+            } else false;
+            var jinfo = (if (ok_dim) jpeg.decodeScaledRgba(gpa, dec.data, j_red) else jpeg.decodeScaled(gpa, dec.data, j_red)) catch return null;
             errdefer gpa.free(jinfo.data);
             // la imagen JPEG manda en tamaño y componentes
             info.w = jinfo.w;
             info.h = jinfo.h;
             info.bpc = 8;
+            if (jinfo.rgba) {
+                rs.full_rgba = true;
+                rs.full_owned = jinfo.data;
+                rs.full = jinfo.data;
+                jinfo.data = &.{};
+                return rs;
+            }
             if (jinfo.nc != info.nc and info.kind == .color) {
                 info.cs = switch (jinfo.nc) {
                     1 => &color.gray_cs,
@@ -3136,7 +3184,13 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     while (reduce < 8 and (@as(usize, 2) << @intCast(reduce)) <= @min(fx_in, fy_in)) reduce += 1;
     const w_old = info.w;
     const h_old = info.h;
-    var src = (try openSource(c, d, s, info, reduce)) orelse return null;
+    const max_f = @as(usize, 1) << @intCast(@min(reduce, 3));
+    const want_rgba = info.kind == .color and info.key == null and info.cs.?.* == .rgb and
+        fx_in <= max_f and fy_in <= max_f and w_old *| h_old <= (16 << 20) and
+        info.decode[0] == 0 and info.decode[1] == 1 and
+        info.decode[2] == 0 and info.decode[3] == 1 and
+        info.decode[4] == 0 and info.decode[5] == 1;
+    var src = (try openSource(c, d, s, info, reduce, want_rgba)) orelse return null;
     defer src.deinit();
     const w = info.w;
     const h = info.h;
@@ -3145,6 +3199,12 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     var fy = boxRows(fx, @max(1, @min(if (h != h_old) fy_in *| h / @max(h_old, 1) else fy_in, h)));
     var w2 = (w + fx - 1) / fx;
     var h2 = (h + fy - 1) / fy;
+    if (src.full_rgba and fx == 1 and fy == 1 and src.full_owned != null and w2 *| h2 <= (64 << 20)) {
+        const px = src.full_owned.?;
+        src.full_owned = null;
+        return .{ .w = w, .h = h, .px = px, .opaque_all = true, .fw = @floatFromInt(w), .fh = @floatFromInt(h) };
+    }
+    if (src.full_rgba) return null;
     // Tope de 64M píxeles reducidos (256 MiB RGBA8) para neutralizar bombas 65k×65k a escala 1:1.
     const MAX_REDUCED_PX: usize = 64 << 20;
     while (w2 *| h2 > MAX_REDUCED_PX and (fx < w or fy < h)) {
@@ -4449,6 +4509,13 @@ const Converter = struct {
             },
             .none => {},
         }
+        if (cv.lut) |l| if (info.kind == .color and info.bpc == 8 and info.key == null) {
+            for (xa..xb) |x| {
+                const v: usize = row[x];
+                out[(x - xa) * 4 ..][0..4].* = .{ l[v * 3], l[v * 3 + 1], l[v * 3 + 2], 255 };
+            }
+            return;
+        };
         if (cv.bpc1_lut) |t1| {
             var x = xa;
             while (x < xb and (x & 7) != 0) : (x += 1) {

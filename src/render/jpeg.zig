@@ -11,6 +11,8 @@ pub const Image = struct {
     data: []u8,
     /// CMYK con marcador Adobe: los valores vienen invertidos (lo deshace quien llama)
     adobe_inverted: bool = false,
+    /// true cuando `decodeScaledRgba` emitió directamente RGBA8 (4 bytes/píxel) para una fuente nc=3
+    rgba: bool = false,
 };
 
 /// orden zigzag -> orden natural
@@ -667,9 +669,25 @@ const Dec = struct {
         const dc_val: i16 = @truncate(c.pred);
         switch (d.scale_shift) {
             3 => {
-                // 1/8 (1x1): solo DC; saltar AC sin escribir ni extender
+                // 1/8 (1x1): solo DC; saltar AC usando `ac_fast` sin escribir ni extender
                 var k: u32 = 1;
                 while (k < 64) {
+                    if (b.n < 32) b.fill();
+                    const ent = act.ac_fast[@intCast(b.acc >> (64 - FAST))];
+                    if (ent != 0) {
+                        const bits: u32 = @intCast(ent & 0xFF);
+                        const run: u32 = @intCast((ent >> 8) & 0x1F);
+                        b.consume(bits);
+                        if (run == 31) break;
+                        if (run == 16) {
+                            k += 16;
+                            continue;
+                        }
+                        k += run;
+                        if (k > 63) return error.BadJpeg;
+                        k += 1;
+                        continue;
+                    }
                     const rs = try b.huffFast(act);
                     const r = rs >> 4;
                     const sz = rs & 15;
@@ -693,6 +711,34 @@ const Dec = struct {
                 var has_ac = false;
                 var k: u32 = 1;
                 while (k < 64) {
+                    if (b.n < 32) b.fill();
+                    const ent = act.ac_fast[@intCast(b.acc >> (64 - FAST))];
+                    if (ent != 0) {
+                        const bits: u32 = @intCast(ent & 0xFF);
+                        const run: u32 = @intCast((ent >> 8) & 0x1F);
+                        b.consume(bits);
+                        if (run == 31) break;
+                        if (run == 16) {
+                            k += 16;
+                            continue;
+                        }
+                        k += run;
+                        if (k > 63) return error.BadJpeg;
+                        if (k <= 4 and k != 3) {
+                            const v: i16 = @intCast(ent >> 16);
+                            if (v != 0) {
+                                has_ac = true;
+                                switch (k) {
+                                    1 => c2[1] = v,
+                                    2 => c2[2] = v,
+                                    4 => c2[3] = v,
+                                    else => unreachable,
+                                }
+                            }
+                        }
+                        k += 1;
+                        continue;
+                    }
                     const rs = try b.huffFast(act);
                     const r = rs >> 4;
                     const sz = rs & 15;
@@ -727,6 +773,34 @@ const Dec = struct {
                 var has_ac = false;
                 var k: u32 = 1;
                 while (k < 64) {
+                    if (b.n < 32) b.fill();
+                    const ent = act.ac_fast[@intCast(b.acc >> (64 - FAST))];
+                    if (ent != 0) {
+                        const bits: u32 = @intCast(ent & 0xFF);
+                        const run: u32 = @intCast((ent >> 8) & 0x1F);
+                        b.consume(bits);
+                        if (run == 31) break;
+                        if (run == 16) {
+                            k += 16;
+                            continue;
+                        }
+                        k += run;
+                        if (k > 63) return error.BadJpeg;
+                        if (k <= 27) {
+                            const z = ZZ[k];
+                            const row = z >> 3;
+                            const col = z & 7;
+                            if (row < 4 and col < 4) {
+                                const v: i16 = @intCast(ent >> 16);
+                                if (v != 0) {
+                                    has_ac = true;
+                                    c4[row * 4 + col] = v;
+                                }
+                            }
+                        }
+                        k += 1;
+                        continue;
+                    }
                     const rs = try b.huffFast(act);
                     const r = rs >> 4;
                     const sz = rs & 15;
@@ -1148,6 +1222,16 @@ pub fn decode(gpa: std.mem.Allocator, data: []const u8) !Image {
 
 /// Decodifica JPEG con reducción opcional 1/(2^reduce) (0=1:1, 1=1/2, 2=1/4, 3=1/8).
 pub fn decodeScaled(gpa: std.mem.Allocator, data: []const u8, reduce: u8) !Image {
+    return decodeScaledEx(gpa, data, reduce, false);
+}
+
+/// Igual que `decodeScaled`, pero cuando el JPEG tiene 3 componentes emite RGBA8 (alpha=255)
+/// directamente en un único búfer sin necesidad de copia ni conversión RGB->RGBA posterior.
+pub fn decodeScaledRgba(gpa: std.mem.Allocator, data: []const u8, reduce: u8) !Image {
+    return decodeScaledEx(gpa, data, reduce, true);
+}
+
+fn decodeScaledEx(gpa: std.mem.Allocator, data: []const u8, reduce: u8, want_rgba: bool) !Image {
     if (data.len < 4 or data[0] != 0xFF or data[1] != 0xD8) return error.BadJpeg;
     var d = Dec{ .gpa = gpa, .scale_shift = @intCast(@min(reduce, 3)) };
     defer d.deinit();
@@ -1200,10 +1284,10 @@ pub fn decodeScaled(gpa: std.mem.Allocator, data: []const u8, reduce: u8) !Image
         }
     }
     if (!d.frame or scans == 0) return error.BadJpeg;
-    return output(&d);
+    return output(&d, want_rgba);
 }
 
-fn output(d: *Dec) !Image {
+fn output(d: *Dec, want_rgba: bool) !Image {
     const gpa = d.gpa;
     const sc: usize = @as(usize, 1) << d.scale_shift;
     const bs: usize = @as(usize, 8) >> d.scale_shift;
@@ -1236,8 +1320,10 @@ fn output(d: *Dec) !Image {
         parallel.forEach(nrows, &ij, IJob.run);
     }
 
-    if (@as(u64, out_w) *| @as(u64, out_h) *| @as(u64, d.nc) > Dec.MAX_MEM_BYTES) return error.TooBig;
-    const out = try gpa.alloc(u8, out_w * out_h * d.nc);
+    const emit_rgba = want_rgba and d.nc == 3;
+    const out_nc: usize = if (emit_rgba) 4 else d.nc;
+    if (@as(u64, out_w) *| @as(u64, out_h) *| @as(u64, out_nc) > Dec.MAX_MEM_BYTES) return error.TooBig;
+    const out = try gpa.alloc(u8, out_w * out_h * out_nc);
     errdefer gpa.free(out);
     const ycc = (d.nc == 3 and (d.transform == 1 or (d.transform == -1 and !(d.comps[0].id == 'R' and d.comps[1].id == 'G' and d.comps[2].id == 'B')))) or
         (d.nc == 4 and d.transform == 2);
@@ -1246,14 +1332,17 @@ fn output(d: *Dec) !Image {
         out: []u8,
         out_w: usize,
         out_h: usize,
+        out_nc: usize,
         sc: usize,
         bs: usize,
         ycc: bool,
+        emit_rgba: bool,
         const RB = 16;
         fn run(j: *const @This(), i: usize) void {
             const dd = j.d;
             const w = j.out_w;
             const nc = dd.nc;
+            const onc = j.out_nc;
             const y0 = i * RB;
             const y1 = @min(j.out_h, y0 + RB);
             var rowbuf: [4][]u8 = undefined;
@@ -1291,7 +1380,7 @@ fn output(d: *Dec) !Image {
                         rows[k] = rowbuf[k];
                     }
                 }
-                const o = j.out[y * w * nc ..][0 .. w * nc];
+                const o = j.out[y * w * onc ..][0 .. w * onc];
                 if (nc == 1) {
                     @memcpy(o, rows[0]);
                     continue;
@@ -1301,7 +1390,19 @@ fn output(d: *Dec) !Image {
                     const r1 = rows[1];
                     const r2 = rows[2];
                     var x: usize = 0;
-                    if (nc == 3) {
+                    if (nc == 3 and j.emit_rgba) {
+                        while (x + 16 <= w) : (x += 16) {
+                            const yy: V16i = @as(V16i, @as(@Vector(16, u8), r0[x..][0..16].*)) << sh16;
+                            const cb: V16i = @as(V16i, @as(@Vector(16, u8), r1[x..][0..16].*)) - k128i;
+                            const cr: V16i = @as(V16i, @as(@Vector(16, u8), r2[x..][0..16].*)) - k128i;
+                            const rr: [16]u8 = @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy + k1402i * cr + k32768) >> sh16))));
+                            const gg: [16]u8 = @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy - k0344i * cb - k0714i * cr + k32768) >> sh16))));
+                            const bb: [16]u8 = @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy + k1772i * cb + k32768) >> sh16))));
+                            inline for (0..16) |q| {
+                                o[(x + q) * 4 ..][0..4].* = .{ rr[q], gg[q], bb[q], 255 };
+                            }
+                        }
+                    } else if (nc == 3) {
                         while (x + 16 <= w) : (x += 16) {
                             const yy: V16i = @as(V16i, @as(@Vector(16, u8), r0[x..][0..16].*)) << sh16;
                             const cb: V16i = @as(V16i, @as(@Vector(16, u8), r1[x..][0..16].*)) - k128i;
@@ -1344,11 +1445,20 @@ fn output(d: *Dec) !Image {
                             gg = 255 - gg;
                             bb = 255 - bb;
                         }
-                        o[x * nc] = rr;
-                        o[x * nc + 1] = gg;
-                        o[x * nc + 2] = bb;
-                        if (nc == 4) o[x * nc + 3] = rows[3][x];
+                        if (j.emit_rgba) {
+                            o[x * 4 ..][0..4].* = .{ rr, gg, bb, 255 };
+                        } else {
+                            o[x * nc] = rr;
+                            o[x * nc + 1] = gg;
+                            o[x * nc + 2] = bb;
+                            if (nc == 4) o[x * nc + 3] = rows[3][x];
+                        }
                     }
+                } else if (j.emit_rgba) {
+                    const r0 = rows[0];
+                    const r1 = rows[1];
+                    const r2 = rows[2];
+                    for (0..w) |x| o[x * 4 ..][0..4].* = .{ r0[x], r1[x], r2[x], 255 };
                 } else {
                     for (0..w) |x| {
                         for (0..nc) |k| o[x * nc + k] = rows[k][x];
@@ -1357,9 +1467,9 @@ fn output(d: *Dec) !Image {
             }
         }
     };
-    const cj = CJob{ .d = d, .out = out, .out_w = out_w, .out_h = out_h, .sc = sc, .bs = bs, .ycc = ycc };
+    const cj = CJob{ .d = d, .out = out, .out_w = out_w, .out_h = out_h, .out_nc = out_nc, .sc = sc, .bs = bs, .ycc = ycc, .emit_rgba = emit_rgba };
     parallel.forEach((out_h + CJob.RB - 1) / CJob.RB, &cj, CJob.run);
-    return .{ .w = out_w, .h = out_h, .nc = d.nc, .data = out, .adobe_inverted = d.adobe and d.nc == 4 };
+    return .{ .w = out_w, .h = out_h, .nc = d.nc, .data = out, .adobe_inverted = d.adobe and d.nc == 4, .rgba = emit_rgba };
 }
 
 inline fn to8(v: f32) u8 {
