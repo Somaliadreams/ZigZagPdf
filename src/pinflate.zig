@@ -355,20 +355,26 @@ const Piece = struct {
 var n16_total = std.atomic.Value(usize).init(0);
 var n8_total = std.atomic.Value(usize).init(0);
 
-fn decodePiece(pools: *Pools, data: []const u8, p: *Piece, max_out: usize) void {
+fn decodePiece(pools: *Pools, data: []const u8, p: *Piece, max_out: usize, shared_total: ?*std.atomic.Value(usize)) void {
     p.drop(pools);
     p.too_big = false;
+    if (shared_total) |st| {
+        if (st.load(.monotonic) > max_out +| (32 << 20)) {
+            p.too_big = true;
+            return;
+        }
+    }
     const b = pools.b16.get() orelse return;
     for (0..WIN) |i| b.buf[i] = @intCast(256 + i);
     p.b16.append(pools.gpa, b) catch {
         pools.b16.put(b);
         return;
     };
-    decodeFrom(pools, data, p, p.start, max_out);
+    decodeFrom(pools, data, p, p.start, max_out, shared_total);
 }
 
 /// Sigue descomprimiendo el trozo desde `bit` (inicio de bloque), a continuación de su salida.
-fn decodeFrom(pools: *Pools, data: []const u8, p: *Piece, bit: u64, max_out: usize) void {
+fn decodeFrom(pools: *Pools, data: []const u8, p: *Piece, bit: u64, max_out: usize, shared_total: ?*std.atomic.Value(usize)) void {
     p.ok = false;
     p.reached_stop = false;
     var out_len = p.len();
@@ -421,6 +427,12 @@ fn decodeFrom(pools: *Pools, data: []const u8, p: *Piece, bit: u64, max_out: usi
                 p.too_big = true;
                 return;
             }
+            if (shared_total) |st| {
+                if (st.fetchAdd(got, .monotonic) +| got > max_out +| (32 << 20)) {
+                    p.too_big = true;
+                    return;
+                }
+            }
             if (r.status == .out_full) {
                 const nb = pools.b8.get() orelse return;
                 @memcpy(nb.buf[0..WIN], b.tail());
@@ -441,6 +453,12 @@ fn decodeFrom(pools: *Pools, data: []const u8, p: *Piece, bit: u64, max_out: usi
             if (out_len > max_out) {
                 p.too_big = true;
                 return;
+            }
+            if (shared_total) |st| {
+                if (st.fetchAdd(got, .monotonic) +| got > max_out +| (32 << 20)) {
+                    p.too_big = true;
+                    return;
+                }
             }
             if (r.status == .out_full) {
                 const nb = pools.b16.get() orelse return;
@@ -682,6 +700,7 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
         window: [WIN]u8 = [_]u8{0} ** WIN,
         offset: usize = 0,
         skip_until: usize = 0,
+        decoded_total: std.atomic.Value(usize) = .init(0),
         oom: std.atomic.Value(bool) = .init(false),
         sink_err: ?anyerror = null,
         // perfil (ns sumados entre hilos)
@@ -755,13 +774,14 @@ fn engine(comptime ordered: bool, gpa: Allocator, data: []const u8, sink: anytyp
                 p.too_big = false;
                 p.reached_stop = false;
                 p.finished = false;
-                decodePiece(u.pools, u.data, p, u.max_out);
+                const shared_tot: ?*std.atomic.Value(usize) = if (u.max_out < std.math.maxInt(usize)) &u.decoded_total else null;
+                decodePiece(u.pools, u.data, p, u.max_out, shared_tot);
                 // se pasó del inicio siguiente (era falso): se sigue hasta el próximo, y los
                 // trozos de en medio los salta la cadena
                 while (p.ok and !p.finished and !p.reached_stop and !p.too_big) {
                     nx = u.nextStart(nx.?.k + 1);
                     p.stop = if (nx) |n| n.bit else null;
-                    decodeFrom(u.pools, u.data, p, p.end_bit, u.max_out);
+                    decodeFrom(u.pools, u.data, p, p.end_bit, u.max_out, shared_tot);
                 }
                 _ = u.t_dec.fetchAdd(@intCast(std.time.nanoTimestamp() - t0), .monotonic);
             } else sl.empty = true;

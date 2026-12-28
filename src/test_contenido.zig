@@ -1770,3 +1770,42 @@ test "adversarial: imagen en linea BI sin EI y 5000 anotaciones terminan rapido"
     try std.testing.expect(timer.read() < 2 * std.time.ns_per_s);
     try std.testing.expectEqual(@as(u8, 255), pix.data[(100 * 200 + 100) * 4 + 0]);
 }
+
+test "adversarial: gs_lista_larga cachea /D en ExtGState sin duplicar en arena" {
+    const docm = @import("doc.zig");
+    const render = @import("render/render.zig");
+    var dash_arr: std.ArrayList(u8) = .empty;
+    defer dash_arr.deinit(gpa);
+    try dash_arr.append(gpa, '[');
+    for (0..10_000) |_| try dash_arr.appendSlice(gpa, "1 ");
+    try dash_arr.append(gpa, ']');
+
+    var cont: std.ArrayList(u8) = .empty;
+    defer cont.deinit(gpa);
+    for (0..2000) |_| try cont.appendSlice(gpa, "/G gs ");
+    try cont.appendSlice(gpa, "0 1 0 rg 0 0 200 200 re f\n");
+
+    const pdf = try std.fmt.allocPrint(
+        gpa,
+        "%PDF-1.7\n" ++
+            "1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n" ++
+            "2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n" ++
+            "3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<</ExtGState<</G<</D[5 0 R 0]>>>>>>/Contents 4 0 R>> endobj\n" ++
+            "4 0 obj <</Length {d}>>\nstream\n{s}\nendstream\nendobj\n" ++
+            "5 0 obj {s} endobj\n" ++
+            "%%EOF\n",
+        .{ cont.items.len, cont.items, dash_arr.items },
+    );
+    defer gpa.free(pdf);
+
+    const doc = try docm.Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    var r = render.Renderer.init(gpa, doc);
+    defer r.deinit();
+    var timer = try std.time.Timer.start();
+    var pix = try r.renderPage(try doc.getPage(0), 200, 200);
+    defer pix.deinit(gpa);
+    try std.testing.expect(timer.read() < 2 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(usize, 1), r.dash_cache.count());
+    try std.testing.expectEqual(@as(u8, 255), pix.data[(100 * 200 + 100) * 4 + 1]);
+}

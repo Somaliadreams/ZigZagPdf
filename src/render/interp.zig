@@ -1488,6 +1488,8 @@ pub const Renderer = struct {
     fonts_direct: std.ArrayList(*text.Font) = .empty,
     /// caché por puntero de diccionario para fuentes directas (evita re-parsear en cada Tf)
     fonts_direct_map: std.AutoHashMapUnmanaged(usize, ?*text.Font) = .empty,
+    /// caché de listas de guiones (/ExtGState /D) por puntero de arreglo (evita repetir allocs en arena)
+    dash_cache: std.AutoHashMapUnmanaged(usize, []const f64) = .empty,
     path: Path = .{},
     /// path gigante en curso (por bloques: véase bigpath.zig)
     big: ?*bigpath.Big = null,
@@ -1750,6 +1752,7 @@ pub const Renderer = struct {
         for (r.fonts_direct.items) |f| f.deinit();
         r.fonts_direct.deinit(r.gpa);
         r.fonts_direct_map.deinit(r.gpa);
+        r.dash_cache.deinit(r.gpa);
         r.fonts.deinit(r.gpa);
         r.glyph_cache.deinit(r.gpa);
         r.fns.deinit(r.gpa);
@@ -6478,9 +6481,17 @@ pub const Ctx = struct {
                 if (v.getArray()) |a| {
                     if (a.len == 2) {
                         if (doc.resolve(a[0]).getArray()) |da| {
-                            const dd = try c.r.arena().alloc(f64, da.len);
-                            for (da, 0..) |x, i| dd[i] = doc.resolve(x).asNum() orelse 0;
-                            c.gs.dash = dd;
+                            const dkey = @intFromPtr(da.ptr);
+                            if (da.len == 0) {
+                                c.gs.dash = &.{};
+                            } else if (c.r.dash_cache.get(dkey)) |cached| {
+                                c.gs.dash = cached;
+                            } else {
+                                const dd = try c.r.arena().alloc(f64, da.len);
+                                for (da, 0..) |x, i| dd[i] = doc.resolve(x).asNum() orelse 0;
+                                c.r.dash_cache.put(c.r.gpa, dkey, dd) catch {};
+                                c.gs.dash = dd;
+                            }
                         }
                         c.gs.dash_phase = doc.resolve(a[1]).asNum() orelse 0;
                     }
