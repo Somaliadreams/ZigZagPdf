@@ -1433,6 +1433,7 @@ const TileKernel = struct {
         const dx = e[0] - a[0];
         const dy = e[1] - a[1];
         const len = if (dx == 0 or dy == 0) @abs(dx) + @abs(dy) else @sqrt(dx * dx + dy * dy);
+        if (!std.math.isFinite(len) or !std.math.isFinite(a[0]) or !std.math.isFinite(a[1])) return;
         if (!inside) {
             const lx = @min(a[0], e[0]) - k.ox;
             const hx = @max(a[0], e[0]) - k.ox;
@@ -1441,14 +1442,14 @@ const TileKernel = struct {
             if (hx < 0 or hy < 0 or lx >= k.wf or ly >= k.hf) return;
         }
         const nf = @max(@ceil(len * 2), 1);
-        const n: usize = @intCast(@as(i32, @intFromFloat(@min(nf, 1e6))));
+        const n: usize = @intCast(@as(i32, @intFromFloat(std.math.clamp(nf, 1.0, 1e6))));
         const inv = if (n < INV.len) INV_P[n] else 1.0 / nf;
         const v: f32 = @floatCast(k.wd * len * inv);
         for (0..n) |i| {
             const tt = (@as(f64, @floatFromInt(@as(u32, @intCast(i)))) + 0.5) * inv;
             const px = a[0] + dx * tt - k.ox;
             const py = a[1] + dy * tt - k.oy;
-            if (!inside and (px < 0 or py < 0 or px >= k.wf or py >= k.hf)) continue;
+            if (!(px >= 0 and py >= 0 and px < k.wf and py < k.hf)) continue;
             const ix: usize = @intCast(@as(i32, @intFromFloat(px)));
             const iy: usize = @intCast(@as(i32, @intFromFloat(py)));
             k.thin[iy * k.w + ix] += v;
@@ -1468,12 +1469,13 @@ const TileKernel = struct {
         if (inside and x0 == x1) {
             // vertical: la misma columna en todas sus filas
             const x = x0 - ox;
-            const c: usize = @intCast(@as(i32, @intFromFloat(x)));
-            const f = x - @floor(x);
             const up = y0 < y1;
             const dir: f32 = if (up) 1 else -1;
             const ya = (if (up) y0 else y1) - oy;
             const yb = (if (up) y1 else y0) - oy;
+            if (!(x >= 0 and x < @as(f32, @floatFromInt(k.w)) and ya >= 0 and ya < @as(f32, @floatFromInt(k.h)))) return;
+            const c: usize = @intCast(@as(i32, @intFromFloat(x)));
+            const f = x - @floor(x);
             var row: usize = @intCast(@as(i32, @intFromFloat(ya)));
             var y = ya;
             while (y < yb and row < k.h) : (row += 1) {

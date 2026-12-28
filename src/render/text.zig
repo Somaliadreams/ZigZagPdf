@@ -1971,9 +1971,11 @@ test "Type 3: tras d1 no cuentan los colores" {
 }
 
 fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
-    if (code >= 256 or c.t3_depth > 4) return;
+    if (code >= 256 or c.t3_depth > 4 or c.r.depth > 48) return;
     const name = f.t3_names[code] orelse return;
     const r = c.r;
+    r.depth += 1;
+    defer r.depth -= 1;
     const po = r.doc.resolve(f.t3_procs.get(name) orelse return);
     const s = switch (po) {
         .stream => |s| s,

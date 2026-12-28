@@ -960,7 +960,8 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
 /// Blit directo en paralelo (enteros/SIMD) para imágenes alineadas a ejes sin giro, máscara aparte
 /// ni recorte complejo. Evita `raster.fill`, búferes `acc`/`cov` y la ida y vuelta `u8 -> f32 -> u8`.
 fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, dev: IRect, ctm: Matrix, is_mask: bool) !bool {
-    if (ctm.b != 0 or ctm.c != 0 or ctm.a == 0 or ctm.d == 0) return false;
+    if (ctm.b != 0 or ctm.c != 0 or ctm.a == 0 or ctm.d == 0 or !sh.inv.isFinite()) return false;
+    if (img.w == 0 or img.h == 0) return false;
     if (sh.alpha != null) return false;
     if (c.gs.blend != .normal) return false;
     if (is_mask and c.gs.fill.cs.* == .pattern) return false;
@@ -1024,8 +1025,8 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             const px = @as(f64, @floatFromInt(dev.x0 + @as(i32, @intCast(i)))) + 0.5;
             const uc = (sh.inv.a * px + sh.inv.e) * wf;
             const xs = boxSpan(uc, b[0], wf);
-            const x0_i: usize = @intFromFloat(@min(xs[0], max_xi));
-            const x1_i: usize = @min(img.w, @as(usize, @intFromFloat(@ceil(xs[1]))));
+            const x0_i: usize = @intFromFloat(std.math.clamp(xs[0], 0.0, max_xi));
+            const x1_i: usize = @min(img.w, @as(usize, @intFromFloat(std.math.clamp(@ceil(xs[1]), 0.0, wf))));
             const cnt: usize = @min(@as(usize, 5), @max(@as(usize, 1), x1_i -| x0_i));
             const span = xs[1] - xs[0];
             var ws: [5]u16 = .{ 0, 0, 0, 0, 0 };
@@ -1085,8 +1086,8 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                     const py = yf + 0.5;
                     const v_norm = 1.0 - (j.inv.d * py + j.inv.f);
                     const ys = boxSpan(v_norm * j.hf, j.by, j.hf);
-                    const y0: usize = @intFromFloat(@min(ys[0], j.max_yi));
-                    const y1: usize = @min(j.img.h, @as(usize, @intFromFloat(@ceil(ys[1]))));
+                    const y0: usize = @intFromFloat(std.math.clamp(ys[0], 0.0, j.max_yi));
+                    const y1: usize = @min(j.img.h, @as(usize, @intFromFloat(std.math.clamp(@ceil(ys[1]), 0.0, j.hf))));
                     const ycnt: usize = @min(@as(usize, 5), @max(@as(usize, 1), y1 -| y0));
                     const yspan = ys[1] - ys[0];
                     var yrows: [5][]const u8 = undefined;
@@ -1221,7 +1222,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
         for (0..dw) |i| {
             const px = @as(f64, @floatFromInt(dev.x0 + @as(i32, @intCast(i)))) + 0.5;
             const u = std.math.clamp(sh.inv.a * px + sh.inv.e, 0.0, 1.0);
-            xis[i] = @intFromFloat(@min(max_xi, @floor(u * wf)));
+            xis[i] = @intFromFloat(std.math.clamp(@floor(u * wf), 0.0, max_xi));
         }
         const NearJob = struct {
             img: *const Reduced,
@@ -1256,7 +1257,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                     if (row_cov == 0) continue;
                     const row_full = row_cov == 256;
                     const v = std.math.clamp(1.0 - (j.inv.d * (yf + 0.5) + j.inv.f), 0.0, 1.0);
-                    const sy: usize = @intFromFloat(@min(j.max_yi, @floor(v * j.hf)));
+                    const sy: usize = @intFromFloat(std.math.clamp(@floor(v * j.hf), 0.0, j.max_yi));
                     const srow = j.img.px[sy * stride ..][0..stride];
                     const drow = j.dst_data[@as(usize, @intCast(y - j.dst_y0)) * j.dst_stride + j.dx_off * 4 ..];
                     if (j.is_mask) {
@@ -2222,8 +2223,9 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
             return rs;
         }
     }
-    // con holgura para el predictor y para los datos de los filtros de imagen
-    const max_out = @min(@max(2 * row_bytes * info.h, 64 << 20), 1 << 33);
+    // con holgura para el predictor y para los datos de los filtros de imagen (acotado a 512 MiB
+    // para evitar OOM de 8 GiB cuando se desactiva el streaming con DecodeParms o filtros encadenados)
+    const max_out = @min(@max(@as(usize, 2) *| row_bytes *| info.h, 64 << 20), 512 << 20);
     const dec = doc.decodeStream(s, gpa, max_out) catch return null;
     if (dec.image_filter) |f| {
         defer gpa.free(dec.data);
@@ -2397,10 +2399,27 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     const w = info.w;
     const h = info.h;
     // si el códec cambió el tamaño, los factores se escalan en proporción
-    const fx = @max(1, @min(if (w != w_old) fx_in *| w / @max(w_old, 1) else fx_in, w));
-    const fy = boxRows(fx, @max(1, @min(if (h != h_old) fy_in *| h / @max(h_old, 1) else fy_in, h)));
-    const w2 = (w + fx - 1) / fx;
-    const h2 = (h + fy - 1) / fy;
+    var fx = @max(1, @min(if (w != w_old) fx_in *| w / @max(w_old, 1) else fx_in, w));
+    var fy = boxRows(fx, @max(1, @min(if (h != h_old) fy_in *| h / @max(h_old, 1) else fy_in, h)));
+    var w2 = (w + fx - 1) / fx;
+    var h2 = (h + fy - 1) / fy;
+    // Tope de 64M píxeles reducidos (256 MiB RGBA8) para neutralizar bombas 65k×65k a escala 1:1.
+    const MAX_REDUCED_PX: usize = 64 << 20;
+    while (w2 *| h2 > MAX_REDUCED_PX and (fx < w or fy < h)) {
+        if (w2 >= h2 and fx < w) {
+            fx = @min(w, fx *| 2);
+            fy = boxRows(fx, fy);
+        } else if (fy < h) {
+            const nfy = boxRows(fx, @min(h, fy *| 2));
+            if (nfy == fy) {
+                if (fx >= w) break;
+                fx = @min(w, fx *| 2);
+            } else fy = nfy;
+        } else break;
+        w2 = (w + fx - 1) / fx;
+        h2 = (h + fy - 1) / fy;
+    }
+    if (w2 == 0 or h2 == 0 or w2 *| h2 > MAX_REDUCED_PX) return null;
     const out = try gpa.alloc(u8, w2 * h2 * 4);
     errdefer gpa.free(out);
     // imagen entera en memoria (JPEG, otros filtros) y grande: conversión y reducción en
@@ -2658,6 +2677,7 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
     const fy = boxRows(fx, @max(1, @min(fy_in, h)));
     const w2 = (w + fx - 1) / fx;
     const h2 = (h + fy - 1) / fy;
+    if (w2 == 0 or h2 == 0 or w2 *| h2 > (64 << 20)) return null;
     const total_bytes = h *| stride;
     if (total_bytes < (16 << 20) or total_bytes == std.math.maxInt(usize)) return null;
     var conv = try Converter.init(gpa, info);

@@ -1486,6 +1486,8 @@ pub const Renderer = struct {
     tile_tex: std.AutoHashMapUnmanaged(pattern.TexKey, *Pixmap) = .empty,
     tile_tex_bytes: usize = 0,
     fonts_direct: std.ArrayList(*text.Font) = .empty,
+    /// caché por puntero de diccionario para fuentes directas (evita re-parsear en cada Tf)
+    fonts_direct_map: std.AutoHashMapUnmanaged(usize, ?*text.Font) = .empty,
     path: Path = .{},
     /// path gigante en curso (por bloques: véase bigpath.zig)
     big: ?*bigpath.Big = null,
@@ -1747,6 +1749,7 @@ pub const Renderer = struct {
         while (fit.next()) |f| if (f.*) |ff| ff.deinit();
         for (r.fonts_direct.items) |f| f.deinit();
         r.fonts_direct.deinit(r.gpa);
+        r.fonts_direct_map.deinit(r.gpa);
         r.fonts.deinit(r.gpa);
         r.glyph_cache.deinit(r.gpa);
         r.fns.deinit(r.gpa);
@@ -4647,14 +4650,31 @@ pub const Renderer = struct {
             }
         }
         if (jobs.items.len < 2) return;
+        const MAX_TILE_OUT: usize = 16 << 20;
+        const MAX_PREFETCH_TOTAL: usize = 64 << 20;
         const J = struct {
             items: @TypeOf(jobs.items),
+            total: *std.atomic.Value(usize),
             fn run(j: *const @This(), k: usize) void {
+                if (j.total.load(.monotonic) >= MAX_PREFETCH_TOTAL) return;
                 const it = &j.items[k];
-                it.out = filters.flate(@import("../heap.zig").gpa, it.raw, 0, 1 << 34) catch null;
+                const out = filters.flate(@import("../heap.zig").gpa, it.raw, 0, MAX_TILE_OUT) catch return;
+                // Si llegó al tope de prefetch, descartar para no cachear un flujo truncado:
+                // el patrón se ejecutará luego por el camino de streaming normal.
+                if (out.len >= MAX_TILE_OUT) {
+                    @import("../heap.zig").gpa.free(out);
+                    return;
+                }
+                const prev = j.total.fetchAdd(out.len, .monotonic);
+                if (prev +| out.len > MAX_PREFETCH_TOTAL) {
+                    @import("../heap.zig").gpa.free(out);
+                    return;
+                }
+                it.out = out;
             }
         };
-        const job = J{ .items = jobs.items };
+        var total = std.atomic.Value(usize).init(0);
+        const job = J{ .items = jobs.items, .total = &total };
         parallel.forEach(jobs.items.len, &job, J.run);
         for (jobs.items) |it| {
             const out = it.out orelse continue;
@@ -4672,8 +4692,15 @@ pub const Renderer = struct {
             r.fonts.put(r.gpa, o.ref.num, v) catch {};
             return v;
         }
-        const f = text.Font.load(r, r.doc.resolve(o)) catch return null;
+        const ro = r.doc.resolve(o);
+        const key: usize = if (ro.getDict()) |d| @intFromPtr(d.entries.ptr) else 0;
+        if (key != 0) {
+            if (r.fonts_direct_map.get(key)) |v| return v;
+            r.fonts_direct_map.put(r.gpa, key, null) catch return null;
+        }
+        const f = text.Font.load(r, ro) catch return null;
         r.fonts_direct.append(r.gpa, f) catch {};
+        if (key != 0) r.fonts_direct_map.put(r.gpa, key, f) catch {};
         return f;
     }
 
@@ -5203,7 +5230,13 @@ pub const Renderer = struct {
     /// Type3) algún modo de mezcla que no dé el color de la fuente sobre blanco? (Multiply sí lo da,
     /// también con el fondo a medias.)
     fn pageBlends(r: *Renderer, res: Dict, depth: u32) bool {
-        if (depth > 16) return false;
+        var left: usize = 4096;
+        return r.pageBlendsRec(res, depth, &left);
+    }
+
+    fn pageBlendsRec(r: *Renderer, res: Dict, depth: u32, left: *usize) bool {
+        if (depth > 16 or left.* == 0) return false;
+        left.* -= 1;
         const doc = r.doc;
         if (doc.getDictKey(res, "ExtGState").getDict()) |egs| for (egs.entries) |e| {
             const gd = doc.resolve(e.val).getDict() orelse continue;
@@ -5211,6 +5244,7 @@ pub const Renderer = struct {
             if (k != .normal and k != .multiply) return true;
         };
         if (doc.getDictKey(res, "XObject").getDict()) |xo| for (xo.entries) |e| {
+            if (left.* == 0) return false;
             const s = switch (doc.resolve(e.val)) {
                 .stream => |x| x,
                 else => continue,
@@ -5221,19 +5255,29 @@ pub const Renderer = struct {
             }
             const fr = doc.getDictKey(s.dict, "Resources").getDict() orelse continue;
             const key = @intFromPtr(fr.entries.ptr);
+            if (key == 0) continue;
             const seen = r.blend_seen.getOrPut(r.gpa, key) catch continue;
             if (!seen.found_existing) {
                 seen.value_ptr.* = false; // (corta ciclos)
-                const v = r.pageBlends(fr, depth + 1);
+                const v = r.pageBlendsRec(fr, depth + 1, left);
                 r.blend_seen.put(r.gpa, key, v) catch {};
                 if (v) return true;
             } else if (seen.value_ptr.*) return true;
         };
         if (doc.getDictKey(res, "Font").getDict()) |fd| for (fd.entries) |e| {
+            if (left.* == 0) return false;
             const f = doc.resolve(e.val).getDict() orelse continue;
             if (!doc.getDictKey(f, "Subtype").isName("Type3")) continue;
             const fr = doc.getDictKey(f, "Resources").getDict() orelse continue;
-            if (r.pageBlends(fr, depth + 1)) return true;
+            const key = @intFromPtr(fr.entries.ptr);
+            if (key == 0) continue;
+            const seen = r.blend_seen.getOrPut(r.gpa, key) catch continue;
+            if (!seen.found_existing) {
+                seen.value_ptr.* = false; // (corta ciclos y DAGs exponenciales en Type3)
+                const v = r.pageBlendsRec(fr, depth + 1, left);
+                r.blend_seen.put(r.gpa, key, v) catch {};
+                if (v) return true;
+            } else if (seen.value_ptr.*) return true;
         };
         return false;
     }
@@ -5242,8 +5286,11 @@ pub const Renderer = struct {
     /// (ISO 32000-1, 12.5.5). Un fallo en una no impide las demás. Las que no traen apariencia no
     /// se dibujan.
     pub fn drawAnnots(r: *Renderer, pix: *Pixmap, page: docm.PageInfo, m: Matrix) void {
+        const MAX_ANNOTS: usize = 4096;
         const list = r.doc.getDictKey(page.dict, "Annots").getArray() orelse return;
-        for (list) |ao| {
+        const n = @min(list.len, MAX_ANNOTS);
+        for (list[0..n]) |ao| {
+            if (r.forms_left == 0) break;
             const a = r.doc.resolve(ao).getDict() orelse continue;
             r.drawAnnot(pix, page, m, a) catch |e| dbg("anotación: {s}", .{@errorName(e)});
         }
@@ -11634,30 +11681,26 @@ pub const Ctx = struct {
                 const cs = c.r.loadColorSpace(cso, res_cs);
                 nc = cs.ncomps();
             }
-            const len = (w * nc * bpc + 7) / 8 * h;
-            if (pos + len <= data.len) end = pos + len;
+            const len = (w *| nc *| bpc +| 7) / 8 *| h;
+            if (len <= data.len - pos) end = pos + len;
         }
+        var ei_after: usize = data.len;
         if (end == data.len or has_filter) {
             var i = if (has_filter) pos else end;
             end = data.len;
-            while (i + 2 <= data.len) : (i += 1) {
-                if (data[i] == 'E' and data[i + 1] == 'I' and (i == 0 or syn.isWs(data[i - 1])) and (i + 2 == data.len or syn.isWs(data[i + 2]) or syn.isDelim(data[i + 2]))) {
-                    end = i;
+            while (std.mem.indexOfPos(u8, data, i, "EI")) |k| : (i = k + 1) {
+                if ((k == 0 or syn.isWs(data[k - 1])) and (k + 2 == data.len or syn.isWs(data[k + 2]) or syn.isDelim(data[k + 2]))) {
+                    end = k;
+                    ei_after = k + 2;
                     break;
                 }
             }
             if (end > pos and syn.isWs(data[end - 1]) and end != data.len) end -= 1;
+        } else {
+            if (std.mem.indexOfPos(u8, data, end, "EI")) |k| ei_after = k + 2;
         }
         const img = data[pos..@min(end, data.len)];
-        // saltar hasta después de EI
-        var q = end;
-        while (q + 2 <= data.len) : (q += 1) {
-            if (data[q] == 'E' and data[q + 1] == 'I') {
-                q += 2;
-                break;
-            }
-        }
-        lex.pos = @min(q, data.len);
+        lex.pos = @min(ei_after, data.len);
         const st = Stream{ .dict = dict, .raw = img };
         if (!c.ocHidden()) image.draw(c, dict, &st, null) catch {};
     }
