@@ -28,6 +28,9 @@ const FAST = 10;
 const Huff = struct {
     /// los FAST bits siguientes -> (longitud << 8) | símbolo; 0: código más largo
     fast: [1 << FAST]u16 = [_]u16{0} ** (1 << FAST),
+    /// tabla combinada AC (Huffman + extend en 1 lookup):
+    /// 0 = slow path; != 0: bits[0..7] = total_bits, bits[8..12] = run (16=ZRL, 31=EOB), bits[16..31] = val (i16)
+    ac_fast: [1 << FAST]i32 = [_]i32{0} ** (1 << FAST),
     maxcode: [17]i32 = [_]i32{-1} ** 17,
     mincode: [17]i32 = [_]i32{0} ** 17,
     valptr: [17]i32 = [_]i32{0} ** 17,
@@ -48,8 +51,32 @@ const Huff = struct {
                 if (len <= FAST) {
                     const sh: u5 = @intCast(FAST - len);
                     const first = code << sh;
-                    const e: u16 = @intCast((len << 8) | vals[k]);
-                    for (first..first + (@as(u32, 1) << sh)) |i| h.fast[i] = e;
+                    const sym = vals[k];
+                    const e: u16 = @intCast((len << 8) | sym);
+                    const span = @as(u32, 1) << sh;
+                    for (first..first + span) |i| h.fast[i] = e;
+                    const run: u32 = sym >> 4;
+                    const sz: u32 = sym & 15;
+                    if (sz == 0) {
+                        const tag: i32 = if (run == 15) 16 else 31;
+                        const ae: i32 = @as(i32, @intCast(len)) | (tag << 8);
+                        for (first..first + span) |i| h.ac_fast[i] = ae;
+                    } else if (len + sz <= FAST) {
+                        const rem: u5 = @intCast(FAST - (len + sz));
+                        const rem_span = @as(u32, 1) << rem;
+                        const half: i32 = @as(i32, 1) << @intCast(sz - 1);
+                        const full: i32 = @as(i32, 1) << @intCast(sz);
+                        const total_bits: i32 = @intCast(len + sz);
+                        const run_bits: i32 = @as(i32, @intCast(run)) << 8;
+                        for (0..@as(usize, @intCast(full))) |rv| {
+                            const iv: i32 = @intCast(rv);
+                            const ext: i16 = @intCast(if (iv < half) iv - full + 1 else iv);
+                            const ae_u: u32 = @as(u32, @intCast(total_bits)) | @as(u32, @intCast(run_bits)) | (@as(u32, @as(u16, @bitCast(ext))) << 16);
+                            const ae: i32 = @bitCast(ae_u);
+                            const base = first | (@as(u32, @intCast(rv)) << rem);
+                            for (base..base + rem_span) |i| h.ac_fast[i] = ae;
+                        }
+                    }
                 }
                 k += 1;
                 code += 1;
@@ -425,6 +452,115 @@ const Dec = struct {
                 }
             } else {
                 for (0..ns) |i| @memset(d.planes[sc_idx[i]], 128);
+                // Para imágenes grandes a escala 1:1 con varios hilos: decodificar Huffman por tiras
+                // de filas de MCU (~1-2 MiB en L3) y ejecutar la IDCT 8x8 en paralelo.
+                var blks_per_mcu: usize = 0;
+                for (sc[0..ns]) |c| blks_per_mcu += c.h * c.v;
+                const use_par_idct = d.scale_shift == 0 and d.mcuy >= 4 and d.mcux *| d.mcuy >= 2048 and parallel.threadCount() > 1 and blks_per_mcu > 0;
+                if (use_par_idct) par: {
+                    const blks_per_row = d.mcux *| blks_per_mcu;
+                    if (blks_per_row == 0 or blks_per_row > (1 << 16)) break :par;
+                    const batch_rows = std.math.clamp(@max(@as(usize, 1), 16384 / blks_per_row), 4, d.mcuy);
+                    const batch_blks = batch_rows *| blks_per_row;
+                    if (batch_blks == 0 or batch_blks *| @sizeOf([64]i16) > (8 << 20)) break :par;
+                    const coefs_buf = d.gpa.alloc([64]i16, batch_blks) catch break :par;
+                    defer d.gpa.free(coefs_buf);
+                    const has_ac_buf = d.gpa.alloc(u8, batch_blks) catch break :par;
+                    defer d.gpa.free(has_ac_buf);
+                    const BatchJob = struct {
+                        d: *const Dec,
+                        sc: [4]*Comp,
+                        sc_idx: [4]usize,
+                        ns: usize,
+                        blks_per_row: usize,
+                        my0: usize,
+                        coefs: []const [64]i16,
+                        has_ac: []const u8,
+                        fn run(j: *const @This(), r_off: usize) void {
+                            const my = j.my0 + r_off;
+                            var bi = r_off * j.blks_per_row;
+                            for (0..j.d.mcux) |mx| {
+                                for (0..j.ns) |i| {
+                                    const c = j.sc[i];
+                                    const ci = j.sc_idx[i];
+                                    const stride = c.bw * 8;
+                                    const plane = j.d.planes[ci];
+                                    for (0..c.v) |v| for (0..c.h) |h| {
+                                        const bx = mx * c.h + h;
+                                        const by = my * c.v + v;
+                                        idct8(&j.coefs[bi], j.has_ac[bi] != 0, &j.d.q_aan[c.tq], j.d.qt[c.tq][0], plane[by * 8 * stride + bx * 8 ..], stride);
+                                        bi += 1;
+                                    };
+                                }
+                            }
+                        }
+                    };
+                    var my0: usize = 0;
+                    var aborted = false;
+                    while (my0 < d.mcuy and !aborted) {
+                        const rows = @min(batch_rows, d.mcuy - my0);
+                        var bi: usize = 0;
+                        var rows_full: usize = 0;
+                        fill_batch: for (0..rows) |r_off| {
+                            _ = r_off;
+                            for (0..d.mcux) |_| {
+                                if (d.restart > 0 and count > 0 and count % d.restart == 0) {
+                                    b.restart();
+                                    for (sc[0..ns]) |c| c.pred = 0;
+                                    d.eobrun = 0;
+                                }
+                                count += 1;
+                                for (sc[0..ns]) |c| {
+                                    for (0..c.v * c.h) |_| {
+                                        const hac = d.decodeBlockFast(&b, c, &coefs_buf[bi]) catch {
+                                            aborted = true;
+                                            break :fill_batch;
+                                        };
+                                        has_ac_buf[bi] = @intFromBool(hac);
+                                        bi += 1;
+                                    }
+                                }
+                            }
+                            rows_full += 1;
+                        }
+                        if (rows_full > 0) {
+                            const bj = BatchJob{
+                                .d = d,
+                                .sc = sc,
+                                .sc_idx = sc_idx,
+                                .ns = ns,
+                                .blks_per_row = blks_per_row,
+                                .my0 = my0,
+                                .coefs = coefs_buf,
+                                .has_ac = has_ac_buf,
+                            };
+                            parallel.forEach(rows_full, &bj, BatchJob.run);
+                        }
+                        // Si se truncó a mitad de una fila parcial, emitir los bloques válidos de esa fila
+                        if (aborted and bi > rows_full * blks_per_row) {
+                            const my = my0 + rows_full;
+                            var k_idx = rows_full * blks_per_row;
+                            partial: for (0..d.mcux) |mx| {
+                                for (0..ns) |i| {
+                                    const c = sc[i];
+                                    const ci = sc_idx[i];
+                                    const stride = c.bw * 8;
+                                    const plane = d.planes[ci];
+                                    for (0..c.v) |v| for (0..c.h) |h| {
+                                        if (k_idx >= bi) break :partial;
+                                        const bx = mx * c.h + h;
+                                        const by = my * c.v + v;
+                                        idct8(&coefs_buf[k_idx], has_ac_buf[k_idx] != 0, &d.q_aan[c.tq], d.qt[c.tq][0], plane[by * 8 * stride + bx * 8 ..], stride);
+                                        k_idx += 1;
+                                    };
+                                }
+                            }
+                        }
+                        my0 += rows_full;
+                    }
+                    d.direct_done = true;
+                    return b.pos;
+                }
                 outer2: for (0..d.mcuy) |my| {
                     for (0..d.mcux) |mx| {
                         if (d.restart > 0 and count > 0 and count % d.restart == 0) {
@@ -605,42 +741,56 @@ const Dec = struct {
                 return;
             },
             else => {
-                var blk = [_]i16{0} ** 64;
-                blk[0] = dc_val;
-                var has_ac = false;
-                var k: u32 = 1;
-                while (k < 64) {
-                    const rs = try b.huffFast(act);
-                    const r = rs >> 4;
-                    const sz = rs & 15;
-                    if (sz == 0) {
-                        if (r != 15) break;
-                        k += 16;
-                        continue;
-                    }
-                    k += r;
-                    if (k > 63) return error.BadJpeg;
-                    const v: i16 = @truncate(b.extend(sz));
-                    if (v != 0) {
-                        has_ac = true;
-                        blk[ZZ[k]] = v;
-                    }
-                    k += 1;
-                }
+                var blk: [64]i16 = undefined;
+                const has_ac = try d.decodeAcFast(b, c, dc_val, &blk);
                 idct8(&blk, has_ac, &d.q_aan[c.tq], d.qt[c.tq][0], out, stride);
             },
         }
     }
 
-    inline fn blockSeq(d: *Dec, b: *Bits, c: *Comp, blk: *[64]i16) !void {
+    /// Decodifica DC + AC de un bloque 8x8 usando la tabla combinada `ac_fast`.
+    inline fn decodeBlockFast(d: *Dec, b: *Bits, c: *Comp, blk: *[64]i16) !bool {
         const dct = &d.dc[c.td];
-        const act = &d.ac[c.ta];
-        if (!dct.ok or !act.ok) return error.BadHuffman;
         const t = try b.huffFast(dct);
         c.pred +%= b.extend(t);
-        blk[0] = @truncate(c.pred);
+        return d.decodeAcFast(b, c, @truncate(c.pred), blk);
+    }
+
+    /// Decodifica AC de un bloque 8x8 dado su DC, usando la tabla combinada `ac_fast`.
+    /// Si el bloque solo tiene DC (primer símbolo AC = EOB), evita poner a cero `blk[1..64]`.
+    inline fn decodeAcFast(d: *Dec, b: *Bits, c: *Comp, dc_val: i16, blk: *[64]i16) !bool {
+        const act = &d.ac[c.ta];
+        blk[0] = dc_val;
+        // Atajo DC-only: comprobar si el primer símbolo AC es EOB antes de limpiar blk[1..64]
+        if (b.n < 32) b.fill();
+        const ent0 = act.ac_fast[@intCast(b.acc >> (64 - FAST))];
+        if (ent0 != 0 and ((ent0 >> 8) & 0x1F) == 31) {
+            b.consume(@intCast(ent0 & 0xFF));
+            return false;
+        }
+        @memset(blk[1..], 0);
+        var has_ac = false;
         var k: u32 = 1;
         while (k < 64) {
+            if (b.n < 32) b.fill();
+            const ent = act.ac_fast[@intCast(b.acc >> (64 - FAST))];
+            if (ent != 0) {
+                const bits: u32 = @intCast(ent & 0xFF);
+                const run: u32 = @intCast((ent >> 8) & 0x1F);
+                b.consume(bits);
+                if (run == 31) break;
+                if (run == 16) {
+                    k += 16;
+                    continue;
+                }
+                k += run;
+                if (k > 63) return error.BadJpeg;
+                const v: i16 = @intCast(ent >> 16);
+                blk[ZZ[k]] = v;
+                has_ac = true;
+                k += 1;
+                continue;
+            }
             const rs = try b.huffFast(act);
             const r = rs >> 4;
             const sz = rs & 15;
@@ -651,9 +801,22 @@ const Dec = struct {
             }
             k += r;
             if (k > 63) return error.BadJpeg;
-            blk[ZZ[k]] = @truncate(b.extend(sz));
+            const v: i16 = @truncate(b.extend(sz));
+            if (v != 0) {
+                has_ac = true;
+                blk[ZZ[k]] = v;
+            }
             k += 1;
         }
+        return has_ac;
+    }
+
+    inline fn blockSeq(d: *Dec, b: *Bits, c: *Comp, blk: *[64]i16) !void {
+        const dct = &d.dc[c.td];
+        const act = &d.ac[c.ta];
+        if (!dct.ok or !act.ok) return error.BadHuffman;
+        // blockSeq escribe en `c.coefs` ya puesto a cero, pero aseguramos blk[1..64] limpio si no era EOB
+        _ = try d.decodeBlockFast(b, c, blk);
     }
 
     fn acFirst(d: *Dec, b: *Bits, c: *Comp, blk: *[64]i16, s: Scan) !void {
@@ -1081,55 +1244,73 @@ fn output(d: *Dec) !Image {
             const y1 = @min(j.out_h, y0 + RB);
             var rowbuf: [4][]u8 = undefined;
             var bufs: [4][8192]u8 = undefined;
-            const big = w > 8192;
+            var need_buf = false;
+            var full_plane: [4]bool = .{ false, false, false, false };
+            for (0..nc) |k| {
+                full_plane[k] = dd.comps[k].h == dd.hmax and dd.comps[k].v == dd.vmax;
+                if (!full_plane[k]) need_buf = true;
+            }
+            const big = need_buf and w > 8192;
             var heap: ?[]u8 = null;
             if (big) heap = @import("../heap.zig").page.alloc(u8, w * 4) catch return;
             defer if (heap) |hp| @import("../heap.zig").page.free(hp);
             for (0..nc) |k| rowbuf[k] = if (heap) |hp| hp[k * w ..][0..w] else bufs[k][0..w];
-            const k128: V8 = @splat(128.0);
-            const k1402: V8 = @splat(1.402);
-            const k0344: V8 = @splat(0.344136);
-            const k0714: V8 = @splat(0.714136);
-            const k1772: V8 = @splat(1.772);
-            const z0: V8 = @splat(0.0);
-            const m255: V8 = @splat(255.0);
-            const v255: @Vector(8, u8) = @splat(255);
+            const V16i = @Vector(16, i32);
+            const k128i: V16i = @splat(128);
+            const k32768: V16i = @splat(32768);
+            const k1402i: V16i = @splat(91881);
+            const k0344i: V16i = @splat(22554);
+            const k0714i: V16i = @splat(46802);
+            const k1772i: V16i = @splat(116130);
+            const z0i: V16i = @splat(0);
+            const m255i: V16i = @splat(255);
+            const sh16: @Vector(16, u5) = @splat(16);
+            const v255_16: @Vector(16, u8) = @splat(255);
             for (y0..y1) |y| {
-                for (0..nc) |k| sampleRow(dd, k, dd.planes[k], y, w, j.sc, j.bs, rowbuf[k]);
+                var rows: [4][]const u8 = undefined;
+                for (0..nc) |k| {
+                    if (full_plane[k]) {
+                        const stride = dd.comps[k].bw * j.bs;
+                        rows[k] = dd.planes[k][y * stride ..][0..w];
+                    } else {
+                        sampleRow(dd, k, dd.planes[k], y, w, j.sc, j.bs, rowbuf[k]);
+                        rows[k] = rowbuf[k];
+                    }
+                }
                 const o = j.out[y * w * nc ..][0 .. w * nc];
                 if (nc == 1) {
-                    @memcpy(o, rowbuf[0]);
+                    @memcpy(o, rows[0]);
                     continue;
                 }
                 if (j.ycc) {
-                    const r0 = rowbuf[0];
-                    const r1 = rowbuf[1];
-                    const r2 = rowbuf[2];
+                    const r0 = rows[0];
+                    const r1 = rows[1];
+                    const r2 = rows[2];
                     var x: usize = 0;
                     if (nc == 3) {
-                        while (x + 8 <= w) : (x += 8) {
-                            const yy: V8 = @floatFromInt(@as(@Vector(8, u8), r0[x..][0..8].*));
-                            const cb: V8 = @as(V8, @floatFromInt(@as(@Vector(8, u8), r1[x..][0..8].*))) - k128;
-                            const cr: V8 = @as(V8, @floatFromInt(@as(@Vector(8, u8), r2[x..][0..8].*))) - k128;
-                            const rr: [8]u8 = @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy + k1402 * cr)))));
-                            const gg: [8]u8 = @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy - k0344 * cb - k0714 * cr)))));
-                            const bb: [8]u8 = @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy + k1772 * cb)))));
-                            inline for (0..8) |q| {
+                        while (x + 16 <= w) : (x += 16) {
+                            const yy: V16i = @as(V16i, @as(@Vector(16, u8), r0[x..][0..16].*)) << sh16;
+                            const cb: V16i = @as(V16i, @as(@Vector(16, u8), r1[x..][0..16].*)) - k128i;
+                            const cr: V16i = @as(V16i, @as(@Vector(16, u8), r2[x..][0..16].*)) - k128i;
+                            const rr: [16]u8 = @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy + k1402i * cr + k32768) >> sh16))));
+                            const gg: [16]u8 = @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy - k0344i * cb - k0714i * cr + k32768) >> sh16))));
+                            const bb: [16]u8 = @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy + k1772i * cb + k32768) >> sh16))));
+                            inline for (0..16) |q| {
                                 o[(x + q) * 3] = rr[q];
                                 o[(x + q) * 3 + 1] = gg[q];
                                 o[(x + q) * 3 + 2] = bb[q];
                             }
                         }
                     } else {
-                        const r3 = rowbuf[3];
-                        while (x + 8 <= w) : (x += 8) {
-                            const yy: V8 = @floatFromInt(@as(@Vector(8, u8), r0[x..][0..8].*));
-                            const cb: V8 = @as(V8, @floatFromInt(@as(@Vector(8, u8), r1[x..][0..8].*))) - k128;
-                            const cr: V8 = @as(V8, @floatFromInt(@as(@Vector(8, u8), r2[x..][0..8].*))) - k128;
-                            const rr: [8]u8 = v255 - @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy + k1402 * cr)))));
-                            const gg: [8]u8 = v255 - @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy - k0344 * cb - k0714 * cr)))));
-                            const bb: [8]u8 = v255 - @as(@Vector(8, u8), @intFromFloat(@min(m255, @max(z0, @round(yy + k1772 * cb)))));
-                            inline for (0..8) |q| {
+                        const r3 = rows[3];
+                        while (x + 16 <= w) : (x += 16) {
+                            const yy: V16i = @as(V16i, @as(@Vector(16, u8), r0[x..][0..16].*)) << sh16;
+                            const cb: V16i = @as(V16i, @as(@Vector(16, u8), r1[x..][0..16].*)) - k128i;
+                            const cr: V16i = @as(V16i, @as(@Vector(16, u8), r2[x..][0..16].*)) - k128i;
+                            const rr: [16]u8 = v255_16 - @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy + k1402i * cr + k32768) >> sh16))));
+                            const gg: [16]u8 = v255_16 - @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy - k0344i * cb - k0714i * cr + k32768) >> sh16))));
+                            const bb: [16]u8 = v255_16 - @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy + k1772i * cb + k32768) >> sh16))));
+                            inline for (0..16) |q| {
                                 o[(x + q) * 4] = rr[q];
                                 o[(x + q) * 4 + 1] = gg[q];
                                 o[(x + q) * 4 + 2] = bb[q];
@@ -1152,11 +1333,11 @@ fn output(d: *Dec) !Image {
                         o[x * nc] = rr;
                         o[x * nc + 1] = gg;
                         o[x * nc + 2] = bb;
-                        if (nc == 4) o[x * nc + 3] = rowbuf[3][x];
+                        if (nc == 4) o[x * nc + 3] = rows[3][x];
                     }
                 } else {
                     for (0..w) |x| {
-                        for (0..nc) |k| o[x * nc + k] = rowbuf[k][x];
+                        for (0..nc) |k| o[x * nc + k] = rows[k][x];
                     }
                 }
             }

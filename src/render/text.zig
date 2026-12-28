@@ -1678,8 +1678,10 @@ fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo
     const gc = &r.glyph_cache;
     const entry: GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
         const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };
+        const em = @sqrt(@abs(trm.det()));
+        const flat_tol: f64 = if (big_canvas) raster.FLAT_TOL else if (em < 14.0) 0.12 else 0.03;
         gc.edges.reset();
-        try raster.flattenPathTol(r.gpa, &g.path, qm, &gc.edges, if (big_canvas) raster.FLAT_TOL else 0.03);
+        try raster.flattenPathTol(r.gpa, &g.path, qm, &gc.edges, flat_tol);
         const bb = gc.edges.bbox();
         if (bb.isEmpty() or gc.edges.lines.items.len == 0) {
             const empty = GlyphCache.Entry{ .ox = 0, .oy = 0, .w = 0, .h = 0, .data = &.{} };

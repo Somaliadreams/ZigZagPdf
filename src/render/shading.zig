@@ -48,6 +48,37 @@ pub const Shading = struct {
         return .{ .x0 = sh.domain[0], .y0 = sh.domain[2], .x1 = sh.domain[1], .y1 = sh.domain[3] };
     }
 
+    /// Si el sombreado pinta un único color uniforme en todo el plano (sin /BBox), lo devuelve.
+    /// Permite sustituir sombreados constantes (p. ej. sombras con color fijo y alfa en /SMask)
+    /// por un relleno sólido entero/SIMD exacto según ISO 32000-1 §8.7.4.5.
+    pub fn constantColor(sh: *const Shading) ?[3]f32 {
+        if (sh.bbox != null or sh.lut.len == 0) return null;
+        if (!sh.extend[0] or !sh.extend[1]) return null;
+        const c0 = sh.lut[0];
+        for (sh.lut[1..]) |cc| {
+            if (cc[0] != c0[0] or cc[1] != c0[1] or cc[2] != c0[2]) return null;
+        }
+        if (sh.kind == 2) {
+            const dx = sh.coords[2] - sh.coords[0];
+            const dy = sh.coords[3] - sh.coords[1];
+            const d2 = dx * dx + dy * dy;
+            if (d2 > 0 and std.math.isFinite(d2)) return c0;
+            return null;
+        }
+        if (sh.kind == 3) {
+            for (sh.coords) |cv| if (!std.math.isFinite(cv)) return null;
+            const dx = sh.coords[3] - sh.coords[0];
+            const dy = sh.coords[4] - sh.coords[1];
+            const r0 = sh.coords[2];
+            const r1 = sh.coords[5];
+            // Un círculo estrictamente contenido en el otro con ambos extremos extendidos cubre
+            // todo el plano con r(t) >= 0 (ISO 32000-1 §8.7.4.5.4).
+            if (std.math.hypot(dx, dy) < @abs(r1 - r0)) return c0;
+            return null;
+        }
+        return null;
+    }
+
     /// Color (rgb) para los valores de entrada de las funciones.
     fn evalColor(sh: *const Shading, in: []const f64) [3]f32 {
         var out: [color.MAX_COMPS]f64 = [_]f64{0} ** color.MAX_COMPS;

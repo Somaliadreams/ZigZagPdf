@@ -196,6 +196,38 @@ pub const Inst = struct {
             const y1: usize = if (y0 + 1 >= h) 0 else y0 + 1;
             const row0 = pix.data[y0 * stride ..][0..stride];
             const row1 = pix.data[y1 * stride ..][0..stride];
+            // Camino rápido 1:1 alineado con la rejilla de texeles (p. ej. patrones de página entera)
+            if (ty < 1e-4 and @abs(dx - 1.0) < 1e-4 and @abs(fx - @round(fx)) < 1e-4) {
+                var xi: usize = @as(usize, @intFromFloat(@round(fx))) % w;
+                for (out) |*o| {
+                    const sp = row0[xi * 4 ..][0..4];
+                    xi += 1;
+                    if (xi >= w) xi = 0;
+                    const a_u = sp[3];
+                    if (a_u == 0) {
+                        o.* = .{ 0, 0, 0, 0 };
+                    } else if (inst.under) |u| {
+                        o.* = .{ u[0], u[1], u[2], @as(f32, @floatFromInt(a_u)) * (1.0 / 255.0) };
+                    } else if (a_u == 255) {
+                        o.* = .{
+                            @as(f32, @floatFromInt(sp[0])) * (1.0 / 255.0),
+                            @as(f32, @floatFromInt(sp[1])) * (1.0 / 255.0),
+                            @as(f32, @floatFromInt(sp[2])) * (1.0 / 255.0),
+                            1.0,
+                        };
+                    } else {
+                        const a = @as(f32, @floatFromInt(a_u)) * (1.0 / 255.0);
+                        const k = 1.0 / @as(f32, @floatFromInt(a_u));
+                        o.* = .{
+                            @min(1.0, @as(f32, @floatFromInt(sp[0])) * k),
+                            @min(1.0, @as(f32, @floatFromInt(sp[1])) * k),
+                            @min(1.0, @as(f32, @floatFromInt(sp[2])) * k),
+                            a,
+                        };
+                    }
+                }
+                return;
+            }
             for (out) |*o| {
                 const x0f = @floor(fx);
                 const tx: f32 = @floatCast(fx - x0f);

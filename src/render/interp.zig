@@ -761,6 +761,54 @@ const Inh = struct {
 };
 /// Formulario y recursos con los que se ejecuta (sin los suyos usa los de quien lo llama).
 const BackdropKey = struct { num: u32, res: usize };
+/// Clave de caché de una máscara suave (/SMask) reutilizada dentro de la misma página.
+const SMaskKey = struct {
+    g_num: u32,
+    lum: bool,
+    bc_hash: u64,
+    res_ptr: usize,
+    ctm: [6]u64,
+};
+const SMaskEntry = struct { key: SMaskKey, clip: *Clip };
+
+fn smaskCacheKey(doc: *Doc, smd: Dict, ctm: Matrix, cres: Dict, ss: f64, avg_all: bool, alpha_only: bool, shape_only: bool) ?SMaskKey {
+    if (ss != 1 or avg_all or alpha_only or shape_only) return null;
+    const go = smd.get("G") orelse return null;
+    if (go != .ref or go.ref.num == 0) return null;
+    if (smd.get("TR")) |tr_o| {
+        if (!doc.resolve(tr_o).isName("Identity")) return null;
+    }
+    const gs_obj = doc.resolve(go);
+    const gs_ = switch (gs_obj) {
+        .stream => |s| s,
+        else => return null,
+    };
+    const lum = !doc.getDictKey(smd, "S").isName("Alpha");
+    var bc_hash: u64 = 0;
+    if (lum) {
+        if (doc.getDictKey(smd, "BC").getArray()) |a| {
+            var h: u64 = 0xcbf29ce484222325;
+            const nn = @min(a.len, color.MAX_COMPS);
+            for (0..nn) |i| {
+                const fv = doc.resolve(a[i]).asNum() orelse 0;
+                const bits: u64 = if (fv == 0) 0 else @bitCast(fv);
+                h = (h ^ bits) *% 0x100000001b3;
+            }
+            bc_hash = h ^ @as(u64, nn);
+        }
+    }
+    const res_ptr: usize = if (gs_.dict.get("Resources") != null) 0 else @intFromPtr(cres.entries.ptr);
+    const vals = [6]f64{ ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f };
+    var cb: [6]u64 = undefined;
+    for (vals, 0..) |v, i| cb[i] = if (v == 0) 0 else @bitCast(v);
+    return .{
+        .g_num = go.ref.num,
+        .lum = lum,
+        .bc_hash = bc_hash,
+        .res_ptr = res_ptr,
+        .ctm = cb,
+    };
+}
 /// Textura de un grupo con su pirámide de reducciones 2x2 (la media se conserva).
 const Texture = struct {
     pix: Pixmap,
@@ -1556,6 +1604,10 @@ pub const Renderer = struct {
     /// texturas de celda ya dibujadas
     tile_tex: std.AutoHashMapUnmanaged(pattern.TexKey, *Pixmap) = .empty,
     tile_tex_bytes: usize = 0,
+    /// caché de máscaras suaves (/SMask) reutilizadas dentro de la misma página
+    smask_cache: [16]SMaskEntry = undefined,
+    smask_cache_n: usize = 0,
+    smask_cache_bytes: usize = 0,
     fonts_direct: std.ArrayList(*text.Font) = .empty,
     /// caché por puntero de diccionario para fuentes directas (evita re-parsear en cada Tf)
     fonts_direct_map: std.AutoHashMapUnmanaged(usize, ?*text.Font) = .empty,
@@ -1857,6 +1909,7 @@ pub const Renderer = struct {
         r.patterns.deinit(r.gpa);
         r.tile_avg.deinit(r.gpa);
         r.freeTileTex();
+        r.freeSmaskCache();
         r.path.deinit(r.gpa);
         if (r.big) |b| b.destroy();
         r.edges.deinit(r.gpa);
@@ -1870,6 +1923,19 @@ pub const Renderer = struct {
             r.gpa.destroy(p.*);
         }
         r.tile_tex.deinit(r.gpa);
+    }
+
+    pub fn freeSmaskCache(r: *Renderer) void {
+        for (r.smask_cache[0..r.smask_cache_n]) |e| {
+            if (e.clip.rc <= 1) {
+                e.clip.mask.deinit(r.gpa);
+                r.gpa.destroy(e.clip);
+            } else {
+                e.clip.rc -= 1;
+            }
+        }
+        r.smask_cache_n = 0;
+        r.smask_cache_bytes = 0;
     }
 
     pub fn arena(r: *Renderer) Allocator {
@@ -5496,6 +5562,7 @@ pub const Renderer = struct {
         r.tile_evals_left = MAX_TILE_EVALS;
         r.t3_left = MAX_T3_GLYPHS;
         r.smasks_left = MAX_SMASKS;
+        r.freeSmaskCache();
         r.group_pix_left = MAX_GROUP_PIX;
         r.tile_copies = 0;
         // Reiniciar los contadores de uso de la caché de grupos por página: así un segundo dibujo
@@ -6016,7 +6083,51 @@ pub const Ctx = struct {
         }
         const tsm = tnow();
         defer profAdd(5, tnow() - tsm);
-        const nk = c.makeSoftMask(p.smd, p.ctm, reg, p.res) catch null;
+        const r = c.r;
+        const sm_key = smaskCacheKey(r.doc, p.smd, p.ctm, p.res, r.ss, r.avg_all, r.alpha_only, r.shape_only);
+        var nk: ?*Clip = null;
+        if (sm_key) |key| {
+            for (r.smask_cache[0..r.smask_cache_n]) |ent| {
+                if (std.meta.eql(ent.key, key) and ent.clip.mask.r.containsRect(reg)) {
+                    ent.clip.rc += 1;
+                    nk = ent.clip;
+                    break;
+                }
+            }
+        }
+        if (nk == null) {
+            nk = c.makeSoftMask(p.smd, p.ctm, reg, p.res) catch null;
+            if (nk) |built| {
+                if (sm_key) |key| {
+                    const sz = built.mask.data.len;
+                    var replaced = false;
+                    for (r.smask_cache[0..r.smask_cache_n]) |*ent| {
+                        if (std.meta.eql(ent.key, key)) {
+                            const old_sz = ent.clip.mask.data.len;
+                            if (r.smask_cache_bytes -| old_sz +| sz <= (16 << 20)) {
+                                if (ent.clip.rc <= 1) {
+                                    ent.clip.mask.deinit(r.gpa);
+                                    r.gpa.destroy(ent.clip);
+                                } else {
+                                    ent.clip.rc -= 1;
+                                }
+                                built.rc += 1;
+                                ent.clip = built;
+                                r.smask_cache_bytes = r.smask_cache_bytes -| old_sz +| sz;
+                            }
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced and r.smask_cache_n < r.smask_cache.len and r.smask_cache_bytes +| sz <= (16 << 20)) {
+                        built.rc += 1;
+                        r.smask_cache[r.smask_cache_n] = .{ .key = key, .clip = built };
+                        r.smask_cache_n += 1;
+                        r.smask_cache_bytes +|= sz;
+                    }
+                }
+            }
+        }
         c.releaseClip(c.gs.smask);
         c.gs.smask = nk;
         // región entera dibujada (o fallo): nada más pendiente
@@ -7065,6 +7176,7 @@ pub const Ctx = struct {
         if (ptype == 2) {
             const sho = pd.get("Shading") orelse return null;
             const sh = c.r.getShading(sho) orelse return null;
+            if (sh.constantColor()) |rgb| return .{ .solid = rgb };
             holder.inst = shading.Inst.init(c.r, sh, m, c.gs.clip_box.intersect(c.dst.r), true) catch return null;
             holder.has_inst = true;
             return .{ .shader = holder.inst.shader() };
@@ -9744,7 +9856,8 @@ pub const Ctx = struct {
         const t0 = tnow();
         // zona que de verdad toca el relleno (las bandas fuera de ella no pintan nada)
         const ereg = region.intersect(IRect.fromRect(.{ .x0 = edges.minx, .y0 = edges.miny, .x1 = edges.maxx, .y1 = edges.maxy }).outset(1));
-        const par_big = region.area() >= (1 << 17) and edges.lines.items.len <= 256 and bigArea(edges, region);
+        const par_big = edges.lines.items.len <= 256 and
+            (if (p == .shader) (region.area() >= (1 << 14) and ereg.area() >= (1 << 14)) else (region.area() >= (1 << 17) and bigArea(edges, region)));
         // relleno de muchas aristas sobre una zona grande (las rosetas de una página a 4000 px):
         // también por bandas; cada banda recorre todas las aristas, así que solo si la zona
         // compensa ese recorrido repetido
@@ -10836,6 +10949,7 @@ pub const Ctx = struct {
         const r = c.r;
         const dev = IRect.fromRect(m.transformRect(bbox)).intersect(c.gs.clip_box).intersect(c.dst.r);
         if (dev.isEmpty()) return;
+        const is_blend_nest = isolated and content_opt != null and content_opt.?.len <= 16384 and hasTwoDo(content_opt.?) and needsBackdrop(r, s, res, 0);
         // Caché por escala proyectada: la segunda vez que se pide el mismo grupo a la misma
         // escala se dibuja una vez en una textura alineada con sus ejes y se reutiliza. La
         // textura va sobremuestreada (TEX_OS_Q) para que el remuestreo no emborrone: cada
@@ -10851,7 +10965,6 @@ pub const Ctx = struct {
                 // recursivos de transparencia anidada): sobremuestrear hasta 4x (tope 4096 px,
                 // solo en lienzos <= 1100 px) y cachear desde el primer uso. Evita construir
                 // texturas 4x gigantes para formularios grandes de un solo uso (p. ej. PDF incrustado).
-                const is_blend_nest = isolated and content.len <= 16384 and hasTwoDo(content) and needsBackdrop(r, s, res, 0);
                 const max_os_dev: f64 = if (is_blend_nest) 1100.0 else 512.0;
                 const os_max: f64 = if (is_blend_nest) 4096.0 else TEX_OS_MAX;
                 const q_base = quantScale(sc / r.os);
@@ -10914,7 +11027,7 @@ pub const Ctx = struct {
                         defer profAdd(10, tnow() - tbt);
                         // la construcción dibuja grupos anidados que insertan en `r.groups`:
                         // `e` puede quedar invalidado, hay que volver a buscar la entrada
-                        const built = c.buildTexture(tkey.q, up, bbox, res, content, knockout.isKnockout(r.doc, s.dict)) catch null;
+                        const built = c.buildTexture(tkey.q, up, bbox, res, content, knockout.isKnockout(r.doc, s.dict), is_blend_nest or r.os > 1.0) catch null;
                         if (r.groups.getPtr(tkey)) |e3| {
                             if (e3.tex) |old| {
                                 // (no debería pasar: un grupo no se contiene a sí mismo)
@@ -11035,9 +11148,10 @@ pub const Ctx = struct {
         var gp = try r.borrowGroupPix(dev);
         profAdd(8, tnow() - tpi);
         defer r.returnGroupPix(&gp.pix, gp.slot);
-        // Grupos aislados con mezclas internas: acumular también en f32 para no arrastrar redondeos
-        // de 8 bits al componer niveles de grupos/texturas anidados (p. ej. fractales).
-        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and has_iso_blend and dev.area() <= (2 << 20))
+        // Grupos aislados anidados con mezclas internas: acumular también en f32 para no arrastrar
+        // redondeos de 8 bits al componer árboles recursivos (p. ej. fractales). Grupos aislados de
+        // primer nivel se quedan en u8 para habilitar el camino SIMD 1:1 en `compositeTextureOpt`.
+        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and has_iso_blend and (is_blend_nest or r.os > 1.0) and dev.area() <= (2 << 20))
             r.gpa.alloc(f32, dev.area() * 4) catch null
         else
             null;
@@ -11499,6 +11613,76 @@ pub const Ctx = struct {
                     const src = j.pix.data[yi * w * 4 ..][0 .. w * 4];
                     const dst = j.c.dst.row(yy)[j.x0..][0..src.len];
                     const n = src.len / 4;
+                    // Camino rápido entero SIMD para modo Normal sin recorte por centro ni fdata
+                    if (j.c.dst.fdata == null and !j.clip_rect_center) {
+                        var eff_alpha: f64 = j.c.gs.ca;
+                        if (j.clip_rect) |cr| {
+                            if (!std.math.isFinite(cr.x0 + cr.y0 + cr.x1 + cr.y1)) return;
+                            const fy: f64 = @floatFromInt(yy);
+                            const cy_f = std.math.clamp(@min(fy + 1.0, cr.y1) - @max(fy, cr.y0), 0.0, 1.0);
+                            if (!(cy_f > 0.0)) return;
+                            eff_alpha *= cy_f;
+                        }
+                        const alpha_u: u32 = @intFromFloat(std.math.clamp(eff_alpha * 255.0 + 0.5, 0.0, 255.0));
+                        if (alpha_u == 0) return;
+                        const V4 = @Vector(4, u32);
+                        var i: usize = 0;
+                        while (i < n) : (i += 64) {
+                            const k: usize = @min(64, n - i);
+                            const dchunk = dst[i * 4 ..][0 .. k * 4];
+                            const schunk = src[i * 4 ..][0 .. k * 4];
+                            if (std.mem.eql(u8, dchunk, schunk)) continue;
+                            if (alpha_u == 255 and j.clip_mask == null and j.clip_rect == null and j.smask == null) {
+                                @memcpy(dchunk, schunk);
+                                continue;
+                            }
+                            const base_x = j.pix.r.x0 + @as(i32, @intCast(i));
+                            for (0..k) |q| {
+                                const off = q * 4;
+                                const sp = schunk[off..][0..4];
+                                const dp = dchunk[off..][0..4];
+                                if (@as(u32, @bitCast(sp.*)) == @as(u32, @bitCast(dp.*))) continue;
+                                const px = base_x + @as(i32, @intCast(q));
+                                var cov_u: u32 = alpha_u;
+                                if (j.clip_rect) |cr| {
+                                    const fx: f64 = @floatFromInt(px);
+                                    const cx_u: u32 = @intFromFloat(std.math.clamp((@min(fx + 1.0, cr.x1) - @max(fx, cr.x0)) * 255.0 + 0.5, 0.0, 255.0));
+                                    if (cx_u == 0) continue;
+                                    if (cx_u < 255) {
+                                        const t = cov_u * cx_u + 128;
+                                        cov_u = (t + (t >> 8)) >> 8;
+                                    }
+                                }
+                                if (j.clip_mask) |cm| {
+                                    const cm_u: u32 = cm.at(px, yy);
+                                    if (cm_u == 0) continue;
+                                    if (cm_u < 255) {
+                                        const t = cov_u * cm_u + 128;
+                                        cov_u = (t + (t >> 8)) >> 8;
+                                    }
+                                }
+                                if (j.smask) |sm| {
+                                    const sm_u: u32 = sm.at(px, yy);
+                                    if (sm_u == 0) continue;
+                                    if (sm_u < 255) {
+                                        const t = cov_u * sm_u + 128;
+                                        cov_u = (t + (t >> 8)) >> 8;
+                                    }
+                                }
+                                if (cov_u == 0) continue;
+                                if (cov_u >= 255) {
+                                    dp.* = sp.*;
+                                } else {
+                                    const inv_c: u32 = 255 - cov_u;
+                                    const sv: V4 = @as(@Vector(4, u8), sp.*);
+                                    const dv: V4 = @as(@Vector(4, u8), dp.*);
+                                    const bl = dv * @as(V4, @splat(inv_c)) + sv * @as(V4, @splat(cov_u)) + @as(V4, @splat(128));
+                                    dp.* = @as(@Vector(4, u8), @intCast((bl + (bl >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8))));
+                                }
+                            }
+                        }
+                        return;
+                    }
                     var cov: [256]f32 = undefined;
                     var i: usize = 0;
                     while (i < n) : (i += 256) {
@@ -11577,7 +11761,7 @@ pub const Ctx = struct {
         sub.gs.blend = .normal;
     }
 
-    fn buildTexture(c: *Ctx, q: i32, up: i32, bbox: Rect, res: Dict, content: []const u8, is_ko: bool) !*Texture {
+    fn buildTexture(c: *Ctx, q: i32, up: i32, bbox: Rect, res: Dict, content: []const u8, is_ko: bool, want_f32: bool) !*Texture {
         const r = c.r;
         var sq = std.math.pow(f64, 2, @as(f64, @floatFromInt(q)) / 4);
         // resolución mínima: el contenido diminuto se dibuja con detalle y luego se reduce
@@ -11602,7 +11786,7 @@ pub const Ctx = struct {
         // redondeo de 8 bits al anidar varios niveles de grupos/mezclas.
         const px_cnt: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
         const f32_budget = tex_bytes *| 6;
-        if (!is_ko and px_cnt <= (17 << 20) and r.group_f32_bytes +| f32_budget <= (448 << 20)) {
+        if (want_f32 and !is_ko and px_cnt <= (17 << 20) and r.group_f32_bytes +| f32_budget <= (448 << 20)) {
             t.pix.attachFloat(r.gpa);
         }
         const f32_used = if (t.pix.fdata != null) f32_budget else 0;
@@ -11718,20 +11902,54 @@ pub const Ctx = struct {
                                 }
                             }
                             return;
-                        } else if (j.clip_rect == null) {
-                            const alpha_u: u32 = @intFromFloat(std.math.clamp(j.alpha * 255.0 + 0.5, 0.0, 255.0));
+                        } else if (!j.clip_rect_center) {
+                            var eff_alpha: f32 = j.alpha;
+                            var eff_x0 = x0;
+                            var eff_x1 = x1;
+                            var ix0_in = x0;
+                            var ix1_in = x1;
+                            if (j.clip_rect) |cr| {
+                                if (!std.math.isFinite(cr.x0 + cr.y0 + cr.x1 + cr.y1)) return;
+                                const fy: f64 = @floatFromInt(y);
+                                const cy_f = std.math.clamp(@min(fy + 1.0, cr.y1) - @max(fy, cr.y0), 0.0, 1.0);
+                                if (!(cy_f > 0.0)) return;
+                                eff_alpha *= @floatCast(cy_f);
+                                const cx0_i: i32 = @intFromFloat(std.math.clamp(@floor(cr.x0), @as(f64, @floatFromInt(x0)), @as(f64, @floatFromInt(x1))));
+                                const cx1_i: i32 = @intFromFloat(std.math.clamp(@ceil(cr.x1), @as(f64, @floatFromInt(x0)), @as(f64, @floatFromInt(x1))));
+                                eff_x0 = @max(x0, cx0_i);
+                                eff_x1 = @min(x1, cx1_i);
+                                if (eff_x1 <= eff_x0) return;
+                                ix0_in = @intFromFloat(std.math.clamp(@ceil(cr.x0), @as(f64, @floatFromInt(eff_x0)), @as(f64, @floatFromInt(eff_x1))));
+                                ix1_in = @intFromFloat(std.math.clamp(@floor(cr.x1), @as(f64, @floatFromInt(eff_x0)), @as(f64, @floatFromInt(eff_x1))));
+                            }
+                            const alpha_u: u32 = @intFromFloat(std.math.clamp(eff_alpha * 255.0 + 0.5, 0.0, 255.0));
                             if (alpha_u == 0) return;
+                            const s_off: usize = @intCast(eff_x0 - x0);
+                            const en: usize = @intCast(eff_x1 - eff_x0);
+                            const esrow = srow[s_off * 4 ..][0 .. en * 4];
+                            const edrow = drow[s_off * 4 ..][0 .. en * 4];
+                            const has_cr_edge = j.clip_rect != null and (ix0_in > eff_x0 or ix1_in < eff_x1);
                             var i: usize = 0;
-                            while (i + 16 <= n) : (i += 16) {
-                                const v8: @Vector(8, u64) = @bitCast(srow[i * 4 ..][0..64].*);
+                            while (i + 16 <= en) : (i += 16) {
+                                const v8: @Vector(8, u64) = @bitCast(esrow[i * 4 ..][0..64].*);
                                 if (@reduce(.Or, v8) == 0) continue;
                                 for (0..16) |k| {
                                     const idx = i + k;
                                     const off = idx * 4;
-                                    const sp = srow[off..][0..4];
+                                    const sp = esrow[off..][0..4];
                                     if (sp[3] == 0) continue;
-                                    const px = x0 + @as(i32, @intCast(idx));
+                                    const px = eff_x0 + @as(i32, @intCast(idx));
                                     var cov_u: u32 = alpha_u;
+                                    if (has_cr_edge and (px < ix0_in or px >= ix1_in)) {
+                                        const cr = j.clip_rect.?;
+                                        const fx: f64 = @floatFromInt(px);
+                                        const cx_u: u32 = @intFromFloat(std.math.clamp((@min(fx + 1.0, cr.x1) - @max(fx, cr.x0)) * 255.0 + 0.5, 0.0, 255.0));
+                                        if (cx_u == 0) continue;
+                                        if (cx_u < 255) {
+                                            const t = cov_u * cx_u + 128;
+                                            cov_u = (t + (t >> 8)) >> 8;
+                                        }
+                                    }
                                     if (j.clip_mask) |cm| {
                                         const cm_u: u32 = cm.at(px, y);
                                         if (cm_u == 0) continue;
@@ -11756,7 +11974,7 @@ pub const Ctx = struct {
                                     }
                                     const pa = pv[3];
                                     if (pa == 0) continue;
-                                    const dp = drow[off..][0..4];
+                                    const dp = edrow[off..][0..4];
                                     if (pa >= 255) {
                                         dp.* = @as(@Vector(4, u8), @intCast(pv));
                                     } else {
@@ -11768,12 +11986,22 @@ pub const Ctx = struct {
                                     }
                                 }
                             }
-                            while (i < n) : (i += 1) {
+                            while (i < en) : (i += 1) {
                                 const off = i * 4;
-                                const sp = srow[off..][0..4];
+                                const sp = esrow[off..][0..4];
                                 if (sp[3] == 0) continue;
-                                const px = x0 + @as(i32, @intCast(i));
+                                const px = eff_x0 + @as(i32, @intCast(i));
                                 var cov_u: u32 = alpha_u;
+                                if (has_cr_edge and (px < ix0_in or px >= ix1_in)) {
+                                    const cr = j.clip_rect.?;
+                                    const fx: f64 = @floatFromInt(px);
+                                    const cx_u: u32 = @intFromFloat(std.math.clamp((@min(fx + 1.0, cr.x1) - @max(fx, cr.x0)) * 255.0 + 0.5, 0.0, 255.0));
+                                    if (cx_u == 0) continue;
+                                    if (cx_u < 255) {
+                                        const t = cov_u * cx_u + 128;
+                                        cov_u = (t + (t >> 8)) >> 8;
+                                    }
+                                }
                                 if (j.clip_mask) |cm| {
                                     const cm_u: u32 = cm.at(px, y);
                                     if (cm_u == 0) continue;
@@ -11798,7 +12026,7 @@ pub const Ctx = struct {
                                 }
                                 const pa = pv[3];
                                 if (pa == 0) continue;
-                                const dp = drow[off..][0..4];
+                                const dp = edrow[off..][0..4];
                                 if (pa >= 255) {
                                     dp.* = @as(@Vector(4, u8), @intCast(pv));
                                 } else {
@@ -12190,8 +12418,20 @@ pub const Ctx = struct {
                 k.* = .{ .mask = mask };
                 return k;
             }
+            // Fuera del /BBox del grupo de la máscara el valor es exactamente `outside` (ya
+            // escrito por `Mask.init`): solo hace falta rasterizar y convertir `work_reg`.
+            const tb = m.transformRect(bbox);
+            const work_reg = if (std.math.isFinite(tb.x0 + tb.y0 + tb.x1 + tb.y1))
+                region.intersect(IRect.fromRect(tb).outset(1))
+            else
+                region;
+            if (work_reg.isEmpty()) {
+                const k = try r.gpa.create(Clip);
+                k.* = .{ .mask = mask };
+                return k;
+            }
             // (el lienzo, solo si hay que dibujar el grupo: la vía del sombreado no lo usa)
-            var gp = try r.borrowGroupPix(region);
+            var gp = try r.borrowGroupPix(work_reg);
             defer r.returnGroupPix(&gp.pix, gp.slot);
             if (lum) gp.pix.fill(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]), 255 });
             {
@@ -12222,7 +12462,7 @@ pub const Ctx = struct {
                 defer sub.finish();
                 if (knockout.isKnockout(doc, gs_.dict)) sub.ko = &ko;
                 sub.gs.ctm = m;
-                sub.gs.clip_box = region;
+                sub.gs.clip_box = work_reg;
                 r.depth += 1;
                 defer r.depth -= 1;
                 if (r.depth < 48) {
@@ -12236,26 +12476,32 @@ pub const Ctx = struct {
                 }
             }
             const mw = region.w();
-            const mh = region.h();
+            const ww = work_reg.w();
+            const wh = work_reg.h();
+            const wx0: usize = @intCast(work_reg.x0 - region.x0);
+            const wy0: usize = @intCast(work_reg.y0 - region.y0);
             const dirty_rows = gp.pix.dirty;
             const MJob = struct {
                 mask: *Mask,
                 pix: *const Pixmap,
                 dirty_rows: ?[]const u8,
                 mw: usize,
-                mh: usize,
+                ww: usize,
+                wh: usize,
+                wx0: usize,
+                wy0: usize,
                 lum: bool,
                 tr: ?*const function.Function,
                 fn run(j: *const @This(), bi: usize) void {
                     const BH: usize = 64;
                     const ya = bi * BH;
-                    const yb = @min(j.mh, ya + BH);
+                    const yb = @min(j.wh, ya + BH);
                     for (ya..yb) |yi| {
                         if (!j.lum and j.tr == null) {
                             if (j.dirty_rows) |dr| if (dr[yi] == 0) continue;
                         }
-                        const mrow = j.mask.data[yi * j.mw ..][0..j.mw];
-                        const prow = j.pix.data[yi * j.mw * 4 ..][0 .. j.mw * 4];
+                        const mrow = j.mask.data[(j.wy0 + yi) * j.mw + j.wx0 ..][0..j.ww];
+                        const prow = j.pix.data[yi * j.ww * 4 ..][0 .. j.ww * 4];
                         if (j.tr == null) {
                             if (j.lum) {
                                 for (mrow, 0..) |*v, xi| {
@@ -12285,9 +12531,9 @@ pub const Ctx = struct {
                     }
                 }
             };
-            const mjob = MJob{ .mask = mask, .pix = &gp.pix, .dirty_rows = dirty_rows, .mw = mw, .mh = mh, .lum = lum, .tr = tr };
-            const nb_m = (mh + 63) / 64;
-            if (mw * mh >= (1 << 16) and nb_m > 1 and parallel.threadCount() > 1) {
+            const mjob = MJob{ .mask = mask, .pix = &gp.pix, .dirty_rows = dirty_rows, .mw = mw, .ww = ww, .wh = wh, .wx0 = wx0, .wy0 = wy0, .lum = lum, .tr = tr };
+            const nb_m = (wh + 63) / 64;
+            if (ww * wh >= (1 << 16) and nb_m > 1 and parallel.threadCount() > 1) {
                 parallel.forEach(nb_m, &mjob, MJob.run);
             } else {
                 for (0..nb_m) |bi| mjob.run(bi);
