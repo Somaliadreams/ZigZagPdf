@@ -129,13 +129,24 @@ pub fn runLength(gpa: std.mem.Allocator, in: []const u8, max_out: usize) Error![
         const l = in[i];
         i += 1;
         if (l == 128) break;
+        const rem = max_out - out.items.len;
         if (l < 128) {
-            const n = @min(@as(usize, l) + 1, in.len - i);
-            try out.appendSlice(gpa, in[i .. i + n]);
-            i += n;
+            const avail = @min(@as(usize, l) + 1, in.len - i);
+            const n = @min(avail, rem);
+            if (out.items.len + n > out.capacity) {
+                const grow = @min(max_out, @max(out.items.len + n, @max(@as(usize, 64), out.capacity *| 2)));
+                try out.ensureTotalCapacityPrecise(gpa, grow);
+            }
+            out.appendSliceAssumeCapacity(in[i .. i + n]);
+            i += avail;
         } else {
             if (i >= in.len) break;
-            try out.appendNTimes(gpa, in[i], 257 - @as(usize, l));
+            const n = @min(257 - @as(usize, l), rem);
+            if (out.items.len + n > out.capacity) {
+                const grow = @min(max_out, @max(out.items.len + n, @max(@as(usize, 64), out.capacity *| 2)));
+                try out.ensureTotalCapacityPrecise(gpa, grow);
+            }
+            out.appendNTimesAssumeCapacity(in[i], n);
             i += 1;
         }
     }

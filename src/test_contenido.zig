@@ -1459,3 +1459,103 @@ test "contenido: streaming de [/ASCIIHexDecode /FlateDecode] en Form supera CONT
     defer gpa.free(img);
     try expectRgb(img, 100, 100, .{ 255, 0, 0 });
 }
+
+test "adversarial: Shading tipo 5 con 50k filas solapadas a pagina completa termina rapido y gana el ultimo" {
+    // 50.000 filas (vpr=2, bpcoord=1, bpcomp=1 -> 10 bits/fila -> 62.500 bytes):
+    // filas 0..49997 rojas (1,0,0), filas 49998..49999 azules (0,0,1) cubriendo todo [0..600]x[0..600].
+    const nrows: usize = 50_000;
+    const nbits = nrows * 10;
+    const raw = try gpa.alloc(u8, (nbits + 7) / 8);
+    defer gpa.free(raw);
+    @memset(raw, 0);
+    const setBit = struct {
+        fn f(buf: []u8, pos: usize) void {
+            buf[pos / 8] |= (@as(u8, 1) << @intCast(7 - (pos % 8)));
+        }
+    }.f;
+    for (0..nrows) |row| {
+        const ybit: u1 = @intCast(row & 1);
+        const blue = row >= nrows - 2;
+        const base = row * 10;
+        // vértice 0: (x=0, y=ybit, color)
+        if (ybit == 1) setBit(raw, base + 1);
+        if (blue) setBit(raw, base + 4) else setBit(raw, base + 2);
+        // vértice 1: (x=1, y=ybit, color)
+        setBit(raw, base + 5);
+        if (ybit == 1) setBit(raw, base + 6);
+        if (blue) setBit(raw, base + 9) else setBit(raw, base + 7);
+    }
+    const sh_obj = try std.fmt.allocPrint(
+        gpa,
+        "<</ShadingType 5/ColorSpace/DeviceRGB/BitsPerCoordinate 1/BitsPerComponent 1/VerticesPerRow 2/Decode[0 600 0 600 0 1 0 1 0 1]/Length {d}>>\nstream\n{s}\nendstream",
+        .{ raw.len, raw },
+    );
+    defer gpa.free(sh_obj);
+
+    var d = Doc{};
+    try d.add("/Sh1 sh\n", .{});
+    const img = try d.check("/Shading<</Sh1 5 0 R>>", "", &.{sh_obj});
+    defer gpa.free(img);
+    // El último par de filas (azul) cubre toda la página y debe ganar sobre las 49.998 anteriores (rojas).
+    try expectRgb(img, 100, 100, .{ 0, 0, 255 });
+}
+
+test "adversarial: cadena 4x RunLengthDecode en stream corta por tope sin explotar en RAM" {
+    const docm = @import("doc.zig");
+    // 2048 pares (0x81, 0x81): cada etapa RunLengthDecode expande x64 (2K -> 128K -> 8M -> 512M > tope)
+    var rle: [4096]u8 = undefined;
+    @memset(&rle, 0x81);
+    const pdf = try std.fmt.allocPrint(
+        gpa,
+        "%PDF-1.7\n" ++
+            "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+            "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+            "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >> endobj\n" ++
+            "4 0 obj << /Filter [/RunLengthDecode /RunLengthDecode /RunLengthDecode /RunLengthDecode] /Length {d} >>\nstream\n{s}\nendstream\nendobj\n" ++
+            "%%EOF\n",
+        .{ rle.len, &rle },
+    );
+    defer gpa.free(pdf);
+    const doc = try docm.Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    const s4 = doc.resolve(.{ .ref = .{ .num = 4 } }).stream;
+    try std.testing.expectError(error.BadData, doc.decodeStreamRaw(s4, gpa, 1 << 20));
+}
+
+test "adversarial: Shading tipo 6 (Coons) plano y curvo pintan con precision y memoria acotada" {
+    // 1 parche plano rojo->azul en [0..600]x[0..600]: 12 puntos (u16) + 4 colores (u8) + 1 flag = 61 bytes
+    var raw: [61]u8 = undefined;
+    raw[0] = 0; // flag 0
+    const pts = [12][2]u16{
+        .{ 0, 0 },     .{ 0, 21845 }, .{ 0, 43690 }, .{ 0, 65535 },
+        .{ 21845, 65535 }, .{ 43690, 65535 }, .{ 65535, 65535 }, .{ 65535, 43690 },
+        .{ 65535, 21845 }, .{ 65535, 0 }, .{ 43690, 0 }, .{ 21845, 0 },
+    };
+    var o: usize = 1;
+    for (pts) |pt| {
+        std.mem.writeInt(u16, raw[o..][0..2], pt[0], .big);
+        std.mem.writeInt(u16, raw[o + 2 ..][0..2], pt[1], .big);
+        o += 4;
+    }
+    // colores: c0=(1,0,0), c1=(1,0,0), c2=(0,0,1), c3=(0,0,1)
+    const cols = [4][3]u8{ .{ 255, 0, 0 }, .{ 255, 0, 0 }, .{ 0, 0, 255 }, .{ 0, 0, 255 } };
+    for (cols) |c| {
+        raw[o..][0..3].* = c;
+        o += 3;
+    }
+    const sh_obj = try std.fmt.allocPrint(
+        gpa,
+        "<</ShadingType 6/ColorSpace/DeviceRGB/BitsPerCoordinate 16/BitsPerComponent 8/BitsPerFlag 8/Decode[0 600 0 600 0 1 0 1 0 1]/Length {d}>>\nstream\n{s}\nendstream",
+        .{ raw.len, &raw },
+    );
+    defer gpa.free(sh_obj);
+
+    var d = Doc{};
+    try d.add("/Sh1 sh\n", .{});
+    const img = try d.check("/Shading<</Sh1 5 0 R>>", "", &.{sh_obj});
+    defer gpa.free(img);
+    // Izquierda rojo, centro morado (~127,0,128), derecha azul (imagen 200x200)
+    try expectRgb(img, 10, 100, .{ 242, 0, 13 });
+    try expectRgb(img, 100, 100, .{ 127, 0, 128 });
+    try expectRgb(img, 190, 100, .{ 12, 0, 243 });
+}

@@ -170,7 +170,7 @@ pub fn load(r: *interp.Renderer, o_in: Obj) !*Shading {
                 }
             }
             const t0 = std.time.nanoTimestamp();
-            const data = doc.decodeStreamRaw(s, r.gpa, 1 << 33) catch return error.Bad;
+            const data = doc.decodeStreamRaw(s, r.gpa, 512 << 20) catch return error.Bad;
             defer r.gpa.free(data);
             const t1 = std.time.nanoTimestamp();
             defer interp.dbg("malla: descomprimir {d} ms, leer {d} ms ({d} bytes)", .{ @divTrunc(t1 - t0, 1000000), @divTrunc(std.time.nanoTimestamp() - t1, 1000000), data.len });
@@ -268,8 +268,13 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
         }
     };
     const MAX_MESH_VERTS: usize = 32_000_000;
+    const MAX_PATCH_VERTS: usize = 6_000_000;
     const rd = Rd{ .br = &br, .bpcoord = bpcoord, .bpcomp = bpcomp, .ncomp = ncomp, .dec = dec[0..nd], .sx = sx, .sy = sy, .kmax = kmax, .sh = sh };
+    // Construir en gpa temporal y copiar una sola vez a la arena para evitar retener búferes
+    // intermedios del crecimiento exponencial de ArrayList en la arena de la página.
+    const tmp_gpa = r.gpa;
     var tris: std.ArrayList(Vertex) = .empty;
+    defer tris.deinit(tmp_gpa);
     switch (sh.kind) {
         4 => {
             var a: Vertex = undefined;
@@ -290,7 +295,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                     }
                     have += 1;
                     if (have == 3) {
-                        try tris.appendSlice(alloc, &.{ a, b, cc });
+                        try tris.appendSlice(tmp_gpa, &.{ a, b, cc });
                         have = 3;
                     }
                     continue;
@@ -302,7 +307,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                     b = cc;
                 }
                 cc = v;
-                try tris.appendSlice(alloc, &.{ a, b, cc });
+                try tris.appendSlice(tmp_gpa, &.{ a, b, cc });
             }
         },
         5 => {
@@ -342,8 +347,9 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
             var p: [16][2]f64 = undefined;
             var cl: [4][4]f32 = undefined;
             var have = false;
+            var patch_idx: usize = 0;
             patches: while (true) {
-                if (tris.items.len + 384 > MAX_MESH_VERTS) break :patches;
+                if (tris.items.len + 384 > MAX_PATCH_VERTS) break :patches;
                 const flag = br.read(bpflag) orelse break :patches;
                 var np: [16][2]f64 = undefined;
                 var nc: [4][4]f32 = undefined;
@@ -377,12 +383,14 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                 p = np;
                 cl = nc;
                 have = true;
-                try tessellatePatch(alloc, &tris, sh.kind, p, cl);
+                try tessellatePatch(tmp_gpa, &tris, sh.kind, p, cl, patch_idx);
+                patch_idx += 1;
             }
         },
         else => {},
     }
-    return tris.items;
+    if (tris.items.len == 0) return &.{};
+    return try alloc.dupe(Vertex, tris.items);
 }
 
 /// Los 12 puntos del contorno de un parche en orden (para los parches tipo 6, tal cual).
@@ -393,7 +401,7 @@ fn contour(kind: u8, p: [16][2]f64) [12][2]f64 {
     return o;
 }
 
-fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, p: [16][2]f64, cl: [4][4]f32) !void {
+fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, p: [16][2]f64, cl: [4][4]f32, patch_idx: usize) !void {
     // Puntos de control en rejilla 4x4: g[i][j], i = u (0..3), j = v (0..3).
     // Orden del contorno (tipo 6): p0..p3 lado u=0 (v crece), p3..p6 lado v=1, p6..p9 lado u=1
     // (v decrece), p9..p11,p0 lado v=0.
@@ -429,12 +437,45 @@ fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, p: 
         g[2][1] = f.inner(g[3][0], g[3][1], g[2][0], g[3][3], g[0][0], g[0][1], g[2][3], g[0][3]);
         g[2][2] = f.inner(g[3][3], g[3][2], g[2][3], g[3][0], g[0][3], g[0][2], g[2][0], g[0][0]);
     }
-    const N = 8;
-    var grid: [N + 1][N + 1]Vertex = undefined;
+    // Planitud respecto al cuadrilátero bilineal de las 4 esquinas: los parches planos o en
+    // mallas masivas (>4k/16k parches) usan subdivisión adaptativa para no explotar en RAM.
+    var minx = g[0][0][0];
+    var maxx = minx;
+    var miny = g[0][0][1];
+    var maxy = miny;
+    var max_dev: f64 = 0;
+    for (0..4) |i| {
+        const u = @as(f64, @floatFromInt(i)) / 3.0;
+        for (0..4) |j| {
+            const v = @as(f64, @floatFromInt(j)) / 3.0;
+            const pt = g[i][j];
+            minx = @min(minx, pt[0]);
+            maxx = @max(maxx, pt[0]);
+            miny = @min(miny, pt[1]);
+            maxy = @max(maxy, pt[1]);
+            const bx = (1 - u) * ((1 - v) * g[0][0][0] + v * g[0][3][0]) + u * ((1 - v) * g[3][0][0] + v * g[3][3][0]);
+            const by = (1 - u) * ((1 - v) * g[0][0][1] + v * g[0][3][1]) + u * ((1 - v) * g[3][0][1] + v * g[3][3][1]);
+            const dev = @max(@abs(pt[0] - bx), @abs(pt[1] - by));
+            if (dev > max_dev) max_dev = dev;
+        }
+    }
+    const span = @max(maxx - minx, maxy - miny);
+    if (!(span > 0) or !std.math.isFinite(span)) return;
+    const is_flat = max_dev <= 1e-3 * span;
+    const N: usize = if (is_flat)
+        (if (patch_idx >= 16_000) 1 else 2)
+    else if (patch_idx < 4_000)
+        8
+    else if (patch_idx < 16_000)
+        4
+    else
+        2;
+    var grid: [9][9]Vertex = undefined;
+    const nf: f64 = @floatFromInt(N);
     for (0..N + 1) |iu| {
-        const u = @as(f64, @floatFromInt(iu)) / N;
+        const u = @as(f64, @floatFromInt(iu)) / nf;
         for (0..N + 1) |iv| {
-            const v = @as(f64, @floatFromInt(iv)) / N;
+            const v = @as(f64, @floatFromInt(iv)) / nf;
             const bu = bern(u);
             const bv = bern(v);
             var x: f64 = 0;
@@ -1205,24 +1246,31 @@ fn rasterMesh(gpa: Allocator, sh: *const Shading, ctm: Matrix, region: IRect) ![
     };
     var bin = Bin{ .sh = sh, .dv = dv, .region = region, .band_h = band_h, .nb = nb, .ntri = ntri, .counts = counts };
     parallel.forEach(nchunks, &bin, Bin.count);
-    // desplazamientos: banda por banda, trozo por trozo (conserva el orden)
-    const band_start = try gpa.alloc(u32, nb + 1);
-    defer gpa.free(band_start);
     var total: usize = 0;
-    for (0..nb) |b| {
-        band_start[b] = @intCast(total);
-        for (0..nchunks) |ci| {
-            const v = counts[ci * nb + b];
-            counts[ci * nb + b] = @intCast(total);
-            total += v;
+    for (counts) |v| total +|= v;
+    // Si hay solapamiento masivo entre bandas (p. ej. 400k triángulos a página completa),
+    // evitar reservar cientos de MB para `list`: cada banda recorre en orden inverso directo
+    // y corta en cuanto pinta sus píxeles (100 % exacto porque gana el último triángulo).
+    const use_list = total <= 8_000_000;
+    const band_start: []u32 = if (use_list) try gpa.alloc(u32, nb + 1) else &.{};
+    defer if (use_list) gpa.free(band_start);
+    const list: []u32 = if (use_list) try gpa.alloc(u32, total) else &.{};
+    defer if (use_list) gpa.free(list);
+    if (use_list) {
+        // desplazamientos: banda por banda, trozo por trozo (conserva el orden)
+        var off: usize = 0;
+        for (0..nb) |b| {
+            band_start[b] = @intCast(off);
+            for (0..nchunks) |ci| {
+                const v = counts[ci * nb + b];
+                counts[ci * nb + b] = @intCast(off);
+                off += v;
+            }
         }
+        band_start[nb] = @intCast(off);
+        bin.list = list;
+        parallel.forEach(nchunks, &bin, Bin.fill);
     }
-    band_start[nb] = @intCast(total);
-    if (total > std.math.maxInt(u32)) return buf;
-    const list = try gpa.alloc(u32, total);
-    defer gpa.free(list);
-    bin.list = list;
-    parallel.forEach(nchunks, &bin, Bin.fill);
 
     const Job = struct {
         sh: *const Shading,
@@ -1230,6 +1278,8 @@ fn rasterMesh(gpa: Allocator, sh: *const Shading, ctm: Matrix, region: IRect) ![
         region: IRect,
         buf: []u8,
         band_h: i32,
+        ntri: usize,
+        use_list: bool,
         list: []const u32,
         band_start: []const u32,
         fn run(j: *const @This(), bi: usize) void {
@@ -1237,7 +1287,38 @@ fn rasterMesh(gpa: Allocator, sh: *const Shading, ctm: Matrix, region: IRect) ![
             const by0 = reg.y0 + @as(i32, @intCast(bi)) * j.band_h;
             const by1 = @min(reg.y1, by0 + j.band_h);
             const w = reg.w();
-            for (j.list[j.band_start[bi]..j.band_start[bi + 1]]) |tu| {
+            if (w == 0 or by0 >= by1) return;
+            const bh_cur: usize = @intCast(by1 - by0);
+            const exact_bits = w <= 4096;
+            const bw: usize = if (exact_bits) 64 else @max(@as(usize, 1), (w + 63) / 64);
+            const nbuck: usize = (w + bw - 1) / bw;
+            // Nivel 1 (w <= 4096): 1 bit por píxel sin pintar (4 KB en pila); si w > 4096, contador por bloque.
+            var pix_bits: [8][64]u64 = undefined;
+            var b_rem: [8][64]u32 = undefined;
+            var row_bits: [8]u64 = .{0} ** 8;
+            for (0..bh_cur) |ry| {
+                var mask: u64 = 0;
+                for (0..nbuck) |bk| {
+                    const bx0 = bk * bw;
+                    const bx1 = @min(w, bx0 + bw);
+                    const cnt = bx1 - bx0;
+                    if (exact_bits) {
+                        pix_bits[ry][bk] = if (cnt >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(cnt)) - 1;
+                    } else {
+                        b_rem[ry][bk] = @intCast(cnt);
+                    }
+                    mask |= (@as(u64, 1) << @intCast(bk));
+                }
+                row_bits[ry] = mask;
+            }
+            var band_bits: u64 = row_bits[0];
+            var band_rem: usize = bh_cur * w;
+
+            const start: usize = if (j.use_list) j.band_start[bi] else 0;
+            var idx: usize = if (j.use_list) j.band_start[bi + 1] else j.ntri;
+            while (idx > start and band_rem > 0) {
+                idx -= 1;
+                const tu: usize = if (j.use_list) j.list[idx] else idx;
                 const ix = triIdx(j.sh, tu);
                 const a = j.dv[ix[0]];
                 const b = j.dv[ix[1]];
@@ -1253,37 +1334,145 @@ fn rasterMesh(gpa: Allocator, sh: *const Shading, ctm: Matrix, region: IRect) ![
                 const xs = @max(reg.x0, @as(i32, @intFromFloat(std.math.clamp(@ceil(minx - 0.5), -1e7, 1e7))));
                 const xe = @min(reg.x1 - 1, @as(i32, @intFromFloat(std.math.clamp(@floor(maxx - 0.5), -1e7, 1e7))));
                 if (xs > xe) continue;
+                const bk0: usize = @as(usize, @intCast(xs - reg.x0)) / bw;
+                const bk1: usize = @as(usize, @intCast(xe - reg.x0)) / bw;
+                const hi_mask: u64 = if (bk1 >= 63) ~@as(u64, 0) else (@as(u64, 1) << @intCast(bk1 + 1)) - 1;
+                const lo_mask: u64 = (@as(u64, 1) << @intCast(bk0)) - 1;
+                const tri_mask: u64 = hi_mask & ~lo_mask;
+                if ((band_bits & tri_mask) == 0) continue;
                 const den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
                 if (den == 0 or !std.math.isFinite(den)) continue;
                 const inv = 1.0 / den;
+                // Pendientes horizontales de las 3 baricéntricas: l_k(px, py) = A_k * px + C_k(py).
+                const a1 = (b[1] - c[1]) * inv;
+                const a2 = (c[1] - a[1]) * inv;
+                const a3 = -(a1 + a2);
                 const va = j.sh.verts[ix[0]].c;
                 const vb = j.sh.verts[ix[1]].c;
                 const vc = j.sh.verts[ix[2]].c;
+                const eps: f32 = -1e-6;
+                const eps_span: f32 = -1e-5;
                 var y = ys;
                 while (y <= ye) : (y += 1) {
+                    const ry: usize = @intCast(y - by0);
+                    if ((row_bits[ry] & tri_mask) == 0) continue;
                     const py = @as(f32, @floatFromInt(y)) + 0.5;
-                    var x = xs;
-                    while (x <= xe) : (x += 1) {
-                        const px = @as(f32, @floatFromInt(x)) + 0.5;
-                        const l1 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) * inv;
-                        const l2 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) * inv;
-                        const l3 = 1 - l1 - l2;
-                        const eps: f32 = -1e-6;
-                        if (l1 < eps or l2 < eps or l3 < eps) continue;
-                        var rgb: [3]f32 = undefined;
-                        if (j.sh.mesh_func) {
-                            rgb = j.sh.lutAt(l1 * va[0] + l2 * vb[0] + l3 * vc[0]);
-                        } else {
-                            for (0..3) |k| rgb[k] = l1 * va[k] + l2 * vb[k] + l3 * vc[k];
+                    // Intervalo horizontal exacto [sx0, sx1] donde l1, l2, l3 >= eps_span.
+                    const c1 = (-c[0] * (b[1] - c[1]) + (c[0] - b[0]) * (py - c[1])) * inv;
+                    const c2 = (-c[0] * (c[1] - a[1]) + (a[0] - c[0]) * (py - c[1])) * inv;
+                    const c3 = 1.0 - c1 - c2;
+                    var lo_x: f32 = @as(f32, @floatFromInt(xs)) + 0.5;
+                    var hi_x: f32 = @as(f32, @floatFromInt(xe)) + 0.5;
+                    if (a1 > 0) {
+                        lo_x = @max(lo_x, (eps_span - c1) / a1);
+                    } else if (a1 < 0) {
+                        hi_x = @min(hi_x, (eps_span - c1) / a1);
+                    } else if (c1 < eps_span) continue;
+                    if (a2 > 0) {
+                        lo_x = @max(lo_x, (eps_span - c2) / a2);
+                    } else if (a2 < 0) {
+                        hi_x = @min(hi_x, (eps_span - c2) / a2);
+                    } else if (c2 < eps_span) continue;
+                    if (a3 > 0) {
+                        lo_x = @max(lo_x, (eps_span - c3) / a3);
+                    } else if (a3 < 0) {
+                        hi_x = @min(hi_x, (eps_span - c3) / a3);
+                    } else if (c3 < eps_span) continue;
+                    if (!(lo_x <= hi_x) or !std.math.isFinite(lo_x) or !std.math.isFinite(hi_x)) continue;
+                    const sx0 = @max(xs, @as(i32, @intFromFloat(std.math.clamp(@ceil(lo_x - 0.5), -1e7, 1e7))));
+                    const sx1 = @min(xe, @as(i32, @intFromFloat(std.math.clamp(@floor(hi_x - 0.5), -1e7, 1e7))));
+                    if (sx0 > sx1) continue;
+
+                    const sb0: usize = @as(usize, @intCast(sx0 - reg.x0)) / bw;
+                    const sb1: usize = @as(usize, @intCast(sx1 - reg.x0)) / bw;
+                    const shi_m: u64 = if (sb1 >= 63) ~@as(u64, 0) else (@as(u64, 1) << @intCast(sb1 + 1)) - 1;
+                    const slo_m: u64 = (@as(u64, 1) << @intCast(sb0)) - 1;
+                    var active = row_bits[ry] & (shi_m & ~slo_m);
+                    if (active == 0) continue;
+                    const row_off = @as(usize, @intCast(y - reg.y0)) * w;
+                    if (exact_bits) {
+                        while (active != 0) {
+                            const bk: u6 = @intCast(@ctz(active));
+                            active &= active - 1;
+                            const base_x = reg.x0 + @as(i32, @intCast(@as(usize, bk) * 64));
+                            const seg_x0 = @max(sx0, base_x);
+                            const seg_x1 = @min(sx1, base_x + 63);
+                            const bit0: u6 = @intCast(seg_x0 - base_x);
+                            const bit1: u6 = @intCast(seg_x1 - base_x);
+                            const w_hi: u64 = if (bit1 == 63) ~@as(u64, 0) else (@as(u64, 1) << @intCast(@as(u7, bit1) + 1)) - 1;
+                            const w_lo: u64 = (@as(u64, 1) << bit0) - 1;
+                            var bits = pix_bits[ry][bk] & (w_hi & ~w_lo);
+                            if (bits == 0) continue;
+                            var cleared: u64 = 0;
+                            while (bits != 0) {
+                                const bt: u6 = @intCast(@ctz(bits));
+                                bits &= bits - 1;
+                                const x = base_x + @as(i32, bt);
+                                const px = @as(f32, @floatFromInt(x)) + 0.5;
+                                const l1 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) * inv;
+                                const l2 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) * inv;
+                                const l3 = 1 - l1 - l2;
+                                if (l1 < eps or l2 < eps or l3 < eps) continue;
+                                var rgb: [3]f32 = undefined;
+                                if (j.sh.mesh_func) {
+                                    rgb = j.sh.lutAt(l1 * va[0] + l2 * vb[0] + l3 * vc[0]);
+                                } else {
+                                    for (0..3) |k| rgb[k] = l1 * va[k] + l2 * vb[k] + l3 * vc[k];
+                                }
+                                const p = j.buf[(row_off + @as(usize, @intCast(x - reg.x0))) * 4 ..][0..4];
+                                p.* = .{ to8(rgb[0]), to8(rgb[1]), to8(rgb[2]), 255 };
+                                cleared |= (@as(u64, 1) << bt);
+                                band_rem -= 1;
+                            }
+                            if (cleared != 0) {
+                                pix_bits[ry][bk] &= ~cleared;
+                                if (pix_bits[ry][bk] == 0) {
+                                    row_bits[ry] &= ~(@as(u64, 1) << bk);
+                                    var bb: u64 = 0;
+                                    for (0..bh_cur) |rr| bb |= row_bits[rr];
+                                    band_bits = bb;
+                                }
+                            }
                         }
-                        const p = j.buf[(@as(usize, @intCast(y - reg.y0)) * w + @as(usize, @intCast(x - reg.x0))) * 4 ..][0..4];
-                        p.* = .{ to8(rgb[0]), to8(rgb[1]), to8(rgb[2]), 255 };
+                    } else {
+                        while (active != 0) {
+                            const bk: u6 = @intCast(@ctz(active));
+                            active &= active - 1;
+                            const seg_x0 = @max(sx0, reg.x0 + @as(i32, @intCast(@as(usize, bk) * bw)));
+                            const seg_x1 = @min(sx1, reg.x0 + @as(i32, @intCast(@min(w, (@as(usize, bk) + 1) * bw))) - 1);
+                            var x = seg_x0;
+                            while (x <= seg_x1) : (x += 1) {
+                                const p = j.buf[(row_off + @as(usize, @intCast(x - reg.x0))) * 4 ..][0..4];
+                                if (p[3] != 0) continue;
+                                const px = @as(f32, @floatFromInt(x)) + 0.5;
+                                const l1 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) * inv;
+                                const l2 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) * inv;
+                                const l3 = 1 - l1 - l2;
+                                if (l1 < eps or l2 < eps or l3 < eps) continue;
+                                var rgb: [3]f32 = undefined;
+                                if (j.sh.mesh_func) {
+                                    rgb = j.sh.lutAt(l1 * va[0] + l2 * vb[0] + l3 * vc[0]);
+                                } else {
+                                    for (0..3) |k| rgb[k] = l1 * va[k] + l2 * vb[k] + l3 * vc[k];
+                                }
+                                p.* = .{ to8(rgb[0]), to8(rgb[1]), to8(rgb[2]), 255 };
+                                band_rem -= 1;
+                                b_rem[ry][bk] -= 1;
+                                if (b_rem[ry][bk] == 0) {
+                                    row_bits[ry] &= ~(@as(u64, 1) << bk);
+                                    var bb: u64 = 0;
+                                    for (0..bh_cur) |rr| bb |= row_bits[rr];
+                                    band_bits = bb;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     };
-    const job = Job{ .sh = sh, .dv = dv, .region = region, .buf = buf, .band_h = band_h, .list = list, .band_start = band_start };
+    const job = Job{ .sh = sh, .dv = dv, .region = region, .buf = buf, .band_h = band_h, .ntri = ntri, .use_list = use_list, .list = list, .band_start = band_start };
     parallel.forEach(nb, &job, Job.run);
     return buf;
 }

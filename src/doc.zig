@@ -447,7 +447,8 @@ pub const Doc = struct {
         switch (how) {
             .buffered => {
                 // flujos pequeños o filtros raros: se descomprime entero (como cualquier stream)
-                const data = (self.decodeStream(s, self.gpa, 1 << 30) catch return null).data;
+                const xref_cap = @min(@as(usize, 128 << 20), @max(@as(usize, 64 << 10), total *| esz +| 4096));
+                const data = (self.decodeStream(s, self.gpa, xref_cap) catch return null).data;
                 defer self.gpa.free(data);
                 nbytes = data.len;
                 core.applyBuffer(data);
@@ -904,23 +905,26 @@ pub const Doc = struct {
         while (i < nf) : (i += 1) {
             const fname = flist[i].getName() orelse continue;
             const parms = plist[i].getDict();
+            // Las etapas intermedias de una cadena de filtros se acotan para neutralizar bombas
+            // de filtros anidados (p. ej. 4x RunLengthDecode o FlateDecode en cascada).
+            const stage_max = if (i + 1 < nf) @min(max_out, @as(usize, 128 << 20)) else max_out;
             var next: []u8 = undefined;
             if (eq(fname, "FlateDecode") or eq(fname, "Fl")) {
-                next = try filters.flate(alloc, cur, if (i == 0) hint else 0, max_out);
+                next = try filters.flate(alloc, cur, if (i == 0) hint else 0, stage_max);
                 if (parms) |p| next = try self.applyPredictor(alloc, next, p);
             } else if (eq(fname, "LZWDecode") or eq(fname, "LZW")) {
                 var early = true;
                 if (parms) |p| {
                     if (p.get("EarlyChange")) |ec| early = (ec.asInt() orelse 1) != 0;
                 }
-                next = try filters.lzw(alloc, cur, early, max_out);
+                next = try filters.lzw(alloc, cur, early, stage_max);
                 if (parms) |p| next = try self.applyPredictor(alloc, next, p);
             } else if (eq(fname, "ASCII85Decode") or eq(fname, "A85")) {
-                next = try filters.ascii85Limit(alloc, cur, max_out);
+                next = try filters.ascii85Limit(alloc, cur, stage_max);
             } else if (eq(fname, "ASCIIHexDecode") or eq(fname, "AHx")) {
-                next = try filters.asciiHexLimit(alloc, cur, max_out);
+                next = try filters.asciiHexLimit(alloc, cur, stage_max);
             } else if (eq(fname, "RunLengthDecode") or eq(fname, "RL")) {
-                next = try filters.runLength(alloc, cur, max_out);
+                next = try filters.runLength(alloc, cur, stage_max);
             } else if (eq(fname, "Crypt")) {
                 continue; // /Identity
             } else {
@@ -931,6 +935,12 @@ pub const Doc = struct {
                 return .{ .data = out, .image_filter = fname, .image_parms = parms };
             }
             if (owned) alloc.free(data);
+            // Si una etapa intermedia ya llenó el tope y aún quedan filtros, es una bomba o flujo truncado.
+            if (i + 1 < nf and next.len >= stage_max) {
+                alloc.free(next);
+                if (dec_buf) |b| alloc.free(b);
+                return filters.Error.BadData;
+            }
             data = next;
             owned = true;
             cur = data;
@@ -2503,8 +2513,8 @@ fn decodeObjStmWith(gpa: Allocator, data_alloc: Allocator, doc: *Doc, s: *const 
     const n_o = s.dict.get("N") orelse return Error.Damaged;
     const f_o = s.dict.get("First") orelse return Error.Damaged;
     const n_raw: usize = @intCast(std.math.clamp(n_o.asInt() orelse 0, 0, 10_000_000));
-    const first: usize = @intCast(std.math.clamp(f_o.asInt() orelse 0, 0, 1 << 30));
-    const data = try doc.decodeStreamRaw(s, data_alloc, 1 << 30);
+    const first: usize = @intCast(std.math.clamp(f_o.asInt() orelse 0, 0, 64 << 20));
+    const data = try doc.decodeStreamRaw(s, data_alloc, 64 << 20);
     errdefer data_alloc.free(data);
     const hdr = data[0..@min(first, data.len)];
     // Cada par "num off" ocupa al menos 2 bytes en la cabecera: acotar por hdr.len evita
