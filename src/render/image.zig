@@ -79,15 +79,37 @@ pub const Cache = struct {
     bytes: usize = 0,
     clock: u64 = 0,
     jbig2_globs: [8]Jbig2Glob = [_]Jbig2Glob{.{}} ** 8,
+    /// XObjects de 1 bit ya dibujados con `tryBlit1BitAxisDirect`: si se repiten, pasan por
+    /// `cachedReduced` para evitar re-decodificar CCITT/JBIG2/Flate en bucle (sin evasión por ring buffer).
+    seen_1bit: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    fn entryBytes(img: *const Reduced) usize {
+        const extra = if (img.rgb16) |p16| p16.len *| @sizeOf(u16) else 0;
+        return img.px.len +| extra +| ENTRY_OVERHEAD;
+    }
+
+    fn freeEntry(gpa: Allocator, img: *const Reduced) void {
+        gpa.free(img.px);
+        if (img.rgb16) |p16| gpa.free(p16);
+    }
+
+    fn markOrSeen1Bit(k: *Cache, gpa: Allocator, num: u32) bool {
+        if (num == 0) return false;
+        if (k.seen_1bit.contains(num)) return true;
+        if (k.seen_1bit.count() >= MAX_ENTRIES) return true;
+        k.seen_1bit.put(gpa, num, {}) catch return true;
+        return false;
+    }
 
     pub fn clear(k: *Cache, gpa: Allocator) void {
         var it = k.map.valueIterator();
-        while (it.next()) |e| gpa.free(e.img.px);
+        while (it.next()) |e| freeEntry(gpa, &e.img);
         k.map.clearRetainingCapacity();
         for (&k.jbig2_globs) |*g| {
             if (g.data.len > 0) gpa.free(g.data);
             g.* = .{};
         }
+        k.seen_1bit.clearRetainingCapacity();
         k.bytes = 0;
         k.clock = 0;
     }
@@ -124,6 +146,7 @@ pub const Cache = struct {
     pub fn deinit(k: *Cache, gpa: Allocator) void {
         k.clear(gpa);
         k.map.deinit(gpa);
+        k.seen_1bit.deinit(gpa);
     }
 
     /// Desaloja las entradas menos usadas recientemente hasta hacer sitio para `need` bytes,
@@ -147,8 +170,8 @@ pub const Cache = struct {
             }
             const vk = victim_key orelse return false;
             if (k.map.fetchRemove(vk)) |rem| {
-                k.bytes -|= rem.value.img.px.len +| ENTRY_OVERHEAD;
-                gpa.free(rem.value.img.px);
+                k.bytes -|= entryBytes(&rem.value.img);
+                freeEntry(gpa, &rem.value.img);
             } else return false;
         }
         return true;
@@ -196,7 +219,8 @@ fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]u
         return e.img;
     }
     var img = try decodeReduced(c, d, s, info, f[0], f[1], codec_reduce) orelse return null;
-    if (img.rgb16 == null and k.evictFor(gpa, img.px.len, pin)) {
+    const img_need = img.px.len +| (if (img.rgb16) |p16| p16.len *| @sizeOf(u16) else 0);
+    if (k.evictFor(gpa, img_need, pin)) {
         k.clock += 1;
         img.shared = true;
         img.cache_key = key;
@@ -205,7 +229,7 @@ fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]u
             img.cache_key = null;
             return img;
         };
-        k.bytes +|= img.px.len +| Cache.ENTRY_OVERHEAD;
+        k.bytes +|= Cache.entryBytes(&img);
     }
     return img;
 }
@@ -917,9 +941,11 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const cr = codecReduce(info.w, info.h, lx, ly);
     // Escaneos grandes de 1 bit alineados a ejes sin máscaras (p. ej. CCITT/JBIG2 a 4000 px):
     // componer directamente desde el plano de 1 bit evita reservar y expandir ~46 MiB de RGBA8.
-    if (!is_mask and f[0] == 1 and f[1] == 1 and info.bpc == 1 and info.nc == 1 and info.key == null and
+    // Si el mismo XObject se dibuja más de una vez, pasamos por `cachedReduced` para no re-decodificarlo en bucle.
+    if (!is_mask and ctm.b == 0 and ctm.c == 0 and f[0] == 1 and f[1] == 1 and info.bpc == 1 and info.nc == 1 and info.key == null and
         info.cs != null and d.get("SMask") == null and d.get("Mask") == null and
-        info.w *| info.h >= (2 << 20) and info.w <= 65536 and info.h <= 65536)
+        info.w *| info.h >= (2 << 20) and info.w <= 65536 and info.h <= 65536 and
+        !r.img_cache.markOrSeen1Bit(r.gpa, s.ref.num))
     {
         if (try tryBlit1BitAxisDirect(c, d, s, &info, dev, ctm)) return;
     }
@@ -5186,4 +5212,26 @@ test "blitImageDirect coincide con ImgShader dentro de +/-1 en todos los canales
             try std.testing.expect(diff <= 2);
         }
     }
+}
+
+test "Cache libera rgb16 al desalojar y detecta repetición 1-bit" {
+    const gpa = std.testing.allocator;
+    var cache = Cache{};
+    defer cache.deinit(gpa);
+    try std.testing.expect(!cache.markOrSeen1Bit(gpa, 42));
+    try std.testing.expect(cache.markOrSeen1Bit(gpa, 42));
+    try std.testing.expect(!cache.markOrSeen1Bit(gpa, 43));
+    // Comprobar que 20 XObjects distintos en round-robin no evaden seen_1bit
+    for (100..120) |id| try std.testing.expect(!cache.markOrSeen1Bit(gpa, @intCast(id)));
+    for (100..120) |id| try std.testing.expect(cache.markOrSeen1Bit(gpa, @intCast(id)));
+
+    const px = try gpa.alloc(u8, 64);
+    const rgb16 = try gpa.alloc(u16, 48);
+    const key = Cache.Key{ .num = 7, .kind = .color, .cs = 0, .fx = 2, .fy = 2, .dhash = 1 };
+    const img = Reduced{ .w = 4, .h = 4, .px = px, .rgb16 = rgb16, .shared = true, .cache_key = key };
+    try std.testing.expect(cache.evictFor(gpa, px.len + rgb16.len * 2, null));
+    try cache.map.put(gpa, key, .{ .img = img, .w = 4, .h = 4, .last_used = 1, .pins = 0 });
+    cache.bytes +|= Cache.entryBytes(&img);
+    cache.clear(gpa);
+    try std.testing.expectEqual(@as(usize, 0), cache.bytes);
 }

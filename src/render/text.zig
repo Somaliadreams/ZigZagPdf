@@ -47,6 +47,7 @@ pub const GlyphInfo = struct {
 pub const GlyphCache = struct {
     pub const MAX_DIM: usize = 256;
     pub const MAX_BYTES: usize = 16 << 20;
+    pub const MAX_ENTRIES: usize = 131_072;
 
     pub const Key = struct {
         font: usize,
@@ -97,6 +98,10 @@ pub const GlyphCache = struct {
 
     fn allocData(gc: *GlyphCache, gpa: Allocator, n: usize) ?[]u8 {
         if (n > MAX_BYTES) return null;
+        if (gc.map.count() >= MAX_ENTRIES) {
+            if (gc.pin_depth > 0) return null;
+            gc.clear(gpa);
+        }
         if (gc.cur.len - gc.pos < n) {
             const sz = @max(@as(usize, 64 << 10), n);
             if (gc.slab_bytes +| sz > MAX_BYTES) {
@@ -119,6 +124,10 @@ pub const GlyphCache = struct {
 
     fn put(gc: *GlyphCache, gpa: Allocator, key: Key, entry: Entry) ?*const Entry {
         if (entry.data.len > MAX_BYTES) return null;
+        if (gc.map.count() >= MAX_ENTRIES and !gc.map.contains(key)) {
+            if (gc.pin_depth > 0 or entry.data.len > 0) return null;
+            gc.clear(gpa);
+        }
         const res = gc.map.getOrPut(gpa, key) catch return null;
         if (res.found_existing and gc.pin_depth > 0) return null;
         res.value_ptr.* = entry;
@@ -154,6 +163,8 @@ pub const Font = struct {
     wmap: std.AutoHashMapUnmanaged(u32, f64) = .empty,
     code_ranges: []CodeRange = &.{},
     cid_ranges: []CidRange = &.{},
+    code_sorted: bool = false,
+    cid_sorted: bool = false,
     identity: bool = true,
     cid_to_gid: ?[]const u8 = null,
     // contornos
@@ -275,6 +286,20 @@ pub const Font = struct {
         return names;
     }
 
+    const MAX_FONT_FILE_TOTAL: usize = 256 << 20;
+
+    fn decodeFontFile(r: *interp.Renderer, s: *const syn.Stream) ?[]u8 {
+        const rem = MAX_FONT_FILE_TOTAL -| r.font_file_bytes;
+        const lim = @min(@as(usize, 64 << 20), rem);
+        if (lim == 0) return null;
+        // Decodificar en gpa temporal: si falla o supera `lim` (error.TooBig), no fuga memoria en `r.arena()`.
+        const tmp = r.doc.decodeStreamRaw(s, r.gpa, lim) catch return null;
+        defer r.gpa.free(tmp);
+        const data = r.arena().dupe(u8, tmp) catch return null;
+        r.font_file_bytes +|= data.len;
+        return data;
+    }
+
     fn loadSimple(f: *Font, r: *interp.Renderer, d: Dict, subtype: []const u8) !void {
         const doc = r.doc;
         f.loadWidths(r, d, 1);
@@ -287,12 +312,12 @@ pub const Font = struct {
         if (fd) |x| {
             if (doc.getDictKey(x, "FontFile2") == .stream) {
                 const s = doc.getDictKey(x, "FontFile2").stream;
-                if (doc.decodeStreamRaw(s, r.arena(), 64 << 20)) |data| {
+                if (decodeFontFile(r, s)) |data| {
                     f.loadFontFile2(r, data);
-                } else |_| {}
+                }
             } else if (doc.getDictKey(x, "FontFile3") == .stream) {
                 const s = doc.getDictKey(x, "FontFile3").stream;
-                if (doc.decodeStreamRaw(s, r.arena(), 64 << 20)) |data| {
+                if (decodeFontFile(r, s)) |data| {
                     if (doc.getDictKey(s.dict, "Subtype").isName("OpenType")) {
                         const t = ttf.Font.parse(data) catch null;
                         if (t) |tt| {
@@ -301,11 +326,11 @@ pub const Font = struct {
                     }
                     // Type1C, u OpenType con contornos CFF
                     if (f.tt == null) f.cf = cff.Font.parse(r.arena(), data) catch null;
-                } else |_| {}
+                }
             } else if (doc.getDictKey(x, "FontFile") == .stream) {
-                if (doc.decodeStreamRaw(doc.getDictKey(x, "FontFile").stream, r.arena(), 64 << 20)) |data| {
+                if (decodeFontFile(r, doc.getDictKey(x, "FontFile").stream)) |data| {
                     f.loadNamed(r, data);
-                } else |_| {}
+                }
             }
         }
         if (f.t1) |*t| return f.mapByNames(r, d, t);
@@ -507,23 +532,23 @@ pub const Font = struct {
         }
         if (doc.getDictKey(cd, "FontDescriptor").getDict()) |fd| {
             if (doc.getDictKey(fd, "FontFile2") == .stream) {
-                if (doc.decodeStreamRaw(doc.getDictKey(fd, "FontFile2").stream, r.arena(), 64 << 20)) |data| {
+                if (decodeFontFile(r, doc.getDictKey(fd, "FontFile2").stream)) |data| {
                     f.loadFontFile2(r, data);
-                } else |_| {}
+                }
             } else if (doc.getDictKey(fd, "FontFile3") == .stream) {
                 const s = doc.getDictKey(fd, "FontFile3").stream;
-                if (doc.decodeStreamRaw(s, r.arena(), 64 << 20)) |data| {
+                if (decodeFontFile(r, s)) |data| {
                     const t = ttf.Font.parse(data) catch null;
                     if (t) |tt| {
                         if (tt.glyf.len > 0) f.tt = tt;
                     }
                     // CIDFontType0C, u OpenType con CFF
                     if (f.tt == null) f.cf = cff.Font.parse(r.arena(), data) catch null;
-                } else |_| {}
+                }
             } else if (doc.getDictKey(fd, "FontFile") == .stream) {
-                if (doc.decodeStreamRaw(doc.getDictKey(fd, "FontFile").stream, r.arena(), 64 << 20)) |data| {
+                if (decodeFontFile(r, doc.getDictKey(fd, "FontFile").stream)) |data| {
                     f.loadNamed(r, data);
-                } else |_| {}
+                }
             }
         }
         if (f.tt == null and f.cf == null and f.t1 == null) try f.substituteType0(r, d, cd);
@@ -607,12 +632,18 @@ pub const Font = struct {
 
     /// CMap incrustado: rangos de códigos y cidrange/cidchar.
     fn parseCMap(f: *Font, r: *interp.Renderer, s: *const syn.Stream) !void {
+        const MAX_CODE_RANGES: usize = 65_536;
+        const MAX_CID_RANGES: usize = 262_144;
+        const OrdCid = struct { cr: CidRange, ord: u32 };
         f.vertical = vmetrics.wmodeOf(r.doc, s.dict, "");
-        const data = r.doc.decodeStreamRaw(s, r.gpa, 16 << 20) catch return;
+        const data = r.doc.decodeStreamRaw(s, r.gpa, 8 << 20) catch return;
         defer r.gpa.free(data);
         f.vertical = vmetrics.wmodeOf(r.doc, s.dict, data);
+        const gpa = r.gpa;
         var codes: std.ArrayList(CodeRange) = .empty;
-        var cids: std.ArrayList(CidRange) = .empty;
+        defer codes.deinit(gpa);
+        var cids: std.ArrayList(OrdCid) = .empty;
+        defer cids.deinit(gpa);
         const alloc = r.arena();
         var lex = syn.Lexer.init(data);
         var mode: u8 = 0; // 1 codespace, 2 cidrange, 3 cidchar
@@ -635,14 +666,30 @@ pub const Font = struct {
                         nv = 0;
                         switch (mode) {
                             1 => {
-                                const a = hexVal(vals[0]);
-                                const b = hexVal(vals[1]);
-                                try codes.append(alloc, .{ .lo = a[0], .hi = b[0], .len = @intCast(@min(a[1], 4)) });
+                                if (codes.items.len < MAX_CODE_RANGES) {
+                                    const a = hexVal(vals[0]);
+                                    const b = hexVal(vals[1]);
+                                    if (a[0] <= b[0]) try codes.append(gpa, .{ .lo = a[0], .hi = b[0], .len = @intCast(@min(a[1], 4)) });
+                                }
                             },
-                            2 => try cids.append(alloc, .{ .lo = hexVal(vals[0])[0], .hi = hexVal(vals[1])[0], .cid = intVal(vals[2]), .len = codeLen(vals[0]) }),
+                            2 => {
+                                if (cids.items.len < MAX_CID_RANGES) {
+                                    const lo = hexVal(vals[0])[0];
+                                    const hi = hexVal(vals[1])[0];
+                                    if (lo <= hi) try cids.append(gpa, .{
+                                        .cr = .{ .lo = lo, .hi = hi, .cid = intVal(vals[2]), .len = @min(codeLen(vals[0]), 4) },
+                                        .ord = @intCast(cids.items.len),
+                                    });
+                                }
+                            },
                             3 => {
-                                const a = hexVal(vals[0])[0];
-                                try cids.append(alloc, .{ .lo = a, .hi = a, .cid = intVal(vals[1]), .len = codeLen(vals[0]) });
+                                if (cids.items.len < MAX_CID_RANGES) {
+                                    const a = hexVal(vals[0])[0];
+                                    try cids.append(gpa, .{
+                                        .cr = .{ .lo = a, .hi = a, .cid = intVal(vals[1]), .len = @min(codeLen(vals[0]), 4) },
+                                        .ord = @intCast(cids.items.len),
+                                    });
+                                }
                             },
                             else => {},
                         }
@@ -651,9 +698,60 @@ pub const Font = struct {
                 else => {},
             }
         }
-        f.code_ranges = codes.items;
-        f.cid_ranges = cids.items;
-        f.identity = cids.items.len == 0;
+        // Si hay muchos rangos, ordenar de forma estable y volverlos disjuntos para búsqueda binaria O(log N)
+        // (evita ataques O(N×M) por carácter y preserva prioridad del primer rango declarado).
+        if (codes.items.len > 32) {
+            std.mem.sort(CodeRange, codes.items, {}, struct {
+                fn lt(_: void, a: CodeRange, b: CodeRange) bool {
+                    if (a.len != b.len) return a.len < b.len;
+                    return a.lo < b.lo;
+                }
+            }.lt);
+            var out_n: usize = 0;
+            for (codes.items) |cr| {
+                if (out_n > 0 and codes.items[out_n - 1].len == cr.len and cr.lo <= codes.items[out_n - 1].hi) {
+                    if (cr.hi > codes.items[out_n - 1].hi) codes.items[out_n - 1].hi = cr.hi;
+                } else {
+                    codes.items[out_n] = cr;
+                    out_n += 1;
+                }
+            }
+            codes.items.len = out_n;
+            f.code_sorted = true;
+        }
+        if (cids.items.len > 64) {
+            std.mem.sort(OrdCid, cids.items, {}, struct {
+                fn lt(_: void, a: OrdCid, b: OrdCid) bool {
+                    if (a.cr.len != b.cr.len) return a.cr.len < b.cr.len;
+                    if (a.cr.lo != b.cr.lo) return a.cr.lo < b.cr.lo;
+                    return a.ord < b.ord;
+                }
+            }.lt);
+            var out_n: usize = 0;
+            for (cids.items) |oc| {
+                var cr = oc.cr;
+                if (out_n > 0 and cids.items[out_n - 1].cr.len == cr.len and cr.lo <= cids.items[out_n - 1].cr.hi) {
+                    const prev_hi = cids.items[out_n - 1].cr.hi;
+                    if (cr.hi <= prev_hi) continue;
+                    const adv = (prev_hi + 1) - cr.lo;
+                    cr.lo = prev_hi + 1;
+                    cr.cid +|= adv;
+                }
+                cids.items[out_n] = .{ .cr = cr, .ord = oc.ord };
+                out_n += 1;
+            }
+            cids.items.len = out_n;
+            f.cid_sorted = true;
+        }
+        f.code_ranges = if (codes.items.len > 0) try alloc.dupe(CodeRange, codes.items) else &.{};
+        if (cids.items.len > 0) {
+            const dst = try alloc.alloc(CidRange, cids.items.len);
+            for (cids.items, dst) |oc, *d| d.* = oc.cr;
+            f.cid_ranges = dst;
+        } else {
+            f.cid_ranges = &.{};
+        }
+        f.identity = f.cid_ranges.len == 0;
     }
 
     fn hexVal(t: syn.Tok) [2]u32 {
@@ -713,6 +811,36 @@ pub const Font = struct {
         f.t3_names = encodingNames(r, d, &empty);
     }
 
+    fn matchCodeRange(ranges: []const CodeRange, len: u8, v: u32) bool {
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const r = ranges[mid];
+            if (r.len < len or (r.len == len and r.lo <= v)) lo = mid + 1 else hi = mid;
+        }
+        if (lo > 0) {
+            const r = ranges[lo - 1];
+            if (r.len == len and v >= r.lo and v <= r.hi) return true;
+        }
+        return false;
+    }
+
+    fn matchCidRange(ranges: []const CidRange, len: u8, code: u32) ?u32 {
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const r = ranges[mid];
+            if (r.len < len or (r.len == len and r.lo <= code)) lo = mid + 1 else hi = mid;
+        }
+        if (lo > 0) {
+            const r = ranges[lo - 1];
+            if (r.len == len and code >= r.lo and code <= r.hi) return r.cid +| (code - r.lo);
+        }
+        return null;
+    }
+
     /// Siguiente código de la cadena: {código, longitud en bytes}.
     pub fn nextCode(f: *const Font, s: []const u8, i: usize) [2]u32 {
         if (f.kind != .type0) return .{ s[i], 1 };
@@ -721,8 +849,12 @@ pub const Font = struct {
             while (len <= 4 and i + len <= s.len) : (len += 1) {
                 var v: u32 = 0;
                 for (s[i .. i + len]) |b| v = (v << 8) | b;
-                for (f.code_ranges) |cr| {
-                    if (cr.len == len and v >= cr.lo and v <= cr.hi) return .{ v, @intCast(len) };
+                if (f.code_sorted) {
+                    if (matchCodeRange(f.code_ranges, @intCast(len), v)) return .{ v, @intCast(len) };
+                } else {
+                    for (f.code_ranges) |cr| {
+                        if (cr.len == len and v >= cr.lo and v <= cr.hi) return .{ v, @intCast(len) };
+                    }
                 }
             }
         }
@@ -744,6 +876,18 @@ pub const Font = struct {
 
     pub fn cidOf(f: *const Font, code: u32, len: u32) u32 {
         if (f.identity) return code;
+        if (f.cid_sorted) {
+            const l8: u8 = @intCast(@min(len, 255));
+            if (matchCidRange(f.cid_ranges, l8, code)) |cid| return cid;
+            if (l8 != 0) {
+                if (matchCidRange(f.cid_ranges, 0, code)) |cid| return cid;
+            }
+            for ([_]u8{ 1, 2, 3, 4 }) |fl| {
+                if (fl == l8) continue;
+                if (matchCidRange(f.cid_ranges, fl, code)) |cid| return cid;
+            }
+            return 0;
+        }
         // <20> y <0020> son códigos distintos
         for (f.cid_ranges) |cr| {
             if (code >= cr.lo and code <= cr.hi and (cr.len == len or cr.len == 0)) return cr.cid +| (code - cr.lo);
@@ -2094,4 +2238,34 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
     sub.gs.ctm = m;
     sub.t3_depth = c.t3_depth + 1;
     try sub.runCached(info.content);
+}
+
+test "GlyphCache acota entradas vacías y CMap binario resuelve rangos" {
+    const gpa = std.testing.allocator;
+    var gc = GlyphCache{};
+    defer gc.deinit(gpa);
+    const empty = GlyphCache.Entry{ .ox = 0, .oy = 0, .w = 0, .h = 0, .data = &.{} };
+    for (0..GlyphCache.MAX_ENTRIES + 32) |i| {
+        const key = GlyphCache.Key{ .font = 1, .gid = @intCast(i), .a = 100, .b = 0, .c = 0, .d = 100, .qxy = 0, .t3 = false };
+        _ = gc.put(gpa, key, empty);
+    }
+    try std.testing.expect(gc.map.count() <= GlyphCache.MAX_ENTRIES);
+
+    const crs = [_]CodeRange{
+        .{ .lo = 0x20, .hi = 0x7E, .len = 1 },
+        .{ .lo = 0x8140, .hi = 0x9FFC, .len = 2 },
+    };
+    try std.testing.expect(Font.matchCodeRange(&crs, 1, 0x41));
+    try std.testing.expect(!Font.matchCodeRange(&crs, 1, 0x10));
+    try std.testing.expect(Font.matchCodeRange(&crs, 2, 0x8200));
+
+    const cids = [_]CidRange{
+        .{ .lo = 0x00, .hi = 0x10, .cid = 100, .len = 1 },
+        .{ .lo = 0x20, .hi = 0x30, .cid = 200, .len = 1 },
+        .{ .lo = 0x0020, .hi = 0x0030, .cid = 500, .len = 2 },
+    };
+    try std.testing.expectEqual(@as(?u32, 105), Font.matchCidRange(&cids, 1, 0x05));
+    try std.testing.expectEqual(@as(?u32, 202), Font.matchCidRange(&cids, 1, 0x22));
+    try std.testing.expectEqual(@as(?u32, 502), Font.matchCidRange(&cids, 2, 0x0022));
+    try std.testing.expectEqual(@as(?u32, null), Font.matchCidRange(&cids, 1, 0x15));
 }

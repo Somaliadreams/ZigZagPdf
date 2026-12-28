@@ -26,10 +26,11 @@ pub const Function = struct {
         postscript: struct { prog: ps.Program, compiled: ?*psc.Compiled },
     },
 
-    /// Coste estimado en operaciones de una evaluación escalar de `f` (para acotar tint transforms en imágenes).
+    /// Coste estimado en operaciones de una evaluación escalar de `f` (para acotar tint transforms y supersampling).
     pub fn cost(f: *const Function) usize {
         return switch (f.kind) {
-            .sampled, .exponential => 1,
+            .exponential => 1,
+            .sampled => @as(usize, 1) << @intCast(@min(f.m, 12)),
             .stitching => |s| blk: {
                 var mx: usize = 1;
                 for (s.fns) |sub| mx = @max(mx, sub.cost());
@@ -65,7 +66,17 @@ pub const Function = struct {
                 const t = x[0];
                 const k = s.fns.len;
                 var i: usize = 0;
-                while (i < k - 1 and t >= s.bounds[i]) i += 1;
+                if (k <= 16) {
+                    while (i < k - 1 and t >= s.bounds[i]) i += 1;
+                } else {
+                    var lo_i: usize = 0;
+                    var hi_i: usize = k - 1;
+                    while (lo_i < hi_i) {
+                        const mid = lo_i + (hi_i - lo_i) / 2;
+                        if (t >= s.bounds[mid]) lo_i = mid + 1 else hi_i = mid;
+                    }
+                    i = lo_i;
+                }
                 const lo = if (i == 0) f.domain[0] else s.bounds[i - 1];
                 const hi = if (i == k - 1) f.domain[1] else s.bounds[i];
                 const e0 = s.encode[2 * i];
@@ -228,7 +239,7 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
         },
         3 => {
             const fa = doc.getDictKey(d, "Functions").getArray() orelse return error.Bad;
-            if (fa.len == 0) return error.Bad;
+            if (fa.len == 0 or fa.len > MAX_FNS) return error.Bad;
             const fns = try alloc.alloc(*Function, fa.len);
             var max_ch: u32 = 0;
             for (fa, 0..) |fo, i| {
@@ -239,7 +250,11 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
             height = 1 + max_ch;
             const bounds = try alloc.alloc(f64, fa.len - 1);
             const ba = doc.getDictKey(d, "Bounds").getArray() orelse &.{};
-            for (bounds, 0..) |*b, i| b.* = if (i < ba.len) (doc.resolve(ba[i]).asNum() orelse 0) else f.domain[1];
+            for (bounds, 0..) |*b, i| {
+                const raw_b = if (i < ba.len) (doc.resolve(ba[i]).asNum() orelse 0) else f.domain[1];
+                b.* = if (std.math.isNan(raw_b)) (if (i > 0) bounds[i - 1] else f.domain[0]) else raw_b;
+                if (i > 0 and b.* < bounds[i - 1]) b.* = bounds[i - 1];
+            }
             const enc = try alloc.alloc(f64, 2 * fa.len);
             const ea = doc.getDictKey(d, "Encode").getArray() orelse &.{};
             for (enc, 0..) |*e, i| e.* = if (i < ea.len) (doc.resolve(ea[i]).asNum() orelse 0) else @floatFromInt(i % 2);
@@ -274,7 +289,8 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
             if (doc.getDictKey(d, "Decode").getArray()) |da| {
                 for (0..@min(da.len, 2 * f.n)) |i| dec[i] = doc.resolve(da[i]).asNum() orelse dec[i];
             }
-            const raw = doc.decodeStreamRaw(s, alloc, 1 << 28) catch return error.Bad;
+            const raw = doc.decodeStreamRaw(s, doc.gpa, 64 << 20) catch return error.Bad;
+            defer doc.gpa.free(raw);
             const samples = try alloc.alloc(f32, total * f.n);
             if (bps == 8) {
                 const inv: f32 = 1.0 / 255.0;
@@ -311,7 +327,8 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
                 else => return error.Bad,
             };
             if (f.range == null) return error.Bad;
-            const src = doc.decodeStreamRaw(s, alloc, 1 << 28) catch return error.Bad;
+            const src = doc.decodeStreamRaw(s, doc.gpa, 32 << 20) catch return error.Bad;
+            defer doc.gpa.free(src);
             const tq0 = std.time.nanoTimestamp();
             const prog = ps.parse(alloc, src) catch return error.Bad;
             const tq1 = std.time.nanoTimestamp();
@@ -334,4 +351,37 @@ test "eval con menos sitio que salidas no escribe de más" {
     var out = [_]f64{ -7, -7, -7 };
     f.eval(&.{0}, out[0..1]);
     try std.testing.expectEqualSlices(f64, &.{ 0.25, -7, -7 }, &out);
+}
+
+test "stitching grande usa búsqueda binaria exacta" {
+    const N = 64;
+    var sub_fns: [N]Function = undefined;
+    var ptrs: [N]*Function = undefined;
+    var bounds: [N - 1]f64 = undefined;
+    var enc: [2 * N]f64 = undefined;
+    for (0..N) |i| {
+        const v: f64 = @floatFromInt(i);
+        sub_fns[i] = .{ .m = 1, .n = 1, .kind = .{ .exponential = .{ .c0 = [_]f64{v} ** MAX_IO, .c1 = [_]f64{v + 1} ** MAX_IO, .e = 1 } } };
+        sub_fns[i].domain[0] = 0;
+        sub_fns[i].domain[1] = 1;
+        ptrs[i] = &sub_fns[i];
+        enc[2 * i] = 0;
+        enc[2 * i + 1] = 1;
+        if (i + 1 < N) bounds[i] = @as(f64, @floatFromInt(i + 1)) / @as(f64, N);
+    }
+    var st = Function{
+        .m = 1,
+        .n = 1,
+        .kind = .{ .stitching = .{ .fns = &ptrs, .bounds = &bounds, .encode = &enc } },
+    };
+    st.domain[0] = 0;
+    st.domain[1] = 1;
+    var out = [_]f64{0};
+    for (0..N) |i| {
+        const t = (@as(f64, @floatFromInt(i)) + 0.5) / @as(f64, N);
+        st.eval(&.{t}, &out);
+        try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(i)) + 0.5, out[0], 1e-9);
+    }
+    st.eval(&.{bounds[31]}, &out);
+    try std.testing.expectApproxEqAbs(@as(f64, 32.0), out[0], 1e-9);
 }

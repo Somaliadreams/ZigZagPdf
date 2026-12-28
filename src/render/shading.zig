@@ -705,7 +705,16 @@ pub const Inst = struct {
         switch (sh.kind) {
             1 => {
                 const area = inst.region.area();
-                const ss_n: usize = if (area <= 2048) 8 else if (area <= 65536) 4 else 1;
+                var slow_fn = false;
+                for (sh.funcs) |f| {
+                    const compiled_ps = f.kind == .postscript and f.kind.postscript.compiled != null;
+                    const fc = f.cost();
+                    if ((fc > 128 and !compiled_ps) or fc > 4096) {
+                        slow_fn = true;
+                        break;
+                    }
+                }
+                const ss_n: usize = if (slow_fn) 1 else if (area <= 2048) 8 else if (area <= 65536) 4 else 1;
                 if (ss_n > 1) {
                     const inv_s: f64 = 1.0 / @as(f64, @floatFromInt(ss_n));
                     const inv_n: f32 = @floatCast(1.0 / @as(f64, @floatFromInt(ss_n * ss_n)));
