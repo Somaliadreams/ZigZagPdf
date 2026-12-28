@@ -407,7 +407,7 @@ pub fn run(code: []const Ins, stack: []f64, n_in: usize) usize {
         const ins = code[pc];
         pc += 1;
         steps += 1;
-        if (steps > 100_000_000) break;
+        if (steps > 2_000_000) break;
         switch (ins.op) {
             .push => {
                 if (sp >= cap) return sp;

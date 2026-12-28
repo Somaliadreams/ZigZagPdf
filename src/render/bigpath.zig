@@ -580,7 +580,7 @@ pub const Big = struct {
                 b.thin = .{ .acc = acc, .rows = rows, .mark = mark, .base = .{ .acc = acc, .rows = rows, .w = b.w, .h = b.h, .x0 = @floatFromInt(r.x0), .y0 = @floatFromInt(r.y0), .wd = p.wdev, .cap = p.cap, .band_lo = 0, .band_hi = @floatFromInt(b.h) } };
             }
         }
-        if (p.needle_ok and !p.region.isEmpty() and canBeNeedles(blk)) {
+        if (p.needle_ok and !p.region.isEmpty() and p.region.w() *| nube.SUB *| @sizeOf(u64) <= nube.MAX_BAND_BYTES and canBeNeedles(blk)) {
             b.ndl = .{};
         }
     }

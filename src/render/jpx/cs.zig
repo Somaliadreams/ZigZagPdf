@@ -38,6 +38,8 @@ pub const Planes = struct {
 const MAX_SAMPLES: u64 = 1 << 28;
 /// Límite de bloques de código por tesela (flujos dañados con bloques diminutos).
 const MAX_CBS: u64 = 1 << 22;
+/// Límite de precintos totales por tesela (evita OOM en `PBand` con ppx/ppy minúsculos o muchas componentes).
+const MAX_PRECS: u64 = 1 << 19;
 /// Coeficientes por lote de teselas (memoria de trabajo acotada).
 const BATCH_COEFS: u64 = 1 << 25;
 
@@ -612,6 +614,7 @@ fn buildTile(a: Allocator, cs: *const Cs, ti: u32, reduce: u8) Error!?TileDec {
     var td = TileDec{ .x0 = rc[0], .y0 = rc[1], .x1 = rc[2], .y1 = rc[3], .cod = undefined, .comps = try a.alloc(TComp, s.nc), .pocs = &.{} };
     td.pocs = if (tp.hdr.poc.items.len > 0) tp.hdr.poc.items else cs.main.poc.items;
     var ncbs: u64 = 0;
+    var nprecs: u64 = 0;
     for (td.comps, 0..) |*tc, c| {
         const rv = resolve(cs, &tp.hdr, c) orelse return null;
         if (c == 0) td.cod = rv.cod;
@@ -687,7 +690,9 @@ fn buildTile(a: Allocator, cs: *const Cs, ti: u32, reduce: u8) Error!?TileDec {
                 res.npy = 0;
             }
             const np = @as(u64, res.npx) * res.npy;
-            if (np > (1 << 24)) return error.TooLarge;
+            if (np > MAX_PRECS) return error.TooLarge;
+            nprecs +|= np * @as(u64, res.nb);
+            if (nprecs > MAX_PRECS) return error.TooLarge;
             res.prec = try a.alloc(PBand, np * res.nb);
             res.done = try a.alloc(u16, np);
             @memset(res.done, 0);
@@ -915,25 +920,29 @@ fn tier2(a: Allocator, siz: *const Siz, td: *TileDec, tp: *const TilePart) Error
         if (rs >= re or c0 >= c1 or lye == 0) continue;
         switch (pc.prog) {
             0 => { // LRCP
-                for (0..lye) |l| {
-                    if (st.stop) break;
+                lrcp: for (0..lye) |l| {
                     for (rs..re) |r| {
                         for (c0..c1) |c| {
                             const tc = &td.comps[c];
                             if (r >= tc.res.len) continue;
-                            for (0..tc.res[r].done.len) |p| try st.tryPacket(@intCast(l), r, c, p);
+                            for (0..tc.res[r].done.len) |p| {
+                                if (st.stop) break :lrcp;
+                                try st.tryPacket(@intCast(l), r, c, p);
+                            }
                         }
                     }
                 }
             },
             1 => { // RLCP
-                for (rs..re) |r| {
+                rlcp: for (rs..re) |r| {
                     for (0..lye) |l| {
-                        if (st.stop) break;
                         for (c0..c1) |c| {
                             const tc = &td.comps[c];
                             if (r >= tc.res.len) continue;
-                            for (0..tc.res[r].done.len) |p| try st.tryPacket(@intCast(l), r, c, p);
+                            for (0..tc.res[r].done.len) |p| {
+                                if (st.stop) break :rlcp;
+                                try st.tryPacket(@intCast(l), r, c, p);
+                            }
                         }
                     }
                 }
@@ -946,6 +955,7 @@ fn tier2(a: Allocator, siz: *const Siz, td: *TileDec, tp: *const TilePart) Error
                         const res = &tc.res[r];
                         for (0..res.npy) |py| {
                             for (0..res.npx) |px| {
+                                if (ents.items.len >= MAX_PRECS) return error.TooLarge;
                                 const k = posKeys(td, siz, c, r, @intCast(px), @intCast(py));
                                 try ents.append(a, .{ .kx = k[0], .ky = k[1], .c = @intCast(c), .r = @intCast(r), .p = @intCast(py * res.npx + px) });
                             }
@@ -977,9 +987,11 @@ fn tier2(a: Allocator, siz: *const Siz, td: *TileDec, tp: *const TilePart) Error
                     3 => std.mem.sort(PosEntry, ents.items, {}, Cmp.pcrl),
                     else => std.mem.sort(PosEntry, ents.items, {}, Cmp.cprl),
                 }
-                for (ents.items) |e| {
-                    for (0..lye) |l| try st.tryPacket(@intCast(l), e.r, e.c, e.p);
-                    if (st.stop) break;
+                pos_loop: for (ents.items) |e| {
+                    for (0..lye) |l| {
+                        if (st.stop) break :pos_loop;
+                        try st.tryPacket(@intCast(l), e.r, e.c, e.p);
+                    }
                 }
             },
             else => {},

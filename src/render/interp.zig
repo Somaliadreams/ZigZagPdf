@@ -1561,6 +1561,8 @@ pub const Renderer = struct {
     fonts_direct_map: std.AutoHashMapUnmanaged(usize, ?*text.Font) = .empty,
     /// caché de listas de guiones (/ExtGState /D) por puntero de arreglo (evita repetir allocs en arena)
     dash_cache: std.AutoHashMapUnmanaged(usize, []const f64) = .empty,
+    /// presupuesto acumulado de flujos FontFile* descomprimidos en la arena del renderizador
+    font_file_bytes: usize = 0,
     path: Path = .{},
     /// path gigante en curso (por bloques: véase bigpath.zig)
     big: ?*bigpath.Big = null,

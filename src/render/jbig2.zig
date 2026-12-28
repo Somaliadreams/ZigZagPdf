@@ -1821,6 +1821,7 @@ const Doc = struct {
             skip = sk;
         }
         const bpp: u5 = codeLen(pats.len);
+        if (@as(u64, gw) * gh * @max(@as(u64, bpp), 1) > (1 << 25)) return error.TooLarge;
         // Decodificación de la imagen de grises (C.5)
         const vals = try a.alloc(u32, @as(usize, gw) * gh);
         @memset(vals, 0);
@@ -1860,14 +1861,24 @@ const Doc = struct {
                 }
             }
         }
+        var work: u64 = 0;
+        const budget: u64 = 16 * @as(u64, img.data.len) + (1 << 24);
         var mg: i64 = 0;
-        while (mg < gh) : (mg += 1) {
+        outer_ht: while (mg < gh) : (mg += 1) {
             var ng: i64 = 0;
             while (ng < gw) : (ng += 1) {
                 const x = (gx + mg * ry + ng * rx) >> 8;
                 const y = (gy + mg * rx - ng * ry) >> 8;
                 const v = @min(vals[@intCast(mg * gw + ng)], pats.len - 1);
-                compose(&img, &pats[v], x, y, if (combop > 4) 0 else combop);
+                const pat = &pats[v];
+                if (x + @as(i64, pat.w) > 0 and x < @as(i64, ri.w) and y + @as(i64, pat.h) > 0 and y < @as(i64, ri.h)) {
+                    work += @as(u64, pat.h) * (pat.stride + 1);
+                    if (work > budget) break :outer_ht;
+                    compose(&img, pat, x, y, if (combop > 4) 0 else combop);
+                } else {
+                    work += 1;
+                    if (work > budget) break :outer_ht;
+                }
             }
         }
         try self.place(seg, img, ri);
@@ -2162,4 +2173,60 @@ test "datos basura no revientan" {
         const bm = decode(std.testing.allocator, buf[0..n], null) catch continue;
         std.testing.allocator.free(bm.data);
     }
+}
+
+test "halftoneSeg acotado por presupuesto de trabajo" {
+    // Página 64×64 + diccionario de 1 patrón 255×255 (MMR vacío) + región halftone con gw=4096, gh=4096, rx=0, ry=0
+    // Antes del blindaje, bpp=0 no leía planos y componía 16.7M veces el patrón 255×255 (~136 GB de trabajo).
+    const a = std.testing.allocator;
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(a);
+    const W = struct {
+        fn u32be(out: *std.ArrayList(u8), al: Allocator, v: u32) !void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, v, .big);
+            try out.appendSlice(al, &b);
+        }
+        fn u16be(out: *std.ArrayList(u8), al: Allocator, v: u16) !void {
+            var b: [2]u8 = undefined;
+            std.mem.writeInt(u16, &b, v, .big);
+            try out.appendSlice(al, &b);
+        }
+    };
+    // Seg 0: PageInfo (48), len = 19
+    try W.u32be(&stream, a, 0);
+    try stream.appendSlice(a, &.{ 48, 0, 1 });
+    try W.u32be(&stream, a, 19);
+    try W.u32be(&stream, a, 64); // w
+    try W.u32be(&stream, a, 64); // h
+    try stream.appendSlice(a, &([_]u8{0} ** 11));
+    // Seg 1: PatternDict (16), len = 7 (flags=1 MMR, pw=255, ph=255, graymax=0)
+    try W.u32be(&stream, a, 1);
+    try stream.appendSlice(a, &.{ 16, 0, 1 });
+    try W.u32be(&stream, a, 7);
+    try stream.appendSlice(a, &.{ 1, 255, 255 });
+    try W.u32be(&stream, a, 0);
+    // Seg 2: ImmediateHalftoneRegion (22), ref=[1], len = 17 + 21 = 38
+    try W.u32be(&stream, a, 2);
+    try stream.appendSlice(a, &.{ 22, 0x20, 1, 1 }); // 1 ref: seg 1, page 1
+    try W.u32be(&stream, a, 38);
+    // RegionInfo: w=64, h=64, x=0, y=0, op=0
+    try W.u32be(&stream, a, 64);
+    try W.u32be(&stream, a, 64);
+    try W.u32be(&stream, a, 0);
+    try W.u32be(&stream, a, 0);
+    try stream.append(a, 0);
+    // Halftone header: flags=0, gw=4096, gh=4096, gx=0, gy=0, rx=0, ry=0
+    try stream.append(a, 0);
+    try W.u32be(&stream, a, 4096);
+    try W.u32be(&stream, a, 4096);
+    try W.u32be(&stream, a, 0);
+    try W.u32be(&stream, a, 0);
+    try W.u16be(&stream, a, 0);
+    try W.u16be(&stream, a, 0);
+
+    const bm = try decode(a, stream.items, null);
+    defer a.free(bm.data);
+    try std.testing.expectEqual(@as(u32, 64), bm.w);
+    try std.testing.expectEqual(@as(u32, 64), bm.h);
 }

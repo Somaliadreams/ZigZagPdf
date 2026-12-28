@@ -47,6 +47,10 @@ pub const Span = struct { t0: i32, t1: i32, x: f64, g: f64, w: f64, gw: f64 };
 const Edge = struct { x: f64, y0: f64, y1: f64, g: f64, d: i32 };
 /// Aristas de ese tipo como mucho (con más, no es una nube con cuatro cosas sueltas).
 const MAX_REST: usize = 1 << 18;
+/// Suma máxima de alturas (en filas de píxeles) de las aristas en `rest` (acota `lightRest` O(span × SUB)).
+const MAX_REST_SPAN: f64 = 400_000.0;
+/// Memoria máxima para los búferes de banda de `fillSpans`.
+pub const MAX_BAND_BYTES: usize = 64 << 20;
 
 /// Descompone un path en piezas convexas. Los puentes de ida y vuelta entre piezas se anulan y cada
 /// ciclo que se cierra es una pieza: la suma de los índices de giro no cambia.
@@ -60,6 +64,8 @@ pub const Builder = struct {
     needles: usize = 0,
     /// lo que no son agujas
     rest: std.ArrayList(Edge) = .empty,
+    /// suma de alturas visibles (px) de las aristas en `rest`
+    rest_span: f64 = 0,
 
     pub fn deinit(b: *Builder, gpa: Allocator) void {
         b.stk.deinit(gpa);
@@ -184,6 +190,8 @@ pub const Builder = struct {
             const v = if (a[1] < c[1]) c else a;
             const g = (v[0] - u[0]) / (v[1] - u[1]);
             if (!std.math.isFinite(g)) continue;
+            b.rest_span += @min(v[1], hf) - @max(u[1], 0);
+            if (b.rest_span > MAX_REST_SPAN) return false;
             // (un ciclo de área positiva, como en piece, sube por su izquierda y da +1)
             try b.rest.append(gpa, .{ .x = u[0], .y0 = u[1], .y1 = v[1], .g = g, .d = if (c[1] < a[1]) 1 else -1 });
         }
@@ -451,7 +459,10 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
     if (w == 0 or h == 0) return;
     const BH: usize = if (w <= 1536) 2 else 1;
     const nb = (h + BH - 1) / BH;
-    const MAX_SPAN_REFS: usize = 256 << 20;
+    const MAX_SPAN_REFS: usize = 16 << 20;
+    const band_len: usize = BH *| w *| SUB;
+    const band_bytes: usize = band_len *| @sizeOf(u64);
+    if (band_bytes == 0 or band_bytes > MAX_BAND_BYTES) return error.OutOfMemory;
     // Reparto por bandas en O(spans.len) para que cada banda solo recorra las agujas que la tocan.
     const off = try gpa.alloc(usize, nb + 1);
     defer gpa.free(off);
@@ -489,12 +500,11 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
             }
         }
     }
-    // Pool reutilizable de búferes de banda (1 por hilo activo como mucho): `u64` nativo en L3 (~4 MB/hilo).
+    // Pool reutilizable de búferes de banda (1 por hilo activo como mucho, acotado a MAX_BAND_BYTES).
     // Se asigna con `heap.gpa` (thread-safe) para evitar carreras si `gpa` no es concurrente.
     const hgpa = @import("../heap.zig").gpa;
     const nt = @max(1, parallel.threadCount());
-    const slot_cap: usize = @min(nt, nb);
-    const band_len: usize = BH * w * SUB;
+    const slot_cap: usize = @min(@min(nt, nb), @max(@as(usize, 1), MAX_BAND_BYTES / band_bytes));
     const pool = try hgpa.alloc([]u64, slot_cap);
     defer {
         for (pool) |p| if (p.len > 0) hgpa.free(p);
@@ -758,4 +768,31 @@ test "nube: figuras entre las agujas, con curvas, agujeros y puentes" {
     try std.testing.expectApproxEqAbs(@as(f32, 0), at(&img[1], 55, 25), 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 0), at(&img[1], 20, 20), 0.01); // el agujero
     try std.testing.expect(at(&img[1], 74, 10) > 0.5);
+}
+
+test "rest con exceso de aristas altas aborta la ruta de nube" {
+    const gpa = std.testing.allocator;
+    var p = Path{};
+    defer p.deinit(gpa);
+    // 10 agujas para pasar isCloud() si no se acotara rest_span
+    for (0..10) |i| {
+        const x: f64 = @floatFromInt(i * 2);
+        try p.moveTo(gpa, x, 0);
+        try p.lineTo(gpa, x + 0.01, 0);
+        try p.lineTo(gpa, x, 50);
+        try p.close(gpa);
+    }
+    // 1 polígono en zigzag con 600 aristas de altura 1000 px (rest_span = 600_000 > MAX_REST_SPAN)
+    try p.moveTo(gpa, 10, 0);
+    for (0..300) |i| {
+        const x = 10.0 + @as(f64, @floatFromInt(i)) * 0.2;
+        try p.lineTo(gpa, x, 1000);
+        try p.lineTo(gpa, x + 0.1, 0);
+    }
+    try p.close(gpa);
+    var b = Builder{ .m = .{}, .region = .{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 1000 } };
+    defer b.deinit(gpa);
+    var list: std.ArrayList(Span) = .empty;
+    defer list.deinit(gpa);
+    try std.testing.expect(!(try b.feed(gpa, &p, &list)));
 }
