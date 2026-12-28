@@ -941,6 +941,8 @@ fn tnow() i128 {
 /// Forms dibujados como mucho por página. Con cada uno llamando dos veces al siguiente, unos pocos
 /// objetos piden 2^48 dibujos; los grupos repetidos se dibujan una vez y no gastan.
 pub const MAX_FORMS: usize = 1 << 20;
+/// Forms anidados profundamente (`depth >= 3`) como mucho por página: frena DAGs exponenciales sin afectar Forms planos ni versiones envueltas.
+pub const MAX_NESTED_FORMS: usize = 65_536;
 pub const MAX_PATTERNS: usize = 4096;
 pub const MAX_TILE_EVALS: usize = 65_536;
 pub const MAX_T3_GLYPHS: usize = 250_000;
@@ -1467,12 +1469,16 @@ const FirstClip = struct {
     fill_rgb: [3]f32 = .{ 0, 0, 0 },
 };
 
+const DirectCsKey = struct { ptr: usize, len: usize, res: usize };
+
 pub const Renderer = struct {
     gpa: Allocator,
     arena_state: std.heap.ArenaAllocator,
     doc: *Doc,
     fns: std.AutoHashMapUnmanaged(u32, ?*function.Function) = .empty,
     cspaces: std.AutoHashMapUnmanaged(u32, *const color.CS) = .empty,
+    /// caché de espacios de color directos en `/Resources /ColorSpace` (p. ej. `/Indexed`, `/Separation`)
+    cspaces_direct: std.AutoHashMapUnmanaged(DirectCsKey, *const color.CS) = .empty,
     shadings: std.AutoHashMapUnmanaged(u32, ?*shading.Shading) = .empty,
     /// última malla rasterizada (se pinta a menudo dos veces: máscara y color)
     mesh_cache: [2]shading.MeshSlot = .{ .{}, .{} },
@@ -1570,6 +1576,8 @@ pub const Renderer = struct {
     depth: u32 = 0,
     /// Forms que se pueden dibujar aún en esta página (véase MAX_FORMS)
     forms_left: usize = MAX_FORMS,
+    /// Forms en profundidad >= 3 que se pueden dibujar aún en esta página (véase MAX_NESTED_FORMS)
+    nested_forms_left: usize = MAX_NESTED_FORMS,
     /// Patrones (texturas / medias nuevas) que se pueden construir aún en esta página
     patterns_left: usize = MAX_PATTERNS,
     /// Evaluaciones directas de contenido de mosaico restantes en esta página (corta DAGs exponenciales)
@@ -1851,6 +1859,7 @@ pub const Renderer = struct {
         r.glyph_cache.deinit(r.gpa);
         r.fns.deinit(r.gpa);
         r.cspaces.deinit(r.gpa);
+        r.cspaces_direct.deinit(r.gpa);
         r.shadings.deinit(r.gpa);
         r.contents.deinit(r.gpa);
         r.stream_contents.deinit(r.gpa);
@@ -5160,16 +5169,20 @@ pub const Renderer = struct {
         return f;
     }
 
-    /// Carga un espacio de color con caché por objeto indirecto / stream ICCBased.
+    /// Carga un espacio de color con caché por objeto indirecto, stream ICCBased o array directo de recursos.
     pub fn loadColorSpace(r: *Renderer, cso: Obj, res_cs: ?Dict) *const color.CS {
         var target = cso;
+        var from_res = false;
         if (target == .name) {
             const nm = target.name;
             if (std.mem.eql(u8, nm, "DeviceRGB") or std.mem.eql(u8, nm, "RGB")) return &color.rgb_cs;
             if (std.mem.eql(u8, nm, "DeviceGray") or std.mem.eql(u8, nm, "G")) return &color.gray_cs;
             if (std.mem.eql(u8, nm, "DeviceCMYK") or std.mem.eql(u8, nm, "CMYK")) return &color.cmyk_cs;
             if (res_cs) |d| {
-                if (d.get(nm)) |entry| target = entry;
+                if (d.get(nm)) |entry| {
+                    target = entry;
+                    from_res = true;
+                }
             }
         }
         var cache_key: u32 = 0;
@@ -5183,8 +5196,24 @@ pub const Renderer = struct {
         if (cache_key != 0) {
             if (r.cspaces.get(cache_key)) |cached| return cached;
         }
+        // Solo cachear arrays directos venidos de `/Resources /ColorSpace` (viven toda la vida del Doc,
+        // evitando aliasing de punteros con diccionarios temporales de imágenes inline `BI`).
+        var direct_key: ?DirectCsKey = null;
+        if (cache_key == 0 and from_res and target == .array and target.array.len > 0) {
+            const dk = DirectCsKey{
+                .ptr = @intFromPtr(target.array.ptr),
+                .len = target.array.len,
+                .res = if (res_cs) |d| @intFromPtr(d.entries.ptr) else 0,
+            };
+            if (r.cspaces_direct.get(dk)) |cached| return cached;
+            direct_key = dk;
+        }
         const loaded = color.load(r.doc, r.arena(), cso, res_cs, 0) catch &color.gray_cs;
-        if (cache_key != 0) r.cspaces.put(r.gpa, cache_key, loaded) catch {};
+        if (cache_key != 0) {
+            r.cspaces.put(r.gpa, cache_key, loaded) catch {};
+        } else if (direct_key) |dk| {
+            if (r.cspaces_direct.count() < 65_536) r.cspaces_direct.put(r.gpa, dk, loaded) catch {};
+        }
         return loaded;
     }
 
@@ -5492,6 +5521,7 @@ pub const Renderer = struct {
     pub fn renderRect(r: *Renderer, page: docm.PageInfo, wpx: u32, hpx: u32, rect: geom.IRect) !Pixmap {
         r.ops_count = 0;
         r.forms_left = MAX_FORMS;
+        r.nested_forms_left = MAX_NESTED_FORMS;
         r.patterns_left = MAX_PATTERNS;
         r.tile_evals_left = MAX_TILE_EVALS;
         r.t3_left = MAX_T3_GLYPHS;
@@ -10642,6 +10672,10 @@ pub const Ctx = struct {
         const r = c.r;
         if (r.depth > 48) return;
         if (r.forms_left == 0) return;
+        if (r.depth >= 3) {
+            if (r.nested_forms_left == 0) return;
+            r.nested_forms_left -= 1;
+        }
         r.forms_left -= 1;
         // (ISO 32000-1, 8.10.1: un formulario no puede contenerse, ni a través de otros)
         const onum = s.ref.num;
@@ -10708,7 +10742,14 @@ pub const Ctx = struct {
             const f = doc.resolve(e.val).getDict() orelse continue;
             if (!doc.getDictKey(f, "Subtype").isName("Type3")) continue;
             const fr = doc.getDictKey(f, "Resources").getDict() orelse continue;
-            if (anyBlendCached(r, fr)) return true;
+            if (resMayHaveBlendRec(r, fr, depth + 1, seen, left)) return true;
+        };
+        if (doc.getDictKey(res, "Pattern").getDict()) |pd| for (pd.entries) |e| {
+            const po = doc.resolve(e.val);
+            const pdict = po.getDict() orelse continue;
+            if (doc.getInt(pdict, "PatternType", 0) != 1) continue;
+            const pres = if (pdict.get("Resources")) |ro| (doc.resolve(ro).getDict() orelse continue) else continue;
+            if (resMayHaveBlendRec(r, pres, depth + 1, seen, left)) return true;
         };
         if (doc.getDictKey(res, "XObject").getDict()) |xo| for (xo.entries) |e| {
             const fs = switch (doc.resolve(e.val)) {
@@ -11143,12 +11184,19 @@ pub const Ctx = struct {
         const doc = r.doc;
         const egs = if (anyBlendCached(r, res)) doc.getDictKey(res, "ExtGState").getDict() else null;
         const xo = doc.getDictKey(res, "XObject").getDict();
-        // fuentes Type3 con mezclas en sus recursos (sin mirar qué glifos las usan)
+        // fuentes Type3 y patrones de mosaico con mezclas en sus recursos (sin mirar qué glifos/celdas las usan)
         if (doc.getDictKey(res, "Font").getDict()) |fd| for (fd.entries) |e| {
             const f = doc.resolve(e.val).getDict() orelse continue;
             if (!doc.getDictKey(f, "Subtype").isName("Type3")) continue;
             const fr = doc.getDictKey(f, "Resources").getDict() orelse continue;
-            if (anyBlendCached(r, fr)) return true;
+            if (resMayHaveBlend(r, fr)) return true;
+        };
+        if (doc.getDictKey(res, "Pattern").getDict()) |pd| for (pd.entries) |e| {
+            const po = doc.resolve(e.val);
+            const pdict = po.getDict() orelse continue;
+            if (doc.getInt(pdict, "PatternType", 0) != 1) continue;
+            const pres = if (pdict.get("Resources")) |ro| (doc.resolve(ro).getDict() orelse continue) else continue;
+            if (resMayHaveBlend(r, pres)) return true;
         };
         if (egs == null and xo == null) return false;
         // solo cuenta lo que el contenido usa: los recursos suelen ser compartidos
@@ -13317,4 +13365,30 @@ test "la página no se estira al redondear sus medidas" {
     try std.testing.expectApproxEqAbs(@as(f64, -992.0 / 792.0), m.d, 1e-12);
     // si se pide estirada, se estira
     try std.testing.expectApproxEqAbs(@as(f64, 2), Renderer.pageMatrix(page, 1224, 792).a, 1e-12);
+}
+
+test "loadColorSpace cachea arrays directos de recursos y resMayHaveBlend inspecciona Pattern" {
+    const gpa = std.testing.allocator;
+    const pdf =
+        "%PDF-1.4\n" ++
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << " ++
+        "/ColorSpace << /CS1 [/Indexed /DeviceRGB 1 <FF000000FF00>] >> " ++
+        "/Pattern << /P1 4 0 R >> >> >> endobj\n" ++
+        "4 0 obj << /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 " ++
+        "/Resources << /ExtGState << /G1 << /BM /Multiply >> >> >> /Length 0 >> stream\n\nendstream endobj\n" ++
+        "trailer << /Root 1 0 R >>\n%%EOF\n";
+    const doc = try Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    const page = try doc.getPage(0);
+    var r = Renderer.init(gpa, doc);
+    defer r.deinit();
+
+    const res_cs = doc.getDictKey(page.resources, "ColorSpace").getDict();
+    const cs1 = r.loadColorSpace(.{ .name = "CS1" }, res_cs);
+    const cs2 = r.loadColorSpace(.{ .name = "CS1" }, res_cs);
+    try std.testing.expectEqual(cs1, cs2);
+    try std.testing.expectEqual(@as(usize, 1), r.cspaces_direct.count());
+    try std.testing.expect(Ctx.resMayHaveBlend(&r, page.resources));
 }

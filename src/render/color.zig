@@ -496,10 +496,16 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, d
                 if (a.len < 4) return error.Bad;
                 const base = try load(doc, alloc, a[1], res_cs, depth + 1);
                 const hival: u32 = @intCast(std.math.clamp(doc.resolve(a[2]).asInt() orelse 0, 0, 255));
+                const need: usize = (@as(usize, hival) + 1) *| @max(base.ncomps(), 1);
                 const lo = doc.resolve(a[3]);
                 const lut: []const u8 = switch (lo) {
-                    .string => |s| s,
-                    .stream => |s| doc.decodeStreamRaw(s, alloc, 1 << 20) catch &.{},
+                    .string => |s| s[0..@min(s.len, need)],
+                    .stream => |s| blk: {
+                        // Decodificar en gpa temporal (<= 64 KiB) y duplicar solo `need` (<= 8 KiB) en la arena.
+                        const tmp = doc.decodeStreamRaw(s, doc.gpa, @max(need, 65536)) catch break :blk &.{};
+                        defer doc.gpa.free(tmp);
+                        break :blk alloc.dupe(u8, tmp[0..@min(tmp.len, need)]) catch &.{};
+                    },
                     else => &.{},
                 };
                 const cs = try alloc.create(CS);

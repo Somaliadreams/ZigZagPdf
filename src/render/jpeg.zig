@@ -235,6 +235,7 @@ const Dec = struct {
     q_aan: [4][64]f32 = undefined,
     planes: [4][]u8 = .{ &.{}, &.{}, &.{}, &.{} },
     direct_done: bool = false,
+    scan_blocks: u64 = 0,
 
     fn deinit(d: *Dec) void {
         if (!d.frame) return;
@@ -244,6 +245,8 @@ const Dec = struct {
 
     const MAX_MEM_BYTES: u64 = 512 << 20;
     const MAX_SCANS: usize = 1024;
+    /// Presupuesto total de bloques decodificados en barridos progresivos (evita cuelgues con 1024 SOS sobre imágenes grandes).
+    const MAX_SCAN_BLOCKS: u64 = 64_000_000;
 
     fn ensureCoefs(d: *Dec) !void {
         var total: u64 = 0;
@@ -450,6 +453,17 @@ const Dec = struct {
             return b.pos;
         }
         try d.ensureCoefs();
+        var scan_blks: u64 = 0;
+        if (ns == 1) {
+            const c = sc[0];
+            scan_blks = @as(u64, (c.cw + 7) / 8) *| @as(u64, (c.ch + 7) / 8);
+        } else {
+            var per_mcu: u64 = 0;
+            for (sc[0..ns]) |c| per_mcu +|= @as(u64, c.h) *| @as(u64, c.v);
+            scan_blks = @as(u64, d.mcux) *| @as(u64, d.mcuy) *| per_mcu;
+        }
+        if (d.scan_blocks +| scan_blks > MAX_SCAN_BLOCKS) return error.TooBig;
+        d.scan_blocks +|= scan_blks;
         var count: usize = 0;
         if (ns == 1) {
             const c = sc[0];
@@ -1267,4 +1281,34 @@ test "jpeg progresivo CMYK enorme rechaza reserva de coeficientes sin OOM" {
         0xFF, 0xD9,
     };
     try std.testing.expectError(error.TooBig, decode(gpa, &data));
+}
+
+test "jpeg progresivo con exceso de barridos corta limpiamente por MAX_SCAN_BLOCKS" {
+    const gpa = std.testing.allocator;
+    // Imagen progresiva 2048x2048 1 componente = 65_536 bloques/barrido.
+    // Con 1000 barridos SOS declarados -> 65.5M > MAX_SCAN_BLOCKS (64M): debe cortar sin colgarse.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    // SOI + DQT(0) + SOF2 (2048x2048, 1 comp 1x1) + DHT(DC 0 y AC 0 mínimos)
+    try buf.appendSlice(gpa, &.{
+        0xFF, 0xD8,
+        0xFF, 0xDB, 0x00, 0x43, 0x00,
+    });
+    try buf.appendNTimes(gpa, 16, 64);
+    try buf.appendSlice(gpa, &.{
+        0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x08, 0x00, 0x08, 0x00, 0x01, 0x01, 0x11, 0x00,
+        // DHT DC 0: 1 símbolo de longitud 1 (valor 0)
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        // DHT AC 0: 1 símbolo de longitud 1 (valor 0x00 = EOB)
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+    });
+    // 1000 barridos AC (ss=1, se=63, ah=0, al=0) con payload mínimo
+    for (0..1000) |_| {
+        try buf.appendSlice(gpa, &.{ 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x00, 0x00 });
+    }
+    try buf.appendSlice(gpa, &.{ 0xFF, 0xD9 });
+    const img = try decode(gpa, buf.items);
+    defer gpa.free(img.data);
+    try std.testing.expectEqual(@as(u32, 2048), img.w);
+    try std.testing.expectEqual(@as(u32, 2048), img.h);
 }
