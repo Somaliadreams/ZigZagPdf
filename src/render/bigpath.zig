@@ -114,14 +114,12 @@ const NTask = struct {
     }
 };
 
-const Ndl = struct {
-    /// nube.SUB palabras por píxel, de `bits` muestras cada una
-    buf: []align(64) u8,
-    bits: u8,
+const MAX_NDL_SPANS: usize = 8_000_000;
 
-    fn words(nd: *const Ndl, comptime W: type) []W {
-        return @alignCast(std.mem.bytesAsSlice(W, nd.buf));
-    }
+const Ndl = struct {
+    /// Tramos de agujas acumulados en flujo; se rasterizan por bandas en `u128` (`nube.fillSpans`),
+    /// evitando reservar un búfer completo de ~1 GB y cuadruplicando la resolución (256×128).
+    spans: std.ArrayList(nube.Span) = .empty,
 };
 
 /// Partes (cortadas en un moveto) en que se construyen a la vez las aristas de un bloque.
@@ -310,7 +308,7 @@ pub const Big = struct {
     }
 
     fn dropNeedles(b: *Big) void {
-        if (b.ndl) |*nd| b.gpa.free(nd.buf);
+        if (b.ndl) |*nd| nd.spans.deinit(b.gpa);
         b.ndl = null;
     }
 
@@ -502,23 +500,18 @@ pub const Big = struct {
                 last.nparts = 0;
             }
         }
-        if (b.ndl != null and !b.ndl_broken) {
-            last.needles.clearRetainingCapacity();
-            if (try b.ndl_b.finish(b.gpa, &last.needles) and b.ndl_b.isCloud() and try b.lightRest()) {
-                if (last.needles.items.len > 0) {
-                    last.do_ndl = true;
-                    try b.bucketNeedles(&last);
-                    try b.runRound(&one, &.{});
-                }
+        if (b.ndl) |*nd| if (!b.ndl_broken) {
+            if (try b.ndl_b.finish(b.gpa, &nd.spans) and nd.spans.items.len <= MAX_NDL_SPANS and b.ndl_b.isCloud() and try b.lightRest()) {
+                // Listo para emitir por bandas en `emitNeedles`.
             } else {
                 b.ndl_broken = true;
                 b.dropNeedles();
             }
-        }
+        };
     }
 
-    /// Lo que hay entre las agujas (nube.Builder.rest), sobre las mismas muestras. false: con eso la
-    /// unión no es la respuesta.
+    /// Comprueba si lo que hay entre las agujas (`nube.Builder.rest`) tiene giros al revés.
+    /// El pintado real de `rest` ocurre por bandas en `nube.fillSpans` dentro de `emitNeedles`.
     fn lightRest(b: *Big) !bool {
         if (b.ndl_b.rest.items.len == 0) return true;
         const Job = struct {
@@ -529,20 +522,14 @@ pub const Big = struct {
                 const bb = j.b;
                 const y0 = bi * BH;
                 const y1 = @min(bb.h, y0 + BH);
-                switch (bb.ndl.?.bits) {
-                    inline 64, 32, 16 => |bits| {
-                        const W = std.meta.Int(.unsigned, bits);
-                        const n = bb.ndl_b.lightRest(W, heap.gpa, bb.ndl.?.words(W)[y0 * bb.w * nube.SUB ..], bb.w, y0, y1) catch return j.failed.store(true, .monotonic);
-                        _ = j.back.fetchAdd(n, .monotonic);
-                    },
-                    else => unreachable,
-                }
+                const n = bb.ndl_b.lightRest(u64, heap.gpa, null, bb.w, y0, y1) catch return j.failed.store(true, .monotonic);
+                _ = j.back.fetchAdd(n, .monotonic);
             }
         };
         var job = Job{ .b = b };
         parallel.forEach(b.nb, &job, Job.run);
         if (job.failed.load(.monotonic)) return error.OutOfMemory;
-        return job.back.load(.monotonic) <= nube.MAX_BACK_BITS;
+        return job.back.load(.monotonic) <= nube.MAX_BACK_BITS * 16;
     }
 
     /// Verbos de todo el path.
@@ -594,11 +581,7 @@ pub const Big = struct {
             }
         }
         if (p.needle_ok and !p.region.isEmpty() and canBeNeedles(blk)) {
-            const bits = nube.wordBits(p.region.area());
-            const n = b.w * b.h * nube.SUB * (bits / 8);
-            const buf = try gpa.alignedAlloc(u8, .@"64", n);
-            if (!heap.freshZero(gpa, n)) @memset(buf, 0);
-            b.ndl = .{ .buf = buf, .bits = bits };
+            b.ndl = .{};
         }
     }
 
@@ -780,11 +763,11 @@ pub const Big = struct {
     }
 
     fn prepNdl(b: *Big, q: *Prep) !void {
-        if (b.ndl == null or b.ndl_broken) return;
-        q.needles.clearRetainingCapacity();
-        if (try b.ndl_b.feed(b.gpa, &q.blk, &q.needles)) {
-            q.do_ndl = q.needles.items.len > 0;
-            if (q.do_ndl) try b.bucketNeedles(q);
+        const nd = if (b.ndl) |*x| x else return;
+        if (b.ndl_broken) return;
+        q.do_ndl = false;
+        if (try b.ndl_b.feed(b.gpa, &q.blk, &nd.spans)) {
+            if (nd.spans.items.len > MAX_NDL_SPANS) b.ndl_broken = true;
         } else b.ndl_broken = true;
     }
 
@@ -895,24 +878,6 @@ pub const Big = struct {
                 if (i < j.n_thin) return j.thinBand(bb.tbands.items[i]);
                 i -= j.n_thin;
                 if (i < j.n_area) return j.areaBand(bb.abands.items[i]);
-                i -= j.n_area;
-                // agujas: una banda entera o unas filas suyas
-                const nd = bb.ndl orelse return;
-                const t = bb.ntasks.items[i];
-                const bi: usize = t.band;
-                const y0 = bi * BH;
-                switch (nd.bits) {
-                    inline 64, 32, 16 => |bits| {
-                        const W = std.meta.Int(.unsigned, bits);
-                        const buf = nd.words(W);
-                        for (j.sum) |q| {
-                            if (!q.do_ndl) continue;
-                            const N = q.needles.items;
-                            for (q.nidx.items[q.noff.items[bi]..q.noff.items[bi + 1]]) |ni| nube.add(W, buf, bb.w, 0, N[ni], y0 + t.r0, y0 + t.r1);
-                        }
-                    },
-                    else => unreachable,
-                }
             }
             fn thinBand(j: *@This(), i: usize) void {
                 const bb = j.b;
@@ -1106,8 +1071,7 @@ pub const Big = struct {
         }
         const n_thin = b.tbands.items.len;
         const n_area = b.abands.items.len;
-        const n_ndl: usize = if (b.ndl != null) try b.needleTasks(sum) else 0;
-        const total = n_prep + n_thin + n_area + n_ndl;
+        const total = n_prep + n_thin + n_area;
         if (total > 0) {
             var job = Job{ .b = b, .sum = sum, .prep = prep, .items = items[0..nitems], .runs = runs[0 .. nruns + 1], .truns = truns[0 .. n_truns + 1], .n_truns = n_truns, .ndl_prep = ndl_prep, .n_prep = n_prep, .n_tile = n_tile, .n_thin = n_thin, .n_area = n_area };
             const tb = std.time.nanoTimestamp();
@@ -1212,27 +1176,10 @@ pub const Big = struct {
         return b.p.region;
     }
 
-    /// Cobertura de las agujas a partir de sus muestras.
+    /// Cobertura de las agujas a partir de sus tramos, por bandas en `u128` (`nube.fillSpans`).
     pub fn emitNeedles(b: *Big, sink: anytype) void {
-        const Job = struct {
-            b: *Big,
-            sink: @TypeOf(sink),
-            fn run(j: *const @This(), bi: usize) void {
-                const bb = j.b;
-                const w = bb.w;
-                const y0 = bi * BH;
-                const y1 = @min(bb.h, y0 + BH);
-                switch (bb.ndl.?.bits) {
-                    inline 64, 32, 16 => |bits| {
-                        const W = std.meta.Int(.unsigned, bits);
-                        nube.emitRows(W, bb.ndl.?.words(W)[y0 * w * nube.SUB ..], w, bb.p.region, y0, y1, j.sink);
-                    },
-                    else => unreachable,
-                }
-            }
-        };
-        const job = Job{ .b = b, .sink = sink };
-        parallel.forEach(b.nb, &job, Job.run);
+        const nd = b.ndl orelse return;
+        nube.fillSpans(b.gpa, nd.spans.items, &b.ndl_b, b.p.region, sink) catch {};
     }
 
     /// Tinta del trazo fino, como thinStroke.

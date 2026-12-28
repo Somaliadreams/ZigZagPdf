@@ -1322,7 +1322,7 @@ fn clipGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) !void {
     // fuera del lienzo no recorta nada, pero cuenta como glifo con contorno
     if (geom.IRect.fromRect(m.transformRect(g.path.bounds())).outset(1).intersect(c.dst.r).isEmpty()) return;
     const n0 = e.lines.items.len;
-    try raster.flattenPath(gpa, &g.path, m, e);
+    try raster.flattenPathTol(gpa, &g.path, m, e, 0.03);
     const added = e.lines.items[n0..];
     var area: f64 = 0;
     if (added.len > 0) {
@@ -1379,7 +1379,7 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
                 }
             }
             edges.reset();
-            try raster.flattenPath(r.gpa, &g.path, m, &edges);
+            try raster.flattenPathTol(r.gpa, &g.path, m, &edges, 0.03);
             try c.fillEdges(&edges, .nonzero, &c.gs.fill, c.gs.ca);
         }
     }
@@ -1397,7 +1397,7 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
             var up = Path{};
             defer up.deinit(r.gpa);
             try transformPath(r.gpa, &g.path, to_user, &up);
-            const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = c.gs.dash, .dash_phase = c.gs.dash_phase };
+            const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = c.gs.dash, .dash_phase = c.gs.dash_phase, .flat_tol = 0.03 };
             const ink = try raster.strokePath(r.gpa, &up, c.gs.ctm, style, &e);
             try c.fillEdges(&e, .nonzero, &c.gs.stroke, c.gs.CA * ink);
         }
@@ -1475,7 +1475,7 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
         try transformPath(r.gpa, &g.path, to_user, &up);
         const shift = Matrix.translate(kinfo.sx - m.e, kinfo.sy - m.f);
         const ctm_q = c.gs.ctm.mul(shift);
-        const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = &.{}, .dash_phase = 0 };
+        const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = &.{}, .dash_phase = 0, .flat_tol = if (big_canvas) raster.FLAT_TOL else 0.03 };
         gc.edges.reset();
         const ink = try raster.strokePath(r.gpa, &up, ctm_q, style, &gc.edges);
         if (ink < 0.999) return false;
@@ -1522,7 +1522,7 @@ fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo
     const entry: GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
         const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };
         gc.edges.reset();
-        try raster.flattenPath(r.gpa, &g.path, qm, &gc.edges);
+        try raster.flattenPathTol(r.gpa, &g.path, qm, &gc.edges, if (big_canvas) raster.FLAT_TOL else 0.03);
         const bb = gc.edges.bbox();
         if (bb.isEmpty() or gc.edges.lines.items.len == 0) {
             const empty = GlyphCache.Entry{ .ox = 0, .oy = 0, .w = 0, .h = 0, .data = &.{} };

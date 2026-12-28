@@ -19,9 +19,9 @@ const Matrix = geom.Matrix;
 const IRect = geom.IRect;
 const Allocator = std.mem.Allocator;
 
-/// Líneas de muestras por fila. (128 líneas × 128 muestras = 16384 muestras/px, reduciendo a la
-/// mitad el error de cuantización en agujas finas de cualquier orientación.)
-pub const SUB = 128;
+/// Líneas de muestras por fila. (256 líneas × 128 muestras = 32768 muestras/px, por bandas
+/// en caché L3: 4× más precisión y ~10× menos RAM que el búfer completo.)
+pub const SUB = 256;
 /// Vértices como mucho de una pieza.
 const MAXV = 16;
 /// Área de la región a partir de la cual no compensa.
@@ -38,8 +38,9 @@ pub fn wordBits(area: usize) u8 {
 }
 
 /// Parte de una pieza entre dos rectas: líneas de muestras [t0, t1) de la región y, en la línea
-/// t0 + k, el tramo [x + g·k, x + g·k + w + gw·k) en píxeles.
-pub const Span = struct { t0: i32, t1: i32, x: f32, g: f32, w: f32, gw: f32 };
+/// t0 + k, el tramo [x + g·k, x + g·k + w + gw·k) en píxeles (f64 para evitar pérdida de precisión
+/// al multiplicar por BITS en x >= 512 o k grandes).
+pub const Span = struct { t0: i32, t1: i32, x: f64, g: f64, w: f64, gw: f64 };
 
 /// Arista de lo que no son agujas, en píxeles de la región y de arriba abajo. d: lo que cambia el
 /// índice de giro al cruzarla de izquierda a derecha.
@@ -311,10 +312,10 @@ pub const Builder = struct {
             try out.append(gpa, .{
                 .t0 = @intFromFloat(ta),
                 .t1 = @intFromFloat(tb),
-                .x = @floatCast(x[l]),
-                .g = @floatCast(g[l] / SUB),
-                .w = @floatCast(x[1 - l] - x[l]),
-                .gw = @floatCast((g[1 - l] - g[l]) / SUB),
+                .x = x[l],
+                .g = g[l] / SUB,
+                .w = x[1 - l] - x[l],
+                .gw = (g[1 - l] - g[l]) / SUB,
             });
         }
     }
@@ -346,36 +347,49 @@ pub fn add(comptime W: type, buf: []W, w: usize, base: usize, s: Span, r0: usize
     const ra = @max(r0, @as(usize, @intCast(s.t0)) / SUB);
     const rb = @min(r1, (@as(usize, @intCast(s.t1)) + SUB - 1) / SUB);
     if (ra >= rb) return;
-    const bitsf: F = @splat(BITS);
-    const x: F = @as(F, @splat(s.x)) * bitsf;
-    const g: F = @as(F, @splat(s.g)) * bitsf;
-    const ww: F = @as(F, @splat(s.w)) * bitsf;
-    const gw: F = @as(F, @splat(s.gw)) * bitsf;
+    const bits_f64: f64 = @floatFromInt(BITS);
+    const g: F = @splat(@floatCast(s.g * bits_f64));
+    const gw: F = @splat(@floatCast(s.gw * bits_f64));
     const len: F = @splat(@floatFromInt(s.t1 - s.t0));
-    const top: F = @splat(@floatFromInt(w * BITS));
+    const max_bit: i32 = @intCast(w * BITS);
     const zero: F = @splat(0);
-    var k_base: f32 = @floatFromInt(@as(i32, @intCast(ra * SUB)) - s.t0);
+    var k_base_i: i32 = @as(i32, @intCast(ra * SUB)) - s.t0;
     for (ra..rb) |r| {
-        defer k_base += SUB;
+        defer k_base_i += SUB;
         const row = buf[(r - base) * w * SUB ..][0 .. w * SUB];
+        // Evaluar el origen de la fila en f64 y restar su píxel entero base: así los valores en
+        // el bucle SIMD f32 son siempre pequeños (O(1) píxeles) y no pierden bits de mantisa ni
+        // sufren cancelación con JIT en x >= 512.
+        const kb64: f64 = @floatFromInt(k_base_i);
+        const x_row = s.x + s.g * kb64;
+        const w_row = s.w + s.gw * kb64;
+        const px_base_f = @floor(std.math.clamp(x_row, -1e6, 1e6));
+        const px_base: i32 = @intFromFloat(px_base_f);
+        const bit_base: i32 = px_base * @as(i32, BITS);
+        const x_rel: F = @splat(@floatCast((x_row - px_base_f) * bits_f64));
+        const w_rel: F = @splat(@floatCast(w_row * bits_f64));
+        const lo_rel: F = @splat(@floatFromInt(-bit_base));
+        const hi_rel: F = @splat(@floatFromInt(max_bit - bit_base));
+        const k_base_f: f32 = @floatFromInt(k_base_i);
         inline for (0..SUB / VEC) |blk_i| {
             const off = blk_i * VEC;
-            const k: F = @as(F, @splat(k_base + @as(f32, @floatFromInt(off)))) + LINES;
+            const lvec: F = @as(F, @splat(@as(f32, @floatFromInt(off)))) + LINES;
+            const k: F = @as(F, @splat(k_base_f)) + lvec;
             const jit: F = JIT[off..][0..VEC].*;
-            const a = x + g * k - jit;
-            const e = a + ww + gw * k;
-            const ca = @max(@ceil(a), zero);
-            const ce = @min(@ceil(e), top);
+            const a = x_rel + g * lvec - jit;
+            const e = a + w_rel + gw * lvec;
+            const ca = @max(@ceil(a), lo_rel);
+            const ce = @min(@ceil(e), hi_rel);
             const ok = (ca < ce) & (k >= zero) & (k < len);
             var hit: std.meta.Int(.unsigned, VEC) = @bitCast(ok);
             if (hit != 0) {
-                const ia: [VEC]i32 = @as(@Vector(VEC, i32), @intFromFloat(@min(ca, top)));
-                const ie: [VEC]i32 = @as(@Vector(VEC, i32), @intFromFloat(@max(ce, zero)));
+                const ia: [VEC]i32 = @as(@Vector(VEC, i32), @intFromFloat(@min(@max(ca, lo_rel), hi_rel)));
+                const ie: [VEC]i32 = @as(@Vector(VEC, i32), @intFromFloat(@min(@max(ce, lo_rel), hi_rel)));
                 while (hit != 0) : (hit &= hit - 1) {
                     const li = @ctz(hit);
                     const l = off + li;
-                    const u: usize = @intCast(ia[li]);
-                    const v: usize = @as(usize, @intCast(ie[li])) - 1;
+                    const u: usize = @intCast(bit_base + ia[li]);
+                    const v: usize = @as(usize, @intCast(bit_base + ie[li])) - 1;
                     const pu = u / BITS;
                     const pv = v / BITS;
                     const full = ~@as(W, 0);
@@ -427,6 +441,149 @@ pub fn emitRows(comptime W: type, buf: []const W, w: usize, region: IRect, y0: u
     }
 }
 
+/// Rellena las filas de `region` con `spans` y `b.rest` por bandas paralelas en `u64`
+/// (`SUB × 64 = 16384` muestras/px con van der Corput, 1–2 filas por banda en caché L3).
+pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region: IRect, sink: anytype) !void {
+    const w = region.w();
+    const h = region.h();
+    if (w == 0 or h == 0) return;
+    const BH: usize = if (w <= 1536) 2 else 1;
+    const nb = (h + BH - 1) / BH;
+    // Reparto por bandas en O(spans.len) para que cada banda solo recorra las agujas que la tocan.
+    const off = try gpa.alloc(u32, nb + 1);
+    defer gpa.free(off);
+    @memset(off, 0);
+    var total: usize = 0;
+    for (spans) |s| {
+        if (s.t1 <= s.t0 or s.t1 <= 0) continue;
+        const ra: usize = @as(usize, @intCast(@max(0, s.t0))) / SUB;
+        const rb: usize = @min(h, (@as(usize, @intCast(s.t1)) + SUB - 1) / SUB);
+        if (ra >= rb) continue;
+        const ba = ra / BH;
+        const bb = (rb - 1) / BH;
+        for (ba..bb + 1) |bi| off[bi + 1] += 1;
+        total += bb + 1 - ba;
+    }
+    for (0..nb) |bi| off[bi + 1] += off[bi];
+    const idx = try gpa.alloc(u32, total);
+    defer gpa.free(idx);
+    {
+        const pos = try gpa.alloc(u32, nb);
+        defer gpa.free(pos);
+        @memcpy(pos, off[0..nb]);
+        for (spans, 0..) |s, si| {
+            if (s.t1 <= s.t0 or s.t1 <= 0) continue;
+            const ra: usize = @as(usize, @intCast(@max(0, s.t0))) / SUB;
+            const rb: usize = @min(h, (@as(usize, @intCast(s.t1)) + SUB - 1) / SUB);
+            if (ra >= rb) continue;
+            const ba = ra / BH;
+            const bb = (rb - 1) / BH;
+            for (ba..bb + 1) |bi| {
+                idx[pos[bi]] = @intCast(si);
+                pos[bi] += 1;
+            }
+        }
+    }
+    // Pool reutilizable de búferes de banda (1 por hilo activo como mucho): `u64` nativo en L3 (~4 MB/hilo).
+    const nt = @max(1, parallel.threadCount());
+    const slot_cap: usize = @min(nt, nb);
+    const band_len: usize = BH * w * SUB;
+    const pool = try gpa.alloc([]u64, slot_cap);
+    defer {
+        for (pool) |p| if (p.len > 0) gpa.free(p);
+        gpa.free(pool);
+    }
+    @memset(pool, &.{});
+    var pool_mu: std.Thread.Mutex = .{};
+    const free_stack = try gpa.alloc(usize, slot_cap);
+    defer gpa.free(free_stack);
+    var free_top: usize = 0;
+    var next_alloc: usize = 0;
+    const Job = struct {
+        spans: []const Span,
+        off: []const u32,
+        idx: []const u32,
+        b: *const Builder,
+        region: IRect,
+        bh: usize,
+        band_len: usize,
+        pool: [][]u64,
+        free_stack: []usize,
+        free_top: *usize,
+        next_alloc: *usize,
+        pool_mu: *std.Thread.Mutex,
+        gpa: Allocator,
+        sink: @TypeOf(sink),
+        failed: std.atomic.Value(bool) = .init(false),
+        fn acquire(j: *const @This()) ?usize {
+            j.pool_mu.lock();
+            if (j.free_top.* > 0) {
+                j.free_top.* -= 1;
+                const s = j.free_stack[j.free_top.*];
+                j.pool_mu.unlock();
+                return s;
+            }
+            if (j.next_alloc.* < j.pool.len) {
+                const s = j.next_alloc.*;
+                j.next_alloc.* += 1;
+                j.pool_mu.unlock();
+                j.pool[s] = j.gpa.alloc(u64, j.band_len) catch return null;
+                return s;
+            }
+            j.pool_mu.unlock();
+            return null;
+        }
+        fn release(j: *const @This(), s: usize) void {
+            j.pool_mu.lock();
+            j.free_stack[j.free_top.*] = s;
+            j.free_top.* += 1;
+            j.pool_mu.unlock();
+        }
+        fn run(j: *@This(), bi: usize) void {
+            const ww = j.region.w();
+            const y0 = bi * j.bh;
+            const y1 = @min(j.region.h(), y0 + j.bh);
+            const seg = j.idx[j.off[bi]..j.off[bi + 1]];
+            if (seg.len == 0 and j.b.rest.items.len == 0) return;
+            const hgpa = @import("../heap.zig").gpa;
+            const slot = j.acquire();
+            var owned: ?[]u64 = null;
+            defer {
+                if (slot) |s| j.release(s);
+                if (owned) |o| hgpa.free(o);
+            }
+            const need = (y1 - y0) * ww * SUB;
+            const buf: []u64 = if (slot) |s| j.pool[s][0..need] else blk: {
+                const o = hgpa.alloc(u64, need) catch return j.failed.store(true, .monotonic);
+                owned = o;
+                break :blk o;
+            };
+            @memset(buf, 0);
+            for (seg) |si| add(u64, buf, ww, y0, j.spans[si], y0, y1);
+            _ = j.b.lightRest(u64, hgpa, buf, ww, y0, y1) catch return j.failed.store(true, .monotonic);
+            emitRows(u64, buf, ww, j.region, y0, y1, j.sink);
+        }
+    };
+    var job = Job{
+        .spans = spans,
+        .off = off,
+        .idx = idx,
+        .b = b,
+        .region = region,
+        .bh = BH,
+        .band_len = band_len,
+        .pool = pool,
+        .free_stack = free_stack,
+        .free_top = &free_top,
+        .next_alloc = &next_alloc,
+        .pool_mu = &pool_mu,
+        .gpa = gpa,
+        .sink = sink,
+    };
+    parallel.forEach(nb, &job, Job.run);
+    if (job.failed.load(.monotonic)) return error.OutOfMemory;
+}
+
 /// Rellena `path` (regla no nula) si es una nube de agujas. false: no lo es y no se ha pintado nada.
 pub fn fill(gpa: Allocator, path: *const Path, m: Matrix, region: IRect, sink: anytype) !bool {
     if (path.verbs.items.len < 4000 or region.isEmpty() or region.area() > MAX_AREA) return false;
@@ -436,30 +593,8 @@ pub fn fill(gpa: Allocator, path: *const Path, m: Matrix, region: IRect, sink: a
     defer list.deinit(gpa);
     if (!try b.feed(gpa, path, &list) or !try b.finish(gpa, &list) or !b.isCloud()) return false;
     // (antes de pintar nada)
-    if (b.rest.items.len > 0 and try b.lightRest(u128, gpa, null, region.w(), 0, region.h()) > MAX_BACK_BITS * 4) return false;
-    const BH = 8;
-    const Job = struct {
-        spans: []const Span,
-        b: *const Builder,
-        region: IRect,
-        sink: @TypeOf(sink),
-        failed: std.atomic.Value(bool) = .init(false),
-        fn run(j: *@This(), bi: usize) void {
-            const w = j.region.w();
-            const y0 = bi * BH;
-            const y1 = @min(j.region.h(), y0 + BH);
-            const hgpa = @import("../heap.zig").gpa;
-            const buf = hgpa.alloc(u128, (y1 - y0) * w * SUB) catch return j.failed.store(true, .monotonic);
-            defer hgpa.free(buf);
-            @memset(buf, 0);
-            for (j.spans) |s| add(u128, buf, w, y0, s, y0, y1);
-            _ = j.b.lightRest(u128, hgpa, buf, w, y0, y1) catch return j.failed.store(true, .monotonic);
-            emitRows(u128, buf, w, j.region, y0, y1, j.sink);
-        }
-    };
-    var job = Job{ .spans = list.items, .b = &b, .region = region, .sink = sink };
-    parallel.forEach((region.h() + BH - 1) / BH, &job, Job.run);
-    if (job.failed.load(.monotonic)) return error.OutOfMemory;
+    if (b.rest.items.len > 0 and try b.lightRest(u64, gpa, null, region.w(), 0, region.h()) > MAX_BACK_BITS * 16) return false;
+    try fillSpans(gpa, list.items, &b, region, sink);
     return true;
 }
 

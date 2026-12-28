@@ -7132,7 +7132,7 @@ pub const Ctx = struct {
                     profAdd(4, tnow() - tn);
                     if (done) break :fill_blk;
                 }
-                if (c.r.os > 1.0) {
+                if (c.r.os > 1.0 or c.r.avg_all or c.r.ss > 1) {
                     try raster.flattenPathTol(r.gpa, &r.path, c.gs.ctm, &r.edges, 0.03);
                 } else {
                     try raster.flattenPath(r.gpa, &r.path, c.gs.ctm, &r.edges);
@@ -7259,6 +7259,7 @@ pub const Ctx = struct {
                     .dash_phase = c.gs.dash_phase,
                     // (lo que se graba se repite en otros sitios: entero)
                     .view = if (r.rec == null) c.gs.clip_box.intersect(c.dst.r) else null,
+                    .flat_tol = if (c.r.os > 1.0 or c.r.avg_all or c.r.ss > 1) 0.03 else raster.FLAT_TOL,
                 };
                 const tps = tnow();
                 const ink = try raster.strokePath(r.gpa, &r.path, c.gs.ctm, style, &r.edges);
@@ -7604,7 +7605,13 @@ pub const Ctx = struct {
             area = (len * lw + caps * lw * lw) * @abs(c.gs.ctm.det());
         } else {
             r.edges.reset();
-            const ink = try raster.strokePath(r.gpa, &r.path, c.gs.ctm, .{ .width = lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter }, &r.edges);
+            const ink = try raster.strokePath(r.gpa, &r.path, c.gs.ctm, .{
+                .width = lw,
+                .cap = c.gs.cap,
+                .join = c.gs.join,
+                .miter_limit = c.gs.miter,
+                .flat_tol = if (c.r.os > 1.0 or c.r.avg_all or c.r.ss > 1) 0.03 else raster.FLAT_TOL,
+            }, &r.edges);
             const e = &r.edges;
             defer e.reset();
             if (!(e.abs_area > 0)) return true;
@@ -7709,7 +7716,7 @@ pub const Ctx = struct {
     /// Celdas de hasta un píxel se pintan con su color medio: en cada píxel cabe al menos una entera, así
     /// que su media es la del mosaico. Las mayores se muestrean (fillTilingSS: 4 muestras por celda o más).
     const TILE_AVG_PX = 1.0;
-    const TILE_AVG_MULTI_PX = 0.5;
+    const TILE_AVG_MULTI_PX = 0.25;
     /// Copias como máximo para dibujar un mosaico directamente (sin textura).
     const TILE_DIRECT_MAX = 4096;
 
@@ -10032,7 +10039,11 @@ pub const Ctx = struct {
         }
         var edges = raster.Edges{};
         defer edges.deinit(r.gpa);
-        try raster.flattenPath(r.gpa, path, c.gs.ctm, &edges);
+        if (r.os > 1.0 or r.avg_all or r.ss > 1) {
+            try raster.flattenPathTol(r.gpa, path, c.gs.ctm, &edges, 0.03);
+        } else {
+            try raster.flattenPath(r.gpa, path, c.gs.ctm, &edges);
+        }
         try c.clipEdges(&edges, rule);
         if (!had_clip and c.onion == null and
             path.verbs.items.len > 0 and path.verbs.items.len <= 128 and path.pts.items.len <= 256)
@@ -10797,7 +10808,15 @@ pub const Ctx = struct {
                 const q_base = quantScale(sc / r.os);
                 const up_raw: i32 = if (big_dev >= max_os_dev) 0 else @intFromFloat(std.math.clamp(@floor(4 * @log2(os_max / big_dev)), 0, @as(f64, TEX_OS_Q)));
                 const q_lim: i32 = @intFromFloat(@floor(4.0 * @log2(4096.0 / big_user)));
-                const q_final = if (is_blend_nest) @min(q_base + up_raw, q_lim) else q_base + up_raw;
+                const q_final: i32 = if (is_blend_nest and big_dev < max_os_dev) blk: {
+                    if (r.os <= 1.0) {
+                        const q_want: i32 = @intFromFloat(std.math.clamp(@ceil(@log2(sc * 4.0) - 1e-6) * 4.0, -400.0, 400.0));
+                        break :blk @min(q_want, q_lim);
+                    } else {
+                        const q_child: i32 = @intFromFloat(std.math.clamp(@ceil(@log2(sc) - 1e-6) * 4.0, -400.0, 400.0));
+                        break :blk @min(q_child, q_lim);
+                    }
+                } else q_base + up_raw;
                 const up: i32 = @max(0, q_final - q_base);
                 var key = GroupKey{ .num = s.ref.num, .q = q_final };
                 const gop = try r.groups.getOrPut(r.gpa, key);
@@ -10873,13 +10892,13 @@ pub const Ctx = struct {
                                     defer profAdd(9, tnow() - tct);
                                     c.compositeTextureOpt(&t.pix, map, dev, c.gs.ca, 2);
                                     return;
-                                } else if (fp <= 4.8) {
+                                } else if (fp <= 8.5) {
                                     const tct = tnow();
                                     defer profAdd(9, tnow() - tct);
                                     c.compositeTextureOpt(&t.pix, map, dev, c.gs.ca, 4);
                                     return;
                                 } else {
-                                    const ls: usize = @intFromFloat(@min(13, @max(1, @floor(@log2(fp / 1.5)))));
+                                    const ls: usize = @intFromFloat(@min(13, @max(1, @floor(@log2(fp / 4.25)))));
                                     const lv = t.level(r.gpa, ls);
                                     var mp = map;
                                     if (lv != &t.pix) {
@@ -10889,7 +10908,7 @@ pub const Ctx = struct {
                                     }
                                     const tct = tnow();
                                     defer profAdd(9, tnow() - tct);
-                                    c.compositeTextureOpt(lv, mp, dev, c.gs.ca, 2);
+                                    c.compositeTextureOpt(lv, mp, dev, c.gs.ca, 4);
                                     return;
                                 }
                             }

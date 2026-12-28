@@ -1249,6 +1249,8 @@ pub const StrokeStyle = struct {
     dash_phase: f64 = 0,
     /// lo que se ve, en dispositivo: los guiones que caen fuera se saltan (null: todos)
     view: ?IRect = null,
+    /// tolerancia de aplanado de curvas en píxeles de dispositivo
+    flat_tol: f64 = FLAT_TOL,
 };
 
 /// Convierte el trazo de un path en polígonos cerrados (en dispositivo), todos con la misma
@@ -1262,7 +1264,7 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
     if (style.width <= 0) hw = 0.5 / sc;
     // Trazos finos (< 0,5 px): tolerancia más estricta para conservar la longitud real de curvas
     // cerradas muy reducidas (p. ej. rosetas en texturas de grupo).
-    const flat_dev: f64 = if (hw * sc < 0.25) 0.03 else FLAT_TOL;
+    const flat_dev: f64 = if (hw * sc < 0.25) @min(0.03, style.flat_tol) else style.flat_tol;
     const tol = flat_dev / sc;
     var ink: f64 = 1;
     var dash = style.dash;
@@ -1775,7 +1777,7 @@ const Stroker = struct {
 
     fn circle(s: *Stroker, p: [2]f64) !void {
         const rdev = s.hw * s.m.maxScale();
-        var n: usize = @intFromFloat(std.math.clamp(@ceil(std.math.pi / std.math.acos(std.math.clamp(1 - FLAT_TOL / @max(rdev, 1e-9), -1, 1))), 4, 128));
+        var n: usize = @intFromFloat(std.math.clamp(@ceil(std.math.pi / std.math.acos(std.math.clamp(1 - s.style.flat_tol / @max(rdev, 1e-9), -1, 1))), 4, 128));
         if (rdev < 0.5) n = 4;
         s.poly.clearRetainingCapacity();
         for (0..n) |i| {

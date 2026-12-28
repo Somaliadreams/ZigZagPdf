@@ -637,7 +637,7 @@ pub const Inst = struct {
                 inst.cache = mc;
             };
             inst.buf = buf;
-        } else if (sh.kind == 1 and !is_pattern and region.area() >= 4096) {
+        } else if (sh.kind == 1 and !is_pattern and region.area() > 65536) {
             const tq = std.time.nanoTimestamp();
             inst.buf = try precompute(r.gpa, &inst);
             const P = @import("psc.zig");
@@ -703,6 +703,49 @@ pub const Inst = struct {
         const py = @as(f64, @floatFromInt(y)) + 0.5;
         switch (sh.kind) {
             1 => {
+                const area = inst.region.area();
+                const ss_n: usize = if (area <= 2048) 8 else if (area <= 65536) 4 else 1;
+                if (ss_n > 1) {
+                    const inv_s: f64 = 1.0 / @as(f64, @floatFromInt(ss_n));
+                    const inv_n: f32 = @floatCast(1.0 / @as(f64, @floatFromInt(ss_n * ss_n)));
+                    const yf: f64 = @floatFromInt(y);
+                    var sub_pts: [64 * 2]f64 = undefined;
+                    var sub_idx: [64]u16 = undefined;
+                    var sub_out: [64][4]f32 = undefined;
+                    for (out, 0..) |*o, j| {
+                        const xf: f64 = @floatFromInt(x0 + @as(i32, @intCast(j)));
+                        var k: usize = 0;
+                        var si: usize = 0;
+                        for (0..ss_n) |sy| {
+                            const spy = yf + (@as(f64, @floatFromInt(sy)) + 0.5) * inv_s;
+                            for (0..ss_n) |sx| {
+                                const spx = xf + (@as(f64, @floatFromInt(sx)) + 0.5) * inv_s;
+                                const p = inst.domainPoint(spx, spy);
+                                if (p[0] >= sh.domain[0] and p[0] <= sh.domain[1] and p[1] >= sh.domain[2] and p[1] <= sh.domain[3]) {
+                                    sub_pts[2 * k] = p[0];
+                                    sub_pts[2 * k + 1] = p[1];
+                                    sub_idx[k] = @intCast(si);
+                                    k += 1;
+                                } else inst.setBg(&sub_out[si]);
+                                si += 1;
+                            }
+                        }
+                        if (k > 0) evalPoints(sh, sub_pts[0 .. 2 * k], sub_idx[0..k], &sub_out);
+                        var acc = [4]f32{ 0, 0, 0, 0 };
+                        for (sub_out[0 .. ss_n * ss_n]) |sv| {
+                            acc[0] += sv[0] * sv[3];
+                            acc[1] += sv[1] * sv[3];
+                            acc[2] += sv[2] * sv[3];
+                            acc[3] += sv[3];
+                        }
+                        const a = acc[3] * inv_n;
+                        if (a > 0) {
+                            const inv_a = 1.0 / acc[3];
+                            o.* = .{ acc[0] * inv_a, acc[1] * inv_a, acc[2] * inv_a, a };
+                        } else o.* = .{ 0, 0, 0, 0 };
+                    }
+                    return;
+                }
                 const CH = 128;
                 var i: usize = 0;
                 while (i < out.len) {
