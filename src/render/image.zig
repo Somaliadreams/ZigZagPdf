@@ -316,6 +316,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
         fx: usize,
         fy: usize,
         reduce: u8,
+        dct_ct: ?i32 = null,
         work_bytes: usize = 0,
         out: ?Reduced = null,
         out_w: usize = 0,
@@ -393,7 +394,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                     for (0..2 * info.nc) |i| info.decode[i] = doc_.resolve(a[i]).asNum() orelse info.decode[i];
                 }
             }
-            if (kind == .color) {
+            if (kind == .color and d.get("SMask") == null) {
                 if (doc_.getDictKey(d, "Mask").getArray()) |a| {
                     if (a.len >= 2 * info.nc) {
                         var k: [2 * color.MAX_COMPS]i64 = .{0} ** (2 * color.MAX_COMPS);
@@ -439,6 +440,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
             const fo = doc_.resolve(d.get("Filter") orelse .null);
             var fk: FilterKind = .none;
             var parms: ?Dict = null;
+            var dct_ct: ?i32 = null;
             if (fo == .null) {
                 fk = .none;
             } else if (fo.getName()) |nm| {
@@ -447,6 +449,11 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                     parms = doc_.resolve(d.get("DecodeParms") orelse .null).getDict();
                 } else if (std.mem.eql(u8, nm, "DCTDecode") or std.mem.eql(u8, nm, "DCT")) {
                     fk = .dct;
+                    if (doc_.resolve(d.get("DecodeParms") orelse .null).getDict()) |dp| {
+                        if (dp.get("ColorTransform")) |cto| {
+                            if (doc_.resolve(cto).asInt()) |iv| dct_ct = @intCast(std.math.clamp(iv, 0, 1));
+                        }
+                    }
                 } else if (std.mem.eql(u8, nm, "JPXDecode")) {
                     fk = .jpx;
                 } else return;
@@ -461,6 +468,13 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                         parms = if (pa.getArray()) |pp| (if (pp.len > 0) doc_.resolve(pp[0]).getDict() else null) else pa.getDict();
                     } else if (std.mem.eql(u8, nm, "DCTDecode") or std.mem.eql(u8, nm, "DCT")) {
                         fk = .dct;
+                        const pa = doc_.resolve(d.get("DecodeParms") orelse .null);
+                        const dp = if (pa.getArray()) |pp| (if (pp.len > 0) doc_.resolve(pp[0]).getDict() else null) else pa.getDict();
+                        if (dp) |ddp| {
+                            if (ddp.get("ColorTransform")) |cto| {
+                                if (doc_.resolve(cto).asInt()) |iv| dct_ct = @intCast(std.math.clamp(iv, 0, 1));
+                            }
+                        }
                     } else if (std.mem.eql(u8, nm, "JPXDecode")) {
                         fk = .jpx;
                     } else return;
@@ -474,6 +488,12 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                         const fl_p: ?Dict = if (pa.getArray()) |pp| (if (pp.len > 0) doc_.resolve(pp[0]).getDict() else null) else pa.getDict();
                         if (fl_p) |fp| {
                             if (doc_.getInt(fp, "Predictor", 1) > 1) return;
+                        }
+                        const dct_p: ?Dict = if (pa.getArray()) |pp| (if (pp.len > 1) doc_.resolve(pp[1]).getDict() else null) else null;
+                        if (dct_p) |ddp| {
+                            if (ddp.get("ColorTransform")) |cto| {
+                                if (doc_.resolve(cto).asInt()) |iv| dct_ct = @intCast(std.math.clamp(iv, 0, 1));
+                            }
                         }
                         fk = .flate_dct;
                     } else return;
@@ -490,6 +510,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                         const pcols: usize = @intCast(@max(1, doc_.getInt(p, "Columns", 1)));
                         pcolors = @intCast(std.math.clamp(doc_.getInt(p, "Colors", 1), 1, 32));
                         pbpc = @intCast(std.math.clamp(doc_.getInt(p, "BitsPerComponent", 8), 1, 16));
+                        if (pred == 2 and pbpc != 8) return;
                         const pred_rb = (pcols *| pcolors *| pbpc +| 7) / 8;
                         if (pred_rb != row_bytes) return;
                     }
@@ -537,6 +558,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                 .fx = f[0],
                 .fy = f[1],
                 .reduce = reduce,
+                .dct_ct = dct_ct,
                 .work_bytes = work_bytes,
             }) catch return;
             col.budget -= work_bytes;
@@ -753,7 +775,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                         info.decode[0] == 0 and info.decode[1] == 1 and
                         info.decode[2] == 0 and info.decode[3] == 1 and
                         info.decode[4] == 0 and info.decode[5] == 1;
-                    const jinfo = (if (direct_rgba) jpeg.decodeScaledRgba(g, jraw, j_red) else jpeg.decodeScaled(g, jraw, j_red)) catch return;
+                    const jinfo = jpeg.decodeScaledOpt(g, jraw, j_red, direct_rgba, jb.dct_ct) catch return;
                     if (info.kind != .color and jinfo.nc != 1) {
                         g.free(jinfo.data);
                         return;
@@ -967,7 +989,12 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const unit = geom.Rect{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 };
     const dev = IRect.fromRect(ctm.transformRect(unit)).intersect(c.gs.clip_box).intersect(c.dst.r);
     if (dev.isEmpty()) return;
+    if (r.depth >= 3) {
+        if (r.nested_px_budget == 0) return;
+        r.nested_px_budget -|= dev.area();
+    }
     const is_mask = doc.getDictKey(d, "ImageMask").getBool() orelse false;
+    if (is_mask and c.gs.fill.cs.* == .sep and c.gs.fill.cs.sep.none) return;
     var info = try readInfo(c, d, s, if (is_mask) .stencil else .color);
     // factores de reducción: píxeles de imagen por píxel de dispositivo en cada eje
     const lx = vlen(ctm.applyVec(1, 0));
@@ -983,6 +1010,29 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
         !r.img_cache.markOrSeen1Bit(r.gpa, s.ref.num))
     {
         if (try tryBlit1BitAxisDirect(c, d, s, &info, dev, ctm)) return;
+    }
+    // Imágenes gigantes RGB8 alineadas a ejes con fuerte reducción (Flate paralelo):
+    // promediar directamente sobre la malla exacta de píxeles de dispositivo evita doble
+    // cuantización en cajas rígidas fx×fy y reduce el pico de memoria (~150 MiB -> ~28 MiB).
+    if (!is_mask and ctm.b == 0 and ctm.c == 0 and ctm.a != 0 and ctm.d != 0 and
+        f[0] >= 4 and f[1] >= 4 and info.kind == .color and info.bpc == 8 and info.nc == 3 and
+        info.key == null and info.cs != null and info.cs.?.* == .rgb and
+        d.get("SMask") == null and d.get("Mask") == null and
+        s.raw.len >= (16 << 20) and parallel.threadCount() >= 2 and
+        dev.w() <= 8192 and dev.h() <= 8192 and
+        info.decode[0] == 0 and info.decode[1] == 1 and
+        info.decode[2] == 0 and info.decode[3] == 1 and
+        info.decode[4] == 0 and info.decode[5] == 1 and
+        !r.alpha_only and !r.shape_only and c.ko == null and r.rec == null)
+    {
+        if (try decodeReducedParallelEx(c, d, s, &info, f[0], f[1], .{ .dev = dev, .ctm = ctm })) |ex_red| {
+            var pix = canvas.Pixmap{ .r = dev, .data = ex_red.px };
+            defer pix.deinit(r.gpa);
+            try c.preDirect();
+            c.recBad();
+            c.compositeTexture(&pix, Matrix{}, dev, c.gs.ca);
+            return;
+        }
     }
     var img = try cachedReduced(c, d, s, &info, f, cr, null) orelse return;
     defer img.deinit(&r.img_cache, r.gpa);
@@ -2636,7 +2686,7 @@ fn readInfo(c: *interp.Ctx, d: Dict, s: *const Stream, kind: Kind) !Info {
             for (0..2 * info.nc) |i| info.decode[i] = doc.resolve(a[i]).asNum() orelse info.decode[i];
         }
     }
-    if (kind == .color) {
+    if (kind == .color and d.get("SMask") == null) {
         if (doc.getDictKey(d, "Mask").getArray()) |a| {
             if (a.len >= 2 * info.nc) {
                 var k: [2 * color.MAX_COMPS]i64 = .{0} ** (2 * color.MAX_COMPS);
@@ -2976,6 +3026,7 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
                 const pcols: usize = @intCast(@max(1, doc.getInt(p, "Columns", 1)));
                 const pcolors: usize = @intCast(@max(1, doc.getInt(p, "Colors", 1)));
                 const pbpc: usize = @intCast(@max(1, doc.getInt(p, "BitsPerComponent", 8)));
+                if (pred == 2 and pbpc != 8) stream_ok = false;
                 const pred_rb = (pcols *| pcolors *| pbpc +| 7) / 8;
                 if (pred_rb != row_bytes) stream_ok = false;
             }
@@ -3014,7 +3065,12 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
                 const dim = peekJpegDim(dec.data) orelse break :blk false;
                 break :blk dim[0] <= info.w and dim[1] <= info.h and dim[2] == 3;
             } else false;
-            var jinfo = (if (ok_dim) jpeg.decodeScaledRgba(gpa, dec.data, j_red) else jpeg.decodeScaled(gpa, dec.data, j_red)) catch return null;
+            const dct_ct: ?i32 = if (dec.image_parms) |pp| blk_ct: {
+                const cto = pp.get("ColorTransform") orelse break :blk_ct null;
+                const iv = doc.resolve(cto).asInt() orelse break :blk_ct null;
+                break :blk_ct @intCast(std.math.clamp(iv, 0, 1));
+            } else null;
+            var jinfo = jpeg.decodeScaledOpt(gpa, dec.data, j_red, ok_dim, dct_ct) catch return null;
             errdefer gpa.free(jinfo.data);
             // la imagen JPEG manda en tamaño y componentes
             info.w = jinfo.w;
@@ -3435,7 +3491,94 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
 
 /// Flate grande (sin predictor, TIFF o PNG): inflate paralelo, desfiltrado y reducción en
 /// paralelo por bandas de filas.
+const ExactDev = struct {
+    dev: IRect,
+    ctm: Matrix,
+};
+
+const ExactBin = struct {
+    xl: usize,
+    xin0: usize,
+    xin1: usize,
+    xr: usize,
+    wl: f64,
+    wr: f64,
+    cov: f64,
+};
+
+fn exactReduceCol16(xbins: []const ExactBin, local_f: []f64, col: []const u16) void {
+    for (xbins, 0..) |bn, j| {
+        if (bn.cov <= 0) continue;
+        var s0: u32 = 0;
+        var s1: u32 = 0;
+        var s2: u32 = 0;
+        var x = bn.xin0;
+        while (x < bn.xin1) : (x += 1) {
+            const p = col[x * 3 ..][0..3];
+            s0 += p[0];
+            s1 += p[1];
+            s2 += p[2];
+        }
+        var f0: f64 = @floatFromInt(s0);
+        var f1: f64 = @floatFromInt(s1);
+        var f2: f64 = @floatFromInt(s2);
+        if (bn.wl > 0) {
+            const p = col[bn.xl * 3 ..][0..3];
+            f0 += bn.wl * @as(f64, @floatFromInt(p[0]));
+            f1 += bn.wl * @as(f64, @floatFromInt(p[1]));
+            f2 += bn.wl * @as(f64, @floatFromInt(p[2]));
+        }
+        if (bn.wr > 0) {
+            const p = col[bn.xr * 3 ..][0..3];
+            f0 += bn.wr * @as(f64, @floatFromInt(p[0]));
+            f1 += bn.wr * @as(f64, @floatFromInt(p[1]));
+            f2 += bn.wr * @as(f64, @floatFromInt(p[2]));
+        }
+        local_f[j * 3 + 0] += f0;
+        local_f[j * 3 + 1] += f1;
+        local_f[j * 3 + 2] += f2;
+    }
+}
+
+fn exactReduceRowU8(xbins: []const ExactBin, local_f: []f64, row: []const u8) void {
+    for (xbins, 0..) |bn, j| {
+        if (bn.cov <= 0) continue;
+        var s0: u32 = 0;
+        var s1: u32 = 0;
+        var s2: u32 = 0;
+        var x = bn.xin0;
+        while (x < bn.xin1) : (x += 1) {
+            const p = row[x * 3 ..][0..3];
+            s0 += p[0];
+            s1 += p[1];
+            s2 += p[2];
+        }
+        var f0: f64 = @floatFromInt(s0);
+        var f1: f64 = @floatFromInt(s1);
+        var f2: f64 = @floatFromInt(s2);
+        if (bn.wl > 0) {
+            const p = row[bn.xl * 3 ..][0..3];
+            f0 += bn.wl * @as(f64, @floatFromInt(p[0]));
+            f1 += bn.wl * @as(f64, @floatFromInt(p[1]));
+            f2 += bn.wl * @as(f64, @floatFromInt(p[2]));
+        }
+        if (bn.wr > 0) {
+            const p = row[bn.xr * 3 ..][0..3];
+            f0 += bn.wr * @as(f64, @floatFromInt(p[0]));
+            f1 += bn.wr * @as(f64, @floatFromInt(p[1]));
+            f2 += bn.wr * @as(f64, @floatFromInt(p[2]));
+        }
+        local_f[j * 3 + 0] = f0;
+        local_f[j * 3 + 1] = f1;
+        local_f[j * 3 + 2] = f2;
+    }
+}
+
 fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: usize, fy_in: usize) !?Reduced {
+    return decodeReducedParallelEx(c, d, s, info, fx_in, fy_in, null);
+}
+
+fn decodeReducedParallelEx(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: usize, fy_in: usize, exact_in: ?ExactDev) !?Reduced {
     const r = c.r;
     const doc = r.doc;
     const gpa = r.gpa;
@@ -3484,10 +3627,61 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
     if (total_bytes < (16 << 20) or total_bytes == std.math.maxInt(usize)) return null;
     var conv = try Converter.init(gpa, info);
     defer conv.deinit(gpa);
+    const is_exact = exact_in != null and conv.fast == .rgb8;
+    if (exact_in != null and !is_exact) return null;
+    const ex_dev: ExactDev = exact_in orelse .{ .dev = .{}, .ctm = .{} };
+    const dw: usize = if (is_exact) ex_dev.dev.w() else 0;
+    const dh: usize = if (is_exact) ex_dev.dev.h() else 0;
+    const xbins: []ExactBin = if (is_exact) try gpa.alloc(ExactBin, dw) else &.{};
+    defer if (xbins.len > 0) gpa.free(xbins);
+    const cov_y: []f64 = if (is_exact) try gpa.alloc(f64, dh) else &.{};
+    defer if (cov_y.len > 0) gpa.free(cov_y);
+    if (is_exact) {
+        const wf: f64 = @floatFromInt(w);
+        const abs_a = @abs(ex_dev.ctm.a);
+        for (0..dw) |j| {
+            const dx: f64 = @floatFromInt(ex_dev.dev.x0 + @as(i32, @intCast(j)));
+            const ux0 = (dx - ex_dev.ctm.e) / ex_dev.ctm.a;
+            const ux1 = (dx + 1.0 - ex_dev.ctm.e) / ex_dev.ctm.a;
+            const a = std.math.clamp(@min(ux0, ux1) * wf, 0.0, wf);
+            const b = std.math.clamp(@max(ux0, ux1) * wf, 0.0, wf);
+            const cov = std.math.clamp((b - a) * (abs_a / wf), 0.0, 1.0);
+            if (!(b > a)) {
+                xbins[j] = .{ .xl = 0, .xin0 = 0, .xin1 = 0, .xr = 0, .wl = 0, .wr = 0, .cov = 0 };
+            } else {
+                const ix0: usize = @min(w - 1, @as(usize, @intFromFloat(@floor(a))));
+                const ix1: usize = @min(w, @as(usize, @intFromFloat(@ceil(b))));
+                if (ix1 <= ix0 + 1) {
+                    xbins[j] = .{ .xl = ix0, .xin0 = 0, .xin1 = 0, .xr = 0, .wl = b - a, .wr = 0, .cov = cov };
+                } else {
+                    xbins[j] = .{
+                        .xl = ix0,
+                        .xin0 = ix0 + 1,
+                        .xin1 = ix1 - 1,
+                        .xr = ix1 - 1,
+                        .wl = @as(f64, @floatFromInt(ix0 + 1)) - a,
+                        .wr = b - @as(f64, @floatFromInt(ix1 - 1)),
+                        .cov = cov,
+                    };
+                }
+            }
+        }
+        const py_min = @min(ex_dev.ctm.f, ex_dev.ctm.d + ex_dev.ctm.f);
+        const py_max = @max(ex_dev.ctm.f, ex_dev.ctm.d + ex_dev.ctm.f);
+        for (0..dh) |i| {
+            const dy: f64 = @floatFromInt(ex_dev.dev.y0 + @as(i32, @intCast(i)));
+            const y0 = @max(dy, py_min);
+            const y1 = @min(dy + 1.0, py_max);
+            cov_y[i] = @max(0.0, y1 - y0);
+        }
+    }
+    const acc_f: []f64 = if (is_exact) try gpa.alloc(f64, dw * dh * 3) else &.{};
+    defer if (acc_f.len > 0) gpa.free(acc_f);
+    if (acc_f.len > 0 and !heap.freshZero(gpa, acc_f.len * @sizeOf(f64))) @memset(acc_f, 0);
     // Cuando la caja cabe en u16 (fx*fy <= 257 => suma <= 65535) y el formato es RGB8, guardar el
     // acumulador global en 3×u16 por píxel reducido (37,5 % de memoria frente a 4×u32).
-    const use_acc16 = conv.fast == .rgb8 and fx *| fy <= 257;
-    const acc: []u32 = if (use_acc16) &.{} else try gpa.alloc(u32, w2 * h2 * 4);
+    const use_acc16 = !is_exact and conv.fast == .rgb8 and fx *| fy <= 257;
+    const acc: []u32 = if (is_exact or use_acc16) &.{} else try gpa.alloc(u32, w2 * h2 * 4);
     defer if (acc.len > 0) gpa.free(acc);
     if (acc.len > 0 and !heap.freshZero(gpa, acc.len * @sizeOf(u32))) @memset(acc, 0);
     const acc16: []u16 = if (use_acc16) try gpa.alloc(u16, w2 * h2 * 3) else &.{};
@@ -3505,6 +3699,7 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
     const Worker = struct {
         col: []u16 = &.{}, // RGB8: sumas por byte de lo pendiente
         local: []u32 = &.{}, // acumulador de una fila reducida
+        local_f: []f64 = &.{}, // modo exacto a dispositivo: acumulador f64 de una fila destino
         oy: usize = 0,
         nr: usize = 0, // tramos sumados en col (en u16 caben 257)
         nbytes: usize = 0, // bytes RGB8 sumados en esta fila reducida
@@ -3526,6 +3721,11 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         conv: *const Converter,
         acc: []u32,
         acc16: []u16,
+        acc_f: []f64,
+        xbins: []const ExactBin,
+        ex_dev: ExactDev,
+        dw: usize,
+        is_exact: bool,
         oy_bytes: []usize, // RGB8: bytes recibidos por fila reducida
         w: usize,
         h: usize,
@@ -3623,7 +3823,7 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
             var b = bytes_in[0..@min(bytes_in.len, total - offset)];
             _ = sk.received.fetchAdd(b.len, .monotonic);
             var off = offset;
-            if (!sk.is_png and !sk.is_tiff and sk.conv.fast == .rgb8) {
+            if (!sk.is_png and !sk.is_tiff and !sk.is_exact and sk.conv.fast == .rgb8) {
                 const st = sk.state(wi) orelse return;
                 while (b.len > 0) {
                     const at = off % sk.row_bytes;
@@ -3672,7 +3872,7 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
             const nfull = b.len / st_stride;
             if (nfull > 0) {
                 const y0 = off / st_stride;
-                if (sk.is_png or sk.is_tiff) {
+                if (sk.is_png or sk.is_tiff or sk.is_exact) {
                     for (0..nfull) |i| {
                         sk.deliverStreamRow(wi, st, y0 + i, b[i * st_stride ..][0..st_stride]);
                     }
@@ -3711,18 +3911,22 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         }
 
         fn initWorker(sk: *@This(), st: *Worker) !void {
-            const local = try sk.gpa.alloc(u32, sk.w2 * 4);
-            errdefer sk.gpa.free(local);
+            const local: []u32 = if (sk.is_exact) &.{} else try sk.gpa.alloc(u32, sk.w2 * 4);
+            errdefer if (local.len > 0) sk.gpa.free(local);
+            const local_f: []f64 = if (sk.is_exact) try sk.gpa.alloc(f64, sk.dw * 3) else &.{};
+            errdefer if (local_f.len > 0) sk.gpa.free(local_f);
             const col: []u16 = if (sk.conv.fast == .rgb8) try sk.gpa.alloc(u16, sk.row_bytes) else &.{};
             errdefer if (col.len > 0) sk.gpa.free(col);
-            const part_buf: []u8 = if (sk.is_png or sk.is_tiff or sk.conv.fast != .rgb8) try sk.gpa.alloc(u8, sk.stride) else &.{};
+            const part_buf: []u8 = if (sk.is_png or sk.is_tiff or sk.is_exact or sk.conv.fast != .rgb8) try sk.gpa.alloc(u8, sk.stride) else &.{};
             errdefer if (part_buf.len > 0) sk.gpa.free(part_buf);
             const unfilt: []u8 = if (sk.is_png or sk.is_tiff) try sk.gpa.alloc(u8, sk.row_bytes) else &.{};
             errdefer if (unfilt.len > 0) sk.gpa.free(unfilt);
             const prev: []u8 = if (sk.is_png) try sk.gpa.alloc(u8, sk.row_bytes) else &.{};
-            @memset(local, 0);
+            if (local.len > 0) @memset(local, 0);
+            if (local_f.len > 0) @memset(local_f, 0);
             if (col.len > 0) @memset(col, 0);
             st.local = local;
+            st.local_f = local_f;
             st.col = col;
             st.part_buf = part_buf;
             st.unfilt = unfilt;
@@ -3744,6 +3948,53 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
 
         /// Fila ya sin predictor: acumula en RGB8 o convierte en general.
         fn emitUnfiltered(sk: *@This(), wi: usize, st: *Worker, y: usize, row: []const u8) void {
+            if (sk.is_exact) {
+                const hf: f64 = @floatFromInt(sk.h);
+                const ya = sk.ex_dev.ctm.d * (1.0 - @as(f64, @floatFromInt(y + 1)) / hf) + sk.ex_dev.ctm.f;
+                const yb = sk.ex_dev.ctm.d * (1.0 - @as(f64, @floatFromInt(y)) / hf) + sk.ex_dev.ctm.f;
+                const p0 = @min(ya, yb);
+                const p1 = @max(ya, yb);
+                const dev = sk.ex_dev.dev;
+                if (p1 <= @as(f64, @floatFromInt(dev.y0)) or p0 >= @as(f64, @floatFromInt(dev.y1))) return;
+                const dy0_i: i32 = @intFromFloat(@floor(p0));
+                const corte: f64 = @floatFromInt(dy0_i + 1);
+                if (p1 <= corte) {
+                    if (dy0_i < dev.y0 or dy0_i >= dev.y1) return;
+                    const oy: usize = @intCast(dy0_i - dev.y0);
+                    if (st.any and oy != st.oy) sk.flushWorker(st);
+                    st.oy = oy;
+                    st.any = true;
+                    if (st.nr == 257) {
+                        exactReduceCol16(sk.xbins, st.local_f, st.col);
+                        @memset(st.col, 0);
+                        st.nr = 0;
+                    }
+                    addRow(st.col, row);
+                    st.nr += 1;
+                } else {
+                    if (st.any) sk.flushWorker(st);
+                    const span = p1 - p0;
+                    const w0 = if (span > 0) (corte - p0) / span else 1.0;
+                    const w1 = 1.0 - w0;
+                    exactReduceRowU8(sk.xbins, st.local_f, row);
+                    {
+                        sk.mu.lock();
+                        defer sk.mu.unlock();
+                        if (dy0_i >= dev.y0 and dy0_i < dev.y1) {
+                            const oy0: usize = @intCast(dy0_i - dev.y0);
+                            const dst0 = sk.acc_f[oy0 * sk.dw * 3 ..][0 .. sk.dw * 3];
+                            for (dst0, st.local_f) |*dv, lv| dv.* += lv * w0;
+                        }
+                        if (dy0_i + 1 >= dev.y0 and dy0_i + 1 < dev.y1) {
+                            const oy1: usize = @intCast(dy0_i + 1 - dev.y0);
+                            const dst1 = sk.acc_f[oy1 * sk.dw * 3 ..][0 .. sk.dw * 3];
+                            for (dst1, st.local_f) |*dv, lv| dv.* += lv * w1;
+                        }
+                    }
+                    @memset(st.local_f, 0);
+                }
+                return;
+            }
             if (sk.conv.fast == .rgb8) {
                 sk.addSeg(st, y, 0, row);
             } else {
@@ -3933,6 +4184,22 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         /// Vuelca lo pendiente del hilo en el acumulador global.
         fn flushWorker(sk: *@This(), st: *Worker) void {
             if (!st.any) return;
+            if (sk.is_exact) {
+                if (st.nr > 0) {
+                    exactReduceCol16(sk.xbins, st.local_f, st.col);
+                    @memset(st.col, 0);
+                    st.nr = 0;
+                }
+                {
+                    sk.mu.lock();
+                    defer sk.mu.unlock();
+                    const dst = sk.acc_f[st.oy * sk.dw * 3 ..][0 .. sk.dw * 3];
+                    for (dst, st.local_f) |*dv, lv| dv.* += lv;
+                }
+                @memset(st.local_f, 0);
+                st.any = false;
+                return;
+            }
             if (st.nr > 0) {
                 colsRgb8(st.local, st.col, sk.w, sk.fx);
                 @memset(st.col, 0);
@@ -3987,15 +4254,16 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         for (workers) |wk| {
             gpa.free(wk.col);
             gpa.free(wk.local);
+            gpa.free(wk.local_f);
             gpa.free(wk.prev);
             gpa.free(wk.unfilt);
             gpa.free(wk.part_buf);
         }
         gpa.free(workers);
     }
-    const oy_bytes = try gpa.alloc(usize, h2);
-    defer gpa.free(oy_bytes);
-    @memset(oy_bytes, 0);
+    const oy_bytes: []usize = if (is_exact) &.{} else try gpa.alloc(usize, h2);
+    defer if (oy_bytes.len > 0) gpa.free(oy_bytes);
+    if (oy_bytes.len > 0) @memset(oy_bytes, 0);
     const reset_bits: []std.atomic.Value(u64) = if (is_png) try gpa.alloc(std.atomic.Value(u64), (h + 63) / 64) else &.{};
     defer if (reset_bits.len > 0) gpa.free(reset_bits);
     for (reset_bits) |*rb| rb.* = .init(0);
@@ -4004,6 +4272,11 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         .conv = &conv,
         .acc = acc,
         .acc16 = acc16,
+        .acc_f = acc_f,
+        .xbins = xbins,
+        .ex_dev = ex_dev,
+        .dw = dw,
+        .is_exact = is_exact,
         .oy_bytes = oy_bytes,
         .w = w,
         .h = h,
@@ -4079,6 +4352,43 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
     for (workers) |*wk| sink.flushWorker(wk);
     sink.freeTmp();
     if (sink.failed.load(.acquire)) return error.OutOfMemory;
+    if (is_exact) {
+        if (sink.received.load(.monotonic) < total_bytes) return null;
+        const out = try gpa.alloc(u8, dw * dh * 4);
+        errdefer gpa.free(out);
+        const inv_scale = (@abs(ex_dev.ctm.a) / @as(f64, @floatFromInt(w))) * (@abs(ex_dev.ctm.d) / @as(f64, @floatFromInt(h)));
+        const ExFin = struct {
+            acc_f: []const f64,
+            xbins: []const ExactBin,
+            cov_y: []const f64,
+            out: []u8,
+            dw: usize,
+            inv_scale: f64,
+            fn run(j: *const @This(), i: usize) void {
+                const cy = j.cov_y[i];
+                const a_row = j.acc_f[i * j.dw * 3 ..][0 .. j.dw * 3];
+                const o_row = j.out[i * j.dw * 4 ..][0 .. j.dw * 4];
+                for (0..j.dw) |x| {
+                    const af = j.xbins[x].cov * cy;
+                    const a8: u8 = @intFromFloat(std.math.clamp(af * 255.0 + 0.5, 0.0, 255.0));
+                    const o = o_row[x * 4 ..][0..4];
+                    if (a8 == 0) {
+                        o.* = .{ 0, 0, 0, 0 };
+                    } else {
+                        inline for (0..3) |k| {
+                            const v = a_row[x * 3 + k] * j.inv_scale;
+                            const u: u8 = @intFromFloat(std.math.clamp(v + 0.5, 0.0, 255.0));
+                            o[k] = @min(a8, u);
+                        }
+                        o[3] = a8;
+                    }
+                }
+            }
+        };
+        const ex_fin = ExFin{ .acc_f = acc_f, .xbins = xbins, .cov_y = cov_y, .out = out, .dw = dw, .inv_scale = inv_scale };
+        parallel.forEach(dh, &ex_fin, ExFin.run);
+        return .{ .w = dw, .h = dh, .px = out, .opaque_all = false };
+    }
     if (conv.fast == .rgb8 and acc.len > 0) {
         // alfa: 255 por píxel de las filas recibidas
         for (0..h2) |oy| {

@@ -50,7 +50,7 @@ pub fn analyze(gpa: std.mem.Allocator, code: []const ps.Ins, segs: []const ps.Se
             if (seen[s.id] == 0) {
                 seen[s.id] = 1;
                 for (code[lo..s.end]) |ins| switch (ins.op) {
-                    .not, .ge, .le => any = true,
+                    .not, .not_boolean, .ge, .le => any = true,
                     else => {},
                 };
             }
@@ -202,8 +202,9 @@ const Eval = struct {
                 .@"and", .@"or", .xor => e.isBool(n.a) and e.isBool(n.b),
                 else => false,
             },
-            .un => n.op == .not and e.isBool(n.a),
-            .konst => n.val == 0 or n.val == 1,
+            .un => n.op == .not_boolean,
+            .konst => n.op == .true,
+            .sel => e.isBool(n.b) and e.isBool(n.c),
             else => false,
         };
     }
@@ -211,7 +212,7 @@ const Eval = struct {
     /// Añade a `lim` lo que se deduce de que `id` sea cierto o falso. false: contradicción.
     fn assume(e: *const Eval, r: []const Rng, lim: []Rng, id: u32, val: bool) bool {
         const n = e.nodes[id];
-        if (n.kind == .un and n.op == .not and e.isBool(n.a)) return e.assume(r, lim, n.a, !val);
+        if (n.kind == .un and n.op == .not_boolean) return e.assume(r, lim, n.a, !val);
         if (n.kind != .bin) return true;
         switch (n.op) {
             .@"and" => return !(val and e.isBool(id)) or (e.assume(r, lim, n.a, true) and e.assume(r, lim, n.b, true)),

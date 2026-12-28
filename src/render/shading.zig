@@ -612,14 +612,34 @@ pub const Inst = struct {
         var sh_inv_ok = false;
         if (sh.kind == 1) {
             const sm = sh.matrix;
-            const dt = sm.a * sm.d - sm.b * sm.c;
             const cdet = ctm.det();
-            if (dt != 0 and std.math.isFinite(dt) and cdet != 0 and std.math.isFinite(cdet)) {
-                sh_inv2 = .{ sm.d / dt, -sm.b / dt, -sm.c / dt, sm.a / dt };
-                sh_inv_ok = true;
+            if (cdet != 0 and std.math.isFinite(cdet)) {
+                if (sm.b == 0 and sm.c == 0) {
+                    if (sm.a != 0 and sm.d != 0 and std.math.isFinite(sm.a) and std.math.isFinite(sm.d)) {
+                        sh_inv2 = .{ 1.0 / sm.a, 0, 0, 1.0 / sm.d };
+                        sh_inv_ok = true;
+                    }
+                } else if (sm.a == 0 and sm.d == 0) {
+                    if (sm.b != 0 and sm.c != 0 and std.math.isFinite(sm.b) and std.math.isFinite(sm.c)) {
+                        sh_inv2 = .{ 0, 1.0 / sm.c, 1.0 / sm.b, 0 };
+                        sh_inv_ok = true;
+                    }
+                } else {
+                    const dt = sm.a * sm.d - sm.b * sm.c;
+                    if (dt != 0 and std.math.isFinite(dt)) {
+                        sh_inv2 = .{ sm.d / dt, -sm.b / dt, -sm.c / dt, sm.a / dt };
+                        sh_inv_ok = true;
+                    }
+                }
             }
         }
-        const exact_page = sh_inv_ok and r.page_exact_ok and std.meta.eql(ctm, r.page_ctm);
+        const ctm_near_page = @abs(ctm.a - r.page_ctm.a) <= 1e-11 * @max(1.0, @abs(r.page_ctm.a)) and
+            @abs(ctm.b - r.page_ctm.b) <= 1e-11 * @max(1.0, @abs(r.page_ctm.b)) and
+            @abs(ctm.c - r.page_ctm.c) <= 1e-11 * @max(1.0, @abs(r.page_ctm.c)) and
+            @abs(ctm.d - r.page_ctm.d) <= 1e-11 * @max(1.0, @abs(r.page_ctm.d)) and
+            @abs(ctm.e - r.page_ctm.e) <= 1e-11 * @max(1.0, @abs(r.page_ctm.e)) and
+            @abs(ctm.f - r.page_ctm.f) <= 1e-11 * @max(1.0, @abs(r.page_ctm.f));
+        const exact_page = sh_inv_ok and r.page_exact_ok and ctm_near_page;
         var inst = Inst{
             .sh = sh,
             .inv = full.invert() orelse Matrix{ .a = 0, .d = 0 },
@@ -813,7 +833,12 @@ pub const Inst = struct {
                 const dx = c[2] - c[0];
                 const dy = c[3] - c[1];
                 const den = dx * dx + dy * dy;
-                const inv_den = if (den > 0 and std.math.isFinite(den)) 1.0 / den else 0.0;
+                // ISO 32000-1 §8.7.4.5.3: si ambos puntos coinciden, el sombreado axial no pinta nada.
+                if (!(den > 0) or !std.math.isFinite(den)) {
+                    @memset(out, .{ 0, 0, 0, 0 });
+                    return;
+                }
+                const inv_den = 1.0 / den;
                 const m = inst.inv;
                 // s(x) = s0 + (x - x0) * ds (lineal en x: 8 píxeles a la vez con SIMD)
                 const px0 = @as(f64, @floatFromInt(x0)) + 0.5;

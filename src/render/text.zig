@@ -1511,8 +1511,12 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
     if (!(det > 0) or !std.math.isFinite(det)) return;
     const em = @sqrt(@abs(trm.det()));
     // glifo diminuto: se reparte su tinta
-    const fill_mode = c.gs.tr == 0 or c.gs.tr == 2 or c.gs.tr == 4 or c.gs.tr == 6;
-    if (em < 3.0 and fill_mode and c.gs.fill.cs.* != .pattern) {
+    const fill_none = c.gs.fill.cs.* == .sep and c.gs.fill.cs.sep.none;
+    const stroke_none = c.gs.stroke.cs.* == .sep and c.gs.stroke.cs.sep.none;
+    const fill_mode = (c.gs.tr == 0 or c.gs.tr == 2 or c.gs.tr == 4 or c.gs.tr == 6) and !fill_none;
+    const stroke_mode = (c.gs.tr == 1 or c.gs.tr == 2 or c.gs.tr == 5 or c.gs.tr == 6) and !stroke_none;
+    if (!fill_mode and !stroke_mode) return;
+    if (em < 3.0 and fill_mode and !stroke_mode and c.gs.fill.cs.* != .pattern) {
         ensureMeasured(g);
         const p = m.apply(g.cx, g.cy);
         const area = g.ink * det;
@@ -1520,7 +1524,7 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
         return;
     }
     // relleno y trazo con transparencia: un solo objeto
-    if ((c.gs.tr == 2 or c.gs.tr == 6) and knockout.oneObject(c)) return knockout.glyph(c, f, gid, &g.path, m, trm);
+    if (fill_mode and stroke_mode and knockout.oneObject(c)) return knockout.glyph(c, f, gid, &g.path, m, trm);
     if (c.r.splatPending()) c.flushSplats();
     const r = c.r;
     if (fill_mode) {
@@ -1546,7 +1550,7 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
             try c.fillEdges(&edges, .nonzero, &c.gs.fill, c.gs.ca);
         }
     }
-    if (c.gs.tr == 1 or c.gs.tr == 2 or c.gs.tr == 5 or c.gs.tr == 6) {
+    if (stroke_mode) {
         const can_cache_s = em <= 224.0 and c.gs.dash.len == 0 and c.gs.stroke.cs.* != .pattern and r.ss == 1 and !r.avg_all and
             !c.center_mode and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and
             c.dst.fdata == null and c.gs.cvx == null;

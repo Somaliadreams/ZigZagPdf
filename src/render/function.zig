@@ -125,17 +125,22 @@ pub const Function = struct {
 };
 
 fn evalSampled(f: *const Function, s: anytype, x: []const f64, out: []f64) void {
-    // interpolación multilineal (2^m vecinos)
-    var e: [MAX_IO]f64 = undefined;
+    // interpolación multilineal exacta sobre las dimensiones con parte fraccionaria > 0
+    // (soporta hasta 16 dimensiones fraccionarias simultáneas, p. ej. DeviceN de 13 tintas,
+    // y evita visitar esquinas de peso 0).
     var ib: [MAX_IO]usize = undefined;
     var fr: [MAX_IO]f64 = undefined;
+    var strides: [MAX_IO]usize = undefined;
+    var base_idx: usize = 0;
+    var cur_stride: usize = 1;
+    var act: [MAX_IO]usize = undefined;
+    var n_act: usize = 0;
     for (0..f.m) |i| {
         const d0 = f.domain[2 * i];
         const d1 = f.domain[2 * i + 1];
         const sz: f64 = @floatFromInt(s.size[i]);
         var v = if (d1 != d0) s.encode[2 * i] + (x[i] - d0) * (s.encode[2 * i + 1] - s.encode[2 * i]) / (d1 - d0) else s.encode[2 * i];
         v = if (std.math.isNan(v)) 0 else std.math.clamp(v, 0, sz - 1);
-        e[i] = v;
         const fl = @floor(v);
         ib[i] = @intFromFloat(fl);
         fr[i] = v - fl;
@@ -143,25 +148,38 @@ fn evalSampled(f: *const Function, s: anytype, x: []const f64, out: []f64) void 
             ib[i] = s.size[i] - 1;
             fr[i] = 0;
         }
+        strides[i] = cur_stride;
+        base_idx += ib[i] * cur_stride;
+        cur_stride *= s.size[i];
+        if (fr[i] > 0) {
+            act[n_act] = i;
+            n_act += 1;
+        }
     }
     var acc: [MAX_IO]f64 = [_]f64{0} ** MAX_IO;
-    const corners: usize = @as(usize, 1) << @intCast(@min(f.m, 12));
+    // Tope de 16 dimensiones activas simultáneas (65 536 esquinas máx) para proteger contra hostiles de m=32.
+    const k_act = @min(n_act, 16);
+    if (n_act > k_act) {
+        // Las dimensiones sobrantes se redondean al vecino más cercano
+        for (act[k_act..n_act]) |di| {
+            if (fr[di] >= 0.5) base_idx += strides[di];
+        }
+    }
+    const corners: usize = @as(usize, 1) << @intCast(k_act);
     for (0..corners) |cmask| {
         var w: f64 = 1;
-        var idx: usize = 0;
-        var stride: usize = 1;
-        var skip = false;
-        for (0..f.m) |i| {
-            const bit = (cmask >> @intCast(i)) & 1;
-            if (bit == 1 and fr[i] == 0) {
-                skip = true;
-                break;
+        var idx: usize = base_idx;
+        for (0..k_act) |ai| {
+            const di = act[ai];
+            const bit = (cmask >> @intCast(ai)) & 1;
+            if (bit == 1) {
+                w *= fr[di];
+                idx += strides[di];
+            } else {
+                w *= 1.0 - fr[di];
             }
-            w *= if (bit == 1) fr[i] else 1 - fr[i];
-            idx += (ib[i] + bit) * stride;
-            stride *= s.size[i];
         }
-        if (skip or w == 0) continue;
+        if (w == 0) continue;
         for (0..f.n) |j| acc[j] += w * s.samples[idx * f.n + j];
     }
     for (0..f.n) |j| out[j] = s.decode[2 * j] + acc[j] * (s.decode[2 * j + 1] - s.decode[2 * j]);
@@ -384,4 +402,43 @@ test "stitching grande usa búsqueda binaria exacta" {
     }
     st.eval(&.{bounds[31]}, &out);
     try std.testing.expectApproxEqAbs(@as(f64, 32.0), out[0], 1e-9);
+}
+
+test "funcion muestreada de 13 entradas interpola sin descartar dimensiones" {
+    const gpa = std.testing.allocator;
+    const M = 13;
+    const total: usize = 1 << M;
+    const samples = try gpa.alloc(f32, total);
+    defer gpa.free(samples);
+    for (0..total) |idx| {
+        // valor igual a la suma de bits 0 y 12 (normalizado en 0..1)
+        const b0: f32 = @floatFromInt(idx & 1);
+        const b12: f32 = @floatFromInt((idx >> 12) & 1);
+        samples[idx] = (b0 + b12) * 0.5;
+    }
+    var f = Function{
+        .m = M,
+        .n = 1,
+        .kind = .{ .sampled = .{
+            .size = [_]usize{2} ** MAX_IO,
+            .bps = 8,
+            .encode = [_]f64{0} ** (2 * MAX_IO),
+            .decode = [_]f64{0} ** (2 * MAX_IO),
+            .samples = samples,
+        } },
+    };
+    for (0..M) |i| {
+        f.domain[2 * i] = 0;
+        f.domain[2 * i + 1] = 1;
+        f.kind.sampled.encode[2 * i] = 0;
+        f.kind.sampled.encode[2 * i + 1] = 1;
+    }
+    f.kind.sampled.decode[0] = 0;
+    f.kind.sampled.decode[1] = 1;
+    var in = [_]f64{0} ** M;
+    in[0] = 0.5;
+    in[12] = 1.0;
+    var out = [_]f64{0};
+    f.eval(&in, &out);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), out[0], 1e-6);
 }

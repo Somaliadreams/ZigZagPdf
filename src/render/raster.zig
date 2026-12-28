@@ -94,6 +94,8 @@ pub const Edges = struct {
     maxy: f32 = -std.math.inf(f32),
     subpaths: u32 = 0,
     abs_area: f64 = 0, // suma de |área| de cada subpath (px²)
+    pos_area: f64 = 0, // suma de áreas de subpaths con signo > 0 (px²)
+    neg_area: f64 = 0, // suma de |áreas| de subpaths con signo < 0 (px²)
     perim: f64 = 0, // suma de perímetros (px)
 
     pub fn reset(e: *Edges) void {
@@ -104,6 +106,8 @@ pub const Edges = struct {
         e.maxy = -std.math.inf(f32);
         e.subpaths = 0;
         e.abs_area = 0;
+        e.pos_area = 0;
+        e.neg_area = 0;
         e.perim = 0;
     }
     pub fn deinit(e: *Edges, gpa: std.mem.Allocator) void {
@@ -121,6 +125,9 @@ pub const Edges = struct {
         if (e.perim <= 0) return false;
         const mean_w = 2.0 * e.abs_area / e.perim;
         const box = @as(f64, e.maxx - e.minx) * @as(f64, e.maxy - e.miny);
+        // Piezas adyacentes con orientaciones opuestas en un solo path (p. ej. teselado/ajedrez):
+        // sumar áreas con signo cancelaría la cobertura en las juntas; solape evalúa el winding exacto.
+        if (e.subpaths >= 32 and @min(e.pos_area, e.neg_area) > 0.1 * e.abs_area and box > 0 and e.perim > 0.15 * box and e.perim < 1e8) return true;
         if (e.subpaths >= 1000 or e.lines.items.len >= 4000) {
             if (mean_w < 0.5) return true;
             return e.perim > 0.7 * box and e.perim < 1e8;
@@ -328,7 +335,9 @@ pub const EdgeBuilder = struct {
     pub fn closeSub(b: *EdgeBuilder) !void {
         if (!b.open) return;
         if (b.cx != b.sx or b.cy != b.sy) try b.addLine(b.cx, b.cy, b.sx, b.sy);
-        b.e.abs_area += @abs(b.area) * 0.5;
+        const a_sub = b.area * 0.5;
+        if (a_sub > 0) b.e.pos_area += a_sub else b.e.neg_area -= a_sub;
+        b.e.abs_area += @abs(a_sub);
         b.e.subpaths += 1;
         b.cx = b.sx;
         b.cy = b.sy;
@@ -1479,6 +1488,8 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
                 }
                 out.subpaths +|= e.subpaths;
                 out.abs_area += e.abs_area;
+                out.pos_area += e.pos_area;
+                out.neg_area += e.neg_area;
                 out.perim += e.perim;
             }
             return ink;
@@ -2496,6 +2507,8 @@ pub fn clipHalfPlanes(gpa: std.mem.Allocator, src: *const Edges, planes: []const
     dst.reset();
     dst.subpaths = src.subpaths;
     dst.abs_area = src.abs_area;
+    dst.pos_area = src.pos_area;
+    dst.neg_area = src.neg_area;
     dst.perim = src.perim;
     const Seg = [4]f64;
     var stack: [64]struct { s: Seg, k: usize } = undefined;
@@ -2776,4 +2789,36 @@ test "raster: DirStats distingue trama paralela de cuadrícula cruzada" {
         grid.addSeg(0, 100);
     }
     try std.testing.expect(!grid.isHatch());
+}
+
+test "raster: isThinCloud detecta teselado de orientaciones opuestas con >1000 subpaths" {
+    const gpa = std.testing.allocator;
+    var e = Edges{};
+    defer e.deinit(gpa);
+    // 1600 cuadrados pegados (40x40 de 5x5 px) alternando orientacion positiva y negativa
+    var p = Path{};
+    defer p.deinit(gpa);
+    for (0..40) |iy| {
+        for (0..40) |ix| {
+            const x0: f64 = @floatFromInt(ix * 5);
+            const y0: f64 = @floatFromInt(iy * 5);
+            if ((ix + iy) % 2 == 0) {
+                try p.moveTo(gpa, x0, y0);
+                try p.lineTo(gpa, x0 + 5, y0);
+                try p.lineTo(gpa, x0 + 5, y0 + 5);
+                try p.lineTo(gpa, x0, y0 + 5);
+                try p.close(gpa);
+            } else {
+                try p.moveTo(gpa, x0, y0);
+                try p.lineTo(gpa, x0, y0 + 5);
+                try p.lineTo(gpa, x0 + 5, y0 + 5);
+                try p.lineTo(gpa, x0 + 5, y0);
+                try p.close(gpa);
+            }
+        }
+    }
+    try flattenPath(gpa, &p, .{}, &e);
+    try std.testing.expect(e.subpaths == 1600);
+    try std.testing.expect(e.pos_area > 0 and e.neg_area > 0);
+    try std.testing.expect(e.isThinCloud());
 }

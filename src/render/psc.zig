@@ -109,13 +109,20 @@ const Builder = struct {
         return b.intern(.{ .kind = .konst, .val = v });
     }
 
+    fn konstBool(b: *Builder, v: bool) Err!u32 {
+        return b.intern(.{ .kind = .konst, .op = .true, .val = if (v) 1 else 0 });
+    }
+
     fn isK(b: *Builder, id: u32) ?f64 {
         const n = b.nodes.items[id];
         return if (n.kind == .konst) n.val else null;
     }
 
-    fn un(b: *Builder, op: Op, a: u32) Err!u32 {
-        if (b.isK(a)) |va| return b.konst(ps.op1(op, va));
+    fn un(b: *Builder, op_in: Op, a: u32) Err!u32 {
+        const op: Op = if (op_in == .not and b.isBool(a)) .not_boolean else op_in;
+        if (b.isK(a)) |va| {
+            return if (op == .not_boolean) b.konstBool(va == 0) else b.konst(ps.op1(op, va));
+        }
         if (op == .cvr) return a;
         const n = b.nodes.items[a];
         switch (op) {
@@ -141,8 +148,8 @@ const Builder = struct {
                 if (n.op == .abs) return a;
                 if (n.op == .neg) return b.un(.abs, n.a);
             },
-            .not => {
-                if (n.kind == .un and n.op == .not and b.isBool(n.a)) return n.a;
+            .not_boolean => {
+                if (n.kind == .un and n.op == .not_boolean) return n.a;
                 if (n.kind == .bin) switch (n.op) {
                     .eq => return b.bin(.ne, n.a, n.b),
                     .ne => return b.bin(.eq, n.a, n.b),
@@ -160,17 +167,18 @@ const Builder = struct {
         return if (b.zeros) |z| z.interchangeable() else false;
     }
 
-    /// ¿Vale siempre 0 o 1?
+    /// ¿Es un booleano de PostScript (true/false, comparación o combinación lógica de booleanos)?
     fn isBool(b: *const Builder, id: u32) bool {
         const n = b.nodes.items[id];
         return switch (n.kind) {
-            .konst => n.val == 0 or n.val == 1,
-            .un => n.op == .not and b.isBool(n.a),
+            .konst => n.op == .true,
+            .un => n.op == .not_boolean,
             .bin => switch (n.op) {
                 .lt, .le, .eq, .ne => true,
                 .@"and", .@"or", .xor => b.isBool(n.a) and b.isBool(n.b),
                 else => false,
             },
+            .sel => b.isBool(n.b) and b.isBool(n.c),
             else => false,
         };
     }
@@ -185,7 +193,15 @@ const Builder = struct {
         var op = op0;
         var x = a0;
         var y = b0;
-        if (b.isK(x)) |vx| if (b.isK(y)) |vy| return b.konst(ps.op2(op, vx, vy));
+        if (b.isK(x)) |vx| if (b.isK(y)) |vy| {
+            const rv = ps.op2(op, vx, vy);
+            const res_bool = switch (op) {
+                .eq, .ne, .gt, .ge, .lt, .le => true,
+                .@"and", .@"or", .xor => b.isBool(x) and b.isBool(y),
+                else => false,
+            };
+            return if (res_bool) b.konstBool(rv != 0) else b.konst(rv);
+        };
         switch (op) {
             .gt => {
                 op = .lt;
@@ -249,7 +265,7 @@ const Builder = struct {
         if (b.isK(c)) |v| return if (v != 0) t else e;
         // condiciones sin negar: con las ramas cambiadas es la misma selección
         const n = b.nodes.items[c];
-        if (n.kind == .un and n.op == .not and b.isBool(n.a)) return b.sel(n.a, e, t);
+        if (n.kind == .un and n.op == .not_boolean) return b.sel(n.a, e, t);
         if (n.kind == .bin) switch (n.op) {
             .ne => return b.sel(try b.bin(.eq, n.a, n.b), e, t),
             .le => if (b.nonan) return b.sel(try b.bin(.lt, n.b, n.a), e, t),
@@ -297,7 +313,15 @@ const Builder = struct {
                     pc = end;
                     continue;
                 },
-                .jmp, .@"if", .ifelse, .true, .false => return error.Unsupported,
+                .true => {
+                    if (st.items.len >= MAX_STACK) return error.Unsupported;
+                    try st.append(gpa, try b.konstBool(true));
+                },
+                .false => {
+                    if (st.items.len >= MAX_STACK) return error.Unsupported;
+                    try st.append(gpa, try b.konstBool(false));
+                },
+                .jmp, .@"if", .ifelse => return error.Unsupported,
                 .dup => {
                     const n = st.items.len;
                     if (n < 1 or n >= MAX_STACK) return error.Unsupported;
@@ -1006,6 +1030,7 @@ pub fn rangeOf(nodes: []const Node, rg: []const Rng, id: usize, dom: ?[]const f6
             const a = rg[n.a];
             switch (n.op) {
                 .not => return RBITS,
+                .not_boolean => return mk(0, 1, true, false),
                 .abs => {
                     if (!a.fin) return .{};
                     const m = @max(@abs(a.lo), @abs(a.hi));

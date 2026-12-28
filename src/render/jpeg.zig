@@ -1222,16 +1222,18 @@ pub fn decode(gpa: std.mem.Allocator, data: []const u8) !Image {
 
 /// Decodifica JPEG con reducción opcional 1/(2^reduce) (0=1:1, 1=1/2, 2=1/4, 3=1/8).
 pub fn decodeScaled(gpa: std.mem.Allocator, data: []const u8, reduce: u8) !Image {
-    return decodeScaledEx(gpa, data, reduce, false);
+    return decodeScaledOpt(gpa, data, reduce, false, null);
 }
 
 /// Igual que `decodeScaled`, pero cuando el JPEG tiene 3 componentes emite RGBA8 (alpha=255)
 /// directamente en un único búfer sin necesidad de copia ni conversión RGB->RGBA posterior.
 pub fn decodeScaledRgba(gpa: std.mem.Allocator, data: []const u8, reduce: u8) !Image {
-    return decodeScaledEx(gpa, data, reduce, true);
+    return decodeScaledOpt(gpa, data, reduce, true, null);
 }
 
-fn decodeScaledEx(gpa: std.mem.Allocator, data: []const u8, reduce: u8, want_rgba: bool) !Image {
+/// Decodifica JPEG permitiendo especificar `want_rgba` y `/ColorTransform` del diccionario `/DecodeParms`
+/// de PDF (ISO 32000-1 §7.4.8: 0 = sin conversión YCbCr/YCCK, 1 = con conversión, null = deducir).
+pub fn decodeScaledOpt(gpa: std.mem.Allocator, data: []const u8, reduce: u8, want_rgba: bool, color_transform: ?i32) !Image {
     if (data.len < 4 or data[0] != 0xFF or data[1] != 0xD8) return error.BadJpeg;
     var d = Dec{ .gpa = gpa, .scale_shift = @intCast(@min(reduce, 3)) };
     defer d.deinit();
@@ -1284,10 +1286,10 @@ fn decodeScaledEx(gpa: std.mem.Allocator, data: []const u8, reduce: u8, want_rgb
         }
     }
     if (!d.frame or scans == 0) return error.BadJpeg;
-    return output(&d, want_rgba);
+    return output(&d, want_rgba, color_transform);
 }
 
-fn output(d: *Dec, want_rgba: bool) !Image {
+fn output(d: *Dec, want_rgba: bool, color_transform: ?i32) !Image {
     const gpa = d.gpa;
     const sc: usize = @as(usize, 1) << d.scale_shift;
     const bs: usize = @as(usize, 8) >> d.scale_shift;
@@ -1325,8 +1327,11 @@ fn output(d: *Dec, want_rgba: bool) !Image {
     if (@as(u64, out_w) *| @as(u64, out_h) *| @as(u64, out_nc) > Dec.MAX_MEM_BYTES) return error.TooBig;
     const out = try gpa.alloc(u8, out_w * out_h * out_nc);
     errdefer gpa.free(out);
-    const ycc = (d.nc == 3 and (d.transform == 1 or (d.transform == -1 and !(d.comps[0].id == 'R' and d.comps[1].id == 'G' and d.comps[2].id == 'B')))) or
-        (d.nc == 4 and d.transform == 2);
+    const ycc = if (color_transform) |ct|
+        (ct != 0 and (d.nc == 3 or d.nc == 4))
+    else
+        ((d.nc == 3 and (d.transform == 1 or (d.transform == -1 and !(d.comps[0].id == 'R' and d.comps[1].id == 'G' and d.comps[2].id == 'B')))) or
+            (d.nc == 4 and d.transform == 2));
     const CJob = struct {
         d: *const Dec,
         out: []u8,

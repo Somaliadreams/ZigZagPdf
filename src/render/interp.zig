@@ -995,8 +995,8 @@ pub const MAX_PATTERNS: usize = 4096;
 pub const MAX_TILE_EVALS: usize = 65_536;
 pub const MAX_T3_GLYPHS: usize = 250_000;
 pub const MAX_Q_DEPTH: usize = 4096;
-pub const MAX_SMASKS: usize = 4096;
-pub const MAX_GROUP_PIX: usize = 4096;
+pub const MAX_SMASKS: usize = 32_768;
+pub const MAX_GROUP_PIX: usize = 32_768;
 const CONTENT_MEM_CAP: usize = 256 << 20;
 
 pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
@@ -1630,6 +1630,11 @@ pub const Renderer = struct {
     forms_left: usize = MAX_FORMS,
     /// Forms en profundidad >= 3 que se pueden dibujar aún en esta página (véase MAX_NESTED_FORMS)
     nested_forms_left: usize = MAX_NESTED_FORMS,
+    /// Presupuesto de píxeles pintados dentro de Forms en profundidad >= 3 (frena cadenas exponenciales con rellenos grandes)
+    nested_px_budget: usize = 64 << 20,
+    /// Presupuesto acumulado de píxeles en máscaras suaves y grupos intermedios por página
+    smask_px_budget: usize = 64 << 20,
+    group_px_budget: usize = 128 << 20,
     /// Patrones (texturas / medias nuevas) que se pueden construir aún en esta página
     patterns_left: usize = MAX_PATTERNS,
     /// Evaluaciones directas de contenido de mosaico restantes en esta página (corta DAGs exponenciales)
@@ -5241,9 +5246,9 @@ pub const Renderer = struct {
         var from_res = false;
         if (target == .name) {
             const nm = target.name;
-            if (std.mem.eql(u8, nm, "DeviceRGB") or std.mem.eql(u8, nm, "RGB")) return &color.rgb_cs;
-            if (std.mem.eql(u8, nm, "DeviceGray") or std.mem.eql(u8, nm, "G")) return &color.gray_cs;
-            if (std.mem.eql(u8, nm, "DeviceCMYK") or std.mem.eql(u8, nm, "CMYK")) return &color.cmyk_cs;
+            if (std.mem.eql(u8, nm, "DeviceRGB")) return &color.rgb_cs;
+            if (std.mem.eql(u8, nm, "DeviceGray")) return &color.gray_cs;
+            if (std.mem.eql(u8, nm, "DeviceCMYK")) return &color.cmyk_cs;
             if (res_cs) |d| {
                 if (d.get(nm)) |entry| {
                     target = entry;
@@ -5588,6 +5593,9 @@ pub const Renderer = struct {
         r.ops_count = 0;
         r.forms_left = MAX_FORMS;
         r.nested_forms_left = MAX_NESTED_FORMS;
+        r.nested_px_budget = @max(@as(usize, 64 << 20), rect.area() *| 64);
+        r.smask_px_budget = @max(@as(usize, 64 << 20), rect.area() *| 64);
+        r.group_px_budget = @max(@as(usize, 128 << 20), rect.area() *| 128);
         r.patterns_left = MAX_PATTERNS;
         r.tile_evals_left = MAX_TILE_EVALS;
         r.t3_left = MAX_T3_GLYPHS;
@@ -5871,7 +5879,7 @@ pub const Renderer = struct {
     /// (ISO 32000-1, 12.5.5). Un fallo en una no impide las demás. Las que no traen apariencia no
     /// se dibujan.
     pub fn drawAnnots(r: *Renderer, pix: *Pixmap, page: docm.PageInfo, m: Matrix) void {
-        const MAX_ANNOTS: usize = 4096;
+        const MAX_ANNOTS: usize = 65_536;
         const list = r.doc.getDictKey(page.dict, "Annots").getArray() orelse return;
         const n = @min(list.len, MAX_ANNOTS);
         for (list[0..n]) |ao| {
@@ -7243,6 +7251,7 @@ pub const Ctx = struct {
         if (fill != null and c.gs.fill.cs.* != .pattern) r.canvasReady(c.dst);
         if (!r.path.isEmpty()) {
             if (fill) |rule| fill_blk: {
+                if (c.gs.fill.cs.* == .sep and c.gs.fill.cs.sep.none) break :fill_blk;
                 if (c.onion != null) {
                     if (try c.onionFill(rule)) break :fill_blk;
                     try c.onionEnd();
@@ -7271,6 +7280,13 @@ pub const Ctx = struct {
                 c.flushSplats();
                 r.edges.reset();
                 if (r.path.asRect()) |ur| {
+                    if (r.depth >= 3) {
+                        const reg_b = c.gs.clip_box.intersect(c.dst.r);
+                        const pb = reg_b.intersect(IRect.fromRect(c.gs.ctm.transformRect(ur)));
+                        if (pb.isEmpty()) break :fill_blk;
+                        if (r.nested_px_budget == 0) break :fill_blk;
+                        r.nested_px_budget -|= pb.area();
+                    }
                     if (try c.fillSolidRect(ur, c.gs.ca)) break :fill_blk;
                     const reg = c.gs.clip_box.intersect(c.dst.r);
                     switch (rectCoverage(ur, c.gs.ctm, reg)) {
@@ -7323,6 +7339,7 @@ pub const Ctx = struct {
                 try c.fillEdges(&r.edges, rule, &c.gs.fill, c.gs.ca);
             }
             if (stroke) stroke_blk: {
+                if (c.gs.stroke.cs.* == .sep and c.gs.stroke.cs.sep.none) break :stroke_blk;
                 if (c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.gs.blend == .normal and
                     c.gs.cvx == null and c.gs.clip_pend == null and !c.hasSmask() and c.r.ss == 1 and c.r.rec == null and c.r.splat_dst == c.dst)
                 {
@@ -9765,6 +9782,12 @@ pub const Ctx = struct {
     pub fn fillWith(c: *Ctx, edges_in: *raster.Edges, rule_in: raster.FillRule, p: canvas.Paint, alpha: f64) !void {
         var region = c.gs.clip_box.intersect(c.dst.r);
         if (region.isEmpty()) return;
+        if (c.r.depth >= 3) {
+            const paint_box = region.intersect(edges_in.bbox());
+            if (paint_box.isEmpty()) return;
+            if (c.r.nested_px_budget == 0) return;
+            c.r.nested_px_budget -|= paint_box.area();
+        }
         // (construido en su sitio: devolverlo por valor copiaba los 8 KB en cada relleno)
         var sfa: std.heap.StackFallbackAllocator(8192) = undefined;
         sfa.fallback_allocator = c.r.gpa;
@@ -10356,6 +10379,8 @@ pub const Ctx = struct {
             ce.maxy = edges.maxy;
             ce.subpaths = edges.subpaths;
             ce.abs_area = edges.abs_area;
+            ce.pos_area = edges.pos_area;
+            ce.neg_area = edges.neg_area;
             ce.perim = edges.perim;
             cp.* = .{ .edges = ce, .rule = rule, .mode = mode, .region = region };
             c.gs.clip_pend = cp;
@@ -10720,6 +10745,7 @@ pub const Ctx = struct {
     fn paintShading(c: *Ctx, o: Obj) !void {
         if (c.ocHidden()) return;
         const sh = c.r.getShading(o) orelse return;
+        if (sh.cs.* == .sep and sh.cs.sep.none) return;
         var region = c.gs.clip_box.intersect(c.dst.r);
         if (sh.bbox) |bb| region = region.intersect(IRect.fromRect(c.gs.ctm.transformRect(bb)));
         dbg("sh tipo {d} region {d},{d}-{d},{d} m {d} {d} {d} {d} {d} {d} funcs {d}", .{ sh.kind, region.x0, region.y0, region.x1, region.y1, sh.matrix.a, sh.matrix.b, sh.matrix.c, sh.matrix.d, sh.matrix.e, sh.matrix.f, sh.funcs.len });
@@ -10786,7 +10812,7 @@ pub const Ctx = struct {
         if (r.depth > 48) return;
         if (r.forms_left == 0) return;
         if (r.depth >= 3) {
-            if (r.nested_forms_left == 0) return;
+            if (r.nested_forms_left == 0 or r.nested_px_budget == 0) return;
             r.nested_forms_left -= 1;
         }
         r.forms_left -= 1;
@@ -11183,8 +11209,9 @@ pub const Ctx = struct {
             try sub.onionEnd();
             return;
         }
-        if (r.group_pix_left == 0) return;
+        if (r.group_pix_left == 0 or r.group_px_budget == 0) return;
         r.group_pix_left -= 1;
+        r.group_px_budget -|= dev.area();
         const tpi = tnow();
         var gp = try r.borrowGroupPix(dev);
         profAdd(8, tnow() - tpi);
@@ -11562,8 +11589,9 @@ pub const Ctx = struct {
         const dev = IRect.fromRect(m.transformRect(bbox)).intersect(c.gs.clip_box).intersect(c.dst.r);
         if (dev.isEmpty()) return;
         if (r.alpha_only) {
-            if (r.group_pix_left == 0) return;
+            if (r.group_pix_left == 0 or r.group_px_budget == 0) return;
             r.group_pix_left -= 1;
+            r.group_px_budget -|= dev.area();
             var gp = try r.borrowGroupPix(dev);
             defer r.returnGroupPix(&gp.pix, gp.slot);
             try c.groupInto(&gp.pix, s, m, bbox, res, content_opt, pko);
@@ -11598,8 +11626,9 @@ pub const Ctx = struct {
             try sub.onionEnd();
             return;
         }
-        if (r.group_pix_left == 0) return;
+        if (r.group_pix_left == 0 or r.group_px_budget == 0) return;
         r.group_pix_left -= 1;
+        r.group_px_budget -|= dev.area();
         // se lee el lienzo: nada puede quedar aplazado
         try c.preDirect();
         c.recBad();
@@ -12478,6 +12507,8 @@ pub const Ctx = struct {
                 k.* = .{ .mask = mask };
                 return k;
             }
+            if (r.smask_px_budget == 0) return error.Bad;
+            r.smask_px_budget -|= work_reg.area();
             // (el lienzo, solo si hay que dibujar el grupo: la vía del sombreado no lo usa)
             var gp = try r.borrowGroupPix(work_reg);
             defer r.returnGroupPix(&gp.pix, gp.slot);
@@ -12513,6 +12544,13 @@ pub const Ctx = struct {
                 sub.gs.clip_box = work_reg;
                 r.depth += 1;
                 defer r.depth -= 1;
+                // ISO 32000-1 §11.6.5.2: la máscara suave evalúa su propio grupo independiente;
+                // puede volver a dibujar el mismo Form que se está enmascarando sin que sea bucle.
+                const old_nactive = r.nactive;
+                r.nactive = 0;
+                defer r.nactive = old_nactive;
+                const entered_sm = gs_.ref.num != 0 and r.enter(gs_.ref.num);
+                defer if (entered_sm) r.leave();
                 if (r.depth < 48) {
                     try sub.clipRect(bbox);
                     if (r.getContentOrStream(gs_)) |sm_content| {
@@ -12804,7 +12842,7 @@ pub const Ctx = struct {
                         lex.pos = p.lex.pos;
                         return;
                     };
-                    try entries.append(alloc, .{ .key = key, .val = expandVal(key, v) });
+                    try entries.append(alloc, .{ .key = key, .val = expandVal(alloc, key, v) });
                 },
                 else => {},
             }
@@ -12817,28 +12855,81 @@ pub const Ctx = struct {
             const crlf = data[pos] == '\r' and pos + 1 < data.len and data[pos + 1] == '\n';
             pos += if (crlf and dict.get("Filter") != null) 2 else 1;
         }
-        // longitud: sin filtro se puede calcular; si no, se busca "EI"
+        // longitud: sin filtro se puede calcular; con filtro se busca primero el EOD del filtro
+        // antes de buscar "EI" (ISO 32000-1 §8.9.7: los datos binarios pueden contener " EI ").
         var end: usize = data.len;
         const doc = c.r.doc;
-        const has_filter = dict.get("Filter") != null;
+        const filt_obj = dict.get("Filter");
+        const has_filter = filt_obj != null and !(filt_obj.? == .array and filt_obj.?.array.len == 0);
+        const w_in: usize = @intCast(std.math.clamp(doc.getInt(dict, "Width", 0), 0, 1 << 20));
+        const h_in: usize = @intCast(std.math.clamp(doc.getInt(dict, "Height", 0), 0, 1 << 20));
+        const bpc_in: usize = @intCast(std.math.clamp(doc.getInt(dict, "BitsPerComponent", 1), 1, 16));
+        var nc_in: usize = 1;
+        if (!(doc.getDictKey(dict, "ImageMask").getBool() orelse false)) {
+            const cso = dict.get("ColorSpace") orelse Obj{ .name = "DeviceGray" };
+            const res_cs = if (c.res.get("ColorSpace")) |o| doc.resolve(o).getDict() else null;
+            const cs = c.r.loadColorSpace(cso, res_cs);
+            nc_in = cs.ncomps();
+        }
+        const uncomp_len = (w_in *| nc_in *| bpc_in +| 7) / 8 *| h_in;
         if (!has_filter) {
-            const w: usize = @intCast(std.math.clamp(doc.getInt(dict, "Width", 0), 0, 1 << 20));
-            const h: usize = @intCast(std.math.clamp(doc.getInt(dict, "Height", 0), 0, 1 << 20));
-            const bpc: usize = @intCast(std.math.clamp(doc.getInt(dict, "BitsPerComponent", 1), 1, 16));
-            var nc: usize = 1;
-            if (!(doc.getDictKey(dict, "ImageMask").getBool() orelse false)) {
-                const cso = dict.get("ColorSpace") orelse Obj{ .name = "DeviceGray" };
-                const res_cs = if (c.res.get("ColorSpace")) |o| doc.resolve(o).getDict() else null;
-                const cs = c.r.loadColorSpace(cso, res_cs);
-                nc = cs.ncomps();
+            if (uncomp_len <= data.len - pos) end = pos + uncomp_len;
+        } else if (filt_obj) |fo| {
+            const first_f: ?[]const u8 = if (fo.getName()) |fnm| fnm else if (fo.getArray()) |fa| (if (fa.len > 0) doc.resolve(fa[0]).getName() else null) else null;
+            // Ventana acotada para buscar el marcador EOD del filtro: evita O(N²) en PDFs hostiles
+            // con miles de imágenes en línea sin marcador de cierre (p. ej. `BI ... /F /A85 ID !! EI`).
+            const eod_win = @max(@as(usize, 512), uncomp_len *| 4);
+            const scan_end = @min(data.len, pos +| eod_win);
+            if (first_f) |fnm| {
+                if (std.mem.eql(u8, fnm, "RunLengthDecode") or std.mem.eql(u8, fnm, "RL")) {
+                    var q = pos;
+                    while (q < scan_end) {
+                        const b = data[q];
+                        q += 1;
+                        if (b == 128) {
+                            end = q;
+                            break;
+                        } else if (b < 128) {
+                            q +|= @as(usize, b) + 1;
+                        } else {
+                            q +|= 1;
+                        }
+                    }
+                } else if (std.mem.eql(u8, fnm, "ASCIIHexDecode") or std.mem.eql(u8, fnm, "AHx")) {
+                    if (std.mem.indexOfScalarPos(u8, data[0..scan_end], pos, '>')) |q| end = q + 1;
+                } else if (std.mem.eql(u8, fnm, "ASCII85Decode") or std.mem.eql(u8, fnm, "A85")) {
+                    if (std.mem.indexOfPos(u8, data[0..scan_end], pos, "~>")) |q| end = q + 2;
+                } else if (std.mem.eql(u8, fnm, "FlateDecode") or std.mem.eql(u8, fnm, "Fl")) {
+                    const inflate_m = @import("../inflate.zig");
+                    const st_off = inflate_m.skipZlibHeader(data[pos..scan_end]);
+                    var inf = inflate_m.Inflater(u8).init(data[pos + st_off .. scan_end]);
+                    const WIN: usize = 32768;
+                    const max_steps: usize = @min(@as(usize, 4096), @max(@as(usize, 16), uncomp_len / 1024 + 16));
+                    if (c.r.gpa.alloc(u8, WIN + 4096)) |sbuf| {
+                        defer c.r.gpa.free(sbuf);
+                        var o_pos: usize = 0;
+                        var steps: usize = 0;
+                        while (steps < max_steps) : (steps += 1) {
+                            const ir = inf.run(sbuf, o_pos, null, false) catch break;
+                            if (ir.status == .done) {
+                                var q = pos + st_off + @as(usize, @intCast((inf.bitPos() + 7) / 8));
+                                if (st_off > 0 and q + 4 <= data.len) q += 4;
+                                end = @min(q, data.len);
+                                break;
+                            }
+                            if (ir.o > WIN) {
+                                std.mem.copyForwards(u8, sbuf[0..WIN], sbuf[ir.o - WIN .. ir.o]);
+                                o_pos = WIN;
+                            } else o_pos = ir.o;
+                            if (ir.status != .out_full) break;
+                        }
+                    } else |_| {}
+                }
             }
-            const len = (w *| nc *| bpc +| 7) / 8 *| h;
-            if (len <= data.len - pos) end = pos + len;
         }
         var ei_after: usize = data.len;
-        if (end == data.len or has_filter) {
+        if (end == data.len) {
             var i = pos;
-            end = data.len;
             while (std.mem.indexOfPos(u8, data, i, "EI")) |k| : (i = k + 1) {
                 if ((k == 0 or syn.isWs(data[k - 1])) and (k + 2 == data.len or syn.isWs(data[k + 2]) or syn.isDelim(data[k + 2]))) {
                     end = k;
@@ -12848,7 +12939,13 @@ pub const Ctx = struct {
             }
             if (end > pos and syn.isWs(data[end - 1]) and end != data.len) end -= 1;
         } else {
-            if (std.mem.indexOfPos(u8, data, end, "EI")) |k| ei_after = k + 2;
+            var i = end;
+            while (std.mem.indexOfPos(u8, data, i, "EI")) |k| : (i = k + 1) {
+                if ((k == 0 or syn.isWs(data[k - 1])) and (k + 2 == data.len or syn.isWs(data[k + 2]) or syn.isDelim(data[k + 2]))) {
+                    ei_after = k + 2;
+                    break;
+                }
+            }
         }
         const img = data[pos..@min(end, data.len)];
         lex.pos = @min(ei_after, data.len);
@@ -12870,12 +12967,43 @@ fn expandKey(k: []const u8) []const u8 {
     return k;
 }
 
-fn expandVal(key: []const u8, v: Obj) Obj {
+fn expandCsName(n: []const u8) []const u8 {
+    if (std.mem.eql(u8, n, "G")) return "DeviceGray";
+    if (std.mem.eql(u8, n, "RGB")) return "DeviceRGB";
+    if (std.mem.eql(u8, n, "CMYK")) return "DeviceCMYK";
+    if (std.mem.eql(u8, n, "I")) return "Indexed";
+    return n;
+}
+
+fn expandFilterName(n: []const u8) []const u8 {
+    if (std.mem.eql(u8, n, "AHx")) return "ASCIIHexDecode";
+    if (std.mem.eql(u8, n, "A85")) return "ASCII85Decode";
+    if (std.mem.eql(u8, n, "LZW")) return "LZWDecode";
+    if (std.mem.eql(u8, n, "Fl")) return "FlateDecode";
+    if (std.mem.eql(u8, n, "RL")) return "RunLengthDecode";
+    if (std.mem.eql(u8, n, "CCF")) return "CCITTFaxDecode";
+    if (std.mem.eql(u8, n, "DCT")) return "DCTDecode";
+    return n;
+}
+
+fn expandVal(alloc: Allocator, key: []const u8, v: Obj) Obj {
     if (std.mem.eql(u8, key, "ColorSpace")) {
-        if (v.getName()) |n| {
-            if (std.mem.eql(u8, n, "G")) return .{ .name = "DeviceGray" };
-            if (std.mem.eql(u8, n, "RGB")) return .{ .name = "DeviceRGB" };
-            if (std.mem.eql(u8, n, "CMYK")) return .{ .name = "DeviceCMYK" };
+        if (v.getName()) |n| return .{ .name = expandCsName(n) };
+        if (v.getArray()) |a| {
+            const out = alloc.alloc(Obj, a.len) catch return v;
+            for (a, 0..) |item, idx| {
+                out[idx] = if (idx <= 1 and item == .name) .{ .name = expandCsName(item.name) } else item;
+            }
+            return .{ .array = out };
+        }
+    } else if (std.mem.eql(u8, key, "Filter")) {
+        if (v.getName()) |n| return .{ .name = expandFilterName(n) };
+        if (v.getArray()) |a| {
+            const out = alloc.alloc(Obj, a.len) catch return v;
+            for (a, 0..) |item, idx| {
+                out[idx] = if (item == .name) .{ .name = expandFilterName(item.name) } else item;
+            }
+            return .{ .array = out };
         }
     }
     return v;

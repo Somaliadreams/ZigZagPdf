@@ -109,8 +109,10 @@ pub fn op(c: *Ctx, k: u32) !void {
                 return element(c, .{ .op = k }, c.gs.ca, s.dict.get("SMask") != null, reg);
             }
             if (doc.getDictKey(s.dict, "Group").getDict()) |g| {
-                if (doc.getDictKey(g, "S").isName("Transparency"))
-                    return element(c, .{ .op = k }, c.gs.ca, true, box(c));
+                if (doc.getDictKey(g, "S").isName("Transparency")) {
+                    const iso = doc.getDictKey(g, "I").getBool() orelse false;
+                    return elementEx(c, .{ .op = k }, c.gs.ca, true, !iso, box(c));
+                }
             }
             // formulario sin grupo: sus elementos son elementos de este grupo (drawForm pasa c.ko)
             return c.opPlain(k);
@@ -277,6 +279,10 @@ fn exec(c: *Ctx, w: What) anyerror!void {
 /// Pinta un elemento con opacidad constante `alpha`. `inner`: puede llevar transparencia propia
 /// y hay que dibujar aparte su forma. `region`: dónde puede pintar.
 fn element(c: *Ctx, w: What, alpha: f64, inner: bool, region: IRect) anyerror!void {
+    return elementEx(c, w, alpha, inner, false, region);
+}
+
+fn elementEx(c: *Ctx, w: What, alpha: f64, inner: bool, non_iso_group: bool, region: IRect) anyerror!void {
     const r = c.r;
     const ko = c.ko.?;
     const gs = &c.gs;
@@ -329,6 +335,19 @@ fn element(c: *Ctx, w: What, alpha: f64, inner: bool, region: IRect) anyerror!vo
         r.path = keep;
         keep = .{};
     }
+    // ISO 32000-1 §11.4.6: un grupo hijo no aislado dentro de un grupo /K true toma como fondo
+    // inicial el fondo inicial del grupo padre (`ko.back`), no lo ya pintado en el grupo padre.
+    const from_back = non_iso_group and ko.back != null;
+    if (from_back) {
+        const b = ko.back.?;
+        const bx0: usize = @intCast((region.x0 - b.r.x0) * 4);
+        const ex0: usize = @intCast((region.x0 - ko.elem.?.r.x0) * 4);
+        const wb = region.w() * 4;
+        var y = region.y0;
+        while (y < region.y1) : (y += 1) {
+            @memcpy(ko.elem.?.row(y)[ex0..][0..wb], b.row(y)[bx0..][0..wb]);
+        }
+    }
     c.dst = &ko.elem.?;
     const res = exec(c, w);
     c.dst = dst;
@@ -346,6 +365,7 @@ fn element(c: *Ctx, w: What, alpha: f64, inner: bool, region: IRect) anyerror!vo
         .blend = blend,
         .alpha = @floatCast(alpha),
         .ais = c.gs.ais,
+        .from_back = from_back,
         .smask = c.smaskFor(region),
         .reg = region,
     };
@@ -387,6 +407,7 @@ const Merge = struct {
     blend: canvas.Blend,
     alpha: f32,
     ais: bool,
+    from_back: bool = false,
     smask: ?*const canvas.Mask,
     reg: IRect,
 
@@ -417,10 +438,30 @@ const Merge = struct {
             var i: usize = 0;
             while (i < n) : (i += 1) {
                 // lo que no toca el elemento (casi todo, si es pequeño o fino), de 16 en 16
-                while (i + 16 <= n and blank(er[i * 4 ..][0..64]) and (j.shape == null or blank(sr[i * 4 ..][0..64]))) i += 16;
-                if (i >= n) break;
+                if (!j.from_back) {
+                    while (i + 16 <= n and blank(er[i * 4 ..][0..64]) and (j.shape == null or blank(sr[i * 4 ..][0..64]))) i += 16;
+                    if (i >= n) break;
+                } else if (j.shape != null) {
+                    while (i + 16 <= n and blank(sr[i * 4 ..][0..64])) i += 16;
+                    if (i >= n) break;
+                }
                 const e = er[i * 4 ..][0..4];
                 const sa = sr[i * 4 + 3];
+                if (j.from_back) {
+                    if (sa == 0) continue;
+                    var o = j.alpha;
+                    if (j.smask) |sm| o *= @as(f32, @floatFromInt(sm.at(j.reg.x0 + @as(i32, @intCast(i)), y))) * (1.0 / 255.0);
+                    const fs = @min(1.0, @as(f32, @floatFromInt(sa)) * (1.0 / 255.0) * (if (j.ais) o else 1.0));
+                    const ev: V4 = @floatFromInt(@as(@Vector(4, u8), e.*));
+                    const bv: V4 = @floatFromInt(@as(@Vector(4, u8), br.?[i * 4 ..][0..4].*));
+                    const d = dr[i * 4 ..][0..4];
+                    const dv: V4 = @floatFromInt(@as(@Vector(4, u8), d.*));
+                    // `ev` ya es el resultado compuesto del subgrupo no aislado sobre `bv` (fondo inicial).
+                    const out = dv * @as(V4, @splat(1.0 - fs)) + bv * @as(V4, @splat(fs)) + (ev - bv) * @as(V4, @splat(o));
+                    const cl = @max(@as(V4, @splat(0)), @min(out + @as(V4, @splat(0.5)), @as(V4, @splat(255))));
+                    d.* = @as(@Vector(4, u8), @intFromFloat(cl));
+                    continue;
+                }
                 if (sa == 0 and e[3] == 0) continue;
                 var o = j.alpha;
                 if (j.smask) |sm| o *= @as(f32, @floatFromInt(sm.at(j.reg.x0 + @as(i32, @intCast(i)), y))) * (1.0 / 255.0);

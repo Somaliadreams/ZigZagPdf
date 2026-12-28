@@ -55,6 +55,7 @@ pub const Op = enum(u8) {
     ifelse,
     jmp,
     jz, // salta si falso (cima)
+    not_boolean, // negación lógica (booleana), frente a `not` bit a bit sobre entero
 };
 
 pub const Ins = struct {
@@ -267,15 +268,7 @@ fn parseBlock(gpa: std.mem.Allocator, s: []const u8, pos: *usize, out: *std.Arra
                 if (memo) |m| try endSeg(gpa, m, s, seg.?, pos.*, out.items.len);
                 at_start = memo != null;
             },
-            .push, .jmp, .jz => return error.Syntax,
-            .true => {
-                dropPending(&pending, out);
-                try out.append(gpa, .{ .op = .push, .val = 1 });
-            },
-            .false => {
-                dropPending(&pending, out);
-                try out.append(gpa, .{ .op = .push, .val = 0 });
-            },
+            .push, .jmp, .jz, .not_boolean => return error.Syntax,
             else => {
                 dropPending(&pending, out);
                 try out.append(gpa, .{ .op = op });
@@ -402,6 +395,7 @@ pub fn run(code: []const Ins, stack: []f64, n_in: usize) usize {
     var sp: usize = n_in;
     var pc: usize = 0;
     const cap = stack.len;
+    var is_b: [1024]bool = [_]bool{false} ** 1024;
     var steps: usize = 0;
     while (pc < code.len) {
         const ins = code[pc];
@@ -412,6 +406,19 @@ pub fn run(code: []const Ins, stack: []f64, n_in: usize) usize {
             .push => {
                 if (sp >= cap) return sp;
                 stack[sp] = ins.val;
+                if (sp < is_b.len) is_b[sp] = false;
+                sp += 1;
+            },
+            .true => {
+                if (sp >= cap) return sp;
+                stack[sp] = 1;
+                if (sp < is_b.len) is_b[sp] = true;
+                sp += 1;
+            },
+            .false => {
+                if (sp >= cap) return sp;
+                stack[sp] = 0;
+                if (sp < is_b.len) is_b[sp] = true;
                 sp += 1;
             },
             .jz => {
@@ -423,11 +430,13 @@ pub fn run(code: []const Ins, stack: []f64, n_in: usize) usize {
             .dup => {
                 if (sp < 1 or sp >= cap) return sp;
                 stack[sp] = stack[sp - 1];
+                if (sp < is_b.len) is_b[sp] = is_b[sp - 1];
                 sp += 1;
             },
             .exch => {
                 if (sp < 2) return sp;
                 std.mem.swap(f64, &stack[sp - 1], &stack[sp - 2]);
+                if (sp - 1 < is_b.len) std.mem.swap(bool, &is_b[sp - 1], &is_b[sp - 2]);
             },
             .pop => {
                 if (sp < 1) return sp;
@@ -438,7 +447,10 @@ pub fn run(code: []const Ins, stack: []f64, n_in: usize) usize {
                 sp -= 1;
                 const n: usize = @intCast(std.math.clamp(toInt(stack[sp]), 0, 1 << 20));
                 if (n > sp or sp + n > cap) return sp;
-                for (0..n) |k| stack[sp + k] = stack[sp - n + k];
+                for (0..n) |k| {
+                    stack[sp + k] = stack[sp - n + k];
+                    if (sp + k < is_b.len) is_b[sp + k] = if (sp - n + k < is_b.len) is_b[sp - n + k] else false;
+                }
                 sp += n;
             },
             .index => {
@@ -446,6 +458,7 @@ pub fn run(code: []const Ins, stack: []f64, n_in: usize) usize {
                 const n: usize = @intCast(std.math.clamp(toInt(stack[sp - 1]), 0, 1 << 20));
                 if (n + 2 > sp) return sp;
                 stack[sp - 1] = stack[sp - 2 - n];
+                if (sp - 1 < is_b.len) is_b[sp - 1] = if (sp - 2 - n < is_b.len) is_b[sp - 2 - n] else false;
             },
             .roll => {
                 if (sp < 2) return sp;
@@ -456,14 +469,28 @@ pub fn run(code: []const Ins, stack: []f64, n_in: usize) usize {
                 const s = stack[sp - n .. sp];
                 const jj: usize = @intCast(@mod(j, @as(i64, @intCast(n))));
                 std.mem.rotate(f64, s, n - jj);
+                if (sp <= is_b.len) std.mem.rotate(bool, is_b[sp - n .. sp], n - jj);
+            },
+            .not => {
+                if (sp < 1) return sp;
+                const b = sp - 1 < is_b.len and is_b[sp - 1];
+                stack[sp - 1] = op1(if (b) .not_boolean else .not, stack[sp - 1]);
             },
             else => {
                 if (isUnary(ins.op)) {
                     if (sp < 1) return sp;
                     stack[sp - 1] = op1(ins.op, stack[sp - 1]);
+                    if (sp - 1 < is_b.len) is_b[sp - 1] = (ins.op == .not_boolean);
                 } else if (isBinary(ins.op)) {
                     if (sp < 2) return sp;
                     stack[sp - 2] = op2(ins.op, stack[sp - 2], stack[sp - 1]);
+                    if (sp - 2 < is_b.len) {
+                        is_b[sp - 2] = switch (ins.op) {
+                            .eq, .ne, .gt, .ge, .lt, .le => true,
+                            .@"and", .@"or", .xor => is_b[sp - 2] and (sp - 1 < is_b.len and is_b[sp - 1]),
+                            else => false,
+                        };
+                    }
                     sp -= 1;
                 } else return sp;
             },
@@ -474,7 +501,7 @@ pub fn run(code: []const Ins, stack: []f64, n_in: usize) usize {
 
 pub fn isUnary(op: Op) bool {
     return switch (op) {
-        .abs, .ceiling, .cos, .sin, .cvi, .truncate, .cvr, .floor, .ln, .log, .neg, .round, .sqrt, .not => true,
+        .abs, .ceiling, .cos, .sin, .cvi, .truncate, .cvr, .floor, .ln, .log, .neg, .round, .sqrt, .not, .not_boolean => true,
         else => false,
     };
 }
@@ -510,7 +537,8 @@ pub fn op1(op: Op, a: f64) f64 {
         .neg => -a,
         .round => @floor(a + 0.5),
         .sqrt => @sqrt(@max(0, a)),
-        .not => if (a == 0) 1 else if (a == 1) 0 else @floatFromInt(~toInt(a)),
+        .not => @floatFromInt(~toInt(a)),
+        .not_boolean => if (a == 0) 1 else 0,
         else => a,
     };
 }
@@ -609,4 +637,34 @@ test "bloques anidados sin fin: error, sin agotar la pila" {
     @memset(src[0 .. src.len / 2], '{');
     @memset(src[src.len / 2 ..], '}');
     try std.testing.expectError(error.Syntax, parse(gpa, src));
+}
+
+test "ps: not niega bits en enteros y niega valor logico en booleanos" {
+    const gpa = std.testing.allocator;
+    const psc = @import("psc.zig");
+    const cases = .{
+        .{ "{ pop 1 not }", -2.0 },
+        .{ "{ pop 0 not }", -1.0 },
+        .{ "{ pop 5 not }", -6.0 },
+        .{ "{ pop true not }", 0.0 },
+        .{ "{ pop false not }", 1.0 },
+        .{ "{ 1 eq not }", 0.0 },
+        .{ "{ 0 eq not }", 1.0 },
+    };
+    inline for (cases) |tc| {
+        var prog = try parse(gpa, tc[0]);
+        defer prog.deinit(gpa);
+        var st: [32]f64 = undefined;
+        st[0] = 1.0;
+        const sp = run(prog.code, &st, 1);
+        try std.testing.expectEqual(@as(usize, 1), sp);
+        try std.testing.expectEqual(tc[1], st[0]);
+        const dom = [_]f64{ 0, 1 };
+        if (psc.compileSegs(gpa, prog.code, prog.segs, 1, 1, &dom) catch null) |c| {
+            defer psc.deinit(c, gpa);
+            var out = [_]f64{0};
+            c.evalOne(&.{1.0}, &out);
+            try std.testing.expectEqual(tc[1], out[0]);
+        }
+    }
 }
