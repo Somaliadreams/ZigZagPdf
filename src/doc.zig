@@ -447,7 +447,7 @@ pub const Doc = struct {
         switch (how) {
             .buffered => {
                 // flujos pequeños o filtros raros: se descomprime entero (como cualquier stream)
-                const xref_cap = @min(@as(usize, 128 << 20), @max(@as(usize, 64 << 10), total *| esz +| 4096));
+                const xref_cap = @min(@as(usize, 128 << 20), @max(@as(usize, 64 << 10), total *| esz *| 2 +| 4096));
                 const data = (self.decodeStream(s, self.gpa, xref_cap) catch return null).data;
                 defer self.gpa.free(data);
                 nbytes = data.len;
@@ -871,8 +871,10 @@ pub const Doc = struct {
     pub fn decodeStreamHint(self: *Doc, s: *const Stream, alloc: Allocator, max_out: usize, hint: usize) !Decoded {
         var data: []u8 = undefined;
         var owned = false;
+        errdefer if (owned) alloc.free(data);
         var raw: []const u8 = s.raw;
         var dec_buf: ?[]u8 = null;
+        errdefer if (dec_buf) |b| alloc.free(b);
         if (self.crypt) |c| {
             if (c.needsStreamDecrypt(s)) {
                 dec_buf = try c.decryptStream(alloc, s);
@@ -934,11 +936,13 @@ pub const Doc = struct {
                 if (dec_buf) |b| alloc.free(b);
                 return .{ .data = out, .image_filter = fname, .image_parms = parms };
             }
-            if (owned) alloc.free(data);
+            if (owned) {
+                alloc.free(data);
+                owned = false;
+            }
             // Si una etapa intermedia ya llenó el tope y aún quedan filtros, es una bomba o flujo truncado.
             if (i + 1 < nf and next.len >= stage_max) {
                 alloc.free(next);
-                if (dec_buf) |b| alloc.free(b);
                 return filters.Error.BadData;
             }
             data = next;
@@ -2562,7 +2566,10 @@ fn headerFast(h: []const u8, nums: []u32, offs: []u32) usize {
         if (i >= h.len) break;
         var v: u64 = 0;
         const s0 = i;
-        while (i < h.len and h[i] >= '0' and h[i] <= '9') : (i += 1) v = v * 10 + (h[i] - '0');
+        while (i < h.len and h[i] >= '0' and h[i] <= '9') : (i += 1) {
+            if (i - s0 >= 10) return std.math.maxInt(usize);
+            v = v * 10 + (h[i] - '0');
+        }
         // otro carácter, número enorme o pegado a algo que no es espacio
         if (i == s0 or i - s0 > 10 or (i < h.len and !NodeIndex.isWs(h[i]))) return std.math.maxInt(usize);
         const x: u32 = @intCast(@min(v, std.math.maxInt(u32)));
@@ -2659,4 +2666,13 @@ test "streams sin endstream: la búsqueda recordada da lo mismo que buscar cada 
     for ([_]usize{ 1, 5, n / 2, 9, n - 1, n / 2, n - 3, n, 1, n - 20, n / 3 }) |from| {
         try std.testing.expectEqual(std.mem.indexOfPos(u8, d.data, from, "endstream"), d.findEndstream(from));
     }
+}
+
+test "headerFast: número de más de 10 dígitos no desborda u64 en ReleaseSafe" {
+    var nums: [4]u32 = undefined;
+    var offs: [4]u32 = undefined;
+    try std.testing.expectEqual(std.math.maxInt(usize), headerFast("9999999999999999999999999 0", &nums, &offs));
+    try std.testing.expectEqual(@as(usize, 1), headerFast("4294967295 123", &nums, &offs));
+    try std.testing.expectEqual(@as(u32, 4294967295), nums[0]);
+    try std.testing.expectEqual(@as(u32, 123), offs[0]);
 }

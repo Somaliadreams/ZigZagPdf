@@ -383,7 +383,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                 p = np;
                 cl = nc;
                 have = true;
-                try tessellatePatch(tmp_gpa, &tris, sh.kind, p, cl, patch_idx);
+                try tessellatePatch(tmp_gpa, &tris, sh.kind, sh.mesh_func, p, cl, patch_idx);
                 patch_idx += 1;
             }
         },
@@ -401,7 +401,7 @@ fn contour(kind: u8, p: [16][2]f64) [12][2]f64 {
     return o;
 }
 
-fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, p: [16][2]f64, cl: [4][4]f32, patch_idx: usize) !void {
+fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, mesh_func: bool, p: [16][2]f64, cl: [4][4]f32, patch_idx: usize) !void {
     // Puntos de control en rejilla 4x4: g[i][j], i = u (0..3), j = v (0..3).
     // Orden del contorno (tipo 6): p0..p3 lado u=0 (v crece), p3..p6 lado v=1, p6..p9 lado u=1
     // (v decrece), p9..p11,p0 lado v=0.
@@ -461,7 +461,14 @@ fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, p: 
     }
     const span = @max(maxx - minx, maxy - miny);
     if (!(span > 0) or !std.math.isFinite(span)) return;
-    const is_flat = max_dev <= 1e-3 * span;
+    // Torsión bilineal de color: si las 4 esquinas no son afines en color (o hay función),
+    // subdividir con más resolución para evitar artefactos en diagonal.
+    var max_ctwist: f32 = 0;
+    for (0..3) |k| {
+        const tw = @abs(cl[0][k] - cl[1][k] + cl[2][k] - cl[3][k]);
+        if (tw > max_ctwist) max_ctwist = tw;
+    }
+    const is_flat = max_dev <= 1e-3 * span and !mesh_func and max_ctwist <= 0.04;
     const N: usize = if (is_flat)
         (if (patch_idx >= 16_000) 1 else 2)
     else if (patch_idx < 4_000)
@@ -1164,6 +1171,7 @@ fn rasterMesh(gpa: Allocator, sh: *const Shading, ctm: Matrix, region: IRect) ![
     const tq = std.time.nanoTimestamp();
     defer interp.dbg("malla: rasterizar {d} ms", .{@divTrunc(std.time.nanoTimestamp() - tq, 1000000)});
     const buf = try gpa.alloc(u8, region.area() * 4);
+    errdefer gpa.free(buf);
     @memset(buf, 0);
     const ntri = triCount(sh);
     if (ntri == 0) return buf;
@@ -1599,19 +1607,24 @@ fn rasterLattice(r: *interp.Renderer, sh: *const Shading, ls: *const LatticeSrc,
         lr.clut_n = nc;
     }
     const s = ls.stream;
+    const LAT_MAX_OUT: usize = 512 << 20;
     var streamed = false;
     if (canStream(r.doc, s)) {
         const start = @import("../inflate.zig").skipZlibHeader(s.raw);
-        if (pinflate.run(gpa, s.raw[start..], &lr)) |_| {
+        if (pinflate.runOpts(gpa, s.raw[start..], &lr, .{ .max_out = LAT_MAX_OUT })) |_| {
             streamed = true;
         } else |e| {
             if (e == error.OutOfMemory) return e;
-            // se empieza de nuevo por el camino general (más tolerante)
-            lr.reset();
+            if (e == error.TooBig) {
+                streamed = true;
+            } else {
+                // se empieza de nuevo por el camino general (más tolerante)
+                lr.reset();
+            }
         }
     }
     if (!streamed) {
-        const data = r.doc.decodeStreamRaw(s, gpa, 1 << 33) catch |e| {
+        const data = r.doc.decodeStreamRaw(s, gpa, LAT_MAX_OUT) catch |e| {
             if (e == error.OutOfMemory) return e;
             return buf;
         };

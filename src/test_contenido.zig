@@ -1559,3 +1559,102 @@ test "adversarial: Shading tipo 6 (Coons) plano y curvo pintan con precision y m
     try expectRgb(img, 100, 100, .{ 127, 0, 128 });
     try expectRgb(img, 190, 100, .{ 12, 0, 243 });
 }
+
+test "adversarial: compositeTexture con CTM anisotrópica extrema no hace panic" {
+    // Form XObject dibujado 2 veces para activar la caché de textura y compositeTexture,
+    // con escala X ~ 1e-12 que produce map.a ~ 1e12 (antes hacía panic en @intFromFloat).
+    const form = "<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Resources<<>>/Length 27>>\nstream\n1 0 0 rg 0 0 100 100 re f\nendstream";
+    var d = Doc{};
+    try d.add("q 100 0 0 100 0 0 cm /F1 Do Q\nq 1e-12 0 0 1 100 100 cm /F1 Do Q\n", .{});
+    const img = try d.check("/XObject<</F1 5 0 R>>", "", &.{form});
+    defer gpa.free(img);
+    try std.testing.expectEqual(@as(usize, 200 * 200 * 3), img.len);
+}
+
+test "adversarial: stampTilingFast con traslación Y enorme (1e19) no desborda i64" {
+    // Patrón de mosaico coloreado con Matrix [1 0 0 1 0 1e19]: antes @as(i64, @intFromFloat(fy0))
+    // hacía panic en ReleaseSafe tanto en DirectJob como en Sh.row.
+    const pat = "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 30 30]/XStep 30/YStep 30/Matrix[1 0 0 1 0 1e19]/Resources<<>>/Length 27>>\nstream\n0 1 0 rg 0 0 30 30 re f\nendstream";
+    var d1 = Doc{};
+    try d1.add("/Pattern cs /P1 scn 0 0 600 600 re f\n", .{});
+    const img1 = try d1.check("/Pattern<</P1 5 0 R>>", "", &.{pat});
+    defer gpa.free(img1);
+    try expectRgb(img1, 100, 100, .{ 0, 255, 0 });
+
+    // También en camino no-directo (con transparencia ca=0.5 para entrar en Sh.row)
+    var d2 = Doc{};
+    try d2.add("/A gs /Pattern cs /P1 scn 0 0 600 600 re f\n", .{});
+    const img2 = try d2.check("/ExtGState<</A<</ca 0.5>>>>/Pattern<</P1 5 0 R>>", "", &.{pat});
+    defer gpa.free(img2);
+    try expectRgb(img2, 100, 100, .{ 128, 255, 128 });
+}
+
+test "adversarial: guiones subpíxel tras close (h) + línea larga no evaden avg_ok" {
+    var d = Doc{};
+    try d.add("0 0 0 RG 2 w [0.002 0.002] 0 d 0 0 m 0.001 0 l h 10000 0 l S\n", .{});
+    var t = try std.time.Timer.start();
+    const img = try d.check("", "", &.{});
+    defer gpa.free(img);
+    try std.testing.expect(t.read() < 2 * std.time.ns_per_s);
+}
+
+test "adversarial: Shading tipo 6 plano con torsión bilineal de color interpola suave" {
+    var raw: [61]u8 = undefined;
+    raw[0] = 0;
+    const pts = [12][2]u16{
+        .{ 0, 0 },         .{ 0, 21845 },     .{ 0, 43690 },     .{ 0, 65535 },
+        .{ 21845, 65535 }, .{ 43690, 65535 }, .{ 65535, 65535 }, .{ 65535, 43690 },
+        .{ 65535, 21845 }, .{ 65535, 0 },     .{ 43690, 0 },     .{ 21845, 0 },
+    };
+    var o: usize = 1;
+    for (pts) |pt| {
+        std.mem.writeInt(u16, raw[o..][0..2], pt[0], .big);
+        std.mem.writeInt(u16, raw[o + 2 ..][0..2], pt[1], .big);
+        o += 4;
+    }
+    // 4 esquinas no afines: rojo, verde, azul, amarillo -> centro bilineal = (128, 128, 64)
+    const cols = [4][3]u8{ .{ 255, 0, 0 }, .{ 0, 255, 0 }, .{ 0, 0, 255 }, .{ 255, 255, 0 } };
+    for (cols) |c| {
+        raw[o..][0..3].* = c;
+        o += 3;
+    }
+    const sh_obj = try std.fmt.allocPrint(
+        gpa,
+        "<</ShadingType 6/ColorSpace/DeviceRGB/BitsPerCoordinate 16/BitsPerComponent 8/BitsPerFlag 8/Decode[0 600 0 600 0 1 0 1 0 1]/Length {d}>>\nstream\n{s}\nendstream",
+        .{ raw.len, &raw },
+    );
+    defer gpa.free(sh_obj);
+
+    var d = Doc{};
+    try d.add("/Sh1 sh\n", .{});
+    const img = try d.check("/Shading<</Sh1 5 0 R>>", "", &.{sh_obj});
+    defer gpa.free(img);
+    try expectRgb(img, 100, 100, .{ 128, 128, 64 });
+}
+
+test "adversarial: puntos alternando grosor no disparan beginSplatHi por cada punto" {
+    // 1) Alternar puntos < 1 px (dotSplat) y > 1 px (flushSplats) muchas veces: debe ir rápido
+    var d1 = Doc{};
+    try d1.add("1 J 0 0 0 RG\n", .{});
+    for (0..5000) |k| {
+        const x = 50.0 + @as(f64, @floatFromInt(k % 100)) * 5.0;
+        const y = 50.0 + @as(f64, @floatFromInt(k / 100)) * 10.0;
+        const w: f64 = if (k % 2 == 0) 1.5 else 6.0; // a 200/600: 0.5 px (dotSplat) vs 2.0 px (flushSplats)
+        try d1.add("{d:.1} w {d:.1} {d:.1} m {d:.1} {d:.1} l S\n", .{ w, x, y, x, y });
+    }
+    var t = try std.time.Timer.start();
+    const img1 = try d1.check("", "", &.{});
+    defer gpa.free(img1);
+    try std.testing.expect(t.read() < 2 * std.time.ns_per_s);
+
+    // 2) Lote pequeño (< 64) de puntos diminutos acumulados en el mismo píxel (compositeSmallHi):
+    // 40 puntos rojos de diámetro 0.24 px (área ~ 0.045 px²) antes de un flush -> deben oscurecer claramente
+    var d2 = Doc{};
+    try d2.add("1 J 0.72 w 0.8 0 0 RG\n", .{}); // 0.72 * 200/600 = 0.24 px
+    for (0..40) |_| try d2.add("301.5 301.5 m 301.5 301.5 l S\n", .{});
+    try d2.add("6 w 10 10 m 20 10 l S\n", .{}); // fuerza flushSplats con qlen == 40
+    const img2 = try d2.check("", "", &.{});
+    defer gpa.free(img2);
+    // píxel (100, 99) recibe 40 puntos rojos -> canal verde/azul baja claramente de 255 (< 120)
+    try std.testing.expect(img2[(99 * 200 + 100) * 3 + 1] < 120);
+}

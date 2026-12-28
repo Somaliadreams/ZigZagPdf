@@ -315,7 +315,8 @@ pub const Font = struct {
         }
 
         // FDs: uno solo con el Private del Top DICT, o el FDArray entero si es CID
-        var fds: []FD = undefined;
+        var fds: []FD = &.{};
+        errdefer if (fds.len > 0) gpa.free(fds);
         var fd_of: []u8 = &.{};
         errdefer if (fd_of.len > 0) gpa.free(fd_of);
         if (cid and fdarray_off != 0) {
@@ -363,7 +364,6 @@ pub const Font = struct {
             fds = try gpa.alloc(FD, 1);
             fds[0] = readPrivate(data, priv_size, priv_off, fm);
         }
-        errdefer gpa.free(fds);
 
         const charset = try gpa.alloc(u16, n);
         errdefer gpa.free(charset);
@@ -627,6 +627,7 @@ fn readFdSelect(d: []const u8, off: usize, out: []u8) void {
         },
         3 => {
             const nr = rd16(d, off + 1);
+            var prev_next: usize = 0;
             var r: usize = 0;
             while (r < nr) : (r += 1) {
                 const pos = off + 3 + r * 3;
@@ -634,6 +635,8 @@ fn readFdSelect(d: []const u8, off: usize, out: []u8) void {
                 const first: usize = rd16(d, pos);
                 const fdi = d[pos + 2];
                 const next: usize = rd16(d, pos + 3); // el siguiente first o el centinela
+                if (first < prev_next or next <= first) break;
+                prev_next = next;
                 var g = first;
                 while (g < next and g < n) : (g += 1) out[g] = fdi;
             }

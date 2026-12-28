@@ -278,6 +278,7 @@ pub fn unpredict(gpa: std.mem.Allocator, data: []const u8, predictor: i64, color
     const nrows = data.len / (row + 1);
     if (nrows == 0) return gpa.alloc(u8, 0);
     var out = try gpa.alloc(u8, nrows * row);
+    errdefer gpa.free(out);
     const zero = try gpa.alloc(u8, row);
     defer gpa.free(zero);
     @memset(zero, 0);

@@ -1265,6 +1265,7 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
                         pi += 1;
                         sub_len += dist(cur, q);
                         cur = q;
+                        has_sub = true;
                     },
                     .curve => {
                         const p1 = pts[pi];
@@ -1273,6 +1274,7 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
                         pi += 3;
                         sub_len += dist(cur, p1) + dist(p1, p2) + dist(p2, p3);
                         cur = p3;
+                        has_sub = true;
                     },
                     .close => {
                         if (has_sub) {
@@ -1345,7 +1347,6 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
             const hg = @import("../heap.zig").gpa;
             var outs: [MAX_CHUNKS]Edges = [_]Edges{.{}} ** MAX_CHUNKS;
             defer for (outs[0..ns]) |*e| e.deinit(hg);
-            const dash_cap = @max(@as(usize, 1), @as(usize, 2_000_000) / ns);
             const Job = struct {
                 path: *const Path,
                 slices: []const Slice,
@@ -1356,7 +1357,7 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
                 tol: f64,
                 dash: []const f64,
                 thin: bool,
-                dash_cap: usize,
+                dash_budget: std.atomic.Value(usize) = .init(2_000_000),
                 failed: std.atomic.Value(bool) = .init(false),
                 fn run(j: *@This(), idx: usize) void {
                     const sl = j.slices[idx];
@@ -1370,7 +1371,8 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
                         .tol = j.tol,
                         .dash = j.dash,
                         .thin = j.thin,
-                        .dash_left = j.dash_cap,
+                        .dash_left = 0,
+                        .dash_budget = &j.dash_budget,
                     };
                     st.runRange(j.path, sl.v0, sl.v1, sl.p0) catch {
                         j.failed.store(true, .monotonic);
@@ -1387,7 +1389,6 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
                 .tol = tol,
                 .dash = dash,
                 .thin = thin,
-                .dash_cap = dash_cap,
             };
             parallel.forEach(ns, &job, Job.run);
             if (job.failed.load(.monotonic)) return error.OutOfMemory;
@@ -1430,6 +1431,23 @@ const Stroker = struct {
     thin: bool = false,
     /// presupuesto global de guiones en todo el path (evita N subpaths × 2M guiones)
     dash_left: usize = 2_000_000,
+    dash_budget: ?*std.atomic.Value(usize) = null,
+
+    fn takeDashBudget(s: *Stroker) bool {
+        if (s.dash_left > 0) return true;
+        const b = s.dash_budget orelse return false;
+        var cur_b = b.load(.monotonic);
+        while (cur_b > 0) {
+            const take = @min(cur_b, @as(usize, 1024));
+            if (b.cmpxchgWeak(cur_b, cur_b - take, .monotonic, .monotonic)) |actual| {
+                cur_b = actual;
+            } else {
+                s.dash_left = take;
+                return true;
+            }
+        }
+        return false;
+    }
 
     fn run(s: *Stroker, path: *const Path) !void {
         return s.runRange(path, 0, path.verbs.items.len, 0);
@@ -1496,7 +1514,7 @@ const Stroker = struct {
     }
 
     fn dashed(s: *Stroker, pts: []const [2]f64, closed: bool) !void {
-        if (s.dash_left == 0) return;
+        if (!s.takeDashBudget()) return;
         const d = s.dash;
         var total: f64 = 0;
         for (d) |x| total += x;
@@ -1569,7 +1587,7 @@ const Stroker = struct {
                 idx += 1;
                 remain = d[idx % d.len];
                 s.dash_left -= 1;
-                if (s.dash_left == 0) return; // patrón degenerado
+                if (s.dash_left == 0 and !s.takeDashBudget()) return; // patrón degenerado
             }
             remain = @max(0.0, remain - len);
             if (on) try cur.append(s.gpa, b);
