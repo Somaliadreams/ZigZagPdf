@@ -11,7 +11,7 @@ pub const heap = @import("heap.zig");
 pub const textx = @import("textx.zig");
 
 pub const Doc = doc.Doc;
-pub const version = "0.1.11";
+pub const version = "0.2.0";
 
 test {
     _ = syntax;
