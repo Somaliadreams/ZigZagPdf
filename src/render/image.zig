@@ -36,6 +36,9 @@ pub const Reduced = struct {
     w: usize,
     h: usize,
     px: []u8,
+    /// Opcional: RGB16 (0..65535, opaco) de cajas reducidas por `decodeReducedParallel`, para evitar
+    /// doble redondeo a 8 bits al promediar cajas en `coverBox`/`areaRowColor`.
+    rgb16: ?[]u16 = null,
     /// los píxeles son de la caché del renderizador (Cache)
     shared: bool = false,
     /// cierto si todos los píxeles tienen alfa 255 (sin máscara, color-key ni flujo truncado)
@@ -55,6 +58,7 @@ pub const Reduced = struct {
             return;
         }
         gpa.free(r.px);
+        if (r.rgb16) |p16| gpa.free(p16);
     }
 };
 
@@ -192,7 +196,7 @@ fn cachedReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, f: [2]u
         return e.img;
     }
     var img = try decodeReduced(c, d, s, info, f[0], f[1], codec_reduce) orelse return null;
-    if (k.evictFor(gpa, img.px.len, pin)) {
+    if (img.rgb16 == null and k.evictFor(gpa, img.px.len, pin)) {
         k.clock += 1;
         img.shared = true;
         img.cache_key = key;
@@ -959,7 +963,10 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     }
     const inv = ctm.invert() orelse return;
     if (!inv.isFinite()) return;
-    const interpolate = (doc.getDictKey(d, "Interpolate").getBool() orelse false) or img.w < info.w or img.h < info.h;
+    const interp_opt = doc.getDictKey(d, "Interpolate").getBool();
+    const rot_smooth = interp_opt == null and !is_mask and info.bpc >= 8 and info.key == null and
+        img.w >= 16 and img.h >= 16 and (ctm.b != 0 or ctm.c != 0);
+    const interpolate = (interp_opt orelse false) or rot_smooth or img.w < info.w or img.h < info.h;
     const pat = is_mask and c.gs.fill.cs.* == .pattern;
     // imagen mayor que su sitio: coger un píxel de cada tantos se come líneas enteras y las tramas, así
     // que cada píxel es la media de lo que cubre. La reducción por cajas enteras de decodeReduced se
@@ -3044,7 +3051,8 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
     defer if (acc.len > 0) gpa.free(acc);
     if (acc.len > 0 and !heap.freshZero(gpa, acc.len * @sizeOf(u32))) @memset(acc, 0);
     const acc16: []u16 = if (use_acc16) try gpa.alloc(u16, w2 * h2 * 3) else &.{};
-    defer if (acc16.len > 0) gpa.free(acc16);
+    var own_acc16 = acc16.len > 0;
+    defer if (own_acc16) gpa.free(acc16);
     if (acc16.len > 0 and !heap.freshZero(gpa, acc16.len * @sizeOf(u16))) @memset(acc16, 0);
     // El inflate paralelo entrega trozos desordenados y desde varios hilos. Cada hilo suma lo
     // suyo en su propio estado y lo vuelca con un cerrojo al cambiar de fila reducida.
@@ -3644,9 +3652,11 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
     // medias en paralelo por filas de salida
     const out = try gpa.alloc(u8, w2 * h2 * 4);
     errdefer gpa.free(out);
+    const opaque_all = info.kind == .color and info.key == null and sink.received.load(.monotonic) >= total_bytes;
+    const keep_rgb16 = opaque_all and acc16.len > 0 and (fx > 1 or fy > 1);
     const FinJob = struct {
         acc: []const u32,
-        acc16: []const u16,
+        acc16: []u16,
         oy_bytes: []const usize,
         out: []u8,
         w: usize,
@@ -3655,6 +3665,7 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         fy: usize,
         w2: usize,
         row_bytes: usize,
+        keep_rgb16: bool,
         fn run(j: *const @This(), oy: usize) void {
             const rows_n = @min(j.fy, j.h - oy * j.fy);
             if (j.acc16.len > 0) {
@@ -3668,7 +3679,11 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
                 for (0..full_ox) |ox| {
                     const a = a_row[ox * 3 ..][0..3];
                     const o = o_row[ox * 4 ..][0..4];
-                    inline for (0..3) |k| o[k] = @intCast(@min(255, (@as(u32, a[k]) + half_full) / nn_full));
+                    inline for (0..3) |k| {
+                        const s32: u32 = a[k];
+                        o[k] = @intCast(@min(255, (s32 + half_full) / nn_full));
+                        if (j.keep_rgb16) a[k] = @intCast(@min(65535, (s32 * 257 + half_full) / nn_full));
+                    }
                     o[3] = full_alpha;
                 }
                 for (full_ox..j.w2) |ox| {
@@ -3677,7 +3692,11 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
                     const half = nn / 2;
                     const a = a_row[ox * 3 ..][0..3];
                     const o = o_row[ox * 4 ..][0..4];
-                    inline for (0..3) |k| o[k] = @intCast(@min(255, (@as(u32, a[k]) + half) / nn));
+                    inline for (0..3) |k| {
+                        const s32: u32 = a[k];
+                        o[k] = @intCast(@min(255, (s32 + half) / nn));
+                        if (j.keep_rgb16) a[k] = @intCast(@min(65535, (s32 * 257 + half) / nn));
+                    }
                     const alpha_sum: u32 = @intCast(255 * cols * nrows);
                     o[3] = @intCast(@min(255, (alpha_sum + half) / nn));
                 }
@@ -3706,9 +3725,11 @@ fn decodeReducedParallel(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         .fy = fy,
         .w2 = w2,
         .row_bytes = row_bytes,
+        .keep_rgb16 = keep_rgb16,
     };
     parallel.forEach(h2, &fin, FinJob.run);
-    return .{ .w = w2, .h = h2, .px = out, .opaque_all = info.kind == .color and info.key == null and sink.received.load(.monotonic) >= total_bytes, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
+    if (keep_rgb16) own_acc16 = false;
+    return .{ .w = w2, .h = h2, .px = out, .rgb16 = if (keep_rgb16) acc16 else null, .opaque_all = opaque_all, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
 }
 
 /// col[i] += row[i] (bytes a u16).
@@ -4219,6 +4240,55 @@ const ImgShader = struct {
         const wf, const hf = img.size();
         const v_norm = 1.0 - (s.inv.d * py + s.inv.f);
         const ys = boxSpan(v_norm * hf, b[1], hf);
+        if (img.rgb16) |p16| {
+            var rows16: [10][]const u16 = undefined;
+            var wts: [10]f32 = undefined;
+            var n: usize = 0;
+            var y: usize = @intFromFloat(@min(ys[0], @ceil(hf) - 1));
+            const y1: usize = @min(img.h, @as(usize, @intFromFloat(@ceil(ys[1]))));
+            const inv_yh: f64 = 1.0 / ((ys[1] - ys[0]) * 65535.0);
+            while (n < rows16.len and y < y1) : (y += 1) {
+                const fy: f64 = @floatFromInt(y);
+                rows16[n] = p16[y * img.w * 3 ..][0 .. img.w * 3];
+                wts[n] = @floatCast((@min(ys[1], fy + 1.0) - @max(ys[0], fy)) * inv_yh);
+                n += 1;
+            }
+            const max_x_idx = @ceil(wf) - 1.0;
+            const u_step = s.inv.a * wf;
+            var uc = (s.inv.a * (@as(f64, @floatFromInt(x0)) + 0.5) + s.inv.e) * wf;
+            for (out) |*o| {
+                const xs = boxSpan(uc, b[0], wf);
+                uc += u_step;
+                const xi0: usize = @intFromFloat(@min(xs[0], max_x_idx));
+                const xi1: usize = @min(img.w, @as(usize, @intFromFloat(@ceil(xs[1]))));
+                var sum = [3]f32{ 0, 0, 0 };
+                for (xi0..xi1) |x| {
+                    var wx: f32 = 1.0;
+                    if (x == xi0 or x + 1 == xi1) {
+                        const fx: f64 = @floatFromInt(x);
+                        wx = @floatCast(@min(xs[1], fx + 1.0) - @max(xs[0], fx));
+                    }
+                    var col_v = [3]f32{ 0, 0, 0 };
+                    for (rows16[0..n], wts[0..n]) |r, wy| {
+                        const q = r[x * 3 ..][0..3];
+                        col_v[0] += @as(f32, @floatFromInt(q[0])) * wy;
+                        col_v[1] += @as(f32, @floatFromInt(q[1])) * wy;
+                        col_v[2] += @as(f32, @floatFromInt(q[2])) * wy;
+                    }
+                    sum[0] += col_v[0] * wx;
+                    sum[1] += col_v[1] * wx;
+                    sum[2] += col_v[2] * wx;
+                }
+                const inv_xw: f32 = @floatCast(1.0 / (xs[1] - xs[0]));
+                o.* = .{
+                    @min(sum[0] * inv_xw, 1.0),
+                    @min(sum[1] * inv_xw, 1.0),
+                    @min(sum[2] * inv_xw, 1.0),
+                    1.0,
+                };
+            }
+            return;
+        }
         var rows: [10][]const u8 = undefined;
         var wts: [10]f32 = undefined;
         var n: usize = 0;
@@ -4591,6 +4661,31 @@ fn boxColor(img: *const Reduced, u: f64, v: f64, box: [2]f64) [4]f32 {
     const x1: usize = @min(img.w, @as(usize, @intFromFloat(@ceil(xs[1]))));
     var y: usize = @intFromFloat(@min(ys[0], @ceil(hf) - 1));
     const y1: usize = @min(img.h, @as(usize, @intFromFloat(@ceil(ys[1]))));
+    if (img.rgb16) |p16| {
+        var sum = [3]f32{ 0, 0, 0 };
+        while (y < y1) : (y += 1) {
+            const fy: f64 = @floatFromInt(y);
+            const wy: f32 = @floatCast(@min(ys[1], fy + 1) - @max(ys[0], fy));
+            const row = p16[(y * img.w + x0) * 3 ..][0 .. (x1 - x0) * 3];
+            var line = [3]f32{ 0, 0, 0 };
+            for (0..x1 - x0) |i| {
+                var wx: f32 = 1;
+                if (i == 0 or i + 1 == x1 - x0) {
+                    const fx: f64 = @floatFromInt(x0 + i);
+                    wx = @floatCast(@min(xs[1], fx + 1) - @max(xs[0], fx));
+                }
+                const q = row[i * 3 ..][0..3];
+                line[0] += @as(f32, @floatFromInt(q[0])) * wx;
+                line[1] += @as(f32, @floatFromInt(q[1])) * wx;
+                line[2] += @as(f32, @floatFromInt(q[2])) * wx;
+            }
+            sum[0] += line[0] * wy;
+            sum[1] += line[1] * wy;
+            sum[2] += line[2] * wy;
+        }
+        const a: f32 = @floatCast((xs[1] - xs[0]) * (ys[1] - ys[0]) * 65535.0);
+        return .{ @min(sum[0] / a, 1.0), @min(sum[1] / a, 1.0), @min(sum[2] / a, 1.0), 1.0 };
+    }
     var sum: V = @splat(0);
     while (y < y1) : (y += 1) {
         const fy: f64 = @floatFromInt(y);

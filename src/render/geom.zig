@@ -41,11 +41,10 @@ pub const Matrix = struct {
     pub fn invert(m: Matrix) ?Matrix {
         const dt = m.det();
         if (dt == 0 or !std.math.isFinite(dt)) return null;
-        const id = 1.0 / dt;
-        const a = m.d * id;
-        const b = -m.b * id;
-        const c = -m.c * id;
-        const d = m.a * id;
+        const a = m.d / dt;
+        const b = -m.b / dt;
+        const c = -m.c / dt;
+        const d = m.a / dt;
         return .{ .a = a, .b = b, .c = c, .d = d, .e = -(m.e * a + m.f * c), .f = -(m.e * b + m.f * d) };
     }
 

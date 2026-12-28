@@ -788,6 +788,39 @@ const Texture = struct {
         const sh = src.r.h();
         // (se escriben todos los texeles: sin borrar antes)
         var d = Pixmap.initUndef(gpa, .{ .x1 = @intCast(sw + 1), .y1 = @intCast(sh + 1) }) catch return null;
+        if (src.fdata) |sfd| if (!src.fbad) {
+            d.attachFloatUndef(gpa);
+            if (d.fdata) |dfd| {
+                const fzero = gpa.alloc(f32, sw * 4) catch {
+                    d.deinit(gpa);
+                    return null;
+                };
+                defer gpa.free(fzero);
+                @memset(fzero, 0);
+                const n = sw * 4;
+                for (0..sh + 1) |y| {
+                    const a = if (y == 0) fzero else sfd[(y - 1) * n ..][0..n];
+                    const b = if (y == sh) fzero else sfd[y * n ..][0..n];
+                    const of = dfd[y * (n + 4) ..][0 .. n + 4];
+                    const o8 = d.data[y * (n + 4) ..][0 .. n + 4];
+                    for (0..4) |c| {
+                        const v0 = (a[c] + b[c]) * 0.25;
+                        const v1 = (a[n - 4 + c] + b[n - 4 + c]) * 0.25;
+                        of[c] = v0;
+                        of[n + c] = v1;
+                        o8[c] = @intFromFloat(std.math.clamp(v0 + 0.5, 0, 255));
+                        o8[n + c] = @intFromFloat(std.math.clamp(v1 + 0.5, 0, 255));
+                    }
+                    for (4..n) |i| {
+                        const v = (a[i - 4] + a[i] + b[i - 4] + b[i]) * 0.25;
+                        of[i] = v;
+                        o8[i] = @intFromFloat(std.math.clamp(v + 0.5, 0, 255));
+                    }
+                }
+                t.pre[k] = d;
+                return &t.pre[k].?;
+            }
+        };
         const zero = gpa.alloc(u8, sw * 4) catch {
             d.deinit(gpa);
             return null;
@@ -821,6 +854,36 @@ const Texture = struct {
             const dw = (sw + 1) / 2;
             const dh = (sh + 1) / 2;
             var d = Pixmap.initUndef(gpa, .{ .x1 = @intCast(dw), .y1 = @intCast(dh) }) catch break;
+            if (src.fdata) |sfd| if (!src.fbad) {
+                d.attachFloatUndef(gpa);
+                if (d.fdata) |dfd| {
+                    for (0..dh) |y| {
+                        for (0..dw) |x| {
+                            var acc = [4]f32{ 0, 0, 0, 0 };
+                            for (0..2) |j| {
+                                const yy = 2 * y + j;
+                                if (yy >= sh) continue;
+                                for (0..2) |i| {
+                                    const xx = 2 * x + i;
+                                    if (xx >= sw) continue;
+                                    const q = sfd[(yy * sw + xx) * 4 ..][0..4];
+                                    inline for (0..4) |k| acc[k] += q[k];
+                                }
+                            }
+                            const of = dfd[(y * dw + x) * 4 ..][0..4];
+                            const o8 = d.data[(y * dw + x) * 4 ..][0..4];
+                            inline for (0..4) |k| {
+                                const v = acc[k] * 0.25;
+                                of[k] = v;
+                                o8[k] = @intFromFloat(std.math.clamp(v + 0.5, 0, 255));
+                            }
+                        }
+                    }
+                    t.mips[t.nmips] = d;
+                    t.nmips += 1;
+                    continue;
+                }
+            };
             for (0..dh) |y| {
                 for (0..dw) |x| {
                     var acc = [4]u32{ 0, 0, 0, 0 };
@@ -1291,6 +1354,8 @@ const SPLAT_MAX: usize = 1 << 17;
 const SPLAT_FILL_W: usize = 16;
 /// `col` de una entrada que es un relleno pequeño (`x` es su índice en SplatBuf.fills).
 const SPLAT_FILL: u32 = std.math.maxInt(u32);
+/// Bit alto en `Splat.col` para discos opacos subpíxel (e.a = {cx-x0, cy-y0, rad, 0}).
+pub const SPLAT_DOT_BIT: u32 = 1 << 31;
 
 /// Cuentas de la cola de tinta (con ZPDF_PROF): entradas, entradas por casilla, rellenos, lotes,
 /// espera al vaciado en curso y vaciados en este hilo (ns).
@@ -1329,6 +1394,8 @@ const SplatBuf = struct {
     fills: std.ArrayList(QFill) = .empty,
     verbs: std.ArrayList(geom.Verb) = .empty,
     pts: std.ArrayList([2]f64) = .empty,
+    pal_map: std.ArrayList(u8) = .empty,
+    has_dots: bool = false,
 
     fn clear(b: *SplatBuf) void {
         b.q.clearRetainingCapacity();
@@ -1336,6 +1403,8 @@ const SplatBuf = struct {
         b.fills.clearRetainingCapacity();
         b.verbs.clearRetainingCapacity();
         b.pts.clearRetainingCapacity();
+        b.pal_map.clearRetainingCapacity();
+        b.has_dots = false;
     }
     fn deinit(b: *SplatBuf, gpa: Allocator) void {
         b.q.deinit(gpa);
@@ -1346,6 +1415,7 @@ const SplatBuf = struct {
         b.fills.deinit(gpa);
         b.verbs.deinit(gpa);
         b.pts.deinit(gpa);
+        b.pal_map.deinit(gpa);
     }
 };
 
@@ -1553,6 +1623,16 @@ pub const Renderer = struct {
     splat_hi_dst: ?*Pixmap = null,
     splat_hi: []u16 = &.{},
     splat_bg_hi: ?[]u16 = null,
+    /// Búfer de subpíxeles 8×8 con paleta (hasta 255 colores) para nubes densas de puntos
+    /// redondos opacos (evita el halo (1-a)^k de Porter-Duff por píxel entero).
+    splat_sub_on: bool = false,
+    splat_sub_dst: ?*Pixmap = null,
+    splat_sub: []u8 = &.{},
+    splat_sub_touched: []u8 = &.{},
+    splat_sub_pal: [256][3]u8 = undefined,
+    splat_sub_npal: u16 = 0,
+    splat_bg_sub: ?[]u8 = null,
+    splat_bg_touched: ?[]u8 = null,
     /// si se pone a true (desde otro hilo), el dibujo en curso acaba pronto con error.Cancelled
     cancel: ?*const std.atomic.Value(bool) = null,
     ops_count: u32 = 0,
@@ -1564,6 +1644,15 @@ pub const Renderer = struct {
     /// Pixmap devuelto apunta entonces a esta memoria y no hay que liberarlo.
     target: ?[]u8 = null,
     first_clip: FirstClip = .{},
+    /// Geometría exacta de la página en curso (para inversión sin pérdida de ULP en sombreados).
+    page_ctm: Matrix = .{},
+    page_x0: f64 = 0,
+    page_y0: f64 = 0,
+    page_w: f64 = 0,
+    page_h: f64 = 0,
+    page_wpx: f64 = 0,
+    page_hpx: f64 = 0,
+    page_exact_ok: bool = false,
 
     pub fn init(gpa: Allocator, doc: *Doc) Renderer {
         env_once.call();
@@ -1729,6 +1818,8 @@ pub const Renderer = struct {
         r.sq.deinit(r.gpa);
         r.sq_bg.deinit(r.gpa);
         if (r.splat_hi.len > 0) r.gpa.free(r.splat_hi);
+        if (r.splat_sub.len > 0) r.gpa.free(r.splat_sub);
+        if (r.splat_sub_touched.len > 0) r.gpa.free(r.splat_sub_touched);
         var kit = r.tok_cache.valueIterator();
         while (kit.next()) |e| if (e.toks) |t| r.gpa.free(t);
         r.tok_cache.deinit(r.gpa);
@@ -3883,7 +3974,7 @@ pub const Renderer = struct {
 
     /// Pone en la cola un relleno pequeño de color liso (véase QFill). false: no cabe.
     fn queueFill(r: *Renderer, path: *const Path, f_in: QFill) bool {
-        if (r.splat_use_hi or r.splat_hi_on) r.flushSplats();
+        if (r.splat_use_hi or r.splat_hi_on or r.splat_sub_on) r.flushSplats();
         const b = &r.sq;
         var f = f_in;
         f.v0 = @intCast(b.verbs.items.len);
@@ -3910,24 +4001,27 @@ pub const Renderer = struct {
         r.waitSplatBg();
         r.canvasReady(dst);
         if (r.splat_use_hi) r.beginSplatHi(dst);
+        r.prepareSplatSub(dst, &r.sq);
         if (parallel.threadCount() <= 2) {
             if (r.splat_n == 0) return;
             r.splat_n = 0;
             defer r.sq.clear();
-            compositeBuf(dst, &r.sq, if (r.splat_hi_on) r.splat_hi else null);
+            compositeBuf(dst, &r.sq, if (r.splat_hi_on) r.splat_hi else null, if (r.splat_sub_on) r.splat_sub else null, if (r.splat_sub_on) r.splat_sub_touched else null, &r.splat_sub_pal);
             return;
         }
         std.mem.swap(SplatBuf, &r.sq, &r.sq_bg);
         r.splat_n = 0;
         r.splat_bg_dst = dst;
         r.splat_bg_hi = if (r.splat_hi_on) r.splat_hi else null;
+        r.splat_bg_sub = if (r.splat_sub_on) r.splat_sub else null;
+        r.splat_bg_touched = if (r.splat_sub_on) r.splat_sub_touched else null;
         r.splat_bg_on = true;
         r.splat_bg.start();
     }
 
     fn splatBgRun(a: *parallel.Async) void {
         const r: *Renderer = @alignCast(@fieldParentPtr("splat_bg", a));
-        compositeBuf(r.splat_bg_dst.?, &r.sq_bg, r.splat_bg_hi);
+        compositeBuf(r.splat_bg_dst.?, &r.sq_bg, r.splat_bg_hi, r.splat_bg_sub, r.splat_bg_touched, &r.splat_sub_pal);
     }
 
     fn waitSplatBg(r: *Renderer) void {
@@ -3937,12 +4031,146 @@ pub const Renderer = struct {
         if (prof_on) _ = qstat[4].fetchAdd(@intCast(tnow() - tw), .monotonic);
         r.splat_bg_on = false;
         r.splat_bg_hi = null;
+        r.splat_bg_sub = null;
+        r.splat_bg_touched = null;
         r.sq_bg.clear();
     }
 
     /// ¿Hay tinta en la cola o componiéndose?
     pub inline fn splatPending(r: *const Renderer) bool {
-        return r.splat_n != 0 or r.splat_bg_on or r.splat_hi_on;
+        return r.splat_n != 0 or r.splat_bg_on or r.splat_hi_on or r.splat_sub_on;
+    }
+
+    fn prepareSplatSub(r: *Renderer, dst: *Pixmap, b: *SplatBuf) void {
+        b.pal_map.clearRetainingCapacity();
+        if (!b.has_dots) return;
+        const area = dst.r.area();
+        if (area == 0 or area > (2 << 20)) return;
+        if (!r.splat_sub_on and b.q.items.len < 4096) return;
+        if (r.splat_sub_on and r.splat_sub_dst != dst) r.endSplatSub();
+        if (!r.splat_sub_on) {
+            const need_sub = area * 64;
+            if (r.splat_sub.len < need_sub) {
+                r.splat_sub = r.gpa.realloc(r.splat_sub, need_sub) catch return;
+                parallelSet(r.splat_sub[0..need_sub], 0);
+            }
+            if (r.splat_sub_touched.len < area) {
+                r.splat_sub_touched = r.gpa.realloc(r.splat_sub_touched, area) catch return;
+                @memset(r.splat_sub_touched[0..area], 0);
+            }
+            r.splat_sub_npal = 0;
+            r.splat_sub_on = true;
+            r.splat_sub_dst = dst;
+        }
+        const cols = b.cols.items;
+        b.pal_map.resize(r.gpa, cols.len) catch return;
+        @memset(b.pal_map.items, 0);
+        // Comprobar si caben los nuevos colores de este lote en los 255 huecos de paleta.
+        var attempts: usize = 0;
+        while (attempts < 2) : (attempts += 1) {
+            var overflow = false;
+            for (cols, 0..) |rgb, ci| {
+                const c8 = [3]u8{ to8(rgb[0]), to8(rgb[1]), to8(rgb[2]) };
+                var found: u8 = 0;
+                for (1..@as(usize, r.splat_sub_npal) + 1) |pi| {
+                    if (std.mem.eql(u8, &r.splat_sub_pal[pi], &c8)) {
+                        found = @intCast(pi);
+                        break;
+                    }
+                }
+                if (found != 0) {
+                    b.pal_map.items[ci] = found;
+                } else if (r.splat_sub_npal < 255) {
+                    r.splat_sub_npal += 1;
+                    r.splat_sub_pal[r.splat_sub_npal] = c8;
+                    b.pal_map.items[ci] = @intCast(r.splat_sub_npal);
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+            if (!overflow) break;
+            if (attempts == 0) {
+                r.endSplatSub();
+                // Reactivar con paleta limpia para este lote
+                r.splat_sub_npal = 0;
+                r.splat_sub_on = true;
+                r.splat_sub_dst = dst;
+                @memset(b.pal_map.items, 0);
+            }
+        }
+    }
+
+    fn endSplatSub(r: *Renderer) void {
+        if (!r.splat_sub_on) return;
+        const dst = r.splat_sub_dst orelse {
+            r.splat_sub_on = false;
+            return;
+        };
+        const w = dst.r.w();
+        const h = dst.r.h();
+        const hi: ?[]u16 = if (r.splat_hi_on and r.splat_hi_dst == dst) r.splat_hi else null;
+        const Job = struct {
+            dst: *Pixmap,
+            hi: ?[]u16,
+            sub: []u8,
+            touched: []u8,
+            pal: *const [256][3]u8,
+            w: usize,
+            fn run(j: *const @This(), yi: usize) void {
+                const row_off = yi * j.w;
+                const t_row = j.touched[row_off..][0..j.w];
+                var any = false;
+                for (t_row, 0..) |*tv, xi| {
+                    if (tv.* == 0) continue;
+                    tv.* = 0;
+                    any = true;
+                    const pi = row_off + xi;
+                    const sb = j.sub[pi * 64 ..][0..64];
+                    var sr: u32 = 0;
+                    var sg: u32 = 0;
+                    var sb_sum: u32 = 0;
+                    var n0: u32 = 0;
+                    for (sb) |*v| {
+                        const idx = v.*;
+                        if (idx == 0) {
+                            n0 += 1;
+                        } else {
+                            v.* = 0;
+                            const c = j.pal[idx];
+                            sr += c[0];
+                            sg += c[1];
+                            sb_sum += c[2];
+                        }
+                    }
+                    if (j.hi) |hbuf| {
+                        const d = hbuf[pi * 4 ..][0..4];
+                        const r16 = (@as(u32, d[0]) * n0 + sr * 257 + 32) >> 6;
+                        const g16 = (@as(u32, d[1]) * n0 + sg * 257 + 32) >> 6;
+                        const b16 = (@as(u32, d[2]) * n0 + sb_sum * 257 + 32) >> 6;
+                        const a16 = (@as(u32, d[3]) * n0 + (64 - n0) * 65535 + 32) >> 6;
+                        d[0] = @intCast(@min(65535, r16));
+                        d[1] = @intCast(@min(65535, g16));
+                        d[2] = @intCast(@min(65535, b16));
+                        d[3] = @intCast(@min(65535, a16));
+                    } else {
+                        const d = j.dst.data[pi * 4 ..][0..4];
+                        d[0] = @intCast(@min(255, (@as(u32, d[0]) * n0 + sr + 32) >> 6));
+                        d[1] = @intCast(@min(255, (@as(u32, d[1]) * n0 + sg + 32) >> 6));
+                        d[2] = @intCast(@min(255, (@as(u32, d[2]) * n0 + sb_sum + 32) >> 6));
+                        d[3] = @intCast(@min(255, (@as(u32, d[3]) * n0 + (64 - n0) * 255 + 32) >> 6));
+                    }
+                }
+                if (any) if (j.dst.dirty) |drt| {
+                    drt[yi] = 1;
+                };
+            }
+        };
+        const job = Job{ .dst = dst, .hi = hi, .sub = r.splat_sub, .touched = r.splat_sub_touched, .pal = &r.splat_sub_pal, .w = w };
+        parallel.forEach(h, &job, Job.run);
+        r.splat_sub_on = false;
+        r.splat_sub_dst = null;
+        r.splat_sub_npal = 0;
     }
 
     fn beginSplatHi(r: *Renderer, dst: *Pixmap) void {
@@ -4020,6 +4248,7 @@ pub const Renderer = struct {
             b.cols.appendSliceAssumeCapacity(cols[@intFromBool(same_col)..]);
             for (q_in[i..e]) |x0| {
                 var x = x0;
+                if ((x.col & SPLAT_DOT_BIT) != 0) b.has_dots = true;
                 x.col += base;
                 b.q.appendAssumeCapacity(x);
             }
@@ -4035,13 +4264,21 @@ pub const Renderer = struct {
     }
 
     pub fn queueSplatDirect(r: *Renderer, x: i32, y: i32, a: [4]f32, rgb: [3]f32) void {
+        r.queueSplatDirectEx(x, y, a, rgb, false);
+    }
+
+    pub fn queueSplatDirectEx(r: *Renderer, x: i32, y: i32, a: [4]f32, rgb: [3]f32, is_dot_sub: bool) void {
         if (r.splat_dst == null) return;
         r.splat_use_hi = true;
         const b = &r.sq;
         const n0 = b.cols.items.len;
         const same_col = n0 > 0 and std.mem.eql(f32, &b.cols.items[n0 - 1], &rgb);
         if (!same_col) b.cols.append(r.gpa, rgb) catch return;
-        const col: u32 = @intCast(b.cols.items.len - 1);
+        var col: u32 = @intCast(b.cols.items.len - 1);
+        if (is_dot_sub) {
+            col |= SPLAT_DOT_BIT;
+            b.has_dots = true;
+        }
         b.q.append(r.gpa, .{ .x = x, .y = y, .a = a, .col = col }) catch return;
         r.splat_n += 1;
         if (r.splat_n >= SPLAT_MAX) r.kickSplats();
@@ -4085,23 +4322,25 @@ pub const Renderer = struct {
             if (r.splat_dst) |dst| {
                 r.canvasReady(dst);
                 const qlen = r.sq.q.items.len;
-                if (r.splat_use_hi and !r.splat_hi_on and qlen < 64 and r.sq.fills.items.len == 0) {
+                if (r.splat_use_hi and !r.splat_hi_on and !r.splat_sub_on and qlen < 64 and r.sq.fills.items.len == 0) {
                     const tw = tnow();
                     if (qlen == 1) {
-                        compositeBuf(dst, &r.sq, null);
+                        compositeBuf(dst, &r.sq, null, null, null, &r.splat_sub_pal);
                     } else {
                         compositeSmallHi(dst, &r.sq);
                     }
                     if (prof_on) _ = qstat[5].fetchAdd(@intCast(tnow() - tw), .monotonic);
                 } else {
                     if (r.splat_use_hi) r.beginSplatHi(dst);
+                    r.prepareSplatSub(dst, &r.sq);
                     const tw = tnow();
-                    compositeBuf(dst, &r.sq, if (r.splat_hi_on) r.splat_hi else null);
+                    compositeBuf(dst, &r.sq, if (r.splat_hi_on) r.splat_hi else null, if (r.splat_sub_on) r.splat_sub else null, if (r.splat_sub_on) r.splat_sub_touched else null, &r.splat_sub_pal);
                     if (prof_on) _ = qstat[5].fetchAdd(@intCast(tnow() - tw), .monotonic);
                 }
             }
             r.sq.clear();
         }
+        if (r.splat_sub_on) r.endSplatSub();
         if (r.splat_hi_on) r.endSplatHi();
         r.splat_use_hi = false;
     }
@@ -4127,7 +4366,8 @@ pub const Renderer = struct {
         var n_used: usize = 0;
         const w = dst.r.w();
         const cols = b.cols.items;
-        for (Q) |e| {
+        for (Q) |e0| {
+            const e = if ((e0.col & SPLAT_DOT_BIT) != 0) dotToAlphas(e0) else e0;
             const rgb = cols[e.col];
             const src_v: V4 = .{ rgb[0] * 65535.0, rgb[1] * 65535.0, rgb[2] * 65535.0, 65535.0 };
             inline for (0..4) |k| {
@@ -4171,8 +4411,127 @@ pub const Renderer = struct {
         }
     }
 
+    /// Convierte un disco subpíxel (`SPLAT_DOT_BIT`) en su `Splat` equivalente de 4 alfas
+    /// (cuando no está activo el búfer subpíxel 8×8 o el color no cupo en la paleta).
+    pub inline fn dotToAlphas(e: Splat) Splat {
+        const cx = e.a[0];
+        const cy = e.a[1];
+        const rad = e.a[2];
+        const wdev = rad * 2.0;
+        const x_min = cx - rad;
+        const x_max = cx + rad;
+        const y_min = cy - rad;
+        const y_max = cy + rad;
+        const fx0 = if (x_max < 1.0) @as(f32, 1.0) else std.math.clamp((1.0 - x_min) / wdev, 0.0, 1.0);
+        const fx1 = 1.0 - fx0;
+        const fy0 = if (y_max < 1.0) @as(f32, 1.0) else std.math.clamp((1.0 - y_min) / wdev, 0.0, 1.0);
+        const fy1 = 1.0 - fy0;
+        const area: f32 = if (e.a[3] != 0)
+            (wdev * wdev)
+        else
+            @floatCast(std.math.pi * @as(f64, rad) * @as(f64, rad));
+        return .{
+            .x = e.x,
+            .y = e.y,
+            .a = .{
+                std.math.clamp(area * fx0 * fy0, 0.0, 1.0),
+                std.math.clamp(area * fx1 * fy0, 0.0, 1.0),
+                std.math.clamp(area * fx0 * fy1, 0.0, 1.0),
+                std.math.clamp(area * fx1 * fy1, 0.0, 1.0),
+            },
+            .col = e.col & ~SPLAT_DOT_BIT,
+        };
+    }
+
+    /// Compone un disco opaco (`SPLAT_DOT_BIT`) en la rejilla subpíxel 8×8 dentro de `cell`.
+    /// Devuelve `false` si el color no está en la paleta (el llamador hace fallback a `dotToAlphas`).
+    inline fn compositeDotSub(dst: *Pixmap, sub: []u8, touched: []u8, pal_map: []const u8, e: Splat, cell: IRect) bool {
+        const ci = e.col & ~SPLAT_DOT_BIT;
+        if (ci >= pal_map.len) return false;
+        const pidx = pal_map[ci];
+        if (pidx == 0) return false;
+        const cx: f32 = @as(f32, @floatFromInt(e.x)) + e.a[0];
+        const cy: f32 = @as(f32, @floatFromInt(e.y)) + e.a[1];
+        const rad = e.a[2];
+        const r2 = rad * rad;
+        const c_x0 = @max(cell.x0, dst.r.x0);
+        const c_y0 = @max(cell.y0, dst.r.y0);
+        const c_x1 = @min(cell.x1, dst.r.x1);
+        const c_y1 = @min(cell.y1, dst.r.y1);
+        if (c_x0 >= c_x1 or c_y0 >= c_y1) return true;
+        const sx0 = @max(c_x0 * 8, @as(i32, @intFromFloat(@floor((cx - rad) * 8.0))));
+        const sx1 = @min(c_x1 * 8 - 1, @as(i32, @intFromFloat(@floor((cx + rad) * 8.0))));
+        const sy0 = @max(c_y0 * 8, @as(i32, @intFromFloat(@floor((cy - rad) * 8.0))));
+        const sy1 = @min(c_y1 * 8 - 1, @as(i32, @intFromFloat(@floor((cy + rad) * 8.0))));
+        if (sx0 > sx1 or sy0 > sy1) return true;
+        const w = dst.r.w();
+        const is_sq = e.a[3] != 0;
+        var sy = sy0;
+        while (sy <= sy1) : (sy += 1) {
+            const dy = (@as(f32, @floatFromInt(sy)) + 0.5) * 0.125 - cy;
+            if (is_sq) {
+                if (@abs(dy) > rad) continue;
+            } else {
+                if (dy * dy > r2) continue;
+            }
+            const dy2 = dy * dy;
+            const py = sy >> 3;
+            const row_base = @as(usize, @intCast(py - dst.r.y0)) * w;
+            const sub_y: usize = @intCast((sy & 7) << 3);
+            var sx = sx0;
+            while (sx <= sx1) : (sx += 1) {
+                const dx = (@as(f32, @floatFromInt(sx)) + 0.5) * 0.125 - cx;
+                const hit = if (is_sq) (@abs(dx) <= rad) else (dx * dx + dy2 <= r2);
+                if (hit) {
+                    const px = sx >> 3;
+                    const pi = row_base + @as(usize, @intCast(px - dst.r.x0));
+                    sub[pi * 64 + sub_y + @as(usize, @intCast(sx & 7))] = pidx;
+                    touched[pi] = 1;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Resuelve un único píxel del búfer subpíxel 8×8 sobre `hi` (o `dst`) antes de componer
+    /// encima un splat no-subpíxel en la misma casilla.
+    inline fn resolveSubPixel(dst: *Pixmap, hi: ?[]u16, sub: []u8, touched: []u8, pal: *const [256][3]u8, pi: usize) void {
+        if (touched[pi] == 0) return;
+        touched[pi] = 0;
+        const sb = sub[pi * 64 ..][0..64];
+        var sr: u32 = 0;
+        var sg: u32 = 0;
+        var sb_sum: u32 = 0;
+        var n0: u32 = 0;
+        for (sb) |*v| {
+            const idx = v.*;
+            if (idx == 0) {
+                n0 += 1;
+            } else {
+                v.* = 0;
+                const c = pal[idx];
+                sr += c[0];
+                sg += c[1];
+                sb_sum += c[2];
+            }
+        }
+        if (hi) |hbuf| {
+            const d = hbuf[pi * 4 ..][0..4];
+            d[0] = @intCast(@min(65535, (@as(u32, d[0]) * n0 + sr * 257 + 32) >> 6));
+            d[1] = @intCast(@min(65535, (@as(u32, d[1]) * n0 + sg * 257 + 32) >> 6));
+            d[2] = @intCast(@min(65535, (@as(u32, d[2]) * n0 + sb_sum * 257 + 32) >> 6));
+            d[3] = @intCast(@min(65535, (@as(u32, d[3]) * n0 + (64 - n0) * 65535 + 32) >> 6));
+        } else {
+            const d = dst.data[pi * 4 ..][0..4];
+            d[0] = @intCast(@min(255, (@as(u32, d[0]) * n0 + sr + 32) >> 6));
+            d[1] = @intCast(@min(255, (@as(u32, d[1]) * n0 + sg + 32) >> 6));
+            d[2] = @intCast(@min(255, (@as(u32, d[2]) * n0 + sb_sum + 32) >> 6));
+            d[3] = @intCast(@min(255, (@as(u32, d[3]) * n0 + (64 - n0) * 255 + 32) >> 6));
+        }
+    }
+
     /// Compone una cola sobre `dst`, por bandas en paralelo (cada banda en el orden de llegada).
-    fn compositeBuf(dst: *Pixmap, b: *SplatBuf, hi: ?[]u16) void {
+    fn compositeBuf(dst: *Pixmap, b: *SplatBuf, hi: ?[]u16, sub: ?[]u8, touched: ?[]u8, pal: *const [256][3]u8) void {
         const Q = b.q.items;
         if (Q.len == 0) return;
         // Pocas entradas: componerlas en este hilo evita poner a cero la tabla de casillas
@@ -4190,7 +4549,13 @@ pub const Renderer = struct {
             var sfa = std.heap.stackFallback(16 << 10, @import("../heap.zig").gpa);
             const sgpa = sfa.get();
             const all = IRect{ .x0 = -big, .y0 = -big, .x1 = big, .y1 = big };
-            for (Q) |e| {
+            for (Q) |e0| {
+                if (e0.col != SPLAT_FILL and (e0.col & SPLAT_DOT_BIT) != 0) {
+                    if (sub) |sb| if (touched) |tc| {
+                        if (compositeDotSub(dst, sb, tc, b.pal_map.items, e0, all)) continue;
+                    };
+                }
+                const e = if (e0.col != SPLAT_FILL and (e0.col & SPLAT_DOT_BIT) != 0) dotToAlphas(e0) else e0;
                 if (hi) |h| {
                     if (e.col != SPLAT_FILL) {
                         compositeSplatHi(dst, h, b.cols.items, e, all);
@@ -4218,6 +4583,18 @@ pub const Renderer = struct {
                         @intCast(std.math.clamp(@divFloor(f.y1 - 1 - r.y0, SPLAT_BH), 0, my)),
                         @intCast(std.math.clamp(@divFloor(f.x0 - r.x0, SPLAT_TW), 0, mx)),
                         @intCast(std.math.clamp(@divFloor(f.x1 - 1 - r.x0, SPLAT_TW), 0, mx)),
+                    };
+                }
+                if ((e.col & SPLAT_DOT_BIT) != 0) {
+                    const ya = e.y;
+                    const yb = e.y + @as(i32, @intFromBool(e.a[1] + e.a[2] >= 1.0));
+                    const xa = e.x;
+                    const xb = e.x + @as(i32, @intFromBool(e.a[0] + e.a[2] >= 1.0));
+                    return .{
+                        @intCast(std.math.clamp(@divFloor(ya - r.y0, SPLAT_BH), 0, my)),
+                        @intCast(std.math.clamp(@divFloor(yb - r.y0, SPLAT_BH), 0, my)),
+                        @intCast(std.math.clamp(@divFloor(xa - r.x0, SPLAT_TW), 0, mx)),
+                        @intCast(std.math.clamp(@divFloor(xb - r.x0, SPLAT_TW), 0, mx)),
                     };
                 }
                 const top = e.a[0] > 0 or e.a[1] > 0;
@@ -4291,7 +4668,13 @@ pub const Renderer = struct {
             var edges = raster.Edges{};
             defer edges.deinit(hgpa);
             const all = IRect{ .x0 = -big, .y0 = -big, .x1 = big, .y1 = big };
-            for (Q) |e| {
+            for (Q) |e0| {
+                if (e0.col != SPLAT_FILL and (e0.col & SPLAT_DOT_BIT) != 0) {
+                    if (sub) |sb| if (touched) |tc| {
+                        if (compositeDotSub(dst, sb, tc, b.pal_map.items, e0, all)) continue;
+                    };
+                }
+                const e = if (e0.col != SPLAT_FILL and (e0.col & SPLAT_DOT_BIT) != 0) dotToAlphas(e0) else e0;
                 if (hi) |h| {
                     if (e.col != SPLAT_FILL) {
                         compositeSplatHi(dst, h, b.cols.items, e, all);
@@ -4340,6 +4723,9 @@ pub const Renderer = struct {
         const Job = struct {
             dst: *Pixmap,
             hi: ?[]u16,
+            sub: ?[]u8,
+            touched: ?[]u8,
+            pal: *const [256][3]u8,
             b: *const SplatBuf,
             ntx: usize,
             fn run(j: *const @This(), ti: usize) void {
@@ -4353,9 +4739,42 @@ pub const Renderer = struct {
                 // memoria de paso de cada relleno (pequeña: en la pila)
                 var sfa = std.heap.stackFallback(16 << 10, @import("../heap.zig").gpa);
                 const sgpa = sfa.get();
+                if (j.sub) |sb| if (j.touched) |tc| {
+                    const w = j.dst.r.w();
+                    for (seg) |i| {
+                        const e0 = j.b.q.items[i];
+                        if (e0.col != SPLAT_FILL and (e0.col & SPLAT_DOT_BIT) != 0) {
+                            if (compositeDotSub(j.dst, sb, tc, j.b.pal_map.items, e0, cell)) continue;
+                        }
+                        const e = if (e0.col != SPLAT_FILL and (e0.col & SPLAT_DOT_BIT) != 0) dotToAlphas(e0) else e0;
+                        if (e.col != SPLAT_FILL) {
+                            inline for (0..4) |kk| {
+                                if (e.a[kk] > 0) {
+                                    const py = e.y + @as(i32, kk / 2);
+                                    const px = e.x + @as(i32, kk % 2);
+                                    if (py >= cell.y0 and py < cell.y1 and px >= cell.x0 and px < cell.x1 and
+                                        py >= j.dst.r.y0 and py < j.dst.r.y1 and px >= j.dst.r.x0 and px < j.dst.r.x1)
+                                    {
+                                        const pi = @as(usize, @intCast(py - j.dst.r.y0)) * w + @as(usize, @intCast(px - j.dst.r.x0));
+                                        resolveSubPixel(j.dst, j.hi, sb, tc, j.pal, pi);
+                                    }
+                                }
+                            }
+                            if (j.hi) |h| {
+                                compositeSplatHi(j.dst, h, j.b.cols.items, e, cell);
+                            } else {
+                                compositeSplat(j.dst, j.b.cols.items, e, cell);
+                            }
+                        } else {
+                            compositeEntry(j.dst, j.b, e, cell, &edges, sgpa);
+                        }
+                    }
+                    return;
+                };
                 if (j.hi) |h| {
                     for (seg) |i| {
-                        const e = j.b.q.items[i];
+                        const e0 = j.b.q.items[i];
+                        const e = if (e0.col != SPLAT_FILL and (e0.col & SPLAT_DOT_BIT) != 0) dotToAlphas(e0) else e0;
                         if (e.col != SPLAT_FILL) {
                             compositeSplatHi(j.dst, h, j.b.cols.items, e, cell);
                         } else {
@@ -4363,11 +4782,15 @@ pub const Renderer = struct {
                         }
                     }
                 } else {
-                    for (seg) |i| compositeEntry(j.dst, j.b, j.b.q.items[i], cell, &edges, sgpa);
+                    for (seg) |i| {
+                        const e0 = j.b.q.items[i];
+                        const e = if (e0.col != SPLAT_FILL and (e0.col & SPLAT_DOT_BIT) != 0) dotToAlphas(e0) else e0;
+                        compositeEntry(j.dst, j.b, e, cell, &edges, sgpa);
+                    }
                 }
             }
         };
-        const job = Job{ .dst = dst, .hi = hi, .b = b, .ntx = ntx };
+        const job = Job{ .dst = dst, .hi = hi, .sub = sub, .touched = touched, .pal = pal, .b = b, .ntx = ntx };
         parallel.forEach(nb, &job, Job.run);
     }
 
@@ -5061,6 +5484,24 @@ pub const Renderer = struct {
         } else parallelSet(pix.data, 255);
         defer r.waitWhite();
         const m = pageMatrix(page, wpx, hpx);
+        {
+            const x0 = @min(page.crop[0], page.crop[2]);
+            const y0 = @min(page.crop[1], page.crop[3]);
+            const pw = @abs(page.crop[2] - page.crop[0]);
+            const ph = @abs(page.crop[3] - page.crop[1]);
+            const rot = @mod(page.rotate, 360);
+            const wf: f64 = @floatFromInt(wpx);
+            const hf: f64 = @floatFromInt(hpx);
+            r.page_ctm = m;
+            r.page_x0 = x0;
+            r.page_y0 = y0;
+            r.page_w = pw;
+            r.page_h = ph;
+            r.page_wpx = wf;
+            r.page_hpx = hf;
+            r.page_exact_ok = rot == 0 and pw > 0 and ph > 0 and wf > 0 and hf > 0 and
+                @abs(m.a - wf / pw) == 0 and @abs(m.d + hf / ph) == 0 and m.b == 0 and m.c == 0;
+        }
         // La página es un grupo aislado: su fondo es transparente, y el papel se pone al final (ISO
         // 32000-1, 11.4.7). Solo se nota si se mezcla con un modo en el que el blanco no es neutro.
         const iso = r.pageBlends(page.resources, 0);
@@ -6691,7 +7132,11 @@ pub const Ctx = struct {
                     profAdd(4, tnow() - tn);
                     if (done) break :fill_blk;
                 }
-                try raster.flattenPath(r.gpa, &r.path, c.gs.ctm, &r.edges);
+                if (c.r.os > 1.0) {
+                    try raster.flattenPathTol(r.gpa, &r.path, c.gs.ctm, &r.edges, 0.03);
+                } else {
+                    try raster.flattenPath(r.gpa, &r.path, c.gs.ctm, &r.edges);
+                }
                 c.fill_rect = r.path.asRect();
                 defer c.fill_rect = null;
                 try c.fillEdges(&r.edges, rule, &c.gs.fill, c.gs.ca);
@@ -6705,6 +7150,19 @@ pub const Ctx = struct {
                     switch (dotSplat(&r.path, c.gs.ctm, c.gs.lw, c.gs.cap, c.gs.CA, box, mk)) {
                         .skip => break :stroke_blk,
                         .ok => |ds_in| {
+                            if (ds_in.sub) |sub| {
+                                const ok_cr = if (c.gs.clip_rect) |cr| blk: {
+                                    const cx = @as(f64, @floatFromInt(ds_in.x)) + sub[0];
+                                    const cy = @as(f64, @floatFromInt(ds_in.y)) + sub[1];
+                                    const r64: f64 = sub[2];
+                                    break :blk cx - r64 >= cr.x0 and cx + r64 <= cr.x1 and cy - r64 >= cr.y0 and cy + r64 <= cr.y1;
+                                } else true;
+                                if (ok_cr) {
+                                    r.canvasReady(c.dst);
+                                    r.queueSplatDirectEx(ds_in.x, ds_in.y, .{ sub[0], sub[1], sub[2], 0 }, c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]), true);
+                                    break :stroke_blk;
+                                }
+                            }
                             var ds = ds_in;
                             if (c.gs.clip_rect) |cr| {
                                 var any = false;
@@ -6720,7 +7178,36 @@ pub const Ctx = struct {
                             r.queueSplatDirect(ds.x, ds.y, ds.a, c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]));
                             break :stroke_blk;
                         },
-                        .no => {},
+                        .no => {
+                            switch (tinySegSplat(&r.path, c.gs.ctm, c.gs.lw, c.gs.cap, c.gs.CA, box, mk, c.gs.clip_rect)) {
+                                .skip => break :stroke_blk,
+                                .ok => |ds_in| {
+                                    if (c.r.defer_dst) |dd| {
+                                        if (dd == c.dst) try c.r.flushDeferred();
+                                    }
+                                    if (ds_in.sub) |sub| {
+                                        r.canvasReady(c.dst);
+                                        r.queueSplatDirectEx(ds_in.x, ds_in.y, .{ sub[0], sub[1], sub[2], 0 }, c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]), true);
+                                        break :stroke_blk;
+                                    }
+                                    var ds = ds_in;
+                                    if (c.gs.clip_rect) |cr| {
+                                        var any = false;
+                                        for (&ds.a, 0..) |*av, qi| {
+                                            if (av.* > 0) {
+                                                av.* *= canvas.rectCovAt(cr, c.gs.clip_rect_center, ds.x + @as(i32, @intCast(qi & 1)), ds.y + @as(i32, @intCast(qi >> 1)));
+                                                if (av.* > 0) any = true;
+                                            }
+                                        }
+                                        if (!any) break :stroke_blk;
+                                    }
+                                    r.canvasReady(c.dst);
+                                    r.queueSplatDirect(ds.x, ds.y, ds.a, c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]));
+                                    break :stroke_blk;
+                                },
+                                .no => {},
+                            }
+                        },
                     }
                 }
                 if (try c.strokeTiny()) break :stroke_blk;
@@ -7163,7 +7650,17 @@ pub const Ctx = struct {
         if (c.r.defer_dst) |dd| {
             if (dd == c.dst) c.r.flushDeferred() catch return false;
         }
-        text.splat(c, t.x, t.y, t.area, c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
+        const rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
+        if (c.r.splat_dst == c.dst and !c.hasSmask() and c.gs.blend == .normal and c.r.rec == null and c.r.defer_dst != c.dst and c.gs.clip_pend == null) {
+            const box = c.gs.clip_box.intersect(c.dst.r);
+            const mk = if (c.gs.clip) |k| k.mask else null;
+            if (tinyPolySub(t.x, t.y, t.area, c.gs.ca, box, c.gs.clip_rect, mk)) |ps| {
+                r.canvasReady(c.dst);
+                r.queueSplatDirectEx(ps.x, ps.y, ps.a, rgb, true);
+                return true;
+            }
+        }
+        text.splat(c, t.x, t.y, t.area, rgb, c.gs.ca);
         return true;
     }
 
@@ -10289,17 +10786,27 @@ pub const Ctx = struct {
             const sc = m.maxScale();
             if (sc > 0 and std.math.isFinite(sc)) {
                 // (escala de dispositivo: dentro de otra textura el lienzo ya va sobremuestreado)
-                const big_dev = @max(1e-6, @max(bbox.x1 - bbox.x0, bbox.y1 - bbox.y0) * sc / r.os);
-                // En grupos grandes (>= 512 px de lado) sobremuestrear a 2x multiplica los píxeles por 4x
-                // sin mejora visible: mantener 1x de dispositivo.
-                const up: i32 = if (big_dev >= 512.0) 0 else @intFromFloat(std.math.clamp(@floor(4 * @log2(TEX_OS_MAX / big_dev)), 0, @as(f64, TEX_OS_Q)));
-                var key = GroupKey{ .num = s.ref.num, .q = quantScale(sc / r.os) + up };
+                const big_user = @max(1e-6, @max(bbox.x1 - bbox.x0, bbox.y1 - bbox.y0));
+                const big_dev = @max(1e-6, big_user * sc / r.os);
+                // Grupos aislados con mezclas internas y sub-objetos (árboles de transparencia
+                // anidada): sobremuestrear hasta 4x (tope 4096 px, solo en lienzos <= 1100 px)
+                // y cachear desde el primer uso para evitar la no linealidad de mezclas a 1x.
+                const is_blend_nest = isolated and hasDo(content) and needsBackdrop(r, s, res, 0);
+                const max_os_dev: f64 = if (is_blend_nest) 1100.0 else 512.0;
+                const os_max: f64 = if (is_blend_nest) 4096.0 else TEX_OS_MAX;
+                const q_base = quantScale(sc / r.os);
+                const up_raw: i32 = if (big_dev >= max_os_dev) 0 else @intFromFloat(std.math.clamp(@floor(4 * @log2(os_max / big_dev)), 0, @as(f64, TEX_OS_Q)));
+                const q_lim: i32 = @intFromFloat(@floor(4.0 * @log2(4096.0 / big_user)));
+                const q_final = if (is_blend_nest) @min(q_base + up_raw, q_lim) else q_base + up_raw;
+                const up: i32 = @max(0, q_final - q_base);
+                var key = GroupKey{ .num = s.ref.num, .q = q_final };
                 const gop = try r.groups.getOrPut(r.gpa, key);
                 if (!gop.found_existing) gop.value_ptr.* = .{};
                 gop.value_ptr.count += 1;
                 var e = gop.value_ptr.*;
+                const min_count: u32 = if (is_blend_nest) 1 else 2;
                 // si usa el color, el grosor... de quien lo llama, una textura por cada estado
-                if (e.count >= 2) if (c.inheritedState(s, res)) |st| {
+                if (e.count >= min_count) if (c.inheritedState(s, res)) |st| {
                     if (st != 0) {
                         key.st = st;
                         const sg = try r.groups.getOrPut(r.gpa, key);
@@ -10313,8 +10820,11 @@ pub const Ctx = struct {
                 // Si el grupo sin recortar es mucho mayor que el área visible (`dev`) y solo se ha
                 // pedido 2-3 veces, construir la textura entera cuesta más que dibujarlo recortado.
                 const est_tex_area = (bbox.x1 - bbox.x0) * (bbox.y1 - bbox.y0) * (sc / r.os) * (sc / r.os);
-                const oversized_few = e.count < 4 and est_tex_area > 512_000.0 and est_tex_area > 3.0 * @as(f64, @floatFromInt(dev.area()));
-                if (e.count >= 2 and !e.failed and !oversized_few) {
+                const oversized_few = if (is_blend_nest)
+                    (est_tex_area > (4 << 20) and est_tex_area > 4.0 * @as(f64, @floatFromInt(dev.area())))
+                else
+                    (e.count < 4 and est_tex_area > 512_000.0 and est_tex_area > 3.0 * @as(f64, @floatFromInt(dev.area())));
+                if (e.count >= min_count and !e.failed and !oversized_few) {
                     // Por debajo del tamaño mínimo la textura de un grupo sale igual a cualquier
                     // escala; si además su dibujo no depende de la caché (countFree: dentro no
                     // hay grupos que unas veces se dibujen directos y otras con textura), esas
@@ -10354,6 +10864,35 @@ pub const Ctx = struct {
                             var map = inv.mul(t.to_tex);
                             // texeles por píxel de dispositivo: se baja de nivel en la pirámide
                             const fp = @sqrt(@abs(map.det()));
+                            if (t.pix.fdata != null and !t.pix.fbad and fp > 1.25 and std.math.isFinite(fp)) {
+                                // Texturas f32: sobremuestreo exacto en espacio de dispositivo (2×2 o 4×4)
+                                // directo sobre el nivel adecuado de la pirámide, evitando el doble
+                                // emborronado de `prefiltered` y la desalineación en grupos girados.
+                                if (fp <= 2.2) {
+                                    const tct = tnow();
+                                    defer profAdd(9, tnow() - tct);
+                                    c.compositeTextureOpt(&t.pix, map, dev, c.gs.ca, 2);
+                                    return;
+                                } else if (fp <= 4.8) {
+                                    const tct = tnow();
+                                    defer profAdd(9, tnow() - tct);
+                                    c.compositeTextureOpt(&t.pix, map, dev, c.gs.ca, 4);
+                                    return;
+                                } else {
+                                    const ls: usize = @intFromFloat(@min(13, @max(1, @floor(@log2(fp / 1.5)))));
+                                    const lv = t.level(r.gpa, ls);
+                                    var mp = map;
+                                    if (lv != &t.pix) {
+                                        const k_lvl = @min(ls, t.nmips);
+                                        const sc_lvl = std.math.ldexp(@as(f64, 1.0), -@as(i32, @intCast(k_lvl)));
+                                        mp = mp.mul(Matrix.scaling(sc_lvl, sc_lvl));
+                                    }
+                                    const tct = tnow();
+                                    defer profAdd(9, tnow() - tct);
+                                    c.compositeTextureOpt(lv, mp, dev, c.gs.ca, 2);
+                                    return;
+                                }
+                            }
                             if (fp > 1.5 and std.math.isFinite(fp)) pre: {
                                 // textura más fina que el píxel: nivel con 1.5..3 texeles por
                                 // píxel y caja de 2x2 texeles (~ el área del píxel) antes de la
@@ -10425,6 +10964,22 @@ pub const Ctx = struct {
         var gp = try r.borrowGroupPix(dev);
         profAdd(8, tnow() - tpi);
         defer r.returnGroupPix(&gp.pix, gp.slot);
+        // Grupos aislados con mezclas internas: acumular también en f32 para no arrastrar redondeos
+        // de 8 bits al componer niveles de grupos/texturas anidados (p. ej. fractales).
+        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and has_iso_blend and dev.area() <= (2 << 20))
+            r.gpa.alloc(f32, dev.area() * 4) catch null
+        else
+            null;
+        defer if (gp_fbuf) |fb| {
+            gp.pix.fdata = null;
+            gp.pix.fbad = false;
+            r.gpa.free(fb);
+        };
+        if (gp_fbuf) |fb| {
+            @memset(fb, 0);
+            gp.pix.fdata = fb;
+            gp.pix.fbad = false;
+        }
         {
             const prev_splat = r.splat_dst;
             if (content_opt == null and !is_ko) r.setSplatDst(&gp.pix);
@@ -10966,12 +11521,18 @@ pub const Ctx = struct {
         const tex_bytes: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
         // Contabilizar x2 para cubrir también la pirámide de mipmaps + prefiltered.
         const budget_bytes = tex_bytes *| 2;
-        if (r.group_tex_bytes +| budget_bytes > (192 << 20)) return error.TooBig;
+        if (r.group_tex_bytes +| budget_bytes > (256 << 20)) return error.TooBig;
         const to_tex = Matrix.translate(-bbox.x0, -bbox.y1).mul(Matrix.scaling(sq, -sq));
         const t = try r.gpa.create(Texture);
         errdefer r.gpa.destroy(t);
         t.* = .{ .pix = try Pixmap.init(r.gpa, .{ .x1 = w, .y1 = h }), .to_tex = to_tex };
         errdefer t.pix.deinit(r.gpa);
+        // Copia en f32 para texturas de grupos reutilizables sin knockout: evita acumular errores de
+        // redondeo de 8 bits al anidar varios niveles de grupos/mezclas.
+        const px_cnt: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
+        if (!is_ko and px_cnt <= (17 << 20) and r.group_tex_bytes +| tex_bytes *| 4 <= (448 << 20)) {
+            t.pix.attachFloat(r.gpa);
+        }
         // sobremuestreo de la textura: lo que excede la escala de dispositivo del cubo de la
         // clave (las compartidas de tamaño mínimo valen para cualquier escala menor: el nominal)
         const old_ao = r.alpha_only;
@@ -10998,6 +11559,10 @@ pub const Ctx = struct {
     /// Compone `tex` sobre el destino en la región `dev`. `map` lleva coordenadas de dispositivo
     /// a coordenadas de la textura (relativas a su origen r.x0, r.y0).
     pub fn compositeTexture(c: *Ctx, tex: *const Pixmap, map: Matrix, dev: IRect, alpha: f64) void {
+        c.compositeTextureOpt(tex, map, dev, alpha, 1);
+    }
+
+    fn compositeTextureOpt(c: *Ctx, tex: *const Pixmap, map: Matrix, dev: IRect, alpha: f64, ss_n: u8) void {
         const cl_mask: ?*const canvas.Mask = switch (c.clipMaskFor(dev) catch .full) {
             .none => return,
             .full => null,
@@ -11013,6 +11578,8 @@ pub const Ctx = struct {
             exact: bool,
             /// remuestreo bicúbico (texturas que se componen casi a su escala, ver abajo)
             cubic: bool,
+            /// sobremuestreo en espacio de dispositivo (1, 2 o 4 muestras por eje)
+            ss_n: u8,
             clip_mask: ?*const canvas.Mask,
             clip_rect: ?Rect,
             clip_rect_center: bool,
@@ -11026,7 +11593,7 @@ pub const Ctx = struct {
                         if (d[@intCast(ty)] == 0) return;
                     }
                     // Camino rápido entero para composición directa 1:1 en modo Normal con opacidad 1
-                    if (j.alpha >= 1.0 and j.clip_mask == null and j.clip_rect == null and j.smask == null and j.c.gs.blend == .normal) {
+                    if (j.tex.fdata == null and j.c.dst.fdata == null and j.alpha >= 1.0 and j.clip_mask == null and j.clip_rect == null and j.smask == null and j.c.gs.blend == .normal) {
                         const x0 = @max(j.dev.x0, j.tex.r.x0);
                         const x1 = @min(j.dev.x1, j.tex.r.x1);
                         if (x1 <= x0) return;
@@ -11098,7 +11665,17 @@ pub const Ctx = struct {
                         if (j.clip_rect) |cr| canvas.applyRectClip(cr, j.clip_rect_center, y, x, cov[0..n]);
                         if (j.smask) |k| k.apply(y, x, cov[0..n]);
                         const off: usize = @intCast((x - j.c.dst.r.x0) * 4);
-                        canvas.compositePremul(j.c.dst.row(y)[off .. off + n * 4], pl[0][0..n], pl[1][0..n], pl[2][0..n], pl[3][0..n], cov[0..n], j.c.gs.blend);
+                        const drow = j.c.dst.row(y)[off .. off + n * 4];
+                        if (j.c.dst.fdata) |dfd| {
+                            if (!j.c.dst.fbad) {
+                                const foff = @as(usize, @intCast(y - j.c.dst.r.y0)) * j.c.dst.r.w() * 4 + off;
+                                canvas.compositePremulF(drow, dfd[foff .. foff + n * 4], pl[0][0..n], pl[1][0..n], pl[2][0..n], pl[3][0..n], cov[0..n], j.c.gs.blend);
+                            } else {
+                                canvas.compositePremul(drow, pl[0][0..n], pl[1][0..n], pl[2][0..n], pl[3][0..n], cov[0..n], j.c.gs.blend);
+                            }
+                        } else {
+                            canvas.compositePremul(drow, pl[0][0..n], pl[1][0..n], pl[2][0..n], pl[3][0..n], cov[0..n], j.c.gs.blend);
+                        }
                     }
                     x += @intCast(n);
                 }
@@ -11145,6 +11722,20 @@ pub const Ctx = struct {
                     // misma rejilla: lectura directa
                     const ty = y - t.r.y0;
                     const tx0 = x - t.r.x0;
+                    if (t.fdata) |tfd| if (!t.fbad) {
+                        var any = false;
+                        for (0..n) |i| {
+                            const tx = tx0 + @as(i32, @intCast(i));
+                            if (ty < 0 or ty >= t.r.h() or tx < 0 or tx >= t.r.w()) {
+                                inline for (0..4) |q| pl[q][i] = 0;
+                                continue;
+                            }
+                            const px = tfd[(@as(usize, @intCast(ty)) * t.r.w() + @as(usize, @intCast(tx))) * 4 ..][0..4];
+                            inline for (0..4) |q| pl[q][i] = px[q] * (1.0 / 255.0);
+                            if (px[3] > 0) any = true;
+                        }
+                        return any;
+                    };
                     if (ty >= 0 and ty < t.r.h() and tx0 >= 0 and tx0 + @as(i32, @intCast(n)) <= t.r.w()) {
                         const row = t.data[(@as(usize, @intCast(ty)) * t.r.w() + @as(usize, @intCast(tx0))) * 4 ..][0 .. n * 4];
                         // Salto rápido SIMD de tramos completamente transparentes (64 bytes = 16 píxeles)
@@ -11252,6 +11843,60 @@ pub const Ctx = struct {
                         if (non_zero == 0) return false;
                     }
                 }
+                if (j.ss_n > 1) {
+                    const yf: f64 = @floatFromInt(y);
+                    const s: usize = j.ss_n;
+                    const inv_s: f64 = 1.0 / @as(f64, @floatFromInt(s));
+                    const wt: f32 = @floatCast(1.0 / @as(f64, @floatFromInt(s * s)));
+                    const wv: LF = @splat(wt);
+                    var ib: usize = 0;
+                    while (ib < n) {
+                        if (ib + 8 <= n) {
+                            const x0f: f64 = @floatFromInt(x + @as(i32, @intCast(ib)));
+                            var acc = [4]LF{ @splat(0), @splat(0), @splat(0), @splat(0) };
+                            var ok_all = true;
+                            var sj: usize = 0;
+                            while (sj < s and ok_all) : (sj += 1) {
+                                const oy = (@as(f64, @floatFromInt(sj)) + 0.5) * inv_s;
+                                var si: usize = 0;
+                                while (si < s) : (si += 1) {
+                                    const ox = (@as(f64, @floatFromInt(si)) + 0.5) * inv_s;
+                                    const p0 = j.map.apply(x0f + ox, yf + oy);
+                                    if (bilinRow8(t, p0[0], p0[1], j.map.a, j.map.b)) |ch| {
+                                        inline for (0..4) |q| acc[q] += ch[q] * wv;
+                                    } else {
+                                        ok_all = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (ok_all) {
+                                inline for (0..4) |q| pl[q][ib..][0..8].* = acc[q];
+                                anyv += acc[3];
+                                ib += 8;
+                                continue;
+                            }
+                        }
+                        const e = @min(n, ib + 8);
+                        for (ib..e) |i| {
+                            const xf: f64 = @floatFromInt(x + @as(i32, @intCast(i)));
+                            var sv: @Vector(4, f32) = @splat(0);
+                            for (0..s) |sj| {
+                                const oy = (@as(f64, @floatFromInt(sj)) + 0.5) * inv_s;
+                                for (0..s) |si| {
+                                    const ox = (@as(f64, @floatFromInt(si)) + 0.5) * inv_s;
+                                    const p = j.map.apply(xf + ox, yf + oy);
+                                    sv += sampleBilinearV(t, p[0], p[1]);
+                                }
+                            }
+                            sv *= @splat(wt);
+                            inline for (0..4) |q| pl[q][i] = sv[q];
+                            if (sv[3] > 0) anyv[0] = 1;
+                        }
+                        ib = e;
+                    }
+                    return @reduce(.Max, anyv) > 0;
+                }
                 if (j.cubic) {
                     var ic: usize = 0;
                     while (ic < n) {
@@ -11304,11 +11949,10 @@ pub const Ctx = struct {
         if (region.isEmpty()) return;
         c.recBad();
         const exact = map.a == 1 and map.b == 0 and map.c == 0 and map.d == 1 and map.e == 0 and map.f == 0;
-        // Textura sobremuestreada compuesta en otra (o ampliada): Catmull-Rom en vez de bilineal.
-        // Con grupos anidados cada nivel remuestrea el anterior, y el emborronado de la bilineal
-        // (media de cuatro texeles) se acumula; el filtro bicúbico conserva el detalle.
-        const cubic = !exact and @sqrt(@abs(map.det())) < 1.5;
-        const job = Job{ .c = c, .tex = tex, .map = map, .dev = region, .alpha = @floatCast(alpha), .exact = exact, .cubic = cubic, .clip_mask = cl_mask, .clip_rect = cr_active, .clip_rect_center = c.gs.clip_rect_center, .smask = c.smaskFor(region) };
+        // Textura sobremuestreada compuesta en otra (o ampliada): Catmull-Rom en texturas u8;
+        // en texturas f32 con pirámide exacta, bilineal sin lóbulos negativos.
+        const cubic = !exact and ss_n == 1 and (tex.fdata == null or tex.fbad) and @sqrt(@abs(map.det())) < 1.5;
+        const job = Job{ .c = c, .tex = tex, .map = map, .dev = region, .alpha = @floatCast(alpha), .exact = exact, .cubic = cubic, .ss_n = ss_n, .clip_mask = cl_mask, .clip_rect = cr_active, .clip_rect_center = c.gs.clip_rect_center, .smask = c.smaskFor(region) };
         // (desde 8K píxeles ya compensa repartir: los grupos anidados componen muchas texturas medianas)
         if (region.area() > @as(usize, if (cubic) 2048 else 8192) and parallel.threadCount() > 1) {
             const BH: usize = 8;
@@ -11824,7 +12468,27 @@ inline fn bilinRow8(p: *const Pixmap, ux: f64, vy: f64, du: f64, dv: f64) ?[4]@V
     const yc = @max(@as(I, @splat(0)), @min(yi, @as(I, @splat(@intCast(h - 2)))));
     const wx: @Vector(8, u16) = @intFromFloat(@max(@as(F, @splat(0)), @min(@round((rx - flx) * @as(F, @splat(256))), @as(F, @splat(256)))));
     const wy: @Vector(8, u32) = @intFromFloat(@max(@as(F, @splat(0)), @min(@round((ry - fly) * @as(F, @splat(256))), @as(F, @splat(256)))));
-    const idx = @as(@Vector(8, u32), @intCast(yc)) * @as(@Vector(8, u32), @splat(@intCast(w))) + @as(@Vector(8, u32), @intCast(xc));
+    const idx = @as(@Vector(8, u32), @intCast(yc)) * @as(@Vector(8, u32), @splat(@intCast(w))) + @as(@Vector(8, u32), @splat(@as(u32, 0))) + @as(@Vector(8, u32), @intCast(xc));
+    if (p.fdata) |fd| if (!p.fbad) {
+        const fbase = fd.ptr;
+        const V4 = @Vector(4, f32);
+        const ftx = @max(@as(F, @splat(0)), @min(rx - flx, @as(F, @splat(1))));
+        const fty = @max(@as(F, @splat(0)), @min(ry - fly, @as(F, @splat(1))));
+        var px: [8]V4 = undefined;
+        inline for (0..8) |i| {
+            const k: usize = idx[i] * 4;
+            const p00: V4 = fbase[k..][0..4].*;
+            const p01: V4 = fbase[k + 4 ..][0..4].*;
+            const p10: V4 = fbase[k + w * 4 ..][0..4].*;
+            const p11: V4 = fbase[k + w * 4 + 4 ..][0..4].*;
+            const tx: f32 = ftx[i];
+            const ty: f32 = fty[i];
+            const r0 = p00 * @as(V4, @splat(1 - tx)) + p01 * @as(V4, @splat(tx));
+            const r1 = p10 * @as(V4, @splat(1 - tx)) + p11 * @as(V4, @splat(tx));
+            px[i] = (r0 * @as(V4, @splat(1 - ty)) + r1 * @as(V4, @splat(ty))) * @as(V4, @splat(1.0 / 255.0));
+        }
+        return planes8(px);
+    };
     // Píxel a píxel, con los cuatro canales en un vector: los dos texeles de cada fila en una
     // lectura de 8 bytes. (Sacar bytes sueltos de vectores de 64 bytes, como antes, va canal a
     // canal por registros generales en NEON.) Aritmética entera exacta: el mismo resultado.
@@ -11888,12 +12552,32 @@ inline fn sampleBilinearV(p: *const Pixmap, x: f64, y: f64) @Vector(4, f32) {
         const ty: f32 = @floatCast(fy - y0f);
         const x0: usize = @intFromFloat(x0f);
         const y0: usize = @intFromFloat(y0f);
-        const r0 = p.data[(y0 * w + x0) * 4 ..][0..8];
-        const r1 = p.data[((y0 + 1) * w + x0) * 4 ..][0..8];
-        const p00: V4 = @floatFromInt(@as(@Vector(4, u8), r0[0..4].*));
-        const p01: V4 = @floatFromInt(@as(@Vector(4, u8), r0[4..8].*));
-        const p10: V4 = @floatFromInt(@as(@Vector(4, u8), r1[0..4].*));
-        const p11: V4 = @floatFromInt(@as(@Vector(4, u8), r1[4..8].*));
+        var p00: V4 = undefined;
+        var p01: V4 = undefined;
+        var p10: V4 = undefined;
+        var p11: V4 = undefined;
+        if (p.fdata) |fd| if (!p.fbad) {
+            const o0 = (y0 * w + x0) * 4;
+            const o1 = ((y0 + 1) * w + x0) * 4;
+            p00 = fd[o0..][0..4].*;
+            p01 = fd[o0 + 4 ..][0..4].*;
+            p10 = fd[o1..][0..4].*;
+            p11 = fd[o1 + 4 ..][0..4].*;
+        } else {
+            const r0 = p.data[(y0 * w + x0) * 4 ..][0..8];
+            const r1 = p.data[((y0 + 1) * w + x0) * 4 ..][0..8];
+            p00 = @floatFromInt(@as(@Vector(4, u8), r0[0..4].*));
+            p01 = @floatFromInt(@as(@Vector(4, u8), r0[4..8].*));
+            p10 = @floatFromInt(@as(@Vector(4, u8), r1[0..4].*));
+            p11 = @floatFromInt(@as(@Vector(4, u8), r1[4..8].*));
+        } else {
+            const r0 = p.data[(y0 * w + x0) * 4 ..][0..8];
+            const r1 = p.data[((y0 + 1) * w + x0) * 4 ..][0..8];
+            p00 = @floatFromInt(@as(@Vector(4, u8), r0[0..4].*));
+            p01 = @floatFromInt(@as(@Vector(4, u8), r0[4..8].*));
+            p10 = @floatFromInt(@as(@Vector(4, u8), r1[0..4].*));
+            p11 = @floatFromInt(@as(@Vector(4, u8), r1[4..8].*));
+        }
         // mismos pesos y mismo orden de suma que sampleBilinear
         const w00: f32 = (1 - tx) * (1 - ty) * (1.0 / 255.0);
         const w01: f32 = tx * (1 - ty) * (1.0 / 255.0);
@@ -11952,26 +12636,54 @@ inline fn cubicRow8(p: *const Pixmap, ux: f64, vy: f64, du: f64, dv: f64) ?[4]@V
     const wx = [4]F{ -hf * tx3 + tx2 - hf * tx, @as(F, @splat(1.5)) * tx3 - @as(F, @splat(2.5)) * tx2 + @as(F, @splat(1)), @as(F, @splat(-1.5)) * tx3 + @as(F, @splat(2)) * tx2 + hf * tx, hf * tx3 - hf * tx2 };
     const wy = [4]F{ -hf * ty3 + ty2 - hf * ty, @as(F, @splat(1.5)) * ty3 - @as(F, @splat(2.5)) * ty2 + @as(F, @splat(1)), @as(F, @splat(-1.5)) * ty3 + @as(F, @splat(2)) * ty2 + hf * ty, hf * ty3 - hf * ty2 };
     const idx = @as(@Vector(8, u32), @intCast(yc)) * @as(@Vector(8, u32), @splat(@intCast(w))) + @as(@Vector(8, u32), @intCast(xc));
-    const base = p.data.ptr;
-    // Píxel a píxel: los cuatro texeles de cada fila (16 bytes) en un vector de 16 canales
-    // (texel, canal); primero la suma vertical y luego la horizontal, en el mismo orden que la
-    // versión en planos: el mismo resultado, sin sacar bytes sueltos de vectores anchos (que en
-    // NEON se hace canal a canal por registros generales).
     const V16 = @Vector(16, f32);
     const V4 = @Vector(4, f32);
     var px: [8]V4 = undefined;
-    inline for (0..8) |l| {
-        var col: V16 = @splat(0);
-        inline for (0..4) |jj| {
-            const k: usize = (idx[l] + jj * w) * 4;
-            const b: @Vector(16, u8) = base[k..][0..16].*;
-            col += @as(V16, @floatFromInt(b)) * @as(V16, @splat(wy[jj][l]));
+    if (p.fdata) |fd| if (!p.fbad) {
+        const fbase = fd.ptr;
+        inline for (0..8) |l| {
+            var col: V16 = @splat(0);
+            inline for (0..4) |jj| {
+                const k: usize = (idx[l] + jj * w) * 4;
+                const fv: V16 = fbase[k..][0..16].*;
+                col += fv * @as(V16, @splat(wy[jj][l]));
+            }
+            const c0 = @shuffle(f32, col, undefined, @Vector(4, i32){ 0, 1, 2, 3 });
+            const c1 = @shuffle(f32, col, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+            const c2 = @shuffle(f32, col, undefined, @Vector(4, i32){ 8, 9, 10, 11 });
+            const c3 = @shuffle(f32, col, undefined, @Vector(4, i32){ 12, 13, 14, 15 });
+            px[l] = c0 * @as(V4, @splat(wx[0][l])) + c1 * @as(V4, @splat(wx[1][l])) + c2 * @as(V4, @splat(wx[2][l])) + c3 * @as(V4, @splat(wx[3][l]));
         }
-        const c0 = @shuffle(f32, col, undefined, @Vector(4, i32){ 0, 1, 2, 3 });
-        const c1 = @shuffle(f32, col, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
-        const c2 = @shuffle(f32, col, undefined, @Vector(4, i32){ 8, 9, 10, 11 });
-        const c3 = @shuffle(f32, col, undefined, @Vector(4, i32){ 12, 13, 14, 15 });
-        px[l] = c0 * @as(V4, @splat(wx[0][l])) + c1 * @as(V4, @splat(wx[1][l])) + c2 * @as(V4, @splat(wx[2][l])) + c3 * @as(V4, @splat(wx[3][l]));
+    } else {
+        const base = p.data.ptr;
+        inline for (0..8) |l| {
+            var col: V16 = @splat(0);
+            inline for (0..4) |jj| {
+                const k: usize = (idx[l] + jj * w) * 4;
+                const b: @Vector(16, u8) = base[k..][0..16].*;
+                col += @as(V16, @floatFromInt(b)) * @as(V16, @splat(wy[jj][l]));
+            }
+            const c0 = @shuffle(f32, col, undefined, @Vector(4, i32){ 0, 1, 2, 3 });
+            const c1 = @shuffle(f32, col, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+            const c2 = @shuffle(f32, col, undefined, @Vector(4, i32){ 8, 9, 10, 11 });
+            const c3 = @shuffle(f32, col, undefined, @Vector(4, i32){ 12, 13, 14, 15 });
+            px[l] = c0 * @as(V4, @splat(wx[0][l])) + c1 * @as(V4, @splat(wx[1][l])) + c2 * @as(V4, @splat(wx[2][l])) + c3 * @as(V4, @splat(wx[3][l]));
+        }
+    } else {
+        const base = p.data.ptr;
+        inline for (0..8) |l| {
+            var col: V16 = @splat(0);
+            inline for (0..4) |jj| {
+                const k: usize = (idx[l] + jj * w) * 4;
+                const b: @Vector(16, u8) = base[k..][0..16].*;
+                col += @as(V16, @floatFromInt(b)) * @as(V16, @splat(wy[jj][l]));
+            }
+            const c0 = @shuffle(f32, col, undefined, @Vector(4, i32){ 0, 1, 2, 3 });
+            const c1 = @shuffle(f32, col, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
+            const c2 = @shuffle(f32, col, undefined, @Vector(4, i32){ 8, 9, 10, 11 });
+            const c3 = @shuffle(f32, col, undefined, @Vector(4, i32){ 12, 13, 14, 15 });
+            px[l] = c0 * @as(V4, @splat(wx[0][l])) + c1 * @as(V4, @splat(wx[1][l])) + c2 * @as(V4, @splat(wx[2][l])) + c3 * @as(V4, @splat(wx[3][l]));
+        }
     }
     const out = planes8(px);
     // a 0..1 y a un color premultiplicado válido (los lóbulos negativos se salen)
@@ -11999,14 +12711,15 @@ fn sampleCubic(p: *const Pixmap, x: f64, y: f64) @Vector(4, f32) {
     const xa: i64 = @as(i64, @intFromFloat(x0f)) - 1;
     const ya: i64 = @as(i64, @intFromFloat(y0f)) - 1;
     var acc: V4 = @splat(0);
+    const use_f = p.fdata != null and !p.fbad;
     if (xa >= 0 and xa + 4 <= w and ya >= 0 and ya + 4 <= h) {
         // dentro: cuatro texeles seguidos por fila
         const wxv = V16{ wx[0], wx[0], wx[0], wx[0], wx[1], wx[1], wx[1], wx[1], wx[2], wx[2], wx[2], wx[2], wx[3], wx[3], wx[3], wx[3] };
         var a16: V16 = @splat(0);
         inline for (0..4) |jj| {
             const off: usize = @intCast(((ya + jj) * w + xa) * 4);
-            const b: @Vector(16, u8) = p.data[off..][0..16].*;
-            a16 += @as(V16, @floatFromInt(b)) * wxv * @as(V16, @splat(wy[jj]));
+            const fv: V16 = if (use_f) p.fdata.?[off..][0..16].* else @floatFromInt(@as(@Vector(16, u8), p.data[off..][0..16].*));
+            a16 += fv * wxv * @as(V16, @splat(wy[jj]));
         }
         acc = @shuffle(f32, a16, undefined, @Vector(4, i32){ 0, 1, 2, 3 }) + @shuffle(f32, a16, undefined, @Vector(4, i32){ 4, 5, 6, 7 }) +
             @shuffle(f32, a16, undefined, @Vector(4, i32){ 8, 9, 10, 11 }) + @shuffle(f32, a16, undefined, @Vector(4, i32){ 12, 13, 14, 15 });
@@ -12017,8 +12730,9 @@ fn sampleCubic(p: *const Pixmap, x: f64, y: f64) @Vector(4, f32) {
             for (0..4) |ii| {
                 const xx = xa + @as(i64, @intCast(ii));
                 if (xx < 0 or xx >= w) continue;
-                const q = p.data[@as(usize, @intCast(yy * w + xx)) * 4 ..][0..4];
-                acc += @as(V4, @floatFromInt(@as(@Vector(4, u8), q.*))) * @as(V4, @splat(wx[ii] * wy[jj]));
+                const off = @as(usize, @intCast(yy * w + xx)) * 4;
+                const qv: V4 = if (use_f) p.fdata.?[off..][0..4].* else @floatFromInt(@as(@Vector(4, u8), p.data[off..][0..4].*));
+                acc += qv * @as(V4, @splat(wx[ii] * wy[jj]));
             }
         }
     }
@@ -12044,16 +12758,23 @@ pub fn sampleBilinear(p: *const Pixmap, x: f64, y: f64) [4]f32 {
     var acc = [4]f32{ 0, 0, 0, 0 };
     const ws = [2]f32{ 1 - tx, tx };
     const hs = [2]f32{ 1 - ty, ty };
+    const use_f = p.fdata != null and !p.fbad;
     for (0..2) |j| {
         const yy = y0 + @as(i64, @intCast(j));
         if (yy < 0 or yy >= h or hs[j] == 0) continue;
-        const rowd = p.data[@as(usize, @intCast(yy)) * @as(usize, @intCast(w)) * 4 ..];
+        const row_off = @as(usize, @intCast(yy)) * @as(usize, @intCast(w)) * 4;
         for (0..2) |i| {
             const xx = x0 + @as(i64, @intCast(i));
             if (xx < 0 or xx >= w or ws[i] == 0) continue;
             const wt = ws[i] * hs[j] * (1.0 / 255.0);
-            const px = rowd[@as(usize, @intCast(xx)) * 4 ..][0..4];
-            inline for (0..4) |k| acc[k] += @as(f32, @floatFromInt(px[k])) * wt;
+            const off = row_off + @as(usize, @intCast(xx)) * 4;
+            if (use_f) {
+                const px = p.fdata.?[off..][0..4];
+                inline for (0..4) |k| acc[k] += px[k] * wt;
+            } else {
+                const px = p.data[off..][0..4];
+                inline for (0..4) |k| acc[k] += @as(f32, @floatFromInt(px[k])) * wt;
+            }
         }
     }
     return acc;
@@ -12178,7 +12899,7 @@ pub fn tinyPoly(path: *const Path, m: Matrix) TinyPoly {
 pub const DotSplat = union(enum) {
     no,
     skip,
-    ok: struct { x: i32, y: i32, a: [4]f32 },
+    ok: struct { x: i32, y: i32, a: [4]f32, sub: ?[3]f32 = null },
 };
 
 /// Trazo de un único subtrayecto de longitud cero (ISO 32000-1 §8.4.3.3).
@@ -12222,21 +12943,61 @@ pub fn dotSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alpha: f
         @floatCast(std.math.clamp(base_a * fx0 * fy1, 0.0, 1.0)),
         @floatCast(std.math.clamp(base_a * fx1 * fy1, 0.0, 1.0)),
     };
+    var full_cov = alpha >= 1.0 and x_min >= @as(f64, @floatFromInt(box.x0)) and x_max <= @as(f64, @floatFromInt(box.x1)) and
+        y_min >= @as(f64, @floatFromInt(box.y0)) and y_max <= @as(f64, @floatFromInt(box.y1));
     inline for (0..4) |q| {
         const px = x0 + @as(i32, @intCast(q & 1));
         const py = y0 + @as(i32, @intCast(q >> 1));
         if (px < box.x0 or px >= box.x1 or py < box.y0 or py >= box.y1) {
             a[q] = 0;
         } else if (clip_mask) |mk| {
-            a[q] *= @as(f32, @floatFromInt(mk.at(px, py))) * (1.0 / 255.0);
+            const mv = mk.at(px, py);
+            if (a[q] > 0 and mv != 255) full_cov = false;
+            a[q] *= @as(f32, @floatFromInt(mv)) * (1.0 / 255.0);
         }
     }
     if (a[0] == 0 and a[1] == 0 and a[2] == 0 and a[3] == 0) return .skip;
-    return .{ .ok = .{ .x = x0, .y = y0, .a = a } };
+    const sub: ?[3]f32 = if (full_cov) .{ @floatCast(p[0] - x0_f), @floatCast(p[1] - y0_f), @floatCast(rad) } else null;
+    return .{ .ok = .{ .x = x0, .y = y0, .a = a, .sub = sub } };
+}
+
+pub const PolySub = struct { x: i32, y: i32, a: [4]f32 };
+
+/// Para polígonos opacos diminutos (`area < 1`), devuelve su descriptor subpíxel (`SPLAT_DOT_BIT`,
+/// `a[3] = 1.0` = cuadrado) si cae por completo dentro de `box`, `clip_rect` y `clip_mask`.
+pub fn tinyPolySub(x: f64, y: f64, area: f64, alpha: f64, box: IRect, clip_rect: ?Rect, clip_mask: ?*const canvas.Mask) ?PolySub {
+    if (!(alpha >= 1.0 and area > 0 and area < 1.0 and std.math.isFinite(x) and std.math.isFinite(y))) return null;
+    const half = @sqrt(area) * 0.5;
+    const x_min = x - half;
+    const x_max = x + half;
+    const y_min = y - half;
+    const y_max = y + half;
+    const x0_f = @floor(x_min);
+    const y0_f = @floor(y_min);
+    if (!std.math.isFinite(x0_f) or !std.math.isFinite(y0_f) or x0_f < -1e9 or x0_f > 1e9 or y0_f < -1e9 or y0_f > 1e9) return null;
+    if (!(x_min >= @as(f64, @floatFromInt(box.x0)) and x_max <= @as(f64, @floatFromInt(box.x1)) and
+        y_min >= @as(f64, @floatFromInt(box.y0)) and y_max <= @as(f64, @floatFromInt(box.y1)))) return null;
+    if (clip_rect) |cr| {
+        if (!(x_min >= cr.x0 and x_max <= cr.x1 and y_min >= cr.y0 and y_max <= cr.y1)) return null;
+    }
+    const x0: i32 = @intFromFloat(x0_f);
+    const y0: i32 = @intFromFloat(y0_f);
+    if (clip_mask) |mk| {
+        const x1: i32 = @intFromFloat(@floor(x_max));
+        const y1: i32 = @intFromFloat(@floor(y_max));
+        var py = y0;
+        while (py <= y1) : (py += 1) {
+            var px = x0;
+            while (px <= x1) : (px += 1) {
+                if (mk.at(px, py) != 255) return null;
+            }
+        }
+    }
+    return .{ .x = x0, .y = y0, .a = .{ @floatCast(x - x0_f), @floatCast(y - y0_f), @floatCast(half), 1.0 } };
 }
 
 /// Trazo de un único segmento diminuto (< 1 px de caja con grosor): misma fórmula que `strokeTiny`.
-pub fn tinySegSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alpha: f64, box: IRect, clip_mask: ?*const canvas.Mask) DotSplat {
+pub fn tinySegSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alpha: f64, box: IRect, clip_mask: ?*const canvas.Mask, clip_rect: ?Rect) DotSplat {
     const verbs = path.verbs.items;
     const pts = path.pts.items;
     if (pts.len != 2 or verbs.len != 2 or verbs[0] != .move or verbs[1] != .line) return .no;
@@ -12265,7 +13026,49 @@ pub fn tinySegSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alph
         }
     }
     if (al[0] == 0 and al[1] == 0 and al[2] == 0 and al[3] == 0) return .skip;
-    return .{ .ok = .{ .x = g.x0, .y = g.y0, .a = al } };
+    var sub: ?[3]f32 = null;
+    if (alpha >= 1.0 and cap == .round) {
+        const cx = (lo0 + hi0) * 0.5;
+        const cy = (lo1 + hi1) * 0.5;
+        const len_dev = std.math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (len_dev <= 0.15 * wd) {
+            const rad = @sqrt(area / std.math.pi);
+            const x_min = cx - rad;
+            const x_max = cx + rad;
+            const y_min = cy - rad;
+            const y_max = cy + rad;
+            const x0_f = @floor(x_min);
+            const y0_f = @floor(y_min);
+            const ok_cr = if (clip_rect) |cr|
+                (x_min >= cr.x0 and x_max <= cr.x1 and y_min >= cr.y0 and y_max <= cr.y1)
+            else
+                true;
+            if (ok_cr and std.math.isFinite(x0_f) and std.math.isFinite(y0_f) and
+                x_min >= @as(f64, @floatFromInt(box.x0)) and x_max <= @as(f64, @floatFromInt(box.x1)) and
+                y_min >= @as(f64, @floatFromInt(box.y0)) and y_max <= @as(f64, @floatFromInt(box.y1)))
+            {
+                const sx0: i32 = @intFromFloat(x0_f);
+                const sy0: i32 = @intFromFloat(y0_f);
+                var ok_mk = true;
+                if (clip_mask) |mk| {
+                    const sx1: i32 = @intFromFloat(@floor(x_max));
+                    const sy1: i32 = @intFromFloat(@floor(y_max));
+                    var py = sy0;
+                    while (py <= sy1) : (py += 1) {
+                        var px = sx0;
+                        while (px <= sx1) : (px += 1) {
+                            if (mk.at(px, py) != 255) ok_mk = false;
+                        }
+                    }
+                }
+                if (ok_mk) {
+                    sub = .{ @floatCast(cx - x0_f), @floatCast(cy - y0_f), @floatCast(rad) };
+                    return .{ .ok = .{ .x = sx0, .y = sy0, .a = al, .sub = sub } };
+                }
+            }
+        }
+    }
+    return .{ .ok = .{ .x = g.x0, .y = g.y0, .a = al, .sub = sub } };
 }
 
 test "interp: 16-bit dot splat accumulation avoids 8-bit stall" {

@@ -529,6 +529,16 @@ pub const MeshSlot = struct {
 pub const Inst = struct {
     sh: *const Shading,
     inv: Matrix,
+    ctm: Matrix,
+    sh_inv2: [4]f64 = .{ 1, 0, 0, 1 },
+    sh_inv_ok: bool = false,
+    exact_page: bool = false,
+    page_x0: f64 = 0,
+    page_y0: f64 = 0,
+    page_w: f64 = 0,
+    page_h: f64 = 0,
+    page_wpx: f64 = 0,
+    page_hpx: f64 = 0,
     region: IRect,
     buf: ?[]u8 = null, // RGBA8 sin premultiplicar sobre `region` (precalculado)
     owned: bool = true, // false: el búfer es de la caché del Renderer
@@ -537,9 +547,65 @@ pub const Inst = struct {
     clip_bbox: bool = false, // la /BBox recorta (fuera de ella, el fondo o nada)
     user: Matrix, // del dispositivo al espacio del sombreado, donde está la /BBox
 
+    /// Mapea un centro de píxel `(px, py)` al dominio del sombreado tipo 1 en dos pasos
+    /// (dispositivo -> usuario -> dominio, evitando multiplicación por inversas redondeadas y
+    /// restando traslación antes de la 2×2 inversa) para evitar pérdida de 1 ULP en sistemas
+    /// caóticos (ISO 32000-1 §8.7.4.5.2).
+    inline fn domainPoint(inst: *const Inst, px: f64, py: f64) [2]f64 {
+        if (inst.sh_inv_ok) {
+            var ux: f64 = undefined;
+            var uy: f64 = undefined;
+            if (inst.exact_page) {
+                ux = inst.page_x0 + px * inst.page_w / inst.page_wpx;
+                uy = inst.page_y0 + (inst.page_h - py * inst.page_h / inst.page_hpx);
+            } else if (inst.ctm.b == 0 and inst.ctm.c == 0) {
+                ux = (-inst.ctm.e / inst.ctm.a) + px / inst.ctm.a;
+                uy = (-inst.ctm.f / inst.ctm.d) + py / inst.ctm.d;
+            } else {
+                const u = inst.user.apply(px, py);
+                ux = u[0];
+                uy = u[1];
+            }
+            const dx = ux - inst.sh.matrix.e;
+            const dy = uy - inst.sh.matrix.f;
+            const m = inst.sh_inv2;
+            return .{ m[0] * dx + m[2] * dy, m[1] * dx + m[3] * dy };
+        }
+        return inst.inv.apply(px, py);
+    }
+
     pub fn init(r: *interp.Renderer, sh: *const Shading, ctm: Matrix, region: IRect, is_pattern: bool) !Inst {
         const full = if (sh.kind == 1) sh.matrix.mul(ctm) else ctm;
-        var inst = Inst{ .sh = sh, .inv = full.invert() orelse Matrix{ .a = 0, .d = 0 }, .region = region, .use_bg = is_pattern and sh.background != null, .clip_bbox = is_pattern and sh.bbox != null, .user = ctm.invert() orelse Matrix{ .a = 0, .d = 0 } };
+        const user = ctm.invert() orelse Matrix{ .a = 0, .d = 0 };
+        var sh_inv2: [4]f64 = .{ 1, 0, 0, 1 };
+        var sh_inv_ok = false;
+        if (sh.kind == 1) {
+            const sm = sh.matrix;
+            const dt = sm.a * sm.d - sm.b * sm.c;
+            if (dt != 0 and std.math.isFinite(dt) and ctm.det() != 0) {
+                sh_inv2 = .{ sm.d / dt, -sm.b / dt, -sm.c / dt, sm.a / dt };
+                sh_inv_ok = true;
+            }
+        }
+        const exact_page = sh_inv_ok and r.page_exact_ok and std.meta.eql(ctm, r.page_ctm);
+        var inst = Inst{
+            .sh = sh,
+            .inv = full.invert() orelse Matrix{ .a = 0, .d = 0 },
+            .ctm = ctm,
+            .sh_inv2 = sh_inv2,
+            .sh_inv_ok = sh_inv_ok,
+            .exact_page = exact_page,
+            .page_x0 = r.page_x0,
+            .page_y0 = r.page_y0,
+            .page_w = r.page_w,
+            .page_h = r.page_h,
+            .page_wpx = r.page_wpx,
+            .page_hpx = r.page_hpx,
+            .region = region,
+            .use_bg = is_pattern and sh.background != null,
+            .clip_bbox = is_pattern and sh.bbox != null,
+            .user = user,
+        };
         if (region.isEmpty()) return inst;
         if (sh.kind >= 4) {
             // la misma malla en el mismo sitio (p. ej. máscara y pintura): se reutiliza
@@ -646,7 +712,7 @@ pub const Inst = struct {
                     var k: usize = 0;
                     for (0..n) |j| {
                         const px = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i + j)))) + 0.5;
-                        const p = inst.inv.apply(px, py);
+                        const p = inst.domainPoint(px, py);
                         if (p[0] >= sh.domain[0] and p[0] <= sh.domain[1] and p[1] >= sh.domain[2] and p[1] <= sh.domain[3]) {
                             pts[2 * k] = p[0];
                             pts[2 * k + 1] = p[1];
@@ -997,7 +1063,7 @@ const SJob = struct {
                 const xi = pi % ww;
                 const py = @as(f64, @floatFromInt(r.y0 + @as(i32, @intCast(yi)))) + 0.5;
                 const px = @as(f64, @floatFromInt(r.x0 + @as(i32, @intCast(xi)))) + 0.5;
-                const p = j.inst.inv.apply(px, py);
+                const p = j.inst.domainPoint(px, py);
                 if (p[0] >= sh.domain[0] and p[0] <= sh.domain[1] and p[1] >= sh.domain[2] and p[1] <= sh.domain[3]) {
                     in[2 * k] = p[0];
                     in[2 * k + 1] = p[1];
@@ -1070,7 +1136,7 @@ fn precompute(gpa: Allocator, inst: *const Inst) ![]u8 {
                     const py = @as(f64, @floatFromInt(r.y0 + @as(i32, @intCast(yi)))) + 0.5;
                     for (0..ww) |xi| {
                         const px = @as(f64, @floatFromInt(r.x0 + @as(i32, @intCast(xi)))) + 0.5;
-                        const p = j.inst.inv.apply(px, py);
+                        const p = j.inst.domainPoint(px, py);
                         const o = j.buf[(yi * ww + xi) * 4 ..][0..4];
                         if (p[0] >= sh.domain[0] and p[0] <= sh.domain[1] and p[1] >= sh.domain[2] and p[1] <= sh.domain[3]) {
                             pts[2 * k] = p[0];

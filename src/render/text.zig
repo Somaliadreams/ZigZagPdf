@@ -1061,10 +1061,17 @@ fn cjkSystemFont(ordering: []const u8, enc_name: []const u8, base: []const u8, f
         std.mem.indexOf(u8, base, "NanumGothic") != null or std.mem.indexOf(u8, base, "NotoSansKR") != null or
         std.mem.indexOf(u8, base, "NotoSerifKR") != null;
     if (!is_jp and !is_sc and !is_tc and !is_kr) return null;
-    const serif = (flags & 2 != 0) or std.mem.indexOf(u8, base, "Mincho") != null or
+    const explicit_sans = std.mem.indexOf(u8, base, "Gothic") != null or std.mem.indexOf(u8, base, "Hei") != null or
+        std.mem.indexOf(u8, base, "Sans") != null or std.mem.indexOf(u8, base, "PingFang") != null or
+        std.mem.indexOf(u8, base, "YaHei") != null or std.mem.indexOf(u8, base, "Meiryo") != null or
+        std.mem.indexOf(u8, base, "YuGo") != null or std.mem.indexOf(u8, base, "KozGo") != null or
+        std.mem.indexOf(u8, base, "Dotum") != null or std.mem.indexOf(u8, base, "Gulim") != null or
+        std.mem.indexOf(u8, base, "Malgun") != null or std.mem.indexOf(u8, base, "JhengHei") != null or
+        std.mem.indexOf(u8, base, "\xba\xda\xcc\xe5") != null or std.mem.indexOf(u8, base, "黑体") != null;
+    const serif = !explicit_sans and ((flags & 2 != 0) or std.mem.indexOf(u8, base, "Mincho") != null or
         std.mem.indexOf(u8, base, "Min") != null or std.mem.indexOf(u8, base, "Song") != null or
         std.mem.indexOf(u8, base, "Ming") != null or std.mem.indexOf(u8, base, "Ryumin") != null or
-        std.mem.indexOf(u8, base, "Batang") != null or std.mem.indexOf(u8, base, "Serif") != null;
+        std.mem.indexOf(u8, base, "Batang") != null or std.mem.indexOf(u8, base, "Serif") != null);
     const bold = std.mem.indexOf(u8, base, "Bold") != null or std.mem.indexOf(u8, base, "Heavy") != null or
         std.mem.indexOf(u8, base, "W6") != null or (flags & (1 << 18) != 0);
     const style: u2 = @intFromBool(bold);
@@ -1397,20 +1404,20 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
     }
 }
 
-fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, stroke: u32, t3: bool) ?struct { key: GlyphCache.Key, ix: i32, iy: i32, sx: f64, sy: f64 } {
+fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, stroke: u32, t3: bool, big_canvas: bool) ?struct { key: GlyphCache.Key, ix: i32, iy: i32, sx: f64, sy: f64 } {
     const a_f = @round(mat2x2[0] * 64.0);
     const b_f = @round(mat2x2[1] * 64.0);
     const c_f = @round(mat2x2[2] * 64.0);
     const d_f = @round(mat2x2[3] * 64.0);
     if (!std.math.isFinite(a_f) or !std.math.isFinite(b_f) or !std.math.isFinite(c_f) or !std.math.isFinite(d_f)) return null;
     if (@abs(a_f) > 1e8 or @abs(b_f) > 1e8 or @abs(c_f) > 1e8 or @abs(d_f) > 1e8) return null;
-    // Fases subpíxel adaptativas al tamaño del glifo:
-    // - a 4000 px (em >= 40 px): 1×1 (error <= 0,5 px, ~1 % del glifo; 8× menos misses en caché)
-    // - tamaño medio (24..40 px): 2×2 (error <= 0,25 px)
-    // - tamaño normal (< 24 px): 4×8 (precisión subpíxel completa)
+    // Fases subpíxel adaptativas solo en lienzos ampliados (> 1600 px, p. ej. 4000 px):
+    // - em >= 40 px en zoom: 1×1 (8× menos misses en caché)
+    // - em 24..40 px en zoom: 2×2
+    // - lienzos normales (<= 1600 px) o glifos pequeños: 8×8 (precisión subpíxel completa)
     const em = @sqrt(@abs(mat2x2[0] * mat2x2[3] - mat2x2[1] * mat2x2[2]));
-    const nx: i64 = if (em >= 40.0) 1 else if (em >= 24.0) 2 else 4;
-    const ny: i64 = if (em >= 40.0) 1 else if (em >= 24.0) 2 else 8;
+    const nx: i64 = if (big_canvas and em >= 40.0) 1 else if (big_canvas and em >= 24.0) 2 else 8;
+    const ny: i64 = if (big_canvas and em >= 40.0) 1 else if (big_canvas and em >= 24.0) 2 else 8;
     const nxf: f64 = @floatFromInt(nx);
     const nyf: f64 = @floatFromInt(ny);
     const rx = @floor(e_x * nxf + 0.5);
@@ -1422,8 +1429,8 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
     const iy: i32 = @intCast(@divFloor(iyi, ny));
     const qx: u8 = @intCast(@mod(ixi, nx));
     const qy: u8 = @intCast(@mod(iyi, ny));
-    // Normalizar a rejilla común (qx en 1/4, qy en 1/8) para que el bitfield no colisione
-    const qx4: u8 = if (nx == 1) 0 else if (nx == 2) qx * 2 else qx;
+    // Normalizar a rejilla común (qx en 1/8, qy en 1/8) para que el bitfield no colisione
+    const qx8: u8 = if (nx == 1) 0 else if (nx == 2) qx * 4 else qx;
     const qy8: u8 = if (ny == 1) 0 else if (ny == 2) qy * 4 else qy;
     return .{
         .key = .{
@@ -1434,7 +1441,7 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
             .c = @intFromFloat(c_f),
             .d = @intFromFloat(d_f),
             .stroke = stroke,
-            .qxy = (qy8 << 2) | qx4,
+            .qxy = (qy8 << 3) | qx8,
             .t3 = t3,
         },
         .ix = ix,
@@ -1456,7 +1463,8 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
     const mit = if (std.math.isFinite(c.gs.miter)) c.gs.miter else 10.0;
     const mit_q: u32 = @intFromFloat(std.math.clamp(@round(mit * 4.0), 0.0, 255.0));
     const skey: u32 = (lw_q << 12) | (@as(u32, @intFromEnum(c.gs.cap)) << 10) | (@as(u32, @intFromEnum(c.gs.join)) << 8) | mit_q;
-    const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, skey, false) orelse return false;
+    const big_canvas = c.dst.r.w() > 1600 or c.dst.r.h() > 1600;
+    const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, skey, false, big_canvas) orelse return false;
     const r = c.r;
     const gc = &r.glyph_cache;
     const entry: GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
@@ -1507,7 +1515,8 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
 }
 
 fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo, m: Matrix, trm: Matrix, rgb: [3]f32) !bool {
-    const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, 0, false) orelse return false;
+    const big_canvas = c.dst.r.w() > 1600 or c.dst.r.h() > 1600;
+    const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, 0, false, big_canvas) orelse return false;
     const r = c.r;
     const gc = &r.glyph_cache;
     const entry: GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
@@ -1999,7 +2008,7 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
         r.ss == 1 and !r.avg_all and !c.center_mode and r.rec == null and r.defer_dst != c.dst and
         !c.dst.dither and c.dst.fdata == null and c.gs.cvx == null)
     {
-        if (glyphCacheKey(@intFromPtr(f), code, .{ m.a * 1000.0, m.b * 1000.0, m.c * 1000.0, m.d * 1000.0 }, m.e, m.f, 0, true)) |kinfo| {
+        if (glyphCacheKey(@intFromPtr(f), code, .{ m.a * 1000.0, m.b * 1000.0, m.c * 1000.0, m.d * 1000.0 }, m.e, m.f, 0, true, c.dst.r.w() > 1600 or c.dst.r.h() > 1600)) |kinfo| {
             const gc = &r.glyph_cache;
             const entry_opt: ?GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
                 const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };

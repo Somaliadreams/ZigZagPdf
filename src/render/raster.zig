@@ -1260,7 +1260,10 @@ pub fn strokePath(gpa: std.mem.Allocator, path: *const Path, m: Matrix, style: S
     var hw = style.width * 0.5;
     // Ancho 0: la línea más fina que se pueda dibujar (1 píxel).
     if (style.width <= 0) hw = 0.5 / sc;
-    const tol = FLAT_TOL / sc;
+    // Trazos finos (< 0,5 px): tolerancia más estricta para conservar la longitud real de curvas
+    // cerradas muy reducidas (p. ej. rosetas en texturas de grupo).
+    const flat_dev: f64 = if (hw * sc < 0.25) 0.03 else FLAT_TOL;
+    const tol = flat_dev / sc;
     var ink: f64 = 1;
     var dash = style.dash;
     if (dash.len > 0) {

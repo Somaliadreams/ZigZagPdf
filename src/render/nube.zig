@@ -19,9 +19,9 @@ const Matrix = geom.Matrix;
 const IRect = geom.IRect;
 const Allocator = std.mem.Allocator;
 
-/// Líneas de muestras por fila. (Una aguja mucho más fina que la separación entre muestras solo
-/// enciende algunas, al azar: con 8 líneas eso se veía como ruido.)
-pub const SUB = 32;
+/// Líneas de muestras por fila. (128 líneas × 128 muestras = 16384 muestras/px, reduciendo a la
+/// mitad el error de cuantización en agujas finas de cualquier orientación.)
+pub const SUB = 128;
 /// Vértices como mucho de una pieza.
 const MAXV = 16;
 /// Área de la región a partir de la cual no compensa.
@@ -323,17 +323,18 @@ pub const Builder = struct {
 /// Muestras con el giro al revés que se toleran en toda la región (redondeos en los bordes).
 pub const MAX_BACK_BITS: usize = 64;
 
-const F = @Vector(SUB, f32);
+const VEC = 32;
+const F = @Vector(VEC, f32);
 /// Sitio de la primera muestra de cada línea dentro de su casilla (van der Corput: que las líneas
 /// de una fila no miren todas en las mismas columnas).
-const JIT: F = blk: {
+const JIT: [SUB]f32 = blk: {
     var j: [SUB]f32 = undefined;
     for (&j, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(@bitReverse(@as(LineIdx, i)))) + 0.5) / SUB;
     break :blk j;
 };
 const LineIdx = std.math.Log2Int(std.meta.Int(.unsigned, SUB));
 const LINES: F = blk: {
-    var j: [SUB]f32 = undefined;
+    var j: [VEC]f32 = undefined;
     for (&j, 0..) |*v, i| v.* = i;
     break :blk j;
 };
@@ -353,34 +354,41 @@ pub fn add(comptime W: type, buf: []W, w: usize, base: usize, s: Span, r0: usize
     const len: F = @splat(@floatFromInt(s.t1 - s.t0));
     const top: F = @splat(@floatFromInt(w * BITS));
     const zero: F = @splat(0);
-    var k: F = @as(F, @splat(@floatFromInt(@as(i32, @intCast(ra * SUB)) - s.t0))) + LINES;
+    var k_base: f32 = @floatFromInt(@as(i32, @intCast(ra * SUB)) - s.t0);
     for (ra..rb) |r| {
-        defer k += @splat(SUB);
-        const a = x + g * k - JIT;
-        const e = a + ww + gw * k;
-        const ca = @max(@ceil(a), zero);
-        const ce = @min(@ceil(e), top);
-        const ok = (ca < ce) & (k >= zero) & (k < len);
-        var hit: std.meta.Int(.unsigned, SUB) = @bitCast(ok);
-        if (hit == 0) continue;
-        const ia: [SUB]i32 = @as(@Vector(SUB, i32), @intFromFloat(@min(ca, top)));
-        const ie: [SUB]i32 = @as(@Vector(SUB, i32), @intFromFloat(@max(ce, zero)));
+        defer k_base += SUB;
         const row = buf[(r - base) * w * SUB ..][0 .. w * SUB];
-        while (hit != 0) : (hit &= hit - 1) {
-            const l = @ctz(hit);
-            const u: usize = @intCast(ia[l]);
-            const v: usize = @as(usize, @intCast(ie[l])) - 1;
-            const pu = u / BITS;
-            const pv = v / BITS;
-            const full = ~@as(W, 0);
-            const mu = full << @intCast(u % BITS);
-            const mv = full >> @intCast(BITS - 1 - v % BITS);
-            if (pu == pv) {
-                row[pu * SUB + l] |= mu & mv;
-            } else {
-                row[pu * SUB + l] |= mu;
-                for (pu + 1..pv) |q| row[q * SUB + l] = full;
-                row[pv * SUB + l] |= mv;
+        inline for (0..SUB / VEC) |blk_i| {
+            const off = blk_i * VEC;
+            const k: F = @as(F, @splat(k_base + @as(f32, @floatFromInt(off)))) + LINES;
+            const jit: F = JIT[off..][0..VEC].*;
+            const a = x + g * k - jit;
+            const e = a + ww + gw * k;
+            const ca = @max(@ceil(a), zero);
+            const ce = @min(@ceil(e), top);
+            const ok = (ca < ce) & (k >= zero) & (k < len);
+            var hit: std.meta.Int(.unsigned, VEC) = @bitCast(ok);
+            if (hit != 0) {
+                const ia: [VEC]i32 = @as(@Vector(VEC, i32), @intFromFloat(@min(ca, top)));
+                const ie: [VEC]i32 = @as(@Vector(VEC, i32), @intFromFloat(@max(ce, zero)));
+                while (hit != 0) : (hit &= hit - 1) {
+                    const li = @ctz(hit);
+                    const l = off + li;
+                    const u: usize = @intCast(ia[li]);
+                    const v: usize = @as(usize, @intCast(ie[li])) - 1;
+                    const pu = u / BITS;
+                    const pv = v / BITS;
+                    const full = ~@as(W, 0);
+                    const mu = full << @intCast(u % BITS);
+                    const mv = full >> @intCast(BITS - 1 - v % BITS);
+                    if (pu == pv) {
+                        row[pu * SUB + l] |= mu & mv;
+                    } else {
+                        row[pu * SUB + l] |= mu;
+                        for (pu + 1..pv) |q| row[q * SUB + l] = full;
+                        row[pv * SUB + l] |= mv;
+                    }
+                }
             }
         }
     }
@@ -391,13 +399,17 @@ pub fn coverage(comptime W: type, px: []const W, cov: []f32) bool {
     const inv: f32 = 1.0 / @as(comptime_float, @bitSizeOf(W) * SUB);
     var any = false;
     for (cov, 0..) |*c, i| {
-        var n: u32 = 0;
-        const q: @Vector(SUB, W) = px[i * SUB ..][0..SUB].*;
-        if (@reduce(.Or, q) != 0) {
-            n = @reduce(.Add, @as(@Vector(SUB, u32), @popCount(q)));
+        const s = px[i * SUB ..][0..SUB];
+        var any_w: W = 0;
+        for (s) |v| any_w |= v;
+        if (any_w != 0) {
+            var n: u32 = 0;
+            for (s) |v| n += @popCount(v);
             any = true;
+            c.* = @as(f32, @floatFromInt(n)) * inv;
+        } else {
+            c.* = 0;
         }
-        c.* = @as(f32, @floatFromInt(n)) * inv;
     }
     return any;
 }
@@ -424,8 +436,8 @@ pub fn fill(gpa: Allocator, path: *const Path, m: Matrix, region: IRect, sink: a
     defer list.deinit(gpa);
     if (!try b.feed(gpa, path, &list) or !try b.finish(gpa, &list) or !b.isCloud()) return false;
     // (antes de pintar nada)
-    if (b.rest.items.len > 0 and try b.lightRest(u64, gpa, null, region.w(), 0, region.h()) > MAX_BACK_BITS) return false;
-    const BH = 16;
+    if (b.rest.items.len > 0 and try b.lightRest(u128, gpa, null, region.w(), 0, region.h()) > MAX_BACK_BITS * 4) return false;
+    const BH = 8;
     const Job = struct {
         spans: []const Span,
         b: *const Builder,
@@ -437,12 +449,12 @@ pub fn fill(gpa: Allocator, path: *const Path, m: Matrix, region: IRect, sink: a
             const y0 = bi * BH;
             const y1 = @min(j.region.h(), y0 + BH);
             const hgpa = @import("../heap.zig").gpa;
-            const buf = hgpa.alloc(u64, (y1 - y0) * w * SUB) catch return j.failed.store(true, .monotonic);
+            const buf = hgpa.alloc(u128, (y1 - y0) * w * SUB) catch return j.failed.store(true, .monotonic);
             defer hgpa.free(buf);
             @memset(buf, 0);
-            for (j.spans) |s| add(u64, buf, w, y0, s, y0, y1);
-            _ = j.b.lightRest(u64, hgpa, buf, w, y0, y1) catch return j.failed.store(true, .monotonic);
-            emitRows(u64, buf, w, j.region, y0, y1, j.sink);
+            for (j.spans) |s| add(u128, buf, w, y0, s, y0, y1);
+            _ = j.b.lightRest(u128, hgpa, buf, w, y0, y1) catch return j.failed.store(true, .monotonic);
+            emitRows(u128, buf, w, j.region, y0, y1, j.sink);
         }
     };
     var job = Job{ .spans = list.items, .b = &b, .region = region, .sink = sink };

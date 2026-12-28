@@ -191,6 +191,17 @@ const W = struct {
         }
     }
 
+    fn emitPoly(w: *W, x: f64, y: f64, area: f64, rgb: [3]f32, alpha: f64) !void {
+        const box = w.gs.clip_box.intersect(w.env.dst_r);
+        if (interp.tinyPolySub(x, y, area, alpha, box, w.gs.clip_rect, w.env.clip_mask)) |ps| {
+            if (w.first_dot == null) w.first_dot = w.out.items.len;
+            const ci = try w.color3(rgb, if (!w.fill_set) .inh_fill else .solid);
+            try w.out.append(w.gpa, .{ .x = ps.x, .y = ps.y, .a = ps.a, .col = ci | interp.SPLAT_DOT_BIT });
+            return;
+        }
+        try w.emit(x, y, area, rgb, alpha);
+    }
+
     fn emit(w: *W, x: f64, y: f64, area: f64, rgb: [3]f32, alpha: f64) !void {
         const g = text.splatGeom(x, y, area) orelse return;
         const box = w.gs.clip_box.intersect(w.env.dst_r);
@@ -216,6 +227,24 @@ const W = struct {
         if (!top_ok) e.a = .{ 0, 0, aq[2], aq[3] };
         if (!bot_ok) e.a = .{ aq[0], aq[1], 0, 0 };
         try w.out.append(w.gpa, e);
+    }
+
+    fn emitDot(w: *W, x: i32, yy: i32, aq_in: [4]f32, sub_opt: ?[3]f32, rgb: [3]f32) !void {
+        if (sub_opt) |sub| {
+            const ok_cr = if (w.gs.clip_rect) |cr| blk: {
+                const cx = @as(f64, @floatFromInt(x)) + sub[0];
+                const cy = @as(f64, @floatFromInt(yy)) + sub[1];
+                const r64: f64 = sub[2];
+                break :blk cx - r64 >= cr.x0 and cx + r64 <= cr.x1 and cy - r64 >= cr.y0 and cy + r64 <= cr.y1;
+            } else true;
+            if (ok_cr) {
+                if (w.first_dot == null) w.first_dot = w.out.items.len;
+                const ci = try w.color3(rgb, if (!w.stroke_set) .inh_stroke else .solid);
+                try w.out.append(w.gpa, .{ .x = x, .y = yy, .a = .{ sub[0], sub[1], sub[2], 0 }, .col = ci | interp.SPLAT_DOT_BIT });
+                return;
+            }
+        }
+        try w.emitRaw(x, yy, aq_in, rgb);
     }
 
     fn emitRaw(w: *W, x: i32, yy: i32, aq_in: [4]f32, rgb: [3]f32) !void {
@@ -389,7 +418,7 @@ const W = struct {
                     switch (interp.tinyPoly(p, w.gs.ctm)) {
                         .no => return false,
                         .empty => {},
-                        .ok => |t| try w.emit(t.x, t.y, t.area, w.gs.fill.cs.toRGB(w.gs.fill.c[0..]), w.gs.ca),
+                        .ok => |t| try w.emitPoly(t.x, t.y, t.area, w.gs.fill.cs.toRGB(w.gs.fill.c[0..]), w.gs.ca),
                     }
                 }
                 p.reset();
@@ -402,14 +431,14 @@ const W = struct {
                     switch (interp.dotSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, box, w.env.clip_mask)) {
                         .no => {
                             if (k != K("S")) return false;
-                            switch (interp.tinySegSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, box, w.env.clip_mask)) {
+                            switch (interp.tinySegSplat(p, w.gs.ctm, w.gs.lw, w.gs.cap, w.gs.CA, box, w.env.clip_mask, w.gs.clip_rect)) {
                                 .no => return false,
                                 .skip => {},
-                                .ok => |ds| try w.emitRaw(ds.x, ds.y, ds.a, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),
+                                .ok => |ds| try w.emitDot(ds.x, ds.y, ds.a, ds.sub, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),
                             }
                         },
                         .skip => {},
-                        .ok => |ds| try w.emitRaw(ds.x, ds.y, ds.a, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),
+                        .ok => |ds| try w.emitDot(ds.x, ds.y, ds.a, ds.sub, w.gs.stroke.cs.toRGB(w.gs.stroke.c[0..])),
                     }
                 }
                 p.reset();
@@ -574,7 +603,7 @@ const W = struct {
         switch (interp.tinyLoop(dp[0..n])) {
             .no => return false,
             .empty => {},
-            .ok => |x| try w.emit(x.x, x.y, x.area, w.gs.fill.cs.toRGB(w.gs.fill.c[0..]), w.gs.ca),
+            .ok => |x| try w.emitPoly(x.x, x.y, x.area, w.gs.fill.cs.toRGB(w.gs.fill.c[0..]), w.gs.ca),
         }
         w.path.reset();
         return true;
@@ -1191,7 +1220,8 @@ fn deliver(c: *Ctx, w: *W) !void {
     if (!c.r.queueSplats(w.out.items, w.cols.items, w.first_dot)) {
         c.flushSplats();
         const dst = c.dst;
-        for (w.out.items) |e| {
+        for (w.out.items) |e0| {
+            const e = if ((e0.col & interp.SPLAT_DOT_BIT) != 0) interp.Renderer.dotToAlphas(e0) else e0;
             const rgb = w.cols.items[e.col];
             for (0..4) |q| {
                 if (!(e.a[q] > 0)) continue;
@@ -1431,7 +1461,7 @@ fn runRecords(w: *W, cache: *recs.Cache, data: []const u8, s0: usize) !usize {
                 const area = @abs(rw * rh * m.det());
                 if (area > 0 and std.math.isFinite(area)) {
                     const ctr = m.apply(rx + rw * 0.5, ry + rh * 0.5);
-                    try w.emit(ctr[0], ctr[1], area, w.gs.fill.cs.toRGB(w.gs.fill.c[0..]), w.gs.ca);
+                    try w.emitPoly(ctr[0], ctr[1], area, w.gs.fill.cs.toRGB(w.gs.fill.c[0..]), w.gs.ca);
                 }
                 p += t.len;
                 continue;

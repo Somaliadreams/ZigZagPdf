@@ -12,6 +12,8 @@ pub const Pixmap = struct {
     /// Copia en coma flotante (premultiplicada, en 0..255) que llevan al día los rellenos de
     /// FillSink en modo Normal, para medias sin el redondeo a 8 bits (Ctx.tileAverage).
     fdata: ?[]f32 = null,
+    /// `true` si `Pixmap.deinit` debe liberar `fdata` (falso cuando se presta un búfer externo).
+    fdata_owned: bool = false,
     /// algún relleno de FillSink no pudo llevar al día `fdata`
     fbad: bool = false,
     /// Lienzo de muestras 4x4 por píxel (mosaicos por muestras): los rellenos lisos cuantizan
@@ -32,11 +34,31 @@ pub const Pixmap = struct {
     pub fn initUndef(gpa: std.mem.Allocator, r: IRect) !Pixmap {
         return .{ .r = r, .data = try gpa.alloc(u8, r.area() * 4) };
     }
+    pub fn attachFloat(p: *Pixmap, gpa: std.mem.Allocator) void {
+        if (p.fdata != null) return;
+        const n = p.r.area() * 4;
+        const fb = gpa.alloc(f32, n) catch return;
+        @memset(fb, 0);
+        p.fdata = fb;
+        p.fdata_owned = true;
+    }
+    pub fn attachFloatUndef(p: *Pixmap, gpa: std.mem.Allocator) void {
+        if (p.fdata != null) return;
+        const fb = gpa.alloc(f32, p.r.area() * 4) catch return;
+        p.fdata = fb;
+        p.fdata_owned = true;
+    }
     pub fn deinit(p: *Pixmap, gpa: std.mem.Allocator) void {
         gpa.free(p.data);
+        if (p.fdata_owned) if (p.fdata) |fd| gpa.free(fd);
         p.* = undefined;
     }
     pub fn fill(p: *Pixmap, rgba: [4]u8) void {
+        if (p.fdata) |fd| {
+            const fv = [4]f32{ @floatFromInt(rgba[0]), @floatFromInt(rgba[1]), @floatFromInt(rgba[2]), @floatFromInt(rgba[3]) };
+            var fi: usize = 0;
+            while (fi + 4 <= fd.len) : (fi += 4) fd[fi..][0..4].* = fv;
+        }
         if (p.dirty) |d| @memset(d, 1);
         // un solo valor (el blanco de cada página): memset, que va a lo ancho de la memoria
         if (rgba[0] == rgba[1] and rgba[1] == rgba[2] and rgba[2] == rgba[3]) {
@@ -544,19 +566,41 @@ inline fn sepBlend8(comptime m: Blend, cb: V8, cs: V8) V8 {
     };
 }
 
-inline fn premul8(comptime m: Blend, d: *[32]u8, sr: V8, sg: V8, sb: V8, sa: V8, cv: V8) void {
+/// Compone una fila premultiplicada en coma flotante (0..255 en `dst_f`) y actualiza también `dst_u8`.
+pub fn compositePremulF(dst_u8: []u8, dst_f: []f32, sr: []const f32, sg: []const f32, sb: []const f32, sa: []const f32, cov: []const f32, mode: Blend) void {
+    switch (mode) {
+        inline else => |m| compositePremulFT(m, dst_u8, dst_f, sr, sg, sb, sa, cov),
+    }
+}
+
+fn compositePremulFT(comptime m: Blend, dst_u8: []u8, dst_f: []f32, sr: []const f32, sg: []const f32, sb: []const f32, sa: []const f32, cov: []const f32) void {
+    const n = cov.len;
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        premul8F(m, dst_u8[i * 4 ..][0..32], dst_f[i * 4 ..][0..32], sr[i..][0..8].*, sg[i..][0..8].*, sb[i..][0..8].*, sa[i..][0..8].*, cov[i..][0..8].*);
+    }
+    if (i < n) {
+        const k = n - i;
+        var d8 = [_]u8{0} ** 32;
+        var df = [_]f32{0} ** 32;
+        var a = [5][8]f32{ .{0} ** 8, .{0} ** 8, .{0} ** 8, .{0} ** 8, .{0} ** 8 };
+        @memcpy(d8[0 .. k * 4], dst_u8[i * 4 .. n * 4]);
+        @memcpy(df[0 .. k * 4], dst_f[i * 4 .. n * 4]);
+        @memcpy(a[0][0..k], sr[i..n]);
+        @memcpy(a[1][0..k], sg[i..n]);
+        @memcpy(a[2][0..k], sb[i..n]);
+        @memcpy(a[3][0..k], sa[i..n]);
+        @memcpy(a[4][0..k], cov[i..n]);
+        premul8F(m, &d8, &df, a[0], a[1], a[2], a[3], a[4]);
+        @memcpy(dst_u8[i * 4 .. n * 4], d8[0 .. k * 4]);
+        @memcpy(dst_f[i * 4 .. n * 4], df[0 .. k * 4]);
+    }
+}
+
+inline fn premul8Core(comptime m: Blend, D: [4]V8, sr: V8, sg: V8, sb: V8, sa: V8, cv: V8) [4]V8 {
     const z: V8 = @splat(0);
     const one: V8 = @splat(1);
     const as = sa * cv;
-    if (!@reduce(.Or, as > z)) return;
-    const dv: @Vector(32, u8) = d.*;
-    const k = @as(V8, @splat(1.0 / 255.0));
-    const D = [4]V8{
-        @as(V8, @floatFromInt(@shuffle(u8, dv, undefined, @Vector(8, i32){ 0, 4, 8, 12, 16, 20, 24, 28 }))) * k,
-        @as(V8, @floatFromInt(@shuffle(u8, dv, undefined, @Vector(8, i32){ 1, 5, 9, 13, 17, 21, 25, 29 }))) * k,
-        @as(V8, @floatFromInt(@shuffle(u8, dv, undefined, @Vector(8, i32){ 2, 6, 10, 14, 18, 22, 26, 30 }))) * k,
-        @as(V8, @floatFromInt(@shuffle(u8, dv, undefined, @Vector(8, i32){ 3, 7, 11, 15, 19, 23, 27, 31 }))) * k,
-    };
     const ab = D[3];
     const S = [3]V8{ sr * cv, sg * cv, sb * cv };
     var co: [3]V8 = undefined;
@@ -568,7 +612,6 @@ inline fn premul8(comptime m: Blend, d: *[32]u8, sr: V8, sg: V8, sb: V8, sa: V8,
         },
         .multiply, .screen, .difference, .exclusion, .darken, .lighten => {
             inline for (0..3) |c| {
-                // (el color del fondo, como en compositeRowT, no pasa de 1)
                 const dc = @min(D[c], ab);
                 const sab = S[c] * ab;
                 const das = dc * as;
@@ -585,7 +628,6 @@ inline fn premul8(comptime m: Blend, d: *[32]u8, sr: V8, sg: V8, sb: V8, sa: V8,
             }
         },
         else => {
-            // colores sin premultiplicar: los modos que no se escriben con productos
             const ias = @select(f32, as > z, one / as, z);
             const iab = @select(f32, ab > z, one / ab, z);
             const cs = [3]V8{ S[0] * ias, S[1] * ias, S[2] * ias };
@@ -605,17 +647,68 @@ inline fn premul8(comptime m: Blend, d: *[32]u8, sr: V8, sg: V8, sb: V8, sa: V8,
         },
     }
     const ao = as + ab - as * ab;
+    const keep = !(as > z);
+    return .{
+        @select(f32, keep, D[0], co[0]),
+        @select(f32, keep, D[1], co[1]),
+        @select(f32, keep, D[2], co[2]),
+        @select(f32, keep, D[3], ao),
+    };
+}
+
+inline fn premul8F(comptime m: Blend, d: *[32]u8, df: *[32]f32, sr: V8, sg: V8, sb: V8, sa: V8, cv: V8) void {
+    const z: V8 = @splat(0);
+    const as = sa * cv;
+    if (!@reduce(.Or, as > z)) return;
+    const dv: @Vector(32, f32) = df.*;
+    const k = @as(V8, @splat(1.0 / 255.0));
+    const D = [4]V8{
+        @shuffle(f32, dv, undefined, @Vector(8, i32){ 0, 4, 8, 12, 16, 20, 24, 28 }) * k,
+        @shuffle(f32, dv, undefined, @Vector(8, i32){ 1, 5, 9, 13, 17, 21, 25, 29 }) * k,
+        @shuffle(f32, dv, undefined, @Vector(8, i32){ 2, 6, 10, 14, 18, 22, 26, 30 }) * k,
+        @shuffle(f32, dv, undefined, @Vector(8, i32){ 3, 7, 11, 15, 19, 23, 27, 31 }) * k,
+    };
+    const res = premul8Core(m, D, sr, sg, sb, sa, cv);
     const k255: V8 = @splat(255);
     const h: V8 = @splat(0.5);
-    // píxeles sin fuente: se dejan como estaban
-    const keep = !(as > z);
+    var o: [4]@Vector(8, u8) = undefined;
+    var f255: [4]V8 = undefined;
+    inline for (0..4) |c| {
+        const clamped = @max(z, @min(res[c] * k255, k255));
+        f255[c] = clamped;
+        o[c] = @intFromFloat(@max(z, @min(clamped + h, k255)));
+    }
+    inline for (0..8) |lane| {
+        df[lane * 4 + 0] = f255[0][lane];
+        df[lane * 4 + 1] = f255[1][lane];
+        df[lane * 4 + 2] = f255[2][lane];
+        df[lane * 4 + 3] = f255[3][lane];
+    }
+    const lo = @shuffle(u8, o[0], o[1], @Vector(16, i32){ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+    const hi = @shuffle(u8, o[2], o[3], @Vector(16, i32){ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+    const out = @shuffle(u16, @as(@Vector(8, u16), @bitCast(lo)), @as(@Vector(8, u16), @bitCast(hi)), @Vector(16, i32){ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+    d.* = @bitCast(out);
+}
+
+inline fn premul8(comptime m: Blend, d: *[32]u8, sr: V8, sg: V8, sb: V8, sa: V8, cv: V8) void {
+    const z: V8 = @splat(0);
+    const as = sa * cv;
+    if (!@reduce(.Or, as > z)) return;
+    const dv: @Vector(32, u8) = d.*;
+    const k = @as(V8, @splat(1.0 / 255.0));
+    const D = [4]V8{
+        @as(V8, @floatFromInt(@shuffle(u8, dv, undefined, @Vector(8, i32){ 0, 4, 8, 12, 16, 20, 24, 28 }))) * k,
+        @as(V8, @floatFromInt(@shuffle(u8, dv, undefined, @Vector(8, i32){ 1, 5, 9, 13, 17, 21, 25, 29 }))) * k,
+        @as(V8, @floatFromInt(@shuffle(u8, dv, undefined, @Vector(8, i32){ 2, 6, 10, 14, 18, 22, 26, 30 }))) * k,
+        @as(V8, @floatFromInt(@shuffle(u8, dv, undefined, @Vector(8, i32){ 3, 7, 11, 15, 19, 23, 27, 31 }))) * k,
+    };
+    const res = premul8Core(m, D, sr, sg, sb, sa, cv);
+    const k255: V8 = @splat(255);
+    const h: V8 = @splat(0.5);
     var o: [4]@Vector(8, u8) = undefined;
     inline for (0..4) |c| {
-        const v = if (c == 3) ao else co[c];
-        const q = @max(z, @min(v * k255 + h, k255));
-        const nv: @Vector(8, u8) = @intFromFloat(q);
-        const old: @Vector(8, u8) = @intFromFloat(D[c] * k255 + h);
-        o[c] = @select(u8, keep, old, nv);
+        const q = @max(z, @min(res[c] * k255 + h, k255));
+        o[c] = @intFromFloat(q);
     }
     const lo = @shuffle(u8, o[0], o[1], @Vector(16, i32){ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
     const hi = @shuffle(u8, o[2], o[3], @Vector(16, i32){ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
@@ -863,24 +956,54 @@ pub const FillSink = struct {
             const drow = self.dst.row(y)[off .. off + n * 4];
             const foff = @as(usize, @intCast(y - self.dst.r.y0)) * self.dst.r.w() * 4 + off;
             const frow: ?[]f32 = if (self.dst.fdata) |fd| fd[foff .. foff + n * 4] else null;
-            if (frow != null and self.blend != .normal) self.dst.fbad = true;
             switch (self.paint) {
                 .solid => |c| {
-                    if (self.dst.dither and self.blend == .normal) {
+                    if (frow) |fr| {
+                        if (self.blend == .normal) {
+                            if (self.dst.dither) {
+                                compositeSolidDither(drow, c, a[0..n], xs, y);
+                            } else compositeSolid(drow, c, a[0..n], .normal);
+                            for (0..n) |k| fOver(fr[k * 4 ..][0..4], .{ c[0], c[1], c[2], a[k] });
+                        } else {
+                            var sr: [512]f32 = undefined;
+                            var sg: [512]f32 = undefined;
+                            var sb: [512]f32 = undefined;
+                            var sa: [512]f32 = undefined;
+                            @memset(sr[0..n], c[0]);
+                            @memset(sg[0..n], c[1]);
+                            @memset(sb[0..n], c[2]);
+                            @memset(sa[0..n], 1.0);
+                            compositePremulF(drow, fr, sr[0..n], sg[0..n], sb[0..n], sa[0..n], a[0..n], self.blend);
+                        }
+                    } else if (self.dst.dither and self.blend == .normal) {
                         compositeSolidDither(drow, c, a[0..n], xs, y);
                     } else compositeSolid(drow, c, a[0..n], self.blend);
-                    if (frow) |fr| if (self.blend == .normal) {
-                        for (0..n) |k| fOver(fr[k * 4 ..][0..4], .{ c[0], c[1], c[2], a[k] });
-                    };
                 },
                 .shader => |sh| {
                     var cbuf: [512][4]f32 = undefined;
                     sh.row(y, xs, cbuf[0..n]);
                     for (0..n) |k| cbuf[k][3] *= a[k];
-                    compositeRow(drow, cbuf[0..n], self.blend);
-                    if (frow) |fr| if (self.blend == .normal) {
-                        for (0..n) |k| fOver(fr[k * 4 ..][0..4], cbuf[k]);
-                    };
+                    if (frow) |fr| {
+                        if (self.blend == .normal) {
+                            compositeRow(drow, cbuf[0..n], .normal);
+                            for (0..n) |k| fOver(fr[k * 4 ..][0..4], cbuf[k]);
+                        } else {
+                            var sr: [512]f32 = undefined;
+                            var sg: [512]f32 = undefined;
+                            var sb: [512]f32 = undefined;
+                            var sa: [512]f32 = undefined;
+                            var cv: [512]f32 = undefined;
+                            for (0..n) |k| {
+                                const ak = cbuf[k][3];
+                                sr[k] = cbuf[k][0] * ak;
+                                sg[k] = cbuf[k][1] * ak;
+                                sb[k] = cbuf[k][2] * ak;
+                                sa[k] = ak;
+                                cv[k] = 1.0;
+                            }
+                            compositePremulF(drow, fr, sr[0..n], sg[0..n], sb[0..n], sa[0..n], cv[0..n], self.blend);
+                        }
+                    } else compositeRow(drow, cbuf[0..n], self.blend);
                 },
             }
             i += n;
