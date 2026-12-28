@@ -6969,8 +6969,10 @@ pub const Ctx = struct {
         const r = c.r;
         const path = &r.path;
         const nv = path.verbs.items.len;
-        if (nv == 0 or nv > 128 or r.ss != 1 or c.gs.cvx != null or c.center_mode or r.avg_all) return false;
-        if (c.gs.fill.cs.* == .pattern or !c.canQueueSplat() or !(c.gs.ca > 0)) return false;
+        if (nv == 0 or nv > 256 or r.ss != 1 or c.gs.cvx != null or c.center_mode or r.avg_all) return false;
+        if (c.gs.fill.cs.* == .pattern or !(c.gs.ca > 0)) return false;
+        if (r.splat_dst != c.dst or c.gs.clip != null or c.gs.clip_pend != null or c.hasSmask() or
+            c.gs.blend != .normal or r.rec != null or r.defer_dst == c.dst) return false;
         const m = c.gs.ctm;
         var minx: f64 = std.math.inf(f64);
         var maxx: f64 = -std.math.inf(f64);
@@ -6999,6 +7001,7 @@ pub const Ctx = struct {
         const x0 = @max(@as(i32, @intFromFloat(@floor(minx))) - 1, clip.x0);
         const x1 = @min(@as(i32, @intFromFloat(@floor(maxx))) + 2, clip.x1);
         if (y1 <= y0 or x1 <= x0) return true;
+        if (c.gs.clip_rect != null and !c.clipRectCovers(.{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1 })) return false;
         return r.queueFill(path, .{
             .v0 = 0,
             .v1 = 0,
@@ -8336,7 +8339,7 @@ pub const Ctx = struct {
         if (cell_w > sx_dev + 1e-3 or cell_h > sy_dev + 1e-3) return false;
         const cr = tileCopyRange(tl, m, region) orelse return false;
         const ncopies = cr.count();
-        if (ncopies < 2 or ncopies > TILE_DIRECT_MAX * 4) return false;
+        if (ncopies == 0 or ncopies > TILE_DIRECT_MAX * 4) return false;
         // Los mosaicos de solo vectores ya van en ~10 ms y con 4x4 exacto vía fillTilingPass
         // (Recording + defer_virtual); stampTilingFast solo entra cuando la celda contiene
         // imágenes, sombreados, texto o flujos grandes que Recording no puede repetir.
@@ -8346,16 +8349,16 @@ pub const Ctx = struct {
             tl.res.get("Font") != null or tl.content.len > 4096 or
             std.mem.indexOf(u8, tl.content, "BI") != null;
         if (!non_recordable) return false;
-        const huge_cell = area >= (1 << 19) and sx_dev * sy_dev >= 65536.0;
+        const huge_cell = area >= (1 << 19) and sx_dev * sy_dev >= 65536.0 and ncopies >= 2;
         const huge_region = area >= (1 << 21) and ncopies >= 4;
         const many_copies = area >= 65536 and ((area >= (1 << 18) and ncopies >= 16) or ncopies >= 64);
         const big_heavy_cell = has_heavy and sx_dev >= 64.0 and sy_dev >= 64.0;
         if (!huge_cell and !huge_region and !many_copies and !big_heavy_cell) return false;
         // Preferir 4x (16 muestras/px) siempre que la textura quepa; bajar a 2x o 1x en celdas grandes.
-        // Con celdas muy grandes (>=64 px de lado) sobre zonas enormes (>=4M px) o con sombreados/máscaras,
+        // Con celdas muy grandes (>=64 px de lado) sobre zonas enormes (>=4M px) o con sombreados/máscaras/XObjects,
         // 1x con bilineal ahorra 4x-16x sin pérdida apreciable.
         const prefer_1x = sx_dev >= 64.0 and sy_dev >= 64.0 and
-            (area >= (4 << 20) or tl.res.get("Shading") != null or tl.res.get("Pattern") != null or tl.res.get("ExtGState") != null);
+            (area >= (4 << 20) or tl.res.get("XObject") != null or tl.res.get("Shading") != null or tl.res.get("Pattern") != null or tl.res.get("ExtGState") != null);
         const S: usize = blk: {
             if (prefer_1x) break :blk 1;
             if (sx_dev * 4.0 <= 4096.0 and sy_dev * 4.0 <= 4096.0 and (sx_dev * 4.0) * (sy_dev * 4.0) <= @as(f64, 4 << 20)) break :blk 4;
@@ -8410,13 +8413,18 @@ pub const Ctx = struct {
             if (av != 255) all_opaque = false;
         }
         if (!any_ink) return true;
-        // Camino rápido directo en enteros (S == 1, región cubierta al 100 %, sin máscaras ni fusión):
-        // evita FillSink.span ([512][4]f32), división 1/alpha y reconversión f32->u8 en 10M px a 4000 px.
-        if (S == 1 and alpha >= 1.0 and c.gs.blend == .normal and c.gs.clip == null and c.gs.clip_pend == null and
+        // Camino rápido directo en enteros (S == 1, región cubierta al 100 %, soportando clip_mask):
+        // evita FillSink.span ([512][4]f32), división 1/alpha y reconversión f32->u8.
+        if (S == 1 and alpha >= 1.0 and c.gs.blend == .normal and
             !c.hasSmask() and c.gs.cvx == null and r.rec == null and r.defer_dst != c.dst and
             !c.dst.dither and c.dst.fdata == null and c.clipRectCovers(region) and
             raster.regionCoverage(edges, rule, region) == .full)
         {
+            const clip_mask: ?*const Mask = if (c.gs.clip == null and c.gs.clip_pend == null) null else switch (try c.clipMaskFor(region)) {
+                .none => return true,
+                .full => null,
+                .mask => |mk| mk,
+            };
             const cwf: f64 = @floatFromInt(cw);
             const step_d = @mod(kx, cwf);
             if (std.math.isFinite(step_d) and step_d >= 0 and step_d < cwf and
@@ -8424,6 +8432,10 @@ pub const Ctx = struct {
             {
                 c.flushSplats();
                 r.canvasReady(c.dst);
+                if (c.dst.dirty) |drt| {
+                    const y0i: usize = @intCast(region.y0 - c.dst.r.y0);
+                    @memset(drt[y0i .. y0i + region.h()], 1);
+                }
                 const cw_fp: u64 = @as(u64, cw) << 32;
                 const scale32: f64 = 4294967296.0;
                 var step_fp: u64 = @intFromFloat(step_d * scale32 + 0.5);
@@ -8433,6 +8445,7 @@ pub const Ctx = struct {
                 const DirectJob = struct {
                     dst: *Pixmap,
                     tex: *const Pixmap,
+                    clip_mask: ?*const Mask,
                     region: IRect,
                     cw: usize,
                     ch: usize,
@@ -8473,7 +8486,7 @@ pub const Ctx = struct {
                             const r1 = j.tex.data[iy1 * stride ..][0..stride];
                             const drow = j.dst.row(y)[dx_off .. dx_off + w * 4];
                             var px_fp = px0_fp;
-                            if (j.all_opaque) {
+                            if (j.all_opaque and j.clip_mask == null) {
                                 for (0..w) |xi| {
                                     const ix0: usize = @intCast(px_fp >> 32);
                                     const ix1: usize = if (ix0 + 1 >= j.cw) 0 else ix0 + 1;
@@ -8492,19 +8505,26 @@ pub const Ctx = struct {
                                 }
                             } else {
                                 for (0..w) |xi| {
-                                    const ix0: usize = @intCast(px_fp >> 32);
-                                    const ix1: usize = if (ix0 + 1 >= j.cw) 0 else ix0 + 1;
-                                    const wx1: u32 = @intCast(((px_fp & 0xFFFFFFFF) + (1 << 23)) >> 24);
-                                    const wx0: u32 = 256 - wx1;
+                                    const cur_fp = px_fp;
                                     px_fp += j.step_fp;
                                     if (px_fp >= j.cw_fp) px_fp -= j.cw_fp;
+                                    const cm_u: u32 = if (j.clip_mask) |cm| cm.at(j.region.x0 + @as(i32, @intCast(xi)), y) else 255;
+                                    if (cm_u == 0) continue;
+                                    const ix0: usize = @intCast(cur_fp >> 32);
+                                    const ix1: usize = if (ix0 + 1 >= j.cw) 0 else ix0 + 1;
+                                    const wx1: u32 = @intCast(((cur_fp & 0xFFFFFFFF) + (1 << 23)) >> 24);
+                                    const wx0: u32 = 256 - wx1;
                                     const p00: V4 = @as(@Vector(4, u8), r0[ix0 * 4 ..][0..4].*);
                                     const p10: V4 = @as(@Vector(4, u8), r0[ix1 * 4 ..][0..4].*);
                                     const p01: V4 = @as(@Vector(4, u8), r1[ix0 * 4 ..][0..4].*);
                                     const p11: V4 = @as(@Vector(4, u8), r1[ix1 * 4 ..][0..4].*);
                                     const top = p00 * @as(V4, @splat(wx0)) + p10 * @as(V4, @splat(wx1));
                                     const bot = p01 * @as(V4, @splat(wx0)) + p11 * @as(V4, @splat(wx1));
-                                    const v4 = (top * wy0v + bot * wy1v + @as(V4, @splat(32768))) >> @as(@Vector(4, u5), @splat(16));
+                                    var v4 = (top * wy0v + bot * wy1v + @as(V4, @splat(32768))) >> @as(@Vector(4, u5), @splat(16));
+                                    if (cm_u < 255) {
+                                        const cm_t = v4 * @as(V4, @splat(cm_u)) + @as(V4, @splat(128));
+                                        v4 = (cm_t + (cm_t >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8));
+                                    }
                                     const sa = v4[3];
                                     if (sa == 0) continue;
                                     const dp = drow[xi * 4 ..][0..4];
@@ -8525,6 +8545,7 @@ pub const Ctx = struct {
                 const djob = DirectJob{
                     .dst = c.dst,
                     .tex = &tex,
+                    .clip_mask = clip_mask,
                     .region = region,
                     .cw = cw,
                     .ch = ch,
@@ -10206,7 +10227,9 @@ pub const Ctx = struct {
             if (sc > 0 and std.math.isFinite(sc)) {
                 // (escala de dispositivo: dentro de otra textura el lienzo ya va sobremuestreado)
                 const big_dev = @max(1e-6, @max(bbox.x1 - bbox.x0, bbox.y1 - bbox.y0) * sc / r.os);
-                const up: i32 = @intFromFloat(std.math.clamp(@floor(4 * @log2(TEX_OS_MAX / big_dev)), 0, @as(f64, TEX_OS_Q)));
+                // En grupos grandes (>= 512 px de lado) sobremuestrear a 2x multiplica los píxeles por 4x
+                // sin mejora visible: mantener 1x de dispositivo.
+                const up: i32 = if (big_dev >= 512.0) 0 else @intFromFloat(std.math.clamp(@floor(4 * @log2(TEX_OS_MAX / big_dev)), 0, @as(f64, TEX_OS_Q)));
                 var key = GroupKey{ .num = s.ref.num, .q = quantScale(sc / r.os) + up };
                 const gop = try r.groups.getOrPut(r.gpa, key);
                 if (!gop.found_existing) gop.value_ptr.* = .{};
@@ -10224,7 +10247,11 @@ pub const Ctx = struct {
                 } else {
                     e.failed = true; // (un patrón heredado va anclado a la página)
                 };
-                if (e.count >= 2 and !e.failed) {
+                // Si el grupo sin recortar es mucho mayor que el área visible (`dev`) y solo se ha
+                // pedido 2-3 veces, construir la textura entera cuesta más que dibujarlo recortado.
+                const est_tex_area = (bbox.x1 - bbox.x0) * (bbox.y1 - bbox.y0) * (sc / r.os) * (sc / r.os);
+                const oversized_few = e.count < 4 and est_tex_area > 512_000.0 and est_tex_area > 3.0 * @as(f64, @floatFromInt(dev.area()));
+                if (e.count >= 2 and !e.failed and !oversized_few) {
                     // Por debajo del tamaño mínimo la textura de un grupo sale igual a cualquier
                     // escala; si además su dibujo no depende de la caché (countFree: dentro no
                     // hay grupos que unas veces se dibujen directos y otras con textura), esas

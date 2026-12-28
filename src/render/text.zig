@@ -1140,6 +1140,9 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
     };
     if (showTiny(c, f, s)) return;
     const gs = &c.gs;
+    const fmat = Matrix{ .a = gs.fsize * gs.th, .d = gs.fsize, .f = gs.rise };
+    const fill_rgb: ?[3]f32 = if (gs.fill.cs.* != .pattern) gs.fill.cs.toRGB(gs.fill.c[0..]) else null;
+    const stroke_rgb: ?[3]f32 = if (gs.stroke.cs.* != .pattern and (gs.tr == 1 or gs.tr == 2 or gs.tr == 5 or gs.tr == 6)) gs.stroke.cs.toRGB(gs.stroke.c[0..]) else null;
     var i: usize = 0;
     while (i < s.len) {
         const cl = f.nextCode(s, i);
@@ -1153,7 +1156,7 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
         errdefer c.t.tm = tm0;
         if (vg) |g| c.t.tm = Matrix.translate(-g.vx / 1000 * gs.fsize * gs.th, -g.vy / 1000 * gs.fsize).mul(tm0);
         if (gs.tr != 3) {
-            const trm = (Matrix{ .a = gs.fsize * gs.th, .d = gs.fsize, .f = gs.rise }).mul(c.t.tm).mul(gs.ctm);
+            const trm = fmat.mul(c.t.tm).mul(gs.ctm);
             if (f.kind == .type3) {
                 // (los glifos Type 3 no aportan al recorte de texto)
                 if (gs.tr != 7) {
@@ -1163,7 +1166,7 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
             } else {
                 const gid = f.gidOf(code, cid);
                 if (gs.tr >= 4) try clipGlyph(c, f, gid, trm);
-                if (gs.tr != 7) try drawGlyph(c, f, gid, trm);
+                if (gs.tr != 7) try drawGlyphRgb(c, f, gid, trm, fill_rgb, stroke_rgb);
             }
         }
         // avance
@@ -1171,10 +1174,12 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
         if (vg) |g| {
             c.t.tm = tm0;
             const ty = g.w1 / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0);
-            c.t.tm = Matrix.translate(0, ty).mul(c.t.tm);
+            c.t.tm.e += ty * c.t.tm.c;
+            c.t.tm.f += ty * c.t.tm.d;
         } else {
             const tx = (w / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0)) * gs.th;
-            c.t.tm = Matrix.translate(tx, 0).mul(c.t.tm);
+            c.t.tm.e += tx * c.t.tm.a;
+            c.t.tm.f += tx * c.t.tm.b;
         }
     }
 }
@@ -1325,6 +1330,10 @@ fn clipGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) !void {
 }
 
 pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void {
+    return drawGlyphRgb(c, f, gid, trm, null, null);
+}
+
+fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?[3]f32, stroke_rgb_opt: ?[3]f32) anyerror!void {
     const g = f.glyph(gid) orelse return;
     if (g.path.isEmpty()) return;
     const m = (Matrix{ .a = 0.001, .d = 0.001 }).mul(trm);
@@ -1337,18 +1346,18 @@ pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void 
         ensureMeasured(g);
         const p = m.apply(g.cx, g.cy);
         const area = g.ink * det;
-        splat(c, p[0], p[1], area, c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
+        splat(c, p[0], p[1], area, fill_rgb_opt orelse c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
         return;
     }
     // relleno y trazo con transparencia: un solo objeto
     if ((c.gs.tr == 2 or c.gs.tr == 6) and knockout.oneObject(c)) return knockout.glyph(c, f, gid, &g.path, m, trm);
-    c.flushSplats();
+    if (c.r.splatPending()) c.flushSplats();
     const r = c.r;
     if (fill_mode) {
         const can_cache = em <= 224.0 and c.gs.fill.cs.* != .pattern and r.ss == 1 and !r.avg_all and
             !c.center_mode and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and
             c.dst.fdata == null and c.gs.cvx == null;
-        if (can_cache and try drawGlyphCached(c, f, gid, g, m, trm)) {
+        if (can_cache and try drawGlyphCached(c, f, gid, g, m, trm, fill_rgb_opt orelse c.gs.fill.cs.toRGB(c.gs.fill.c[0..]))) {
             // ya compuesto desde la caché de glifos rasterizados
         } else {
             // Tomar prestado el búfer de aristas en local para ser seguro frente a reentrancia
@@ -1371,7 +1380,7 @@ pub fn drawGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) anyerror!void 
         const can_cache_s = em <= 224.0 and c.gs.dash.len == 0 and c.gs.stroke.cs.* != .pattern and r.ss == 1 and !r.avg_all and
             !c.center_mode and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and
             c.dst.fdata == null and c.gs.cvx == null;
-        if (can_cache_s and try drawGlyphStrokeCached(c, f, gid, g, m, trm)) {
+        if (can_cache_s and try drawGlyphStrokeCached(c, f, gid, g, m, trm, stroke_rgb_opt orelse c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]))) {
             // ya compuesto desde la caché de glifos trazados
         } else {
             var e = raster.Edges{};
@@ -1435,7 +1444,7 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
     };
 }
 
-fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo, m: Matrix, trm: Matrix) !bool {
+fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo, m: Matrix, trm: Matrix, rgb: [3]f32) !bool {
     // Clave de estilo: grosor en espacio de dispositivo (o usuario si ctm es uniforme)
     const lw_dev = c.gs.lw * c.gs.ctm.maxScale();
     if (!std.math.isFinite(lw_dev) or lw_dev <= 0 or lw_dev > 64.0) return false;
@@ -1493,11 +1502,11 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
         break :blk ent;
     };
     if (entry.w == 0 or entry.h == 0) return true;
-    try blitGlyphAlpha(c, entry, kinfo.ix, kinfo.iy, c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]), c.gs.CA);
+    try blitGlyphAlpha(c, entry, kinfo.ix, kinfo.iy, rgb, c.gs.CA);
     return true;
 }
 
-fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo, m: Matrix, trm: Matrix) !bool {
+fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo, m: Matrix, trm: Matrix, rgb: [3]f32) !bool {
     const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, 0, false) orelse return false;
     const r = c.r;
     const gc = &r.glyph_cache;
@@ -1536,7 +1545,7 @@ fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo
         break :blk ent;
     };
     if (entry.w == 0 or entry.h == 0) return true;
-    try blitGlyphAlpha(c, entry, kinfo.ix, kinfo.iy, c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
+    try blitGlyphAlpha(c, entry, kinfo.ix, kinfo.iy, rgb, c.gs.ca);
     return true;
 }
 
@@ -1551,13 +1560,13 @@ fn blitGlyphAlpha(c: *interp.Ctx, entry: GlyphCache.Entry, ix: i32, iy: i32, rgb
     c.r.glyph_cache.pin_depth += 1;
     defer c.r.glyph_cache.pin_depth -= 1;
     c.r.canvasReady(c.dst);
-    const cl_mask: ?*const canvas.Mask = switch (try c.clipMaskFor(vis)) {
+    const cl_mask: ?*const canvas.Mask = if (c.gs.clip == null and c.gs.clip_pend == null) null else switch (try c.clipMaskFor(vis)) {
         .none => return,
         .full => null,
         .mask => |mk| mk,
     };
-    const sm = c.smaskFor(vis);
-    const cr = if (c.clipRectCovers(vis)) null else c.gs.clip_rect;
+    const sm = if (!c.hasSmask()) null else c.smaskFor(vis);
+    const cr = if (c.gs.clip_rect == null or c.clipRectCovers(vis)) null else c.gs.clip_rect;
     const vw = vis.w();
     const sx0: usize = @intCast(vis.x0 - gx0);
     const ew: usize = entry.w;

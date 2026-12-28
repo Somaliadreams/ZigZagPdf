@@ -342,16 +342,81 @@ pub const EdgeBuilder = struct {
         const x0 = b.cx;
         const y0 = b.cy;
         const n = cubicSegments(x0, y0, x1, y1, x2, y2, x3, y3, tol);
+        if (n <= 1) return b.lineTo(x3, y3);
+        const L: f64 = 1e7;
+        const fast_ok = b.open and std.math.isFinite(x0 + y0 + x1 + y1 + x2 + y2 + x3 + y3) and
+            @abs(x0) <= L and @abs(y0) <= L and @abs(x1) <= L and @abs(y1) <= L and
+            @abs(x2) <= L and @abs(y2) <= L and @abs(x3) <= L and @abs(y3) <= L;
         const inv = 1.0 / @as(f64, @floatFromInt(n));
+        const inv2 = inv * inv;
+        const inv3 = inv2 * inv;
+        const ax = -x0 + 3.0 * (x1 - x2) + x3;
+        const bx = 3.0 * (x0 - 2.0 * x1 + x2);
+        const cx = 3.0 * (x1 - x0);
+        const ay = -y0 + 3.0 * (y1 - y2) + y3;
+        const by = 3.0 * (y0 - 2.0 * y1 + y2);
+        const cy = 3.0 * (y1 - y0);
+        var px = x0;
+        var py = y0;
+        var dx1 = ax * inv3 + bx * inv2 + cx * inv;
+        var dx2 = 6.0 * ax * inv3 + 2.0 * bx * inv2;
+        const dx3 = 6.0 * ax * inv3;
+        var dy1 = ay * inv3 + by * inv2 + cy * inv;
+        var dy2 = 6.0 * ay * inv3 + 2.0 * by * inv2;
+        const dy3 = 6.0 * ay * inv3;
+        if (fast_ok) {
+            try b.e.lines.ensureUnusedCapacity(b.gpa, n);
+            var minx = b.e.minx;
+            var maxx = b.e.maxx;
+            var miny = b.e.miny;
+            var maxy = b.e.maxy;
+            var area = b.area;
+            var perim = b.e.perim;
+            var i: usize = 1;
+            while (i <= n) : (i += 1) {
+                const nx = if (i < n) px + dx1 else x3;
+                const ny = if (i < n) py + dy1 else y3;
+                dx1 += dx2;
+                dx2 += dx3;
+                dy1 += dy2;
+                dy2 += dy3;
+                area += px * ny - nx * py;
+                const sx = nx - px;
+                const sy = ny - py;
+                perim += @sqrt(sx * sx + sy * sy);
+                const fx0: f32 = @floatCast(px);
+                const fy0: f32 = @floatCast(py);
+                const fx1: f32 = @floatCast(nx);
+                const fy1: f32 = @floatCast(ny);
+                minx = @min(minx, @min(fx0, fx1));
+                maxx = @max(maxx, @max(fx0, fx1));
+                if (fy0 != fy1) {
+                    miny = @min(miny, @min(fy0, fy1));
+                    maxy = @max(maxy, @max(fy0, fy1));
+                    b.e.lines.appendAssumeCapacity(.{ .x0 = fx0, .y0 = fy0, .x1 = fx1, .y1 = fy1 });
+                }
+                px = nx;
+                py = ny;
+            }
+            b.e.minx = minx;
+            b.e.maxx = maxx;
+            b.e.miny = miny;
+            b.e.maxy = maxy;
+            b.area = area;
+            b.e.perim = perim;
+            b.cx = x3;
+            b.cy = y3;
+            return;
+        }
         var i: usize = 1;
         while (i < n) : (i += 1) {
-            const t = @as(f64, @floatFromInt(i)) * inv;
-            const mt = 1 - t;
-            const a = mt * mt * mt;
-            const bb = 3 * mt * mt * t;
-            const c = 3 * mt * t * t;
-            const d = t * t * t;
-            try b.lineTo(a * x0 + bb * x1 + c * x2 + d * x3, a * y0 + bb * y1 + c * y2 + d * y3);
+            px += dx1;
+            dx1 += dx2;
+            dx2 += dx3;
+            py += dy1;
+            dy1 += dy2;
+            dy2 += dy3;
+            try b.lineTo(px, py);
         }
         try b.lineTo(x3, y3);
     }
