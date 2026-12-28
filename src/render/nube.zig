@@ -51,7 +51,7 @@ const MAX_REST: usize = 1 << 18;
 const MAX_REST_SPAN: f64 = 400_000.0;
 /// Memoria máxima para los búferes de banda de `fillSpans`.
 pub const MAX_BAND_BYTES: usize = 64 << 20;
-const MAX_SPAN_REFS: usize = 16 << 20;
+const MAX_SPAN_REFS: usize = 128 << 20;
 
 /// Comprueba si `spans` cabe en los topes de `fillSpans` (refs por banda y búfer de banda).
 pub fn fitsSpans(spans: []const Span, region: IRect) bool {
@@ -522,14 +522,13 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
             }
         }
     }
-    // Pool reutilizable de búferes de banda (1 por hilo activo como mucho, acotado a MAX_BAND_BYTES).
-    // Si no caben todos los hilos dentro de MAX_BAND_BYTES, ejecutamos secuencialmente con 1 búfer
-    // para que ningún hilo caiga a reservas temporales sin tope.
+    // Pool reutilizable de búferes de banda estrictamente acotado a MAX_BAND_BYTES:
+    // usa tantos hilos en paralelo como quepan en el presupuesto sin caer a reservas sin tope.
     const hgpa = @import("../heap.zig").gpa;
     const nt = @max(1, parallel.threadCount());
     const par_slots = @min(nt, nb);
-    const run_par = par_slots > 1 and band_bytes *| par_slots <= MAX_BAND_BYTES;
-    const slot_cap: usize = if (run_par) par_slots else 1;
+    const slot_cap: usize = @max(@as(usize, 1), @min(par_slots, MAX_BAND_BYTES / band_bytes));
+    const run_par = slot_cap > 1;
     const pool = try hgpa.alloc([]u64, slot_cap);
     defer {
         for (pool) |p| if (p.len > 0) hgpa.free(p);
@@ -537,6 +536,7 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
     }
     @memset(pool, &.{});
     var pool_mu: std.Thread.Mutex = .{};
+    var pool_cond: std.Thread.Condition = .{};
     const free_stack = try gpa.alloc(usize, slot_cap);
     defer gpa.free(free_stack);
     var free_top: usize = 0;
@@ -554,55 +554,67 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
         free_top: *usize,
         next_alloc: *usize,
         pool_mu: *std.Thread.Mutex,
+        pool_cond: *std.Thread.Condition,
         sink: @TypeOf(sink),
         failed: std.atomic.Value(bool) = .init(false),
-        fn acquire(j: *const @This()) ?usize {
+        fn acquire(j: *@This()) ?usize {
             const tgpa = @import("../heap.zig").gpa;
             j.pool_mu.lock();
-            if (j.free_top.* > 0) {
-                j.free_top.* -= 1;
-                const s = j.free_stack[j.free_top.*];
-                j.pool_mu.unlock();
-                return s;
+            while (true) {
+                if (j.failed.load(.monotonic)) {
+                    j.pool_mu.unlock();
+                    return null;
+                }
+                if (j.free_top.* > 0) {
+                    j.free_top.* -= 1;
+                    const s = j.free_stack[j.free_top.*];
+                    j.pool_mu.unlock();
+                    return s;
+                }
+                if (j.next_alloc.* < j.pool.len) {
+                    const s = j.next_alloc.*;
+                    j.next_alloc.* += 1;
+                    j.pool_mu.unlock();
+                    j.pool[s] = tgpa.alloc(u64, j.band_len) catch {
+                        j.failed.store(true, .monotonic);
+                        j.pool_mu.lock();
+                        j.pool_cond.broadcast();
+                        j.pool_mu.unlock();
+                        return null;
+                    };
+                    return s;
+                }
+                j.pool_cond.wait(j.pool_mu);
             }
-            if (j.next_alloc.* < j.pool.len) {
-                const s = j.next_alloc.*;
-                j.next_alloc.* += 1;
-                j.pool_mu.unlock();
-                j.pool[s] = tgpa.alloc(u64, j.band_len) catch return null;
-                return s;
-            }
-            j.pool_mu.unlock();
-            return null;
         }
-        fn release(j: *const @This(), s: usize) void {
+        fn release(j: *@This(), s: usize) void {
             j.pool_mu.lock();
             j.free_stack[j.free_top.*] = s;
             j.free_top.* += 1;
+            j.pool_cond.signal();
             j.pool_mu.unlock();
         }
         fn run(j: *@This(), bi: usize) void {
+            if (j.failed.load(.monotonic)) return;
             const ww = j.region.w();
             const y0 = bi * j.bh;
             const y1 = @min(j.region.h(), y0 + j.bh);
             const seg = j.idx[j.off[bi]..j.off[bi + 1]];
             if (seg.len == 0 and j.b.rest.items.len == 0) return;
             const tgpa = @import("../heap.zig").gpa;
-            const slot = j.acquire();
-            var owned: ?[]u64 = null;
-            defer {
-                if (slot) |s| j.release(s);
-                if (owned) |o| tgpa.free(o);
-            }
+            const slot = j.acquire() orelse return;
+            defer j.release(slot);
             const need = (y1 - y0) * ww * SUB;
-            const buf: []u64 = if (slot) |s| j.pool[s][0..need] else blk: {
-                const o = tgpa.alloc(u64, need) catch return j.failed.store(true, .monotonic);
-                owned = o;
-                break :blk o;
-            };
+            const buf: []u64 = j.pool[slot][0..need];
             @memset(buf, 0);
             for (seg) |si| add(u64, buf, ww, y0, j.spans[si], y0, y1);
-            _ = j.b.lightRest(u64, tgpa, buf, ww, y0, y1) catch return j.failed.store(true, .monotonic);
+            _ = j.b.lightRest(u64, tgpa, buf, ww, y0, y1) catch {
+                j.failed.store(true, .monotonic);
+                j.pool_mu.lock();
+                j.pool_cond.broadcast();
+                j.pool_mu.unlock();
+                return;
+            };
             emitRows(u64, buf, ww, j.region, y0, y1, j.sink);
         }
     };
@@ -619,6 +631,7 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
         .free_top = &free_top,
         .next_alloc = &next_alloc,
         .pool_mu = &pool_mu,
+        .pool_cond = &pool_cond,
         .sink = sink,
     };
     if (run_par) {
