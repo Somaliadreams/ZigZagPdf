@@ -73,6 +73,7 @@ pub const GlyphCache = struct {
     slabs: std.ArrayListUnmanaged([]u8) = .empty,
     cur: []u8 = &.{},
     pos: usize = 0,
+    slab_bytes: usize = 0,
     bytes: usize = 0,
     pin_depth: u32 = 0,
     edges: raster.Edges = .{},
@@ -82,6 +83,7 @@ pub const GlyphCache = struct {
         gc.slabs.clearRetainingCapacity();
         gc.cur = &.{};
         gc.pos = 0;
+        gc.slab_bytes = 0;
         gc.map.clearRetainingCapacity();
         gc.bytes = 0;
     }
@@ -95,12 +97,12 @@ pub const GlyphCache = struct {
 
     fn allocData(gc: *GlyphCache, gpa: Allocator, n: usize) ?[]u8 {
         if (n > MAX_BYTES) return null;
-        if (gc.bytes + n > MAX_BYTES) {
-            if (gc.pin_depth > 0) return null;
-            gc.clear(gpa);
-        }
         if (gc.cur.len - gc.pos < n) {
             const sz = @max(@as(usize, 64 << 10), n);
+            if (gc.slab_bytes +| sz > MAX_BYTES) {
+                if (gc.pin_depth > 0) return null;
+                gc.clear(gpa);
+            }
             const slab = gpa.alloc(u8, sz) catch return null;
             gc.slabs.append(gpa, slab) catch {
                 gpa.free(slab);
@@ -108,6 +110,7 @@ pub const GlyphCache = struct {
             };
             gc.cur = slab;
             gc.pos = 0;
+            gc.slab_bytes += sz;
         }
         const slice = gc.cur[gc.pos..][0..n];
         gc.pos += n;
@@ -117,10 +120,7 @@ pub const GlyphCache = struct {
     fn put(gc: *GlyphCache, gpa: Allocator, key: Key, entry: Entry) ?*const Entry {
         if (entry.data.len > MAX_BYTES) return null;
         const res = gc.map.getOrPut(gpa, key) catch return null;
-        if (res.found_existing) {
-            if (gc.pin_depth > 0) return null;
-            gc.bytes -|= res.value_ptr.data.len;
-        }
+        if (res.found_existing and gc.pin_depth > 0) return null;
         res.value_ptr.* = entry;
         gc.bytes += entry.data.len;
         return res.value_ptr;
@@ -1505,7 +1505,7 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
         }
         const bw = bb.w();
         const bh = bb.h();
-        if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM) return false;
+        if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM or @abs(bb.x0) > 100_000_000 or @abs(bb.y0) > 100_000_000) return false;
         const data = gc.allocData(r.gpa, bw * bh) orelse return false;
         @memset(data, 0);
         var mask = canvas.Mask{ .r = bb, .data = data, .outside = 0 };
@@ -1544,7 +1544,7 @@ fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo
         }
         const bw = bb.w();
         const bh = bb.h();
-        if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM) return false;
+        if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM or @abs(bb.x0) > 100_000_000 or @abs(bb.y0) > 100_000_000) return false;
         const data = gc.allocData(r.gpa, bw * bh) orelse return false;
         @memset(data, 0);
         var mask = canvas.Mask{ .r = bb, .data = data, .outside = 0 };
@@ -1569,9 +1569,11 @@ fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo
 fn blitGlyphAlpha(c: *interp.Ctx, entry: GlyphCache.Entry, ix: i32, iy: i32, rgb: [3]f32, alpha: f64) !void {
     const reg = c.gs.clip_box.intersect(c.dst.r);
     if (reg.isEmpty()) return;
-    const gx0 = ix + entry.ox;
-    const gy0 = iy + entry.oy;
-    const grect = geom.IRect{ .x0 = gx0, .y0 = gy0, .x1 = gx0 + @as(i32, entry.w), .y1 = gy0 + @as(i32, entry.h) };
+    const gx0 = std.math.add(i32, ix, entry.ox) catch return;
+    const gy0 = std.math.add(i32, iy, entry.oy) catch return;
+    const gx1 = std.math.add(i32, gx0, @as(i32, entry.w)) catch return;
+    const gy1 = std.math.add(i32, gy0, @as(i32, entry.h)) catch return;
+    const grect = geom.IRect{ .x0 = gx0, .y0 = gy0, .x1 = gx1, .y1 = gy1 };
     const vis = grect.intersect(reg);
     if (vis.isEmpty()) return;
     c.r.glyph_cache.pin_depth += 1;
@@ -1827,7 +1829,19 @@ pub fn splat(c: *interp.Ctx, x: f64, y: f64, area: f64, rgb: [3]f32, alpha: f64)
         if (!(a[0] > 0)) continue;
         if (c.smaskFor(.{ .x0 = px, .y0 = py, .x1 = px + 1, .y1 = py + 1 })) |sm| sm.apply(py, px, &a);
         const off: usize = @intCast((px - c.dst.r.x0) * 4);
-        canvas.compositeSolid(c.dst.row(py)[off .. off + 4], rgb, &a, c.gs.blend);
+        const drow = c.dst.row(py)[off .. off + 4];
+        if (c.dst.fdata) |dfd| {
+            if (!c.dst.fbad) {
+                const foff = @as(usize, @intCast(py - c.dst.r.y0)) * c.dst.r.w() * 4 + off;
+                const pr = [1]f32{rgb[0]};
+                const pg = [1]f32{rgb[1]};
+                const pb = [1]f32{rgb[2]};
+                const pa = [1]f32{1.0};
+                canvas.compositePremulF(drow, dfd[foff .. foff + 4], &pr, &pg, &pb, &pa, &a, c.gs.blend);
+                continue;
+            }
+        }
+        canvas.compositeSolid(drow, rgb, &a, c.gs.blend);
     }
 }
 

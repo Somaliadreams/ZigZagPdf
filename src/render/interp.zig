@@ -1528,6 +1528,7 @@ pub const Renderer = struct {
     fonts: std.AutoHashMapUnmanaged(u32, ?*text.Font) = .empty,
     groups: std.AutoHashMapUnmanaged(GroupKey, GroupEntry) = .empty,
     group_tex_bytes: usize = 0,
+    group_f32_bytes: usize = 0,
     /// formularios cuyo dibujo no depende de la caché de grupos (ver countFree)
     count_free: std.AutoHashMapUnmanaged(u32, bool) = .empty,
     /// formularios cuyo contenido se funde con lo que hay debajo (ver needsBackdrop)
@@ -4558,6 +4559,17 @@ pub const Renderer = struct {
                     };
                 }
                 const e = if (e0.col != SPLAT_FILL and (e0.col & SPLAT_DOT_BIT) != 0) dotToAlphas(e0) else e0;
+                if (sub) |sb| if (touched) |tc| if (e.col != SPLAT_FILL) {
+                    const dw = dst.r.w();
+                    inline for (0..4) |k| {
+                        const py = e.y + @as(i32, k / 2);
+                        const px = e.x + @as(i32, k % 2);
+                        if (e.a[k] > 0 and py >= dst.r.y0 and py < dst.r.y1 and px >= dst.r.x0 and px < dst.r.x1) {
+                            const pi = @as(usize, @intCast(py - dst.r.y0)) * dw + @as(usize, @intCast(px - dst.r.x0));
+                            resolveSubPixel(dst, hi, sb, tc, pal, pi);
+                        }
+                    }
+                };
                 if (hi) |h| {
                     if (e.col != SPLAT_FILL) {
                         compositeSplatHi(dst, h, b.cols.items, e, all);
@@ -4677,6 +4689,17 @@ pub const Renderer = struct {
                     };
                 }
                 const e = if (e0.col != SPLAT_FILL and (e0.col & SPLAT_DOT_BIT) != 0) dotToAlphas(e0) else e0;
+                if (sub) |sb| if (touched) |tc| if (e.col != SPLAT_FILL) {
+                    const dw = dst.r.w();
+                    inline for (0..4) |k| {
+                        const py = e.y + @as(i32, k / 2);
+                        const px = e.x + @as(i32, k % 2);
+                        if (e.a[k] > 0 and py >= dst.r.y0 and py < dst.r.y1 and px >= dst.r.x0 and px < dst.r.x1) {
+                            const pi = @as(usize, @intCast(py - dst.r.y0)) * dw + @as(usize, @intCast(px - dst.r.x0));
+                            resolveSubPixel(dst, hi, sb, tc, pal, pi);
+                        }
+                    }
+                };
                 if (hi) |h| {
                     if (e.col != SPLAT_FILL) {
                         compositeSplatHi(dst, h, b.cols.items, e, all);
@@ -5440,6 +5463,7 @@ pub const Renderer = struct {
         r.flushSplats();
         r.splat_dst = null;
         const d = dst orelse return;
+        if (d.fdata != null) return;
         const nb: usize = @as(usize, @intCast(@divTrunc(d.r.h() + SPLAT_BH - 1, SPLAT_BH))) * splatCols(d.r.w());
         if (nb == 0) return;
         r.waitSplatBg();
@@ -7152,8 +7176,12 @@ pub const Ctx = struct {
                     switch (dotSplat(&r.path, c.gs.ctm, c.gs.lw, c.gs.cap, c.gs.CA, box, mk)) {
                         .skip => break :stroke_blk,
                         .ok => |ds_in| {
+                            if (c.r.defer_dst) |dd| {
+                                if (dd == c.dst) try c.r.flushDeferred();
+                            }
                             if (ds_in.sub) |sub| {
                                 const ok_cr = if (c.gs.clip_rect) |cr| blk: {
+                                    if (c.gs.clip_rect_center) break :blk false;
                                     const cx = @as(f64, @floatFromInt(ds_in.x)) + sub[0];
                                     const cy = @as(f64, @floatFromInt(ds_in.y)) + sub[1];
                                     const r64: f64 = sub[2];
@@ -7181,17 +7209,17 @@ pub const Ctx = struct {
                             break :stroke_blk;
                         },
                         .no => {
-                            switch (tinySegSplat(&r.path, c.gs.ctm, c.gs.lw, c.gs.cap, c.gs.CA, box, mk, c.gs.clip_rect)) {
+                            switch (tinySegSplat(&r.path, c.gs.ctm, c.gs.lw, c.gs.cap, c.gs.CA, box, mk, if (c.gs.clip_rect_center) null else c.gs.clip_rect)) {
                                 .skip => break :stroke_blk,
                                 .ok => |ds_in| {
                                     if (c.r.defer_dst) |dd| {
                                         if (dd == c.dst) try c.r.flushDeferred();
                                     }
-                                    if (ds_in.sub) |sub| {
+                                    if (ds_in.sub) |sub| if (!c.gs.clip_rect_center or c.gs.clip_rect == null) {
                                         r.canvasReady(c.dst);
                                         r.queueSplatDirectEx(ds_in.x, ds_in.y, .{ sub[0], sub[1], sub[2], 0 }, c.gs.stroke.cs.toRGB(c.gs.stroke.c[0..]), true);
                                         break :stroke_blk;
-                                    }
+                                    };
                                     var ds = ds_in;
                                     if (c.gs.clip_rect) |cr| {
                                         var any = false;
@@ -7660,7 +7688,7 @@ pub const Ctx = struct {
             if (dd == c.dst) c.r.flushDeferred() catch return false;
         }
         const rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
-        if (c.r.splat_dst == c.dst and !c.hasSmask() and c.gs.blend == .normal and c.r.rec == null and c.r.defer_dst != c.dst and c.gs.clip_pend == null) {
+        if (c.r.splat_dst == c.dst and !c.hasSmask() and c.gs.blend == .normal and c.r.rec == null and c.r.defer_dst != c.dst and c.gs.clip_pend == null and !c.gs.clip_rect_center) {
             const box = c.gs.clip_box.intersect(c.dst.r);
             const mk = if (c.gs.clip) |k| k.mask else null;
             if (tinyPolySub(t.x, t.y, t.area, c.gs.ca, box, c.gs.clip_rect, mk)) |ps| {
@@ -10815,7 +10843,10 @@ pub const Ctx = struct {
                 const os_max: f64 = if (is_blend_nest) 4096.0 else TEX_OS_MAX;
                 const q_base = quantScale(sc / r.os);
                 const up_raw: i32 = if (big_dev >= max_os_dev) 0 else @intFromFloat(std.math.clamp(@floor(4 * @log2(os_max / big_dev)), 0, @as(f64, TEX_OS_Q)));
-                const q_lim: i32 = @intFromFloat(@floor(4.0 * @log2(4096.0 / big_user)));
+                const q_lim: i32 = if (std.math.isFinite(big_user))
+                    @intFromFloat(std.math.clamp(@floor(4.0 * @log2(4096.0 / big_user)), -400.0, 400.0))
+                else
+                    -400;
                 const q_final: i32 = if (is_blend_nest and big_dev < max_os_dev) blk: {
                     if (r.os <= 1.0) {
                         const q_want: i32 = @intFromFloat(std.math.clamp(@ceil(@log2(sc * 4.0) - 1e-6) * 4.0, -400.0, 400.0));
@@ -11557,9 +11588,11 @@ pub const Ctx = struct {
         // Copia en f32 para texturas de grupos reutilizables sin knockout: evita acumular errores de
         // redondeo de 8 bits al anidar varios niveles de grupos/mezclas.
         const px_cnt: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
-        if (!is_ko and px_cnt <= (17 << 20) and r.group_tex_bytes +| tex_bytes *| 4 <= (448 << 20)) {
+        const f32_budget = tex_bytes *| 6;
+        if (!is_ko and px_cnt <= (17 << 20) and r.group_f32_bytes +| f32_budget <= (448 << 20)) {
             t.pix.attachFloat(r.gpa);
         }
+        const f32_used = if (t.pix.fdata != null) f32_budget else 0;
         // sobremuestreo de la textura: lo que excede la escala de dispositivo del cubo de la
         // clave (las compartidas de tamaño mínimo valen para cualquier escala menor: el nominal)
         const old_ao = r.alpha_only;
@@ -11580,6 +11613,7 @@ pub const Ctx = struct {
         try sub.runCached(content);
         try sub.onionEnd();
         r.group_tex_bytes +|= budget_bytes;
+        r.group_f32_bytes +|= f32_used;
         return t;
     }
 
@@ -11619,8 +11653,8 @@ pub const Ctx = struct {
                     if (j.tex.dirty) |d| {
                         if (d[@intCast(ty)] == 0) return;
                     }
-                    // Camino rápido entero para composición directa 1:1 en modo Normal con opacidad 1
-                    if (j.tex.fdata == null and j.c.dst.fdata == null and j.alpha >= 1.0 and j.clip_mask == null and j.clip_rect == null and j.smask == null and j.c.gs.blend == .normal) {
+                    // Camino rápido entero para composición directa 1:1 en modo Normal (con o sin opacidad/máscaras)
+                    if (j.tex.fdata == null and j.c.dst.fdata == null and j.c.gs.blend == .normal) {
                         const x0 = @max(j.dev.x0, j.tex.r.x0);
                         const x1 = @min(j.dev.x1, j.tex.r.x1);
                         if (x1 <= x0) return;
@@ -11630,12 +11664,31 @@ pub const Ctx = struct {
                         const srow = j.tex.data[(@as(usize, @intCast(ty)) * j.tex.r.w() + tx0) * 4 ..][0 .. n * 4];
                         const drow = j.c.dst.row(y)[dx0 * 4 ..][0 .. n * 4];
                         const V4 = @Vector(4, u32);
-                        var i: usize = 0;
-                        while (i + 16 <= n) : (i += 16) {
-                            const v8: @Vector(8, u64) = @bitCast(srow[i * 4 ..][0..64].*);
-                            if (@reduce(.Or, v8) == 0) continue;
-                            for (0..16) |k| {
-                                const off = (i + k) * 4;
+                        if (j.alpha >= 1.0 and j.clip_mask == null and j.clip_rect == null and j.smask == null) {
+                            var i: usize = 0;
+                            while (i + 16 <= n) : (i += 16) {
+                                const v8: @Vector(8, u64) = @bitCast(srow[i * 4 ..][0..64].*);
+                                if (@reduce(.Or, v8) == 0) continue;
+                                for (0..16) |k| {
+                                    const off = (i + k) * 4;
+                                    const sp = srow[off..][0..4];
+                                    const pa = sp[3];
+                                    if (pa == 0) continue;
+                                    const dp = drow[off..][0..4];
+                                    if (pa == 255) {
+                                        dp.* = sp.*;
+                                    } else {
+                                        const pv: V4 = @as(@Vector(4, u8), sp.*);
+                                        const inv_a: u32 = 255 - pa;
+                                        const dv: V4 = @as(@Vector(4, u8), dp.*);
+                                        const bg = dv * @as(V4, @splat(inv_a)) + @as(V4, @splat(128));
+                                        const bg8 = (bg + (bg >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8));
+                                        dp.* = @as(@Vector(4, u8), @intCast(@min(pv + bg8, @as(V4, @splat(255)))));
+                                    }
+                                }
+                            }
+                            while (i < n) : (i += 1) {
+                                const off = i * 4;
                                 const sp = srow[off..][0..4];
                                 const pa = sp[3];
                                 if (pa == 0) continue;
@@ -11651,25 +11704,100 @@ pub const Ctx = struct {
                                     dp.* = @as(@Vector(4, u8), @intCast(@min(pv + bg8, @as(V4, @splat(255)))));
                                 }
                             }
-                        }
-                        while (i < n) : (i += 1) {
-                            const off = i * 4;
-                            const sp = srow[off..][0..4];
-                            const pa = sp[3];
-                            if (pa == 0) continue;
-                            const dp = drow[off..][0..4];
-                            if (pa == 255) {
-                                dp.* = sp.*;
-                            } else {
-                                const pv: V4 = @as(@Vector(4, u8), sp.*);
-                                const inv_a: u32 = 255 - pa;
-                                const dv: V4 = @as(@Vector(4, u8), dp.*);
-                                const bg = dv * @as(V4, @splat(inv_a)) + @as(V4, @splat(128));
-                                const bg8 = (bg + (bg >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8));
-                                dp.* = @as(@Vector(4, u8), @intCast(@min(pv + bg8, @as(V4, @splat(255)))));
+                            return;
+                        } else if (j.clip_rect == null) {
+                            const alpha_u: u32 = @intFromFloat(std.math.clamp(j.alpha * 255.0 + 0.5, 0.0, 255.0));
+                            if (alpha_u == 0) return;
+                            var i: usize = 0;
+                            while (i + 16 <= n) : (i += 16) {
+                                const v8: @Vector(8, u64) = @bitCast(srow[i * 4 ..][0..64].*);
+                                if (@reduce(.Or, v8) == 0) continue;
+                                for (0..16) |k| {
+                                    const idx = i + k;
+                                    const off = idx * 4;
+                                    const sp = srow[off..][0..4];
+                                    if (sp[3] == 0) continue;
+                                    const px = x0 + @as(i32, @intCast(idx));
+                                    var cov_u: u32 = alpha_u;
+                                    if (j.clip_mask) |cm| {
+                                        const cm_u: u32 = cm.at(px, y);
+                                        if (cm_u == 0) continue;
+                                        if (cm_u < 255) {
+                                            const t = cov_u * cm_u + 128;
+                                            cov_u = (t + (t >> 8)) >> 8;
+                                        }
+                                    }
+                                    if (j.smask) |sm| {
+                                        const sm_u: u32 = sm.at(px, y);
+                                        if (sm_u == 0) continue;
+                                        if (sm_u < 255) {
+                                            const t = cov_u * sm_u + 128;
+                                            cov_u = (t + (t >> 8)) >> 8;
+                                        }
+                                    }
+                                    if (cov_u == 0) continue;
+                                    var pv: V4 = @as(@Vector(4, u8), sp.*);
+                                    if (cov_u < 255) {
+                                        const ts = pv * @as(V4, @splat(cov_u)) + @as(V4, @splat(128));
+                                        pv = (ts + (ts >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8));
+                                    }
+                                    const pa = pv[3];
+                                    if (pa == 0) continue;
+                                    const dp = drow[off..][0..4];
+                                    if (pa >= 255) {
+                                        dp.* = @as(@Vector(4, u8), @intCast(pv));
+                                    } else {
+                                        const inv_a: u32 = 255 - pa;
+                                        const dv: V4 = @as(@Vector(4, u8), dp.*);
+                                        const bg = dv * @as(V4, @splat(inv_a)) + @as(V4, @splat(128));
+                                        const bg8 = (bg + (bg >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8));
+                                        dp.* = @as(@Vector(4, u8), @intCast(@min(pv + bg8, @as(V4, @splat(255)))));
+                                    }
+                                }
                             }
+                            while (i < n) : (i += 1) {
+                                const off = i * 4;
+                                const sp = srow[off..][0..4];
+                                if (sp[3] == 0) continue;
+                                const px = x0 + @as(i32, @intCast(i));
+                                var cov_u: u32 = alpha_u;
+                                if (j.clip_mask) |cm| {
+                                    const cm_u: u32 = cm.at(px, y);
+                                    if (cm_u == 0) continue;
+                                    if (cm_u < 255) {
+                                        const t = cov_u * cm_u + 128;
+                                        cov_u = (t + (t >> 8)) >> 8;
+                                    }
+                                }
+                                if (j.smask) |sm| {
+                                    const sm_u: u32 = sm.at(px, y);
+                                    if (sm_u == 0) continue;
+                                    if (sm_u < 255) {
+                                        const t = cov_u * sm_u + 128;
+                                        cov_u = (t + (t >> 8)) >> 8;
+                                    }
+                                }
+                                if (cov_u == 0) continue;
+                                var pv: V4 = @as(@Vector(4, u8), sp.*);
+                                if (cov_u < 255) {
+                                    const ts = pv * @as(V4, @splat(cov_u)) + @as(V4, @splat(128));
+                                    pv = (ts + (ts >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8));
+                                }
+                                const pa = pv[3];
+                                if (pa == 0) continue;
+                                const dp = drow[off..][0..4];
+                                if (pa >= 255) {
+                                    dp.* = @as(@Vector(4, u8), @intCast(pv));
+                                } else {
+                                    const inv_a: u32 = 255 - pa;
+                                    const dv: V4 = @as(@Vector(4, u8), dp.*);
+                                    const bg = dv * @as(V4, @splat(inv_a)) + @as(V4, @splat(128));
+                                    const bg8 = (bg + (bg >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8));
+                                    dp.* = @as(@Vector(4, u8), @intCast(@min(pv + bg8, @as(V4, @splat(255)))));
+                                }
+                            }
+                            return;
                         }
-                        return;
                     }
                 }
                 const CH = 256;
@@ -11713,12 +11841,14 @@ pub const Ctx = struct {
                 const m = j.map;
                 const py = @as(f64, @floatFromInt(y)) + 0.5;
                 // margen: el radio del filtro y lo que se mueve la muestra en un píxel
-                const mg = @as(f64, if (j.cubic) 2 else 1) + @abs(m.a) + @abs(m.c);
+                const r_mg: f64 = if (j.cubic) 2 else 1;
+                const mg_x = r_mg + @abs(m.a) + @abs(m.c);
+                const mg_y = r_mg + @abs(m.b) + @abs(m.d);
                 var lo: f64 = @floatFromInt(j.dev.x0);
                 var hi: f64 = @floatFromInt(j.dev.x1);
                 const lims = [2][4]f64{
-                    .{ m.a, m.c * py + m.e, -mg, @as(f64, @floatFromInt(j.tex.r.w())) + mg },
-                    .{ m.b, m.d * py + m.f, -mg, @as(f64, @floatFromInt(j.tex.r.h())) + mg },
+                    .{ m.a, m.c * py + m.e, -mg_x, @as(f64, @floatFromInt(j.tex.r.w())) + mg_x },
+                    .{ m.b, m.d * py + m.f, -mg_y, @as(f64, @floatFromInt(j.tex.r.h())) + mg_y },
                 };
                 for (lims) |l| {
                     // l[1] + l[0]*(x + 0.5) dentro de (l[2], l[3])
@@ -11821,8 +11951,8 @@ pub const Ctx = struct {
                 }
                 var anyv: LF = @splat(0);
                 const py = @as(f64, @floatFromInt(y)) + 0.5;
-                // Salto rápido SIMD de tramos completamente transparentes en texturas alineadas a ejes
-                if (j.map.b == 0 and j.map.c == 0 and t.r.w() > 0 and t.r.h() > 0) {
+                // Salto rápido SIMD de tramos completamente transparentes en texturas alineadas a ejes (solo u8 sin SS)
+                if (j.ss_n == 1 and (t.fdata == null or t.fbad) and j.map.b == 0 and j.map.c == 0 and t.r.w() > 0 and t.r.h() > 0) {
                     const pad: f64 = if (j.cubic) 2.5 else 1.5;
                     const fy = j.map.d * py + j.map.f;
                     const fx0 = j.map.a * (@as(f64, @floatFromInt(x)) + 0.5) + j.map.e;
@@ -12117,8 +12247,8 @@ pub const Ctx = struct {
                             if (j.lum) {
                                 for (mrow, 0..) |*v, xi| {
                                     const p = prow[xi * 4 ..][0..4];
-                                    const val: f32 = (0.3 * @as(f32, @floatFromInt(p[0])) + 0.59 * @as(f32, @floatFromInt(p[1])) + 0.11 * @as(f32, @floatFromInt(p[2]))) / 255.0;
-                                    v.* = to8(val);
+                                    // 0.30 * R + 0.59 * G + 0.11 * B en punto fijo 16 bits (19661 + 38666 + 7209 = 65536)
+                                    v.* = @intCast((@as(u32, p[0]) * 19661 + @as(u32, p[1]) * 38666 + @as(u32, p[2]) * 7209 + 32768) >> 16);
                                 }
                             } else {
                                 for (mrow, 0..) |*v, xi| v.* = prow[xi * 4 + 3];
@@ -13089,8 +13219,8 @@ pub fn tinySegSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alph
                     }
                 }
                 if (ok_mk) {
-                    sub = .{ @floatCast(cx - x0_f), @floatCast(cy - y0_f), @floatCast(rad) };
-                    return .{ .ok = .{ .x = sx0, .y = sy0, .a = al, .sub = sub } };
+                    sub = .{ @floatCast(cx - @as(f64, @floatFromInt(g.x0))), @floatCast(cy - @as(f64, @floatFromInt(g.y0))), @floatCast(rad) };
+                    return .{ .ok = .{ .x = g.x0, .y = g.y0, .a = al, .sub = sub } };
                 }
             }
         }

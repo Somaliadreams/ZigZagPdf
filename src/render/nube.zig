@@ -182,8 +182,10 @@ pub const Builder = struct {
             if (a[1] == c[1] or @max(a[1], c[1]) <= 0 or @min(a[1], c[1]) >= hf) continue;
             const u = if (a[1] < c[1]) a else c;
             const v = if (a[1] < c[1]) c else a;
+            const g = (v[0] - u[0]) / (v[1] - u[1]);
+            if (!std.math.isFinite(g)) continue;
             // (un ciclo de área positiva, como en piece, sube por su izquierda y da +1)
-            try b.rest.append(gpa, .{ .x = u[0], .y0 = u[1], .y1 = v[1], .g = (v[0] - u[0]) / (v[1] - u[1]), .d = if (c[1] < a[1]) 1 else -1 });
+            try b.rest.append(gpa, .{ .x = u[0], .y0 = u[1], .y1 = v[1], .g = g, .d = if (c[1] < a[1]) 1 else -1 });
         }
         return true;
     }
@@ -449,8 +451,9 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
     if (w == 0 or h == 0) return;
     const BH: usize = if (w <= 1536) 2 else 1;
     const nb = (h + BH - 1) / BH;
+    const MAX_SPAN_REFS: usize = 256 << 20;
     // Reparto por bandas en O(spans.len) para que cada banda solo recorra las agujas que la tocan.
-    const off = try gpa.alloc(u32, nb + 1);
+    const off = try gpa.alloc(usize, nb + 1);
     defer gpa.free(off);
     @memset(off, 0);
     var total: usize = 0;
@@ -461,14 +464,16 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
         if (ra >= rb) continue;
         const ba = ra / BH;
         const bb = (rb - 1) / BH;
+        const cnt = bb + 1 - ba;
+        if (total +| cnt > MAX_SPAN_REFS) return error.OutOfMemory;
         for (ba..bb + 1) |bi| off[bi + 1] += 1;
-        total += bb + 1 - ba;
+        total += cnt;
     }
     for (0..nb) |bi| off[bi + 1] += off[bi];
     const idx = try gpa.alloc(u32, total);
     defer gpa.free(idx);
     {
-        const pos = try gpa.alloc(u32, nb);
+        const pos = try gpa.alloc(usize, nb);
         defer gpa.free(pos);
         @memcpy(pos, off[0..nb]);
         for (spans, 0..) |s, si| {
@@ -485,13 +490,15 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
         }
     }
     // Pool reutilizable de búferes de banda (1 por hilo activo como mucho): `u64` nativo en L3 (~4 MB/hilo).
+    // Se asigna con `heap.gpa` (thread-safe) para evitar carreras si `gpa` no es concurrente.
+    const hgpa = @import("../heap.zig").gpa;
     const nt = @max(1, parallel.threadCount());
     const slot_cap: usize = @min(nt, nb);
     const band_len: usize = BH * w * SUB;
-    const pool = try gpa.alloc([]u64, slot_cap);
+    const pool = try hgpa.alloc([]u64, slot_cap);
     defer {
-        for (pool) |p| if (p.len > 0) gpa.free(p);
-        gpa.free(pool);
+        for (pool) |p| if (p.len > 0) hgpa.free(p);
+        hgpa.free(pool);
     }
     @memset(pool, &.{});
     var pool_mu: std.Thread.Mutex = .{};
@@ -501,7 +508,7 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
     var next_alloc: usize = 0;
     const Job = struct {
         spans: []const Span,
-        off: []const u32,
+        off: []const usize,
         idx: []const u32,
         b: *const Builder,
         region: IRect,
@@ -512,10 +519,10 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
         free_top: *usize,
         next_alloc: *usize,
         pool_mu: *std.Thread.Mutex,
-        gpa: Allocator,
         sink: @TypeOf(sink),
         failed: std.atomic.Value(bool) = .init(false),
         fn acquire(j: *const @This()) ?usize {
+            const tgpa = @import("../heap.zig").gpa;
             j.pool_mu.lock();
             if (j.free_top.* > 0) {
                 j.free_top.* -= 1;
@@ -527,7 +534,7 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
                 const s = j.next_alloc.*;
                 j.next_alloc.* += 1;
                 j.pool_mu.unlock();
-                j.pool[s] = j.gpa.alloc(u64, j.band_len) catch return null;
+                j.pool[s] = tgpa.alloc(u64, j.band_len) catch return null;
                 return s;
             }
             j.pool_mu.unlock();
@@ -545,22 +552,22 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
             const y1 = @min(j.region.h(), y0 + j.bh);
             const seg = j.idx[j.off[bi]..j.off[bi + 1]];
             if (seg.len == 0 and j.b.rest.items.len == 0) return;
-            const hgpa = @import("../heap.zig").gpa;
+            const tgpa = @import("../heap.zig").gpa;
             const slot = j.acquire();
             var owned: ?[]u64 = null;
             defer {
                 if (slot) |s| j.release(s);
-                if (owned) |o| hgpa.free(o);
+                if (owned) |o| tgpa.free(o);
             }
             const need = (y1 - y0) * ww * SUB;
             const buf: []u64 = if (slot) |s| j.pool[s][0..need] else blk: {
-                const o = hgpa.alloc(u64, need) catch return j.failed.store(true, .monotonic);
+                const o = tgpa.alloc(u64, need) catch return j.failed.store(true, .monotonic);
                 owned = o;
                 break :blk o;
             };
             @memset(buf, 0);
             for (seg) |si| add(u64, buf, ww, y0, j.spans[si], y0, y1);
-            _ = j.b.lightRest(u64, hgpa, buf, ww, y0, y1) catch return j.failed.store(true, .monotonic);
+            _ = j.b.lightRest(u64, tgpa, buf, ww, y0, y1) catch return j.failed.store(true, .monotonic);
             emitRows(u64, buf, ww, j.region, y0, y1, j.sink);
         }
     };
@@ -577,7 +584,6 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
         .free_top = &free_top,
         .next_alloc = &next_alloc,
         .pool_mu = &pool_mu,
-        .gpa = gpa,
         .sink = sink,
     };
     parallel.forEach(nb, &job, Job.run);
@@ -591,10 +597,12 @@ pub fn fill(gpa: Allocator, path: *const Path, m: Matrix, region: IRect, sink: a
     defer b.deinit(gpa);
     var list: std.ArrayList(Span) = .empty;
     defer list.deinit(gpa);
-    if (!try b.feed(gpa, path, &list) or !try b.finish(gpa, &list) or !b.isCloud()) return false;
+    if (!try b.feed(gpa, path, &list) or !try b.finish(gpa, &list) or !b.isCloud() or list.items.len > 8_000_000) return false;
     // (antes de pintar nada)
     if (b.rest.items.len > 0 and try b.lightRest(u64, gpa, null, region.w(), 0, region.h()) > MAX_BACK_BITS * 16) return false;
-    try fillSpans(gpa, list.items, &b, region, sink);
+    fillSpans(gpa, list.items, &b, region, sink) catch |e| switch (e) {
+        error.OutOfMemory => return false,
+    };
     return true;
 }
 

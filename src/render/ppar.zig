@@ -193,12 +193,12 @@ const W = struct {
 
     fn emitPoly(w: *W, x: f64, y: f64, area: f64, rgb: [3]f32, alpha: f64) !void {
         const box = w.gs.clip_box.intersect(w.env.dst_r);
-        if (interp.tinyPolySub(x, y, area, alpha, box, w.gs.clip_rect, w.env.clip_mask)) |ps| {
+        if (!w.gs.clip_rect_center) if (interp.tinyPolySub(x, y, area, alpha, box, w.gs.clip_rect, w.env.clip_mask)) |ps| {
             if (w.first_dot == null) w.first_dot = w.out.items.len;
             const ci = try w.color3(rgb, if (!w.fill_set) .inh_fill else .solid);
             try w.out.append(w.gpa, .{ .x = ps.x, .y = ps.y, .a = ps.a, .col = ci | interp.SPLAT_DOT_BIT });
             return;
-        }
+        };
         try w.emit(x, y, area, rgb, alpha);
     }
 
@@ -232,6 +232,7 @@ const W = struct {
     fn emitDot(w: *W, x: i32, yy: i32, aq_in: [4]f32, sub_opt: ?[3]f32, rgb: [3]f32) !void {
         if (sub_opt) |sub| {
             const ok_cr = if (w.gs.clip_rect) |cr| blk: {
+                if (w.gs.clip_rect_center) break :blk false;
                 const cx = @as(f64, @floatFromInt(x)) + sub[0];
                 const cy = @as(f64, @floatFromInt(yy)) + sub[1];
                 const r64: f64 = sub[2];

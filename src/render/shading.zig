@@ -582,7 +582,8 @@ pub const Inst = struct {
         if (sh.kind == 1) {
             const sm = sh.matrix;
             const dt = sm.a * sm.d - sm.b * sm.c;
-            if (dt != 0 and std.math.isFinite(dt) and ctm.det() != 0) {
+            const cdet = ctm.det();
+            if (dt != 0 and std.math.isFinite(dt) and cdet != 0 and std.math.isFinite(cdet)) {
                 sh_inv2 = .{ sm.d / dt, -sm.b / dt, -sm.c / dt, sm.a / dt };
                 sh_inv_ok = true;
             }

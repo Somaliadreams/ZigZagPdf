@@ -1463,7 +1463,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             const uc = (sh.inv.a * px + sh.inv.e) * wf;
             const xs = boxSpan(uc, b[0], wf);
             const x0_i: usize = @intFromFloat(std.math.clamp(xs[0], 0.0, max_xi));
-            const x1_i: usize = @min(img.w, @as(usize, @intFromFloat(std.math.clamp(@ceil(xs[1]), 0.0, wf))));
+            const x1_i: usize = @min(img.w, @as(usize, @intFromFloat(std.math.clamp(@ceil(xs[1]), 0.0, @as(f64, @floatFromInt(img.w))))));
             const cnt: usize = @min(@as(usize, 9), @max(@as(usize, 1), x1_i -| x0_i));
             const span = xs[1] - xs[0];
             var ws: [9]u16 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -1527,7 +1527,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                     const v_norm = 1.0 - (j.inv.d * py + j.inv.f);
                     const ys = boxSpan(v_norm * j.hf, j.by, j.hf);
                     const y0: usize = @intFromFloat(std.math.clamp(ys[0], 0.0, j.max_yi));
-                    const y1: usize = @min(j.img.h, @as(usize, @intFromFloat(std.math.clamp(@ceil(ys[1]), 0.0, j.hf))));
+                    const y1: usize = @min(j.img.h, @as(usize, @intFromFloat(std.math.clamp(@ceil(ys[1]), 0.0, @as(f64, @floatFromInt(j.img.h))))));
                     const ycnt: usize = @min(@as(usize, 9), @max(@as(usize, 1), y1 -| y0));
                     const yspan = ys[1] - ys[0];
                     var yrows: [9][]const u8 = undefined;
