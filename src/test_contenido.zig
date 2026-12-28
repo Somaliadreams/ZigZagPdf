@@ -1658,3 +1658,115 @@ test "adversarial: puntos alternando grosor no disparan beginSplatHi por cada pu
     // píxel (100, 99) recibe 40 puntos rojos -> canal verde/azul baja claramente de 255 (< 120)
     try std.testing.expect(img2[(99 * 200 + 100) * 3 + 1] < 120);
 }
+
+test "adversarial: pageBlends con DAG exponencial de 16 fuentes Type3 x 10 termina al instante" {
+    const docm = @import("doc.zig");
+    const render = @import("render/render.zig");
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    const w = buf.writer(gpa);
+    try w.writeAll("%PDF-1.7\n");
+    try w.writeAll("1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n");
+    try w.writeAll("2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n");
+    try w.writeAll("3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<</Font<</F0 10 0 R>>>>/Contents 4 0 R>> endobj\n");
+    try w.writeAll("4 0 obj <</Length 24>>\nstream\n0 1 0 rg 0 0 200 200 re f\nendstream\nendobj\n");
+    // 16 fuentes Type3 en cadena: cada nivel i apunta 10 veces al nivel i+1 (10^15 caminos sin memoizar)
+    for (0..16) |lvl| {
+        const obj_num = 10 + lvl;
+        try w.print("{d} 0 obj <</Type/Font/Subtype/Type3/FontBBox[0 0 100 100]/FontMatrix[0.01 0 0 0.01 0 0]/CharProcs<<>>/FirstChar 0/LastChar 0/Widths[500]", .{obj_num});
+        if (lvl + 1 < 16) {
+            try w.writeAll("/Resources<</Font<<");
+            for (0..10) |k| try w.print("/T{d} {d} 0 R", .{ k, obj_num + 1 });
+            try w.writeAll(">>>>");
+        }
+        try w.writeAll(">> endobj\n");
+    }
+    try w.writeAll("%%EOF\n");
+
+    const doc = try docm.Doc.openMemory(gpa, buf.items);
+    defer doc.close();
+    var r = render.Renderer.init(gpa, doc);
+    defer r.deinit();
+    var timer = try std.time.Timer.start();
+    var pix = try r.renderPage(try doc.getPage(0), 200, 200);
+    defer pix.deinit(gpa);
+    try std.testing.expect(timer.read() < 2 * std.time.ns_per_s);
+    // La página pintó verde sin colgarse
+    try std.testing.expectEqual(@as(u8, 0), pix.data[(100 * 200 + 100) * 4 + 0]);
+    try std.testing.expectEqual(@as(u8, 255), pix.data[(100 * 200 + 100) * 4 + 1]);
+}
+
+test "adversarial: dos fuentes directas alternadas en Tf se cachean y no fugan" {
+    const docm = @import("doc.zig");
+    const render = @import("render/render.zig");
+    var cont: std.ArrayList(u8) = .empty;
+    defer cont.deinit(gpa);
+    const cw = cont.writer(gpa);
+    try cw.writeAll("BT ");
+    for (0..4000) |i| {
+        try cw.print("/F{d} 12 Tf ", .{(i & 1) + 1});
+    }
+    try cw.writeAll("ET 0 0 1 rg 0 0 200 200 re f\n");
+
+    const pdf = try std.fmt.allocPrint(
+        gpa,
+        "%PDF-1.7\n" ++
+            "1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n" ++
+            "2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n" ++
+            "3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<</Font<<" ++
+            "/F1 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>> " ++
+            "/F2 <</Type/Font/Subtype/Type1/BaseFont/Times-Roman>>" ++
+            ">>>>/Contents 4 0 R>> endobj\n" ++
+            "4 0 obj <</Length {d}>>\nstream\n{s}\nendstream\nendobj\n" ++
+            "%%EOF\n",
+        .{ cont.items.len, cont.items },
+    );
+    defer gpa.free(pdf);
+
+    const doc = try docm.Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    var r = render.Renderer.init(gpa, doc);
+    defer r.deinit();
+    var pix = try r.renderPage(try doc.getPage(0), 200, 200);
+    defer pix.deinit(gpa);
+    // Solo se debieron cargar 2 fuentes directas, no 4000
+    try std.testing.expectEqual(@as(usize, 2), r.fonts_direct.items.len);
+    try std.testing.expectEqual(@as(u8, 255), pix.data[(100 * 200 + 100) * 4 + 2]);
+}
+
+test "adversarial: imagen en linea BI sin EI y 5000 anotaciones terminan rapido" {
+    const docm = @import("doc.zig");
+    const render = @import("render/render.zig");
+    var cont: std.ArrayList(u8) = .empty;
+    defer cont.deinit(gpa);
+    try cont.appendSlice(gpa, "1 0 0 rg 0 0 200 200 re f\n");
+    for (0..2000) |_| try cont.appendSlice(gpa, "BI /W 1 /H 1 /BPC 8 /CS /G /F /A85 ID 0000 ");
+
+    var annots: std.ArrayList(u8) = .empty;
+    defer annots.deinit(gpa);
+    for (0..5000) |_| try annots.appendSlice(gpa, "5 0 R ");
+
+    const pdf = try std.fmt.allocPrint(
+        gpa,
+        "%PDF-1.7\n" ++
+            "1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n" ++
+            "2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n" ++
+            "3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R/Annots[{s}]>> endobj\n" ++
+            "4 0 obj <</Length {d}>>\nstream\n{s}\nendstream\nendobj\n" ++
+            "5 0 obj <</Type/Annot/Subtype/Stamp/Rect[0 0 10 10]/AP<</N 6 0 R>>>> endobj\n" ++
+            "6 0 obj <</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Length 0>>\nstream\n\nendstream\nendobj\n" ++
+            "%%EOF\n",
+        .{ annots.items, cont.items.len, cont.items },
+    );
+    defer gpa.free(pdf);
+
+    const doc = try docm.Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    var r = render.Renderer.init(gpa, doc);
+    defer r.deinit();
+    var timer = try std.time.Timer.start();
+    var pix = try r.renderPage(try doc.getPage(0), 200, 200);
+    defer pix.deinit(gpa);
+    try std.testing.expect(timer.read() < 2 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(u8, 255), pix.data[(100 * 200 + 100) * 4 + 0]);
+}

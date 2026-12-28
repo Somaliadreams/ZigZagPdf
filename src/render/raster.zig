@@ -430,8 +430,10 @@ pub inline fn cubicSegments(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64
     const ddy = @max(@abs(y0 - 2 * y1 + y2), @abs(y1 - 2 * y2 + y3));
     const dd = @sqrt(ddx * ddx + ddy * ddy);
     if (!std.math.isFinite(dd) or !(dd > 0) or !(tol > 0)) return 1;
-    const n: usize = @intFromFloat(@min(@ceil(@sqrt(0.75 * dd / tol)), 500));
-    return @max(n, 1);
+    const est = @ceil(@sqrt(0.75 * dd / tol));
+    if (!std.math.isFinite(est)) return 500;
+    const n: usize = @intFromFloat(std.math.clamp(est, 1.0, 500.0));
+    return n;
 }
 
 /// Transforma un path de usuario a aristas de dispositivo (aplanando curvas con tolerancia `tol`).
@@ -702,11 +704,12 @@ pub const BandBuckets = struct {
         for (edges.lines.items) |l| {
             const ly0 = l.y0 - oy;
             const ly1 = l.y1 - oy;
+            if (!std.math.isFinite(ly0) or !std.math.isFinite(ly1)) continue;
             if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
             const ymin = @max(@as(f32, 0), @min(ly0, ly1));
             const ymax = @min(hf, @max(ly0, ly1));
-            const b0 = @min(nb_last, @as(usize, @intFromFloat(@floor(ymin * inv_bh))));
-            const b1 = @min(nb_last, @as(usize, @intFromFloat(@floor(ymax * inv_bh))));
+            const b0 = @min(nb_last, @as(usize, @intFromFloat(std.math.clamp(@floor(ymin * inv_bh), 0, @as(f32, @floatFromInt(nb_last))))));
+            const b1 = @min(nb_last, @as(usize, @intFromFloat(std.math.clamp(@floor(ymax * inv_bh), 0, @as(f32, @floatFromInt(nb_last))))));
             for (b0..b1 + 1) |b| off[b + 1] += 1;
             total += b1 + 1 - b0;
         }
@@ -728,11 +731,12 @@ pub const BandBuckets = struct {
         for (edges.lines.items, 0..) |l, ei| {
             const ly0 = l.y0 - oy;
             const ly1 = l.y1 - oy;
+            if (!std.math.isFinite(ly0) or !std.math.isFinite(ly1)) continue;
             if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
             const ymin = @max(@as(f32, 0), @min(ly0, ly1));
             const ymax = @min(hf, @max(ly0, ly1));
-            const b0 = @min(nb_last, @as(usize, @intFromFloat(@floor(ymin * inv_bh))));
-            const b1 = @min(nb_last, @as(usize, @intFromFloat(@floor(ymax * inv_bh))));
+            const b0 = @min(nb_last, @as(usize, @intFromFloat(std.math.clamp(@floor(ymin * inv_bh), 0, @as(f32, @floatFromInt(nb_last))))));
+            const b1 = @min(nb_last, @as(usize, @intFromFloat(std.math.clamp(@floor(ymax * inv_bh), 0, @as(f32, @floatFromInt(nb_last))))));
             for (b0..b1 + 1) |b| {
                 idx[off[b]] = @intCast(ei);
                 off[b] += 1;
