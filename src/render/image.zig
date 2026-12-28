@@ -80,9 +80,8 @@ pub const Cache = struct {
     clock: u64 = 0,
     jbig2_globs: [8]Jbig2Glob = [_]Jbig2Glob{.{}} ** 8,
     /// XObjects de 1 bit ya dibujados con `tryBlit1BitAxisDirect`: si se repiten, pasan por
-    /// `cachedReduced` para evitar re-decodificar CCITT/JBIG2/Flate en bucle.
-    seen_1bit: [16]u32 = [_]u32{0} ** 16,
-    seen_1bit_pos: u8 = 0,
+    /// `cachedReduced` para evitar re-decodificar CCITT/JBIG2/Flate en bucle (sin evasión por ring buffer).
+    seen_1bit: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     fn entryBytes(img: *const Reduced) usize {
         const extra = if (img.rgb16) |p16| p16.len *| @sizeOf(u16) else 0;
@@ -94,13 +93,11 @@ pub const Cache = struct {
         if (img.rgb16) |p16| gpa.free(p16);
     }
 
-    fn markOrSeen1Bit(k: *Cache, num: u32) bool {
+    fn markOrSeen1Bit(k: *Cache, gpa: Allocator, num: u32) bool {
         if (num == 0) return false;
-        for (k.seen_1bit) |n| {
-            if (n == num) return true;
-        }
-        k.seen_1bit[k.seen_1bit_pos % k.seen_1bit.len] = num;
-        k.seen_1bit_pos +%= 1;
+        if (k.seen_1bit.contains(num)) return true;
+        if (k.seen_1bit.count() >= MAX_ENTRIES) return true;
+        k.seen_1bit.put(gpa, num, {}) catch return true;
         return false;
     }
 
@@ -112,8 +109,7 @@ pub const Cache = struct {
             if (g.data.len > 0) gpa.free(g.data);
             g.* = .{};
         }
-        k.seen_1bit = [_]u32{0} ** 16;
-        k.seen_1bit_pos = 0;
+        k.seen_1bit.clearRetainingCapacity();
         k.bytes = 0;
         k.clock = 0;
     }
@@ -150,6 +146,7 @@ pub const Cache = struct {
     pub fn deinit(k: *Cache, gpa: Allocator) void {
         k.clear(gpa);
         k.map.deinit(gpa);
+        k.seen_1bit.deinit(gpa);
     }
 
     /// Desaloja las entradas menos usadas recientemente hasta hacer sitio para `need` bytes,
@@ -945,10 +942,10 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     // Escaneos grandes de 1 bit alineados a ejes sin máscaras (p. ej. CCITT/JBIG2 a 4000 px):
     // componer directamente desde el plano de 1 bit evita reservar y expandir ~46 MiB de RGBA8.
     // Si el mismo XObject se dibuja más de una vez, pasamos por `cachedReduced` para no re-decodificarlo en bucle.
-    if (!is_mask and f[0] == 1 and f[1] == 1 and info.bpc == 1 and info.nc == 1 and info.key == null and
+    if (!is_mask and ctm.b == 0 and ctm.c == 0 and f[0] == 1 and f[1] == 1 and info.bpc == 1 and info.nc == 1 and info.key == null and
         info.cs != null and d.get("SMask") == null and d.get("Mask") == null and
         info.w *| info.h >= (2 << 20) and info.w <= 65536 and info.h <= 65536 and
-        !r.img_cache.markOrSeen1Bit(s.ref.num))
+        !r.img_cache.markOrSeen1Bit(r.gpa, s.ref.num))
     {
         if (try tryBlit1BitAxisDirect(c, d, s, &info, dev, ctm)) return;
     }
@@ -5221,9 +5218,12 @@ test "Cache libera rgb16 al desalojar y detecta repetición 1-bit" {
     const gpa = std.testing.allocator;
     var cache = Cache{};
     defer cache.deinit(gpa);
-    try std.testing.expect(!cache.markOrSeen1Bit(42));
-    try std.testing.expect(cache.markOrSeen1Bit(42));
-    try std.testing.expect(!cache.markOrSeen1Bit(43));
+    try std.testing.expect(!cache.markOrSeen1Bit(gpa, 42));
+    try std.testing.expect(cache.markOrSeen1Bit(gpa, 42));
+    try std.testing.expect(!cache.markOrSeen1Bit(gpa, 43));
+    // Comprobar que 20 XObjects distintos en round-robin no evaden seen_1bit
+    for (100..120) |id| try std.testing.expect(!cache.markOrSeen1Bit(gpa, @intCast(id)));
+    for (100..120) |id| try std.testing.expect(cache.markOrSeen1Bit(gpa, @intCast(id)));
 
     const px = try gpa.alloc(u8, 64);
     const rgb16 = try gpa.alloc(u16, 48);

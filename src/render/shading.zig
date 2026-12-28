@@ -709,7 +709,7 @@ pub const Inst = struct {
                 for (sh.funcs) |f| {
                     const compiled_ps = f.kind == .postscript and f.kind.postscript.compiled != null;
                     const fc = f.cost();
-                    if ((fc > 512 and !compiled_ps) or fc > 8192) {
+                    if ((fc > 128 and !compiled_ps) or fc > 4096) {
                         slow_fn = true;
                         break;
                     }

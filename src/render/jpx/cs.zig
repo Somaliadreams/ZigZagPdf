@@ -607,7 +607,7 @@ fn bandQuant(qc: *const Qc, levels: u32, r: u32, orient: u32) struct { eps: i32,
     return .{ .eps = qc.exp[k], .mant = qc.mant[k] };
 }
 
-fn buildTile(a: Allocator, cs: *const Cs, ti: u32, reduce: u8) Error!?TileDec {
+fn buildTile(a: Allocator, cs: *const Cs, ti: u32, reduce: u8, nprecs_out: *u64) Error!?TileDec {
     const s = &cs.siz;
     const tp = &cs.tiles[ti];
     const rc = tileRect(s, ti);
@@ -755,6 +755,7 @@ fn buildTile(a: Allocator, cs: *const Cs, ti: u32, reduce: u8) Error!?TileDec {
         tc.w = top.x1 - top.x0;
         tc.h = top.y1 - top.y0;
     }
+    nprecs_out.* = nprecs;
     return td;
 }
 
@@ -1185,11 +1186,21 @@ pub fn decode(a: Allocator, data: []const u8, reduce_req: u8) Error!Planes {
         for (cs.tiles) |t| any = any or t.hdr.cod != null;
         if (!any) return error.BadJpx;
     }
-    // reducción efectiva: no más que los niveles de cualquier componente de cualquier tesela
+    // reducción efectiva: no más que los niveles de cualquier componente de cualquier tesela vista
     var reduce: u8 = reduce_req;
+    if (cs.main.cod) |cd| reduce = @min(reduce, cd.cp.levels);
+    if (cs.main.coc) |cc| {
+        for (cc) |v| if (v) |cp| {
+            reduce = @min(reduce, cp.levels);
+        };
+    }
     for (cs.tiles) |*t| {
-        for (0..s.nc) |c| {
-            if (resolve(&cs, &t.hdr, c)) |rv| reduce = @min(reduce, rv.cp.levels);
+        if (!t.seen) continue;
+        if (t.hdr.cod) |cd| reduce = @min(reduce, cd.cp.levels);
+        if (t.hdr.coc) |cc| {
+            for (cc) |v| if (v) |cp| {
+                reduce = @min(reduce, cp.levels);
+            };
         }
     }
     const rs: u32 = reduce;
@@ -1230,16 +1241,19 @@ pub fn decode(a: Allocator, data: []const u8, reduce_req: u8) Error!Planes {
         var arena = std.heap.ArenaAllocator.init(@import("../../heap.zig").page);
         defer arena.deinit();
         const ta = arena.allocator();
-        // lote de teselas
+        // lote de teselas (acotado tanto por coeficientes como por precintos y número de teselas)
         var tds: std.ArrayList(TileDec) = .empty;
         var coefs: u64 = 0;
-        while (ti < ntiles and (tds.items.len == 0 or coefs < BATCH_COEFS)) : (ti += 1) {
+        var batch_precs: u64 = 0;
+        while (ti < ntiles and (tds.items.len == 0 or (coefs < BATCH_COEFS and batch_precs < MAX_PRECS and tds.items.len < 256))) : (ti += 1) {
             const tp = &cs.tiles[ti];
             if (!tp.seen) continue;
-            var td = (buildTile(ta, &cs, ti, reduce) catch |e| switch (e) {
+            var tile_precs: u64 = 0;
+            var td = (buildTile(ta, &cs, ti, reduce, &tile_precs) catch |e| switch (e) {
                 error.OutOfMemory => return e,
                 else => continue,
             }) orelse continue;
+            batch_precs +|= tile_precs;
             for (td.comps) |*tc| {
                 const n = @as(usize, tc.w) * tc.h;
                 coefs += n;

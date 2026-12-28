@@ -250,7 +250,11 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
             height = 1 + max_ch;
             const bounds = try alloc.alloc(f64, fa.len - 1);
             const ba = doc.getDictKey(d, "Bounds").getArray() orelse &.{};
-            for (bounds, 0..) |*b, i| b.* = if (i < ba.len) (doc.resolve(ba[i]).asNum() orelse 0) else f.domain[1];
+            for (bounds, 0..) |*b, i| {
+                const raw_b = if (i < ba.len) (doc.resolve(ba[i]).asNum() orelse 0) else f.domain[1];
+                b.* = if (std.math.isNan(raw_b)) (if (i > 0) bounds[i - 1] else f.domain[0]) else raw_b;
+                if (i > 0 and b.* < bounds[i - 1]) b.* = bounds[i - 1];
+            }
             const enc = try alloc.alloc(f64, 2 * fa.len);
             const ea = doc.getDictKey(d, "Encode").getArray() orelse &.{};
             for (enc, 0..) |*e, i| e.* = if (i < ea.len) (doc.resolve(ea[i]).asNum() orelse 0) else @floatFromInt(i % 2);

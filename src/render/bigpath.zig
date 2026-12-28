@@ -501,7 +501,7 @@ pub const Big = struct {
             }
         }
         if (b.ndl) |*nd| if (!b.ndl_broken) {
-            if (try b.ndl_b.finish(b.gpa, &nd.spans) and nd.spans.items.len <= MAX_NDL_SPANS and b.ndl_b.isCloud() and try b.lightRest()) {
+            if (try b.ndl_b.finish(b.gpa, &nd.spans) and nd.spans.items.len <= MAX_NDL_SPANS and b.ndl_b.isCloud() and nube.fitsSpans(nd.spans.items, b.p.region) and try b.lightRest()) {
                 // Listo para emitir por bandas en `emitNeedles`.
             } else {
                 b.ndl_broken = true;

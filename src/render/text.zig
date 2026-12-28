@@ -292,7 +292,10 @@ pub const Font = struct {
         const rem = MAX_FONT_FILE_TOTAL -| r.font_file_bytes;
         const lim = @min(@as(usize, 64 << 20), rem);
         if (lim == 0) return null;
-        const data = r.doc.decodeStreamRaw(s, r.arena(), lim) catch return null;
+        // Decodificar en gpa temporal: si falla o supera `lim` (error.TooBig), no fuga memoria en `r.arena()`.
+        const tmp = r.doc.decodeStreamRaw(s, r.gpa, lim) catch return null;
+        defer r.gpa.free(tmp);
+        const data = r.arena().dupe(u8, tmp) catch return null;
         r.font_file_bytes +|= data.len;
         return data;
     }
@@ -631,12 +634,16 @@ pub const Font = struct {
     fn parseCMap(f: *Font, r: *interp.Renderer, s: *const syn.Stream) !void {
         const MAX_CODE_RANGES: usize = 65_536;
         const MAX_CID_RANGES: usize = 262_144;
+        const OrdCid = struct { cr: CidRange, ord: u32 };
         f.vertical = vmetrics.wmodeOf(r.doc, s.dict, "");
         const data = r.doc.decodeStreamRaw(s, r.gpa, 8 << 20) catch return;
         defer r.gpa.free(data);
         f.vertical = vmetrics.wmodeOf(r.doc, s.dict, data);
+        const gpa = r.gpa;
         var codes: std.ArrayList(CodeRange) = .empty;
-        var cids: std.ArrayList(CidRange) = .empty;
+        defer codes.deinit(gpa);
+        var cids: std.ArrayList(OrdCid) = .empty;
+        defer cids.deinit(gpa);
         const alloc = r.arena();
         var lex = syn.Lexer.init(data);
         var mode: u8 = 0; // 1 codespace, 2 cidrange, 3 cidchar
@@ -662,20 +669,26 @@ pub const Font = struct {
                                 if (codes.items.len < MAX_CODE_RANGES) {
                                     const a = hexVal(vals[0]);
                                     const b = hexVal(vals[1]);
-                                    if (a[0] <= b[0]) try codes.append(alloc, .{ .lo = a[0], .hi = b[0], .len = @intCast(@min(a[1], 4)) });
+                                    if (a[0] <= b[0]) try codes.append(gpa, .{ .lo = a[0], .hi = b[0], .len = @intCast(@min(a[1], 4)) });
                                 }
                             },
                             2 => {
                                 if (cids.items.len < MAX_CID_RANGES) {
                                     const lo = hexVal(vals[0])[0];
                                     const hi = hexVal(vals[1])[0];
-                                    if (lo <= hi) try cids.append(alloc, .{ .lo = lo, .hi = hi, .cid = intVal(vals[2]), .len = codeLen(vals[0]) });
+                                    if (lo <= hi) try cids.append(gpa, .{
+                                        .cr = .{ .lo = lo, .hi = hi, .cid = intVal(vals[2]), .len = @min(codeLen(vals[0]), 4) },
+                                        .ord = @intCast(cids.items.len),
+                                    });
                                 }
                             },
                             3 => {
                                 if (cids.items.len < MAX_CID_RANGES) {
                                     const a = hexVal(vals[0])[0];
-                                    try cids.append(alloc, .{ .lo = a, .hi = a, .cid = intVal(vals[1]), .len = codeLen(vals[0]) });
+                                    try cids.append(gpa, .{
+                                        .cr = .{ .lo = a, .hi = a, .cid = intVal(vals[1]), .len = @min(codeLen(vals[0]), 4) },
+                                        .ord = @intCast(cids.items.len),
+                                    });
                                 }
                             },
                             else => {},
@@ -685,8 +698,8 @@ pub const Font = struct {
                 else => {},
             }
         }
-        // Si hay muchos rangos, ordenar y volverlos disjuntos para búsqueda binaria O(log N)
-        // (evita ataques O(N×M) por carácter con CMaps hostiles de cientos de miles de rangos).
+        // Si hay muchos rangos, ordenar de forma estable y volverlos disjuntos para búsqueda binaria O(log N)
+        // (evita ataques O(N×M) por carácter y preserva prioridad del primer rango declarado).
         if (codes.items.len > 32) {
             std.mem.sort(CodeRange, codes.items, {}, struct {
                 fn lt(_: void, a: CodeRange, b: CodeRange) bool {
@@ -707,31 +720,38 @@ pub const Font = struct {
             f.code_sorted = true;
         }
         if (cids.items.len > 64) {
-            std.mem.sort(CidRange, cids.items, {}, struct {
-                fn lt(_: void, a: CidRange, b: CidRange) bool {
-                    if (a.len != b.len) return a.len < b.len;
-                    return a.lo < b.lo;
+            std.mem.sort(OrdCid, cids.items, {}, struct {
+                fn lt(_: void, a: OrdCid, b: OrdCid) bool {
+                    if (a.cr.len != b.cr.len) return a.cr.len < b.cr.len;
+                    if (a.cr.lo != b.cr.lo) return a.cr.lo < b.cr.lo;
+                    return a.ord < b.ord;
                 }
             }.lt);
             var out_n: usize = 0;
-            for (cids.items) |cr_in| {
-                var cr = cr_in;
-                if (out_n > 0 and cids.items[out_n - 1].len == cr.len and cr.lo <= cids.items[out_n - 1].hi) {
-                    const prev_hi = cids.items[out_n - 1].hi;
+            for (cids.items) |oc| {
+                var cr = oc.cr;
+                if (out_n > 0 and cids.items[out_n - 1].cr.len == cr.len and cr.lo <= cids.items[out_n - 1].cr.hi) {
+                    const prev_hi = cids.items[out_n - 1].cr.hi;
                     if (cr.hi <= prev_hi) continue;
                     const adv = (prev_hi + 1) - cr.lo;
                     cr.lo = prev_hi + 1;
                     cr.cid +|= adv;
                 }
-                cids.items[out_n] = cr;
+                cids.items[out_n] = .{ .cr = cr, .ord = oc.ord };
                 out_n += 1;
             }
             cids.items.len = out_n;
             f.cid_sorted = true;
         }
-        f.code_ranges = codes.items;
-        f.cid_ranges = cids.items;
-        f.identity = cids.items.len == 0;
+        f.code_ranges = if (codes.items.len > 0) try alloc.dupe(CodeRange, codes.items) else &.{};
+        if (cids.items.len > 0) {
+            const dst = try alloc.alloc(CidRange, cids.items.len);
+            for (cids.items, dst) |oc, *d| d.* = oc.cr;
+            f.cid_ranges = dst;
+        } else {
+            f.cid_ranges = &.{};
+        }
+        f.identity = f.cid_ranges.len == 0;
     }
 
     fn hexVal(t: syn.Tok) [2]u32 {

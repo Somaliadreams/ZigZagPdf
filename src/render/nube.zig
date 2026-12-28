@@ -51,6 +51,29 @@ const MAX_REST: usize = 1 << 18;
 const MAX_REST_SPAN: f64 = 400_000.0;
 /// Memoria máxima para los búferes de banda de `fillSpans`.
 pub const MAX_BAND_BYTES: usize = 64 << 20;
+const MAX_SPAN_REFS: usize = 16 << 20;
+
+/// Comprueba si `spans` cabe en los topes de `fillSpans` (refs por banda y búfer de banda).
+pub fn fitsSpans(spans: []const Span, region: IRect) bool {
+    const w = region.w();
+    const h = region.h();
+    if (w == 0 or h == 0) return true;
+    const BH: usize = if (w <= 1536) 2 else 1;
+    const band_bytes: usize = BH *| w *| SUB *| @sizeOf(u64);
+    if (band_bytes == 0 or band_bytes > MAX_BAND_BYTES) return false;
+    var total: usize = 0;
+    for (spans) |s| {
+        if (s.t1 <= s.t0 or s.t1 <= 0) continue;
+        const ra: usize = @as(usize, @intCast(@max(0, s.t0))) / SUB;
+        const rb: usize = @min(h, (@as(usize, @intCast(s.t1)) + SUB - 1) / SUB);
+        if (ra >= rb) continue;
+        const ba = ra / BH;
+        const bb = (rb - 1) / BH;
+        total +|= bb + 1 - ba;
+        if (total > MAX_SPAN_REFS) return false;
+    }
+    return true;
+}
 
 /// Descompone un path en piezas convexas. Los puentes de ida y vuelta entre piezas se anulan y cada
 /// ciclo que se cierra es una pieza: la suma de los índices de giro no cambia.
@@ -459,7 +482,6 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
     if (w == 0 or h == 0) return;
     const BH: usize = if (w <= 1536) 2 else 1;
     const nb = (h + BH - 1) / BH;
-    const MAX_SPAN_REFS: usize = 16 << 20;
     const band_len: usize = BH *| w *| SUB;
     const band_bytes: usize = band_len *| @sizeOf(u64);
     if (band_bytes == 0 or band_bytes > MAX_BAND_BYTES) return error.OutOfMemory;
@@ -501,10 +523,13 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
         }
     }
     // Pool reutilizable de búferes de banda (1 por hilo activo como mucho, acotado a MAX_BAND_BYTES).
-    // Se asigna con `heap.gpa` (thread-safe) para evitar carreras si `gpa` no es concurrente.
+    // Si no caben todos los hilos dentro de MAX_BAND_BYTES, ejecutamos secuencialmente con 1 búfer
+    // para que ningún hilo caiga a reservas temporales sin tope.
     const hgpa = @import("../heap.zig").gpa;
     const nt = @max(1, parallel.threadCount());
-    const slot_cap: usize = @min(@min(nt, nb), @max(@as(usize, 1), MAX_BAND_BYTES / band_bytes));
+    const par_slots = @min(nt, nb);
+    const run_par = par_slots > 1 and band_bytes *| par_slots <= MAX_BAND_BYTES;
+    const slot_cap: usize = if (run_par) par_slots else 1;
     const pool = try hgpa.alloc([]u64, slot_cap);
     defer {
         for (pool) |p| if (p.len > 0) hgpa.free(p);
@@ -596,7 +621,11 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
         .pool_mu = &pool_mu,
         .sink = sink,
     };
-    parallel.forEach(nb, &job, Job.run);
+    if (run_par) {
+        parallel.forEach(nb, &job, Job.run);
+    } else {
+        for (0..nb) |bi| job.run(bi);
+    }
     if (job.failed.load(.monotonic)) return error.OutOfMemory;
 }
 
