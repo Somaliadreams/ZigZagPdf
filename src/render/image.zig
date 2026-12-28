@@ -915,6 +915,14 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const ly = vlen(ctm.applyVec(0, 1));
     const f = factors(info.w, info.h, lx, ly);
     const cr = codecReduce(info.w, info.h, lx, ly);
+    // Escaneos grandes de 1 bit alineados a ejes sin máscaras (p. ej. CCITT/JBIG2 a 4000 px):
+    // componer directamente desde el plano de 1 bit evita reservar y expandir ~46 MiB de RGBA8.
+    if (!is_mask and f[0] == 1 and f[1] == 1 and info.bpc == 1 and info.nc == 1 and info.key == null and
+        info.cs != null and d.get("SMask") == null and d.get("Mask") == null and
+        info.w *| info.h >= (2 << 20) and info.w <= 65536 and info.h <= 65536)
+    {
+        if (try tryBlit1BitAxisDirect(c, d, s, &info, dev, ctm)) return;
+    }
     var img = try cachedReduced(c, d, s, &info, f, cr, null) orelse return;
     defer img.deinit(&r.img_cache, r.gpa);
     const img_pin: ?[*]const u8 = if (img.shared) img.px.ptr else null;
@@ -990,7 +998,8 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
         }
         if (std.math.isFinite(dr.x0 + dr.y0 + dr.x1 + dr.y1) and dr.x1 > dr.x0 and dr.y1 > dr.y0) {
             const dev_eff = dev.intersect(IRect.fromRect(dr));
-            if (dev_eff.area() >= 4096) {
+            const min_area: usize = if (rot90) 256 else 4096;
+            if (dev_eff.area() >= min_area) {
                 c.flushSplats();
                 r.canvasReady(c.dst);
                 if (axis_aligned) {
@@ -1035,16 +1044,346 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     try c.fillWith(&edges, .nonzero, .{ .shader = sh.shader() }, c.gs.ca);
 }
 
+/// Blit directo desde plano 1-bit en paralelo (sin expandir a RGBA8) para escaneos grandes
+/// alineados a ejes sin máscaras (p. ej. fax CCITT G4 2848×4047 a 4000 px).
+fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, dev: IRect, ctm: Matrix) !bool {
+    if (ctm.b != 0 or ctm.c != 0 or ctm.a == 0 or ctm.d == 0) return false;
+    if (c.gs.blend != .normal or !(c.gs.ca >= 1.0)) return false;
+    const r = c.r;
+    if (r.rec != null or r.defer_dst == c.dst or r.alpha_only or r.shape_only or r.ss != 1) return false;
+    if (c.dst.fdata != null or c.dst.dither or c.gs.cvx != null) return false;
+    if (c.gs.clip != null or c.gs.clip_pend != null or c.hasSmask()) return false;
+    if (c.gs.clip_rect != null and c.gs.clip_rect_center and !c.clipRectCovers(dev)) return false;
+    const inv = ctm.invert() orelse return false;
+    if (!inv.isFinite()) return false;
+    const dw = dev.w();
+    const dh = dev.h();
+    if (dw == 0 or dh == 0 or dw > 16384) return false;
+    const interp_opt = r.doc.getDictKey(d, "Interpolate").getBool() orelse false;
+    const wf0: f64 = @floatFromInt(info.w);
+    const hf0: f64 = @floatFromInt(info.h);
+    const du0 = @abs(inv.a) * wf0;
+    const dv0 = @abs(inv.d) * hf0;
+    const use_area0 = @max(du0, dv0) > 1.01;
+    if (use_area0 and (du0 > 4.0 or dv0 > 4.0)) return false;
+    if (!use_area0 and interp_opt) return false;
+
+    var info_local = info.*;
+    var src = (try openSource(c, d, s, &info_local, 0)) orelse return false;
+    defer src.deinit();
+    if (src.streaming or src.pred >= 10 or info_local.bpc != 1 or info_local.nc != 1 or info_local.cs == null) return false;
+    const w = info_local.w;
+    const h = info_local.h;
+    if (w == 0 or h == 0 or src.full.len < h * src.row_bytes) return false;
+
+    const wf: f64 = @floatFromInt(w);
+    const hf: f64 = @floatFromInt(h);
+    const du = @abs(inv.a) * wf;
+    const dv = @abs(inv.d) * hf;
+    const use_area = @max(du, dv) > 1.01;
+    if (use_area and (du > 4.0 or dv > 4.0)) return false;
+    if (!use_area and interp_opt) return false;
+
+    const rgb0 = info_local.cs.?.toRGB(&.{info_local.decode[0]});
+    const rgb1 = info_local.cs.?.toRGB(&.{info_local.decode[1]});
+    const c0 = [4]u8{
+        if (std.math.isFinite(rgb0[0])) @intFromFloat(std.math.clamp(rgb0[0] * 255.0 + 0.5, 0.0, 255.0)) else 0,
+        if (std.math.isFinite(rgb0[1])) @intFromFloat(std.math.clamp(rgb0[1] * 255.0 + 0.5, 0.0, 255.0)) else 0,
+        if (std.math.isFinite(rgb0[2])) @intFromFloat(std.math.clamp(rgb0[2] * 255.0 + 0.5, 0.0, 255.0)) else 0,
+        255,
+    };
+    const c1 = [4]u8{
+        if (std.math.isFinite(rgb1[0])) @intFromFloat(std.math.clamp(rgb1[0] * 255.0 + 0.5, 0.0, 255.0)) else 0,
+        if (std.math.isFinite(rgb1[1])) @intFromFloat(std.math.clamp(rgb1[1] * 255.0 + 0.5, 0.0, 255.0)) else 0,
+        if (std.math.isFinite(rgb1[2])) @intFromFloat(std.math.clamp(rgb1[2] * 255.0 + 0.5, 0.0, 255.0)) else 0,
+        255,
+    };
+    const is_gray = c0[0] == c0[1] and c0[0] == c0[2] and c1[0] == c1[1] and c1[0] == c1[2];
+
+    c.flushSplats();
+    r.canvasReady(c.dst);
+
+    var rx0 = @min(ctm.e, ctm.e + ctm.a);
+    var rx1 = @max(ctm.e, ctm.e + ctm.a);
+    var ry0 = @min(ctm.f, ctm.f + ctm.d);
+    var ry1 = @max(ctm.f, ctm.f + ctm.d);
+    if (c.gs.clip_rect) |cr_rect| {
+        if (!c.gs.clip_rect_center) {
+            rx0 = @max(rx0, cr_rect.x0);
+            rx1 = @min(rx1, cr_rect.x1);
+            ry0 = @max(ry0, cr_rect.y0);
+            ry1 = @min(ry1, cr_rect.y1);
+            if (!(rx1 > rx0 and ry1 > ry0)) return true;
+        }
+    }
+
+    const gpa = r.gpa;
+    const cov_x = try gpa.alloc(u16, dw);
+    defer gpa.free(cov_x);
+    for (0..dw) |i| {
+        const xf: f64 = @floatFromInt(dev.x0 + @as(i32, @intCast(i)));
+        const cx = std.math.clamp(@min(rx1, xf + 1.0) - @max(rx0, xf), 0.0, 1.0);
+        cov_x[i] = @intFromFloat(cx * 256.0 + 0.5);
+    }
+
+    const XTap = struct { x0: u32, cnt: u8, w: [5]u16 };
+    const xtabs = try gpa.alloc(XTap, dw);
+    defer gpa.free(xtabs);
+    const max_xi = wf - 1.0;
+    const max_yi = hf - 1.0;
+    for (0..dw) |i| {
+        const px = @as(f64, @floatFromInt(dev.x0 + @as(i32, @intCast(i)))) + 0.5;
+        const uc = (inv.a * px + inv.e) * wf;
+        if (use_area) {
+            const xs = boxSpan(uc, du, wf);
+            const x0_i: usize = @intFromFloat(std.math.clamp(xs[0], 0.0, max_xi));
+            const x1_i: usize = @min(w, @as(usize, @intFromFloat(std.math.clamp(@ceil(xs[1]), 0.0, wf))));
+            const cnt: usize = @min(@as(usize, 5), @max(@as(usize, 1), x1_i -| x0_i));
+            const span = xs[1] - xs[0];
+            var ws: [5]u16 = .{ 0, 0, 0, 0, 0 };
+            var sum_w: u32 = 0;
+            for (0..cnt) |k| {
+                const fx: f64 = @floatFromInt(x0_i + k);
+                const wf_k = @max(0.0, @min(xs[1], fx + 1.0) - @max(xs[0], fx));
+                const q: u16 = @intFromFloat(std.math.clamp(wf_k / span * 256.0 + 0.5, 0.0, 256.0));
+                ws[k] = q;
+                sum_w += q;
+            }
+            if (sum_w == 0) {
+                ws[0] = 256;
+            } else if (sum_w != 256) {
+                var best: usize = 0;
+                for (1..cnt) |k| if (ws[k] > ws[best]) {
+                    best = k;
+                };
+                ws[best] = @intCast(@as(i32, ws[best]) + 256 - @as(i32, @intCast(sum_w)));
+            }
+            xtabs[i] = .{ .x0 = @intCast(x0_i), .cnt = @intCast(cnt), .w = ws };
+        } else {
+            const xi: usize = @intFromFloat(std.math.clamp(@floor(uc), 0.0, max_xi));
+            xtabs[i] = .{ .x0 = @intCast(xi), .cnt = 1, .w = .{ 256, 0, 0, 0, 0 } };
+        }
+    }
+
+    if (c.dst.dirty) |drt| {
+        const y0i: usize = @intCast(dev.y0 - c.dst.r.y0);
+        @memset(drt[y0i .. y0i + dh], 1);
+    }
+
+    const BH: usize = 32;
+    const nb = (dh + BH - 1) / BH;
+    const Job = struct {
+        bits: []const u8,
+        row_bytes: usize,
+        h: usize,
+        hf: f64,
+        max_yi: f64,
+        dv: f64,
+        use_area: bool,
+        c0: [4]u8,
+        c1: [4]u8,
+        is_gray: bool,
+        dst_data: []u8,
+        dst_y0: i32,
+        dst_stride: usize,
+        dx_off: usize,
+        dev: IRect,
+        inv: Matrix,
+        ry0: f64,
+        ry1: f64,
+        cov_x: []const u16,
+        xtabs: []const XTap,
+
+        inline fn bitAt(row: []const u8, x: usize) u32 {
+            return (row[x >> 3] >> @intCast(7 - (x & 7))) & 1;
+        }
+
+        fn run(j: *const @This(), bi: usize) void {
+            const ya = bi * BH;
+            const yb = @min(j.dev.h(), ya + BH);
+            const c0_u32: u32 = @bitCast(j.c0);
+            const c1_u32: u32 = @bitCast(j.c1);
+            const g0: u32 = j.c0[0];
+            const g1: u32 = j.c1[0];
+            for (ya..yb) |yi| {
+                const y = j.dev.y0 + @as(i32, @intCast(yi));
+                const yf: f64 = @floatFromInt(y);
+                const cy_f = std.math.clamp(@min(j.ry1, yf + 1.0) - @max(j.ry0, yf), 0.0, 1.0);
+                const cov_y: u32 = @intFromFloat(cy_f * 256.0 + 0.5);
+                if (cov_y == 0) continue;
+                const row_full = cov_y == 256;
+                const py = yf + 0.5;
+                const v_norm = 1.0 - (j.inv.d * py + j.inv.f);
+                var yrows: [5][]const u8 = undefined;
+                var yw: [5]u32 = .{ 256, 0, 0, 0, 0 };
+                var ycnt: usize = 1;
+                if (j.use_area) {
+                    const ys = boxSpan(v_norm * j.hf, j.dv, j.hf);
+                    const y0: usize = @intFromFloat(std.math.clamp(ys[0], 0.0, j.max_yi));
+                    const y1: usize = @min(j.h, @as(usize, @intFromFloat(std.math.clamp(@ceil(ys[1]), 0.0, j.hf))));
+                    ycnt = @min(@as(usize, 5), @max(@as(usize, 1), y1 -| y0));
+                    const yspan = ys[1] - ys[0];
+                    var ysum: u32 = 0;
+                    for (0..ycnt) |k| {
+                        yrows[k] = j.bits[(y0 + k) * j.row_bytes ..][0..j.row_bytes];
+                        const fy: f64 = @floatFromInt(y0 + k);
+                        const wf_k = @max(0.0, @min(ys[1], fy + 1.0) - @max(ys[0], fy));
+                        const q: u32 = @intFromFloat(std.math.clamp(wf_k / yspan * 256.0 + 0.5, 0.0, 256.0));
+                        yw[k] = q;
+                        ysum += q;
+                    }
+                    if (ysum == 0) {
+                        yw[0] = 256;
+                    } else if (ysum != 256) {
+                        var best: usize = 0;
+                        for (1..ycnt) |k| if (yw[k] > yw[best]) {
+                            best = k;
+                        };
+                        yw[best] = @intCast(@as(i32, @intCast(yw[best])) + 256 - @as(i32, @intCast(ysum)));
+                    }
+                } else {
+                    const sy: usize = @intFromFloat(std.math.clamp(@floor(v_norm * j.hf), 0.0, j.max_yi));
+                    yrows[0] = j.bits[sy * j.row_bytes ..][0..j.row_bytes];
+                }
+                const drow = j.dst_data[@as(usize, @intCast(y - j.dst_y0)) * j.dst_stride + j.dx_off * 4 ..];
+                if (row_full and ycnt == 2 and j.is_gray) {
+                    const r0 = yrows[0];
+                    const r1 = yrows[1];
+                    const wy0 = yw[0];
+                    const wy1 = yw[1];
+                    for (0..j.dev.w()) |dx| {
+                        const cx = j.cov_x[dx];
+                        if (cx == 0) continue;
+                        const xt = j.xtabs[dx];
+                        const ones_w: u32 = if (xt.cnt == 2) blk: {
+                            const x0 = xt.x0;
+                            const s0 = bitAt(r0, x0) * xt.w[0] + bitAt(r0, x0 + 1) * xt.w[1];
+                            const s1 = bitAt(r1, x0) * xt.w[0] + bitAt(r1, x0 + 1) * xt.w[1];
+                            break :blk s0 * wy0 + s1 * wy1;
+                        } else blk: {
+                            var s0: u32 = 0;
+                            var s1: u32 = 0;
+                            for (0..xt.cnt) |kx| {
+                                s0 += bitAt(r0, xt.x0 + kx) * xt.w[kx];
+                                s1 += bitAt(r1, xt.x0 + kx) * xt.w[kx];
+                            }
+                            break :blk s0 * wy0 + s1 * wy1;
+                        };
+                        const dp = drow[dx * 4 ..][0..4];
+                        if (cx == 256) {
+                            if (ones_w == 0) {
+                                dp.* = @bitCast(c0_u32);
+                            } else if (ones_w == 65536) {
+                                dp.* = @bitCast(c1_u32);
+                            } else {
+                                const g: u8 = @intCast((g0 * (65536 - ones_w) + g1 * ones_w + 32768) >> 16);
+                                dp.* = .{ g, g, g, 255 };
+                            }
+                        } else {
+                            const g: u32 = (g0 * (65536 - ones_w) + g1 * ones_w + 32768) >> 16;
+                            const inv_a: u32 = 256 - cx;
+                            dp[0] = @intCast((g * cx + @as(u32, dp[0]) * inv_a + 128) >> 8);
+                            dp[1] = @intCast((g * cx + @as(u32, dp[1]) * inv_a + 128) >> 8);
+                            dp[2] = @intCast((g * cx + @as(u32, dp[2]) * inv_a + 128) >> 8);
+                            dp[3] = @intCast((255 * cx + @as(u32, dp[3]) * inv_a + 128) >> 8);
+                        }
+                    }
+                } else {
+                    for (0..j.dev.w()) |dx| {
+                        const cx = j.cov_x[dx];
+                        if (cx == 0) continue;
+                        const xt = j.xtabs[dx];
+                        var ones_w: u32 = 0;
+                        for (0..ycnt) |ky| {
+                            const sr = yrows[ky];
+                            var sx: u32 = 0;
+                            for (0..xt.cnt) |kx| sx += bitAt(sr, xt.x0 + kx) * xt.w[kx];
+                            ones_w += sx * yw[ky];
+                        }
+                        const px = if (ones_w == 0) j.c0 else if (ones_w == 65536) j.c1 else blk: {
+                            const w0 = 65536 - ones_w;
+                            break :blk [4]u8{
+                                @intCast((@as(u32, j.c0[0]) * w0 + @as(u32, j.c1[0]) * ones_w + 32768) >> 16),
+                                @intCast((@as(u32, j.c0[1]) * w0 + @as(u32, j.c1[1]) * ones_w + 32768) >> 16),
+                                @intCast((@as(u32, j.c0[2]) * w0 + @as(u32, j.c1[2]) * ones_w + 32768) >> 16),
+                                255,
+                            };
+                        };
+                        const dp = drow[dx * 4 ..][0..4];
+                        if (row_full and cx == 256) {
+                            dp.* = px;
+                        } else {
+                            const a: u32 = (cov_y * cx + 128) >> 8;
+                            const inv_a: u32 = 256 - a;
+                            dp[0] = @intCast((@as(u32, px[0]) * a + @as(u32, dp[0]) * inv_a + 128) >> 8);
+                            dp[1] = @intCast((@as(u32, px[1]) * a + @as(u32, dp[1]) * inv_a + 128) >> 8);
+                            dp[2] = @intCast((@as(u32, px[2]) * a + @as(u32, dp[2]) * inv_a + 128) >> 8);
+                            dp[3] = @intCast((255 * a + @as(u32, dp[3]) * inv_a + 128) >> 8);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    const job = Job{
+        .bits = src.full,
+        .row_bytes = src.row_bytes,
+        .h = h,
+        .hf = hf,
+        .max_yi = max_yi,
+        .dv = dv,
+        .use_area = use_area,
+        .c0 = c0,
+        .c1 = c1,
+        .is_gray = is_gray,
+        .dst_data = c.dst.data,
+        .dst_y0 = c.dst.r.y0,
+        .dst_stride = c.dst.r.w() * 4,
+        .dx_off = @intCast(dev.x0 - c.dst.r.x0),
+        .dev = dev,
+        .inv = inv,
+        .ry0 = ry0,
+        .ry1 = ry1,
+        .cov_x = cov_x,
+        .xtabs = xtabs,
+    };
+    if (dw * dh >= (1 << 16) and nb > 1 and parallel.threadCount() > 1) {
+        parallel.forEach(nb, &job, Job.run);
+    } else {
+        for (0..nb) |bi| job.run(bi);
+    }
+    return true;
+}
+
+inline fn unmatteRGB(pv: @Vector(4, u32), pa_raw: u32, mt: [3]u32) @Vector(4, u32) {
+    if (pa_raw >= 255 or pa_raw == 0) return pv;
+    const inv_m: i32 = @intCast(255 - pa_raw);
+    const pa_i: i32 = @intCast(pa_raw);
+    const half: i32 = @divTrunc(pa_i, 2);
+    var out = pv;
+    inline for (0..3) |k| {
+        const num: i32 = @as(i32, @intCast(pv[k])) * 255 - @as(i32, @intCast(mt[k])) * inv_m;
+        const clamped = std.math.clamp(num, 0, pa_i * 255);
+        out[k] = @intCast(@divTrunc(clamped + half, pa_i));
+    }
+    return out;
+}
+
 /// Blit directo en paralelo (enteros/SIMD) para imágenes alineadas a ejes sin giro, soportando
-/// máscara de recorte (`clip_mask`), `clip_rect` analítico y `/SMask` de igual tamaño (`sh.alpha`).
+/// máscara de recorte (`clip_mask`), `clip_rect` analítico y `/SMask` de igual tamaño (`sh.alpha`, con o sin `/Matte`).
 /// Evita `raster.fill`, búferes `acc`/`cov` y la ida y vuelta `u8 -> f32 -> u8`.
 fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, dev: IRect, ctm: Matrix, is_mask: bool) !bool {
     if (ctm.b != 0 or ctm.c != 0 or ctm.a == 0 or ctm.d == 0 or !sh.inv.isFinite()) return false;
     if (img.w == 0 or img.h == 0) return false;
     const sm_img: ?*const Reduced = if (sh.alpha) |a| blk: {
-        if (sh.matte != null or is_mask or !img.opaque_all or a.w != img.w or a.h != img.h or a.fw != img.fw or a.fh != img.fh) return false;
+        if (is_mask or !img.opaque_all or a.w != img.w or a.h != img.h or a.fw != img.fw or a.fh != img.fh) return false;
         break :blk a;
     } else null;
+    const matte_u: ?[3]u32 = if (sm_img != null) if (sh.matte) |mt| .{
+        @intFromFloat(std.math.clamp(mt[0] * 255.0 + 0.5, 0.0, 255.0)),
+        @intFromFloat(std.math.clamp(mt[1] * 255.0 + 0.5, 0.0, 255.0)),
+        @intFromFloat(std.math.clamp(mt[2] * 255.0 + 0.5, 0.0, 255.0)),
+    } else null else null;
     if (c.gs.blend != .normal) return false;
     if (is_mask and c.gs.fill.cs.* == .pattern) return false;
     const r = c.r;
@@ -1058,7 +1397,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
     const dh = dev.h();
     if (dw == 0 or dh == 0 or dw > 16384) return false;
     if (sh.area) |b| {
-        if (b[0] > 4.0 or b[1] > 4.0) return false;
+        if (b[0] > 8.0 or b[1] > 8.0) return false;
     }
 
     const clip_mask: ?*const canvas.Mask = if (c.gs.clip == null and c.gs.clip_pend == null) null else switch (try c.clipMaskFor(dev)) {
@@ -1115,8 +1454,8 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
     const use_par = dw * dh >= (1 << 16) and nb > 1 and parallel.threadCount() > 1;
 
     if (sh.area) |b| {
-        // Caja de media entera (hasta 5 muestras por eje) precalculada en X
-        const XTap = struct { x0: u32, cnt: u8, w: [5]u16 };
+        // Caja de media entera (hasta 9 muestras por eje, cubre factores hasta 8×) precalculada en X
+        const XTap = struct { x0: u32, cnt: u8, w: [9]u16 };
         const xtabs = try gpa.alloc(XTap, dw);
         defer gpa.free(xtabs);
         for (0..dw) |i| {
@@ -1125,9 +1464,9 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             const xs = boxSpan(uc, b[0], wf);
             const x0_i: usize = @intFromFloat(std.math.clamp(xs[0], 0.0, max_xi));
             const x1_i: usize = @min(img.w, @as(usize, @intFromFloat(std.math.clamp(@ceil(xs[1]), 0.0, wf))));
-            const cnt: usize = @min(@as(usize, 5), @max(@as(usize, 1), x1_i -| x0_i));
+            const cnt: usize = @min(@as(usize, 9), @max(@as(usize, 1), x1_i -| x0_i));
             const span = xs[1] - xs[0];
-            var ws: [5]u16 = .{ 0, 0, 0, 0, 0 };
+            var ws: [9]u16 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
             var sum_w: u32 = 0;
             for (0..cnt) |k| {
                 const fx: f64 = @floatFromInt(x0_i + k);
@@ -1151,6 +1490,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
         const AreaJob = struct {
             img: *const Reduced,
             alpha: ?*const Reduced,
+            matte_u: ?[3]u32,
             clip_mask: ?*const canvas.Mask,
             dst_data: []u8,
             dst_y0: i32,
@@ -1188,11 +1528,11 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                     const ys = boxSpan(v_norm * j.hf, j.by, j.hf);
                     const y0: usize = @intFromFloat(std.math.clamp(ys[0], 0.0, j.max_yi));
                     const y1: usize = @min(j.img.h, @as(usize, @intFromFloat(std.math.clamp(@ceil(ys[1]), 0.0, j.hf))));
-                    const ycnt: usize = @min(@as(usize, 5), @max(@as(usize, 1), y1 -| y0));
+                    const ycnt: usize = @min(@as(usize, 9), @max(@as(usize, 1), y1 -| y0));
                     const yspan = ys[1] - ys[0];
-                    var yrows: [5][]const u8 = undefined;
-                    var arows: [5][]const u8 = undefined;
-                    var yw: [5]u32 = .{ 0, 0, 0, 0, 0 };
+                    var yrows: [9][]const u8 = undefined;
+                    var arows: [9][]const u8 = undefined;
+                    var yw: [9]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
                     var ysum: u32 = 0;
                     for (0..ycnt) |k| {
                         yrows[k] = j.img.px[(y0 + k) * stride ..][0..stride];
@@ -1318,7 +1658,10 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                             var pv: V4 = (sum + @as(V4, @splat(32768))) >> @as(@Vector(4, u5), @splat(16));
                             const dp = drow[dx * 4 ..][0..4];
                             if (j.alpha != null) {
-                                var pa: u32 = (asum + 32768) >> 16;
+                                const pa_raw: u32 = (asum + 32768) >> 16;
+                                if (pa_raw == 0) continue;
+                                if (j.matte_u) |mt| pv = unmatteRGB(pv, pa_raw, mt);
+                                var pa: u32 = pa_raw;
                                 if (!row_full or cx < 256) {
                                     const ef = (row_cov * cx + 128) >> 8;
                                     pa = (pa * ef + 128) >> 8;
@@ -1370,6 +1713,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
         const job = AreaJob{
             .img = img,
             .alpha = sm_img,
+            .matte_u = matte_u,
             .clip_mask = clip_mask,
             .dst_data = c.dst.data,
             .dst_y0 = c.dst.r.y0,
@@ -1404,6 +1748,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
         const NearJob = struct {
             img: *const Reduced,
             alpha: ?*const Reduced,
+            matte_u: ?[3]u32,
             clip_mask: ?*const canvas.Mask,
             dst_data: []u8,
             dst_y0: i32,
@@ -1474,8 +1819,11 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                             const sp = srow[xi * 4 ..][0..4];
                             const dp = drow[dx * 4 ..][0..4];
                             if (arow) |ar| {
-                                var pa: u32 = ar[xi * 4 + 3];
-                                if (pa == 0) continue;
+                                const pa_raw: u32 = ar[xi * 4 + 3];
+                                if (pa_raw == 0) continue;
+                                var pv_u: V4 = @as(@Vector(4, u8), sp.*);
+                                if (j.matte_u) |mt| pv_u = unmatteRGB(pv_u, pa_raw, mt);
+                                var pa: u32 = pa_raw;
                                 if (!row_full or cx < 256) {
                                     const ef = (row_cov * cx + 128) >> 8;
                                     pa = (pa * ef + 128) >> 8;
@@ -1483,11 +1831,11 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                                 if (cm_u < 255) pa = (pa * cm_u + 127) / 255;
                                 if (pa == 0) continue;
                                 if (pa >= 255) {
-                                    dp.* = .{ sp[0], sp[1], sp[2], 255 };
+                                    dp.* = .{ @intCast(pv_u[0]), @intCast(pv_u[1]), @intCast(pv_u[2]), 255 };
                                     continue;
                                 }
                                 const inv_a: u32 = 255 - pa;
-                                const sv = V4{ sp[0], sp[1], sp[2], 255 };
+                                const sv = V4{ pv_u[0], pv_u[1], pv_u[2], 255 };
                                 const dv: V4 = @as(@Vector(4, u8), dp.*);
                                 const res = sv * @as(V4, @splat(pa)) + dv * @as(V4, @splat(inv_a)) + @as(V4, @splat(128));
                                 dp.* = @as(@Vector(4, u8), @intCast((res + (res >> @as(@Vector(4, u5), @splat(8)))) >> @as(@Vector(4, u5), @splat(8))));
@@ -1528,6 +1876,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
         const job = NearJob{
             .img = img,
             .alpha = sm_img,
+            .matte_u = matte_u,
             .clip_mask = clip_mask,
             .dst_data = c.dst.data,
             .dst_y0 = c.dst.r.y0,
@@ -1565,6 +1914,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
     const BilinJob = struct {
         img: *const Reduced,
         alpha: ?*const Reduced,
+        matte_u: ?[3]u32,
         clip_mask: ?*const canvas.Mask,
         dst_data: []u8,
         dst_y0: i32,
@@ -1662,7 +2012,10 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                             const omx: u32 = 256 - wx;
                             const atop = @as(u32, ar0[bt.x0 * 4 + 3]) * omx + @as(u32, ar0[bt.x1 * 4 + 3]) * wx;
                             const abot = @as(u32, ar1[bt.x0 * 4 + 3]) * omx + @as(u32, ar1[bt.x1 * 4 + 3]) * wx;
-                            var pa: u32 = (atop * omy + abot * wy + 32768) >> 16;
+                            const pa_raw: u32 = (atop * omy + abot * wy + 32768) >> 16;
+                            if (pa_raw == 0) continue;
+                            if (j.matte_u) |mt| pv = unmatteRGB(pv, pa_raw, mt);
+                            var pa: u32 = pa_raw;
                             if (!row_full or cx < 256) {
                                 const ef = (row_cov * cx + 128) >> 8;
                                 pa = (pa * ef + 128) >> 8;
@@ -1714,6 +2067,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
     const job = BilinJob{
         .img = img,
         .alpha = sm_img,
+        .matte_u = matte_u,
         .clip_mask = clip_mask,
         .dst_data = c.dst.data,
         .dst_y0 = c.dst.r.y0,

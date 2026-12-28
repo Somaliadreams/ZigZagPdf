@@ -70,37 +70,56 @@ pub const GlyphCache = struct {
     };
 
     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
+    slabs: std.ArrayListUnmanaged([]u8) = .empty,
+    cur: []u8 = &.{},
+    pos: usize = 0,
     bytes: usize = 0,
     pin_depth: u32 = 0,
     edges: raster.Edges = .{},
 
     pub fn clear(gc: *GlyphCache, gpa: Allocator) void {
-        var it = gc.map.valueIterator();
-        while (it.next()) |e| if (e.data.len > 0) gpa.free(e.data);
+        for (gc.slabs.items) |s| gpa.free(s);
+        gc.slabs.clearRetainingCapacity();
+        gc.cur = &.{};
+        gc.pos = 0;
         gc.map.clearRetainingCapacity();
         gc.bytes = 0;
     }
 
     pub fn deinit(gc: *GlyphCache, gpa: Allocator) void {
         gc.clear(gpa);
+        gc.slabs.deinit(gpa);
         gc.map.deinit(gpa);
         gc.edges.deinit(gpa);
     }
 
-    fn put(gc: *GlyphCache, gpa: Allocator, key: Key, entry: Entry) ?*const Entry {
-        if (entry.data.len > MAX_BYTES) return null;
-        if (gc.bytes + entry.data.len > MAX_BYTES) {
-            // No vaciar mientras un blitGlyphAlpha externo mantiene punteros en la caché
+    fn allocData(gc: *GlyphCache, gpa: Allocator, n: usize) ?[]u8 {
+        if (n > MAX_BYTES) return null;
+        if (gc.bytes + n > MAX_BYTES) {
             if (gc.pin_depth > 0) return null;
             gc.clear(gpa);
         }
+        if (gc.cur.len - gc.pos < n) {
+            const sz = @max(@as(usize, 64 << 10), n);
+            const slab = gpa.alloc(u8, sz) catch return null;
+            gc.slabs.append(gpa, slab) catch {
+                gpa.free(slab);
+                return null;
+            };
+            gc.cur = slab;
+            gc.pos = 0;
+        }
+        const slice = gc.cur[gc.pos..][0..n];
+        gc.pos += n;
+        return slice;
+    }
+
+    fn put(gc: *GlyphCache, gpa: Allocator, key: Key, entry: Entry) ?*const Entry {
+        if (entry.data.len > MAX_BYTES) return null;
         const res = gc.map.getOrPut(gpa, key) catch return null;
         if (res.found_existing) {
             if (gc.pin_depth > 0) return null;
-            if (res.value_ptr.data.len > 0) {
-                gc.bytes -= res.value_ptr.data.len;
-                gpa.free(res.value_ptr.data);
-            }
+            gc.bytes -|= res.value_ptr.data.len;
         }
         res.value_ptr.* = entry;
         gc.bytes += entry.data.len;
@@ -1412,12 +1431,11 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
     if (!std.math.isFinite(a_f) or !std.math.isFinite(b_f) or !std.math.isFinite(c_f) or !std.math.isFinite(d_f)) return null;
     if (@abs(a_f) > 1e8 or @abs(b_f) > 1e8 or @abs(c_f) > 1e8 or @abs(d_f) > 1e8) return null;
     // Fases subpíxel adaptativas solo en lienzos ampliados (> 1600 px, p. ej. 4000 px):
-    // - em >= 40 px en zoom: 1×1 (8× menos misses en caché)
-    // - em 24..40 px en zoom: 2×2
-    // - lienzos normales (<= 1600 px) o glifos pequeños: 8×8 (precisión subpíxel completa)
+    // - em >= 28 px en zoom: 1×1, em >= 14 px: 2×2, resto en zoom: 4×4
+    // - lienzos normales (<= 1600 px): 8×8 (precisión subpíxel completa)
     const em = @sqrt(@abs(mat2x2[0] * mat2x2[3] - mat2x2[1] * mat2x2[2]));
-    const nx: i64 = if (big_canvas and em >= 40.0) 1 else if (big_canvas and em >= 24.0) 2 else 8;
-    const ny: i64 = if (big_canvas and em >= 40.0) 1 else if (big_canvas and em >= 24.0) 2 else 8;
+    const nx: i64 = if (big_canvas and em >= 28.0) 1 else if (big_canvas and em >= 14.0) 2 else if (big_canvas) 4 else 8;
+    const ny: i64 = if (big_canvas and em >= 28.0) 1 else if (big_canvas and em >= 14.0) 2 else if (big_canvas) 4 else 8;
     const nxf: f64 = @floatFromInt(nx);
     const nyf: f64 = @floatFromInt(ny);
     const rx = @floor(e_x * nxf + 0.5);
@@ -1430,8 +1448,8 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
     const qx: u8 = @intCast(@mod(ixi, nx));
     const qy: u8 = @intCast(@mod(iyi, ny));
     // Normalizar a rejilla común (qx en 1/8, qy en 1/8) para que el bitfield no colisione
-    const qx8: u8 = if (nx == 1) 0 else if (nx == 2) qx * 4 else qx;
-    const qy8: u8 = if (ny == 1) 0 else if (ny == 2) qy * 4 else qy;
+    const qx8: u8 = if (nx == 1) 0 else if (nx == 2) qx * 4 else if (nx == 4) qx * 2 else qx;
+    const qy8: u8 = if (ny == 1) 0 else if (ny == 2) qy * 4 else if (ny == 4) qy * 2 else qy;
     return .{
         .key = .{
             .font = font_ptr,
@@ -1488,14 +1506,12 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
         const bw = bb.w();
         const bh = bb.h();
         if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM) return false;
-        const data = try r.gpa.alloc(u8, bw * bh);
+        const data = gc.allocData(r.gpa, bw * bh) orelse return false;
         @memset(data, 0);
         var mask = canvas.Mask{ .r = bb, .data = data, .outside = 0 };
         const msink = canvas.MaskSink{ .m = &mask };
-        raster.fill(r.gpa, &gc.edges, .nonzero, .normal, bb, &msink) catch |err| {
-            r.gpa.free(data);
-            return err;
-        };
+        var sfa = std.heap.stackFallback(8192, r.gpa);
+        try raster.fill(sfa.get(), &gc.edges, .nonzero, .normal, bb, &msink);
         const ent = GlyphCache.Entry{
             .ox = bb.x0,
             .oy = bb.y0,
@@ -1503,10 +1519,7 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
             .h = @intCast(bh),
             .data = data,
         };
-        if (gc.put(r.gpa, kinfo.key, ent) == null) {
-            r.gpa.free(data);
-            return false;
-        }
+        if (gc.put(r.gpa, kinfo.key, ent) == null) return false;
         break :blk ent;
     };
     if (entry.w == 0 or entry.h == 0) return true;
@@ -1532,14 +1545,12 @@ fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo
         const bw = bb.w();
         const bh = bb.h();
         if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM) return false;
-        const data = try r.gpa.alloc(u8, bw * bh);
+        const data = gc.allocData(r.gpa, bw * bh) orelse return false;
         @memset(data, 0);
         var mask = canvas.Mask{ .r = bb, .data = data, .outside = 0 };
         const msink = canvas.MaskSink{ .m = &mask };
-        raster.fill(r.gpa, &gc.edges, .nonzero, .normal, bb, &msink) catch |err| {
-            r.gpa.free(data);
-            return err;
-        };
+        var sfa = std.heap.stackFallback(8192, r.gpa);
+        try raster.fill(sfa.get(), &gc.edges, .nonzero, .normal, bb, &msink);
         const ent = GlyphCache.Entry{
             .ox = bb.x0,
             .oy = bb.y0,
@@ -1547,10 +1558,7 @@ fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo
             .h = @intCast(bh),
             .data = data,
         };
-        if (gc.put(r.gpa, kinfo.key, ent) == null) {
-            r.gpa.free(data);
-            return false;
-        }
+        if (gc.put(r.gpa, kinfo.key, ent) == null) return false;
         break :blk ent;
     };
     if (entry.w == 0 or entry.h == 0) return true;
@@ -2043,7 +2051,7 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
                 sub.t3_depth = 1;
                 try sub.runCached(info.content);
                 sub.flushSplats();
-                const data = try r.gpa.alloc(u8, bw * bh);
+                const data = gc.allocData(r.gpa, bw * bh) orelse break :blk null;
                 for (0..bw * bh) |pi| data[pi] = pix.data[pi * 4 + 3];
                 const ent = GlyphCache.Entry{
                     .ox = bb.x0,
@@ -2052,10 +2060,7 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
                     .h = @intCast(bh),
                     .data = data,
                 };
-                if (gc.put(r.gpa, kinfo.key, ent) == null) {
-                    r.gpa.free(data);
-                    break :blk null;
-                }
+                if (gc.put(r.gpa, kinfo.key, ent) == null) break :blk null;
                 break :blk ent;
             };
             if (entry_opt) |entry| {

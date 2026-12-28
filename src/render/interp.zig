@@ -4229,6 +4229,7 @@ pub const Renderer = struct {
             return true;
         }
         if (r.splat_dst == null) return false;
+        if (dot != null and r.sq.fills.items.len > 0) r.flushSplats();
         // (sitio para todo antes de empezar: a medias no se podría deshacer)
         r.sq.cols.ensureUnusedCapacity(r.gpa, cols.len) catch return false;
         r.sq.q.ensureUnusedCapacity(r.gpa, @min(q_in.len, SPLAT_MAX)) catch return false;
@@ -4269,6 +4270,7 @@ pub const Renderer = struct {
 
     pub fn queueSplatDirectEx(r: *Renderer, x: i32, y: i32, a: [4]f32, rgb: [3]f32, is_dot_sub: bool) void {
         if (r.splat_dst == null) return;
+        if (r.sq.fills.items.len > 0) r.flushSplats();
         r.splat_use_hi = true;
         const b = &r.sq;
         const n0 = b.cols.items.len;
@@ -10686,6 +10688,11 @@ pub const Ctx = struct {
         return std.mem.indexOf(u8, content, "Do") != null;
     }
 
+    fn hasTwoDo(content: []const u8) bool {
+        const p = std.mem.indexOf(u8, content, "Do") orelse return false;
+        return std.mem.indexOfPos(u8, content, p + 2, "Do") != null;
+    }
+
     /// ¿El dibujo del formulario `s` es independiente de la caché de grupos? Lo es si en su
     /// árbol no hay grupos de transparencia (que se dibujan directos o con textura según
     /// cuántas veces se hayan pedido) ni nada que pueda llegar a ellos: fuentes (Type3),
@@ -10799,10 +10806,11 @@ pub const Ctx = struct {
                 // (escala de dispositivo: dentro de otra textura el lienzo ya va sobremuestreado)
                 const big_user = @max(1e-6, @max(bbox.x1 - bbox.x0, bbox.y1 - bbox.y0));
                 const big_dev = @max(1e-6, big_user * sc / r.os);
-                // Grupos aislados con mezclas internas y sub-objetos (árboles de transparencia
-                // anidada): sobremuestrear hasta 4x (tope 4096 px, solo en lienzos <= 1100 px)
-                // y cachear desde el primer uso para evitar la no linealidad de mezclas a 1x.
-                const is_blend_nest = isolated and hasDo(content) and needsBackdrop(r, s, res, 0);
+                // Grupos aislados compactos con mezclas internas y sub-objetos repetidos (árboles
+                // recursivos de transparencia anidada): sobremuestrear hasta 4x (tope 4096 px,
+                // solo en lienzos <= 1100 px) y cachear desde el primer uso. Evita construir
+                // texturas 4x gigantes para formularios grandes de un solo uso (p. ej. PDF incrustado).
+                const is_blend_nest = isolated and content.len <= 16384 and hasTwoDo(content) and needsBackdrop(r, s, res, 0);
                 const max_os_dev: f64 = if (is_blend_nest) 1100.0 else 512.0;
                 const os_max: f64 = if (is_blend_nest) 4096.0 else TEX_OS_MAX;
                 const q_base = quantScale(sc / r.os);
