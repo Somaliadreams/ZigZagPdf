@@ -2354,6 +2354,7 @@ fn thinStrokeSparse(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev:
 pub inline fn clipSegT(ax: f64, ay: f64, bx: f64, by: f64, x0: f64, y0: f64, x1: f64, y1: f64) ?[2]f64 {
     const dx = bx - ax;
     const dy = by - ay;
+    if (!std.math.isFinite(dx) or !std.math.isFinite(dy)) return null;
     var t0: f64 = 0.0;
     var t1: f64 = 1.0;
     const checks = [4][2]f64{
@@ -2365,10 +2366,12 @@ pub inline fn clipSegT(ax: f64, ay: f64, bx: f64, by: f64, x0: f64, y0: f64, x1:
     inline for (checks) |ch| {
         const p = ch[0];
         const q = ch[1];
+        if (!std.math.isFinite(q)) return null;
         if (p == 0.0) {
             if (q < 0.0) return null;
         } else {
             const r = q / p;
+            if (!std.math.isFinite(r)) return null;
             if (p < 0.0) {
                 if (r > t1) return null;
                 if (r > t0) t0 = r;
@@ -2378,8 +2381,8 @@ pub inline fn clipSegT(ax: f64, ay: f64, bx: f64, by: f64, x0: f64, y0: f64, x1:
             }
         }
     }
-    if (t1 < t0) return null;
-    return .{ t0, t1 };
+    if (!std.math.isFinite(t0) or !std.math.isFinite(t1) or t1 < t0) return null;
+    return .{ std.math.clamp(t0, 0.0, 1.0), std.math.clamp(t1, 0.0, 1.0) };
 }
 
 /// Recorta un segmento (ax,ay)-(bx,by) al rectángulo [x0,x1]×[y0,y1] (Liang-Barsky).
@@ -3024,4 +3027,7 @@ test "raster: clipSegBox recorta segmentos lejanos a la caja visible" {
     try std.testing.expectApproxEqAbs(@as(f64, 50.0), cl[3], 1e-6);
     // Segmento completamente fuera
     try std.testing.expect(clipSegBox(-1e7, 200, 1e7, 200, 0, 0, 100, 100) == null);
+    // Coordenadas extremas que provocan dx = inf no deben devolver NaN
+    try std.testing.expect(clipSegT(-1e308, 50, 1e308, 50, 0, 0, 100, 100) == null);
+    try std.testing.expect(clipSegT(std.math.nan(f64), 50, 10, 50, 0, 0, 100, 100) == null);
 }

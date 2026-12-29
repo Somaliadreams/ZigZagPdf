@@ -39,4 +39,5 @@ test {
     _ = function;
     _ = render;
     _ = recorte;
+    _ = @import("render/predefined_cmap.zig");
 }

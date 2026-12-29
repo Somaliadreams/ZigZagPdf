@@ -94,9 +94,9 @@ pub fn verticalName(n: []const u8) bool {
     return std.mem.endsWith(u8, n, "-V") or std.mem.eql(u8, n, "V");
 }
 
-/// Modo de escritura de un CMap incrustado: el de su diccionario o, si no lo da, el de
-/// `/WMode n def` en el propio programa (`data`, ya descomprimido) o el del CMap base.
-pub fn wmodeOf(doc: *Doc, dict: syn.Dict, data: []const u8) bool {
+/// Devuelve el `/WMode` explícito de un CMap (`true` = vertical, `false` = horizontal),
+/// o `null` si ni el diccionario ni el flujo declaran `/WMode`.
+pub fn explicitWMode(doc: *Doc, dict: syn.Dict, data: []const u8) ?bool {
     if (doc.getDictKey(dict, "WMode").asInt()) |v| return v == 1;
     var i: usize = 0;
     while (std.mem.indexOfPos(u8, data, i, "/WMode")) |k| {
@@ -105,5 +105,12 @@ pub fn wmodeOf(doc: *Doc, dict: syn.Dict, data: []const u8) bool {
         while (j < data.len and syn.isWs(data[j])) j += 1;
         if (j > i and j < data.len and (data[j] == '0' or data[j] == '1') and (j + 1 == data.len or syn.isWs(data[j + 1]))) return data[j] == '1';
     }
+    return null;
+}
+
+/// Modo de escritura de un CMap incrustado: el de su diccionario o, si no lo da, el de
+/// `/WMode n def` en el propio programa (`data`, ya descomprimido) o el del CMap base.
+pub fn wmodeOf(doc: *Doc, dict: syn.Dict, data: []const u8) bool {
+    if (explicitWMode(doc, dict, data)) |v| return v;
     return if (doc.getDictKey(dict, "UseCMap").getName()) |n| verticalName(n) else false;
 }

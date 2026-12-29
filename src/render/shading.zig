@@ -106,6 +106,7 @@ pub const Shading = struct {
         const t0 = sh.domain[0];
         const t1 = sh.domain[1];
         var u = if (t1 != t0) (t - t0) / (t1 - t0) else 0;
+        if (!std.math.isFinite(u)) u = 0;
         u = std.math.clamp(u, 0, 1);
         const fi = u * (LUT_N - 1);
         const i: usize = @intFromFloat(@floor(fi));
@@ -195,7 +196,9 @@ pub fn load(r: *interp.Renderer, o_in: Obj) !*Shading {
                 sh.domain = .{ 0, 1, 0, 1 };
                 // el dominio de t lo da Decode[4..6]
                 var dec: [6]f64 = undefined;
-                if (readNums(doc, d.get("Decode") orelse .null, &dec) >= 6) {
+                if (readNums(doc, d.get("Decode") orelse .null, &dec) >= 6 and
+                    std.math.isFinite(dec[4]) and std.math.isFinite(dec[5]))
+                {
                     sh.domain[0] = dec[4];
                     sh.domain[1] = dec[5];
                 }

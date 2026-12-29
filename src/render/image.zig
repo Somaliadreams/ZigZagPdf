@@ -1244,17 +1244,29 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         }
     }
 
-    // ISO 32000-1 §10.6.5: una imagen más fina que un píxel de dispositivo pinta todo píxel que toca.
+    // ISO 32000-1 §10.6.5: una imagen más fina que un píxel de dispositivo garantiza cobertura
+    // completa en el píxel que contiene su centro, evitando engrosar 2 píxeles por roces mínimos.
     const thin_x = @abs(ctm.a) < 1.0;
     const thin_y = @abs(ctm.d) < 1.0;
+    const mid_x = (rx0 + rx1) * 0.5;
+    const mid_y = (ry0 + ry1) * 0.5;
+    const thin_cx: ?i32 = if (thin_x and std.math.isFinite(mid_x) and mid_x >= @as(f64, @floatFromInt(dev.x0)) and mid_x < @as(f64, @floatFromInt(dev.x1)))
+        @intFromFloat(@floor(mid_x))
+    else
+        null;
+    const thin_cy: ?i32 = if (thin_y and std.math.isFinite(mid_y) and mid_y >= @as(f64, @floatFromInt(dev.y0)) and mid_y < @as(f64, @floatFromInt(dev.y1)))
+        @intFromFloat(@floor(mid_y))
+    else
+        null;
 
     const gpa = r.gpa;
     const cov_x = try gpa.alloc(u16, dw);
     defer gpa.free(cov_x);
     for (0..dw) |i| {
-        const xf: f64 = @floatFromInt(dev.x0 + @as(i32, @intCast(i)));
+        const px_i = dev.x0 + @as(i32, @intCast(i));
+        const xf: f64 = @floatFromInt(px_i);
         const cx = std.math.clamp(@min(rx1, xf + 1.0) - @max(rx0, xf), 0.0, 1.0);
-        cov_x[i] = if (thin_x and cx > 1e-6) 256 else @intFromFloat(cx * 256.0 + 0.5);
+        cov_x[i] = if (thin_cx != null and px_i == thin_cx.? and cx > 0.0) 256 else @intFromFloat(cx * 256.0 + 0.5);
     }
 
     const XTap = struct { x0: u32, cnt: u8, w: [5]u16 };
@@ -1273,12 +1285,14 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
             const span = xs[1] - xs[0];
             var ws: [5]u16 = .{ 0, 0, 0, 0, 0 };
             var sum_w: u32 = 0;
-            for (0..cnt) |k| {
-                const fx: f64 = @floatFromInt(x0_i + k);
-                const wf_k = @max(0.0, @min(xs[1], fx + 1.0) - @max(xs[0], fx));
-                const q: u16 = @intFromFloat(std.math.clamp(wf_k / span * 256.0 + 0.5, 0.0, 256.0));
-                ws[k] = q;
-                sum_w += q;
+            if (span > 0.0) {
+                for (0..cnt) |k| {
+                    const fx: f64 = @floatFromInt(x0_i + k);
+                    const wf_k = @max(0.0, @min(xs[1], fx + 1.0) - @max(xs[0], fx));
+                    const q: u16 = @intFromFloat(std.math.clamp(wf_k / span * 256.0 + 0.5, 0.0, 256.0));
+                    ws[k] = q;
+                    sum_w += q;
+                }
             }
             if (sum_w == 0) {
                 ws[0] = 256;
@@ -1322,7 +1336,7 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         inv: Matrix,
         ry0: f64,
         ry1: f64,
-        thin_y: bool,
+        thin_cy: ?i32,
         cov_x: []const u16,
         xtabs: []const XTap,
 
@@ -1341,7 +1355,7 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
                 const y = j.dev.y0 + @as(i32, @intCast(yi));
                 const yf: f64 = @floatFromInt(y);
                 const cy_f = std.math.clamp(@min(j.ry1, yf + 1.0) - @max(j.ry0, yf), 0.0, 1.0);
-                const cov_y: u32 = if (j.thin_y and cy_f > 1e-6) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
+                const cov_y: u32 = if (j.thin_cy != null and y == j.thin_cy.? and cy_f > 0.0) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
                 if (cov_y == 0) continue;
                 const row_full = cov_y == 256;
                 const py = yf + 0.5;
@@ -1358,11 +1372,15 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
                     var ysum: u32 = 0;
                     for (0..ycnt) |k| {
                         yrows[k] = j.bits[(y0 + k) * j.row_bytes ..][0..j.row_bytes];
-                        const fy: f64 = @floatFromInt(y0 + k);
-                        const wf_k = @max(0.0, @min(ys[1], fy + 1.0) - @max(ys[0], fy));
-                        const q: u32 = @intFromFloat(std.math.clamp(wf_k / yspan * 256.0 + 0.5, 0.0, 256.0));
-                        yw[k] = q;
-                        ysum += q;
+                        if (yspan > 0.0) {
+                            const fy: f64 = @floatFromInt(y0 + k);
+                            const wf_k = @max(0.0, @min(ys[1], fy + 1.0) - @max(ys[0], fy));
+                            const q: u32 = @intFromFloat(std.math.clamp(wf_k / yspan * 256.0 + 0.5, 0.0, 256.0));
+                            yw[k] = q;
+                            ysum += q;
+                        } else {
+                            yw[k] = 0;
+                        }
                     }
                     if (ysum == 0) {
                         yw[0] = 256;
@@ -1476,7 +1494,7 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         .inv = inv,
         .ry0 = ry0,
         .ry1 = ry1,
-        .thin_y = thin_y,
+        .thin_cy = thin_cy,
         .cov_x = cov_x,
         .xtabs = xtabs,
     };
@@ -1562,17 +1580,29 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
     const sb_u: u32 = if (sh.stencil) |sc| @intFromFloat(std.math.clamp(sc[2] * 255.0 + 0.5, 0.0, 255.0)) else 0;
     const solid_px = [4]u8{ @intCast(sr_u), @intCast(sg_u), @intCast(sb_u), 255 };
 
-    // ISO 32000-1 §10.6.5: una imagen más fina que un píxel de dispositivo pinta todo píxel que toca.
+    // ISO 32000-1 §10.6.5: una imagen más fina que un píxel de dispositivo garantiza cobertura
+    // completa en el píxel que contiene su centro, evitando engrosar 2 píxeles por roces mínimos.
     const thin_x = @abs(ctm.a) < 1.0;
     const thin_y = @abs(ctm.d) < 1.0;
+    const mid_x = (rx0 + rx1) * 0.5;
+    const mid_y = (ry0 + ry1) * 0.5;
+    const thin_cx: ?i32 = if (thin_x and std.math.isFinite(mid_x) and mid_x >= @as(f64, @floatFromInt(dev.x0)) and mid_x < @as(f64, @floatFromInt(dev.x1)))
+        @intFromFloat(@floor(mid_x))
+    else
+        null;
+    const thin_cy: ?i32 = if (thin_y and std.math.isFinite(mid_y) and mid_y >= @as(f64, @floatFromInt(dev.y0)) and mid_y < @as(f64, @floatFromInt(dev.y1)))
+        @intFromFloat(@floor(mid_y))
+    else
+        null;
 
     const gpa = r.gpa;
     const cov_x = try gpa.alloc(u16, dw);
     defer gpa.free(cov_x);
     for (0..dw) |i| {
-        const xf: f64 = @floatFromInt(dev.x0 + @as(i32, @intCast(i)));
+        const px_i = dev.x0 + @as(i32, @intCast(i));
+        const xf: f64 = @floatFromInt(px_i);
         const cx = std.math.clamp(@min(rx1, xf + 1.0) - @max(rx0, xf), 0.0, 1.0);
-        cov_x[i] = if (thin_x and cx > 1e-6) 256 else @intFromFloat(cx * 256.0 + 0.5);
+        cov_x[i] = if (thin_cx != null and px_i == thin_cx.? and cx > 0.0) 256 else @intFromFloat(cx * 256.0 + 0.5);
     }
 
     const wf, const hf = img.size();
@@ -1605,12 +1635,14 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             const span = xs[1] - xs[0];
             var ws: [9]u16 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
             var sum_w: u32 = 0;
-            for (0..cnt) |k| {
-                const fx: f64 = @floatFromInt(x0_i + k);
-                const wf_k = @max(0.0, @min(xs[1], fx + 1.0) - @max(xs[0], fx));
-                const q: u16 = @intFromFloat(std.math.clamp(wf_k / span * 256.0 + 0.5, 0.0, 256.0));
-                ws[k] = q;
-                sum_w += q;
+            if (span > 0.0) {
+                for (0..cnt) |k| {
+                    const fx: f64 = @floatFromInt(x0_i + k);
+                    const wf_k = @max(0.0, @min(xs[1], fx + 1.0) - @max(xs[0], fx));
+                    const q: u16 = @intFromFloat(std.math.clamp(wf_k / span * 256.0 + 0.5, 0.0, 256.0));
+                    ws[k] = q;
+                    sum_w += q;
+                }
             }
             if (sum_w == 0) {
                 ws[0] = 256;
@@ -1640,7 +1672,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             by: f64,
             ry0: f64,
             ry1: f64,
-            thin_y: bool,
+            thin_cy: ?i32,
             ca_u: u32,
             is_mask: bool,
             solid_px: [4]u8,
@@ -1656,7 +1688,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                     const y = j.dev.y0 + @as(i32, @intCast(yi));
                     const yf: f64 = @floatFromInt(y);
                     const cy_f = std.math.clamp(@min(j.ry1, yf + 1.0) - @max(j.ry0, yf), 0.0, 1.0);
-                    const cov_y: u32 = if (j.thin_y and cy_f > 1e-6) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
+                    const cov_y: u32 = if (j.thin_cy != null and y == j.thin_cy.? and cy_f > 0.0) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
                     if (cov_y == 0) continue;
                     const row_cov: u32 = (cov_y * j.ca_u + 128) >> 8;
                     if (row_cov == 0) continue;
@@ -1675,11 +1707,13 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                     for (0..ycnt) |k| {
                         yrows[k] = j.img.px[(y0 + k) * stride ..][0..stride];
                         if (j.alpha) |al| arows[k] = al.px[(y0 + k) * stride ..][0..stride];
-                        const fy: f64 = @floatFromInt(y0 + k);
-                        const wf_k = @max(0.0, @min(ys[1], fy + 1.0) - @max(ys[0], fy));
-                        const q: u32 = @intFromFloat(std.math.clamp(wf_k / yspan * 256.0 + 0.5, 0.0, 256.0));
-                        yw[k] = q;
-                        ysum += q;
+                        if (yspan > 0.0) {
+                            const fy: f64 = @floatFromInt(y0 + k);
+                            const wf_k = @max(0.0, @min(ys[1], fy + 1.0) - @max(ys[0], fy));
+                            const q: u32 = @intFromFloat(std.math.clamp(wf_k / yspan * 256.0 + 0.5, 0.0, 256.0));
+                            yw[k] = q;
+                            ysum += q;
+                        }
                     }
                     if (ysum == 0) {
                         yw[0] = 256;
@@ -1864,7 +1898,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             .by = b[1],
             .ry0 = ry0,
             .ry1 = ry1,
-            .thin_y = thin_y,
+            .thin_cy = thin_cy,
             .ca_u = ca_u,
             .is_mask = is_mask,
             .solid_px = solid_px,
@@ -1899,7 +1933,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             max_yi: f64,
             ry0: f64,
             ry1: f64,
-            thin_y: bool,
+            thin_cy: ?i32,
             ca_u: u32,
             is_mask: bool,
             solid_px: [4]u8,
@@ -1915,7 +1949,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                     const y = j.dev.y0 + @as(i32, @intCast(yi));
                     const yf: f64 = @floatFromInt(y);
                     const cy_f = std.math.clamp(@min(j.ry1, yf + 1.0) - @max(j.ry0, yf), 0.0, 1.0);
-                    const cov_y: u32 = if (j.thin_y and cy_f > 1e-6) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
+                    const cov_y: u32 = if (j.thin_cy != null and y == j.thin_cy.? and cy_f > 0.0) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
                     if (cov_y == 0) continue;
                     const row_cov: u32 = (cov_y * j.ca_u + 128) >> 8;
                     if (row_cov == 0) continue;
@@ -2028,7 +2062,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             .max_yi = max_yi,
             .ry0 = ry0,
             .ry1 = ry1,
-            .thin_y = thin_y,
+            .thin_cy = thin_cy,
             .ca_u = ca_u,
             .is_mask = is_mask,
             .solid_px = solid_px,
@@ -2067,7 +2101,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
         max_yi: f64,
         ry0: f64,
         ry1: f64,
-        thin_y: bool,
+        thin_cy: ?i32,
         ca_u: u32,
         is_mask: bool,
         solid_px: [4]u8,
@@ -2083,7 +2117,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                 const y = j.dev.y0 + @as(i32, @intCast(yi));
                 const yf: f64 = @floatFromInt(y);
                 const cy_f = std.math.clamp(@min(j.ry1, yf + 1.0) - @max(j.ry0, yf), 0.0, 1.0);
-                const cov_y: u32 = if (j.thin_y and cy_f > 1e-6) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
+                const cov_y: u32 = if (j.thin_cy != null and y == j.thin_cy.? and cy_f > 0.0) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
                 if (cov_y == 0) continue;
                 const row_cov: u32 = (cov_y * j.ca_u + 128) >> 8;
                 if (row_cov == 0) continue;
@@ -2221,7 +2255,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
         .max_yi = max_yi,
         .ry0 = ry0,
         .ry1 = ry1,
-        .thin_y = thin_y,
+        .thin_cy = thin_cy,
         .ca_u = ca_u,
         .is_mask = is_mask,
         .solid_px = solid_px,

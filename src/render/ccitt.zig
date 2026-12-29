@@ -428,9 +428,11 @@ fn seekEol(br: *BitReader) bool {
 /// Recorre los datos CCITT (sin reservar la imagen) y devuelve cuántos bytes consume el flujo
 /// (para localizar el final real de una imagen en línea `/F /CCF` que contiene `" EI "` dentro).
 pub fn scanEnd(gpa: Allocator, data: []const u8, p: Params) ?usize {
+    const max_scan_columns: u32 = 65536;
+    const max_scan_rows: usize = 65536;
     const cols = p.columns;
-    if (cols == 0 or cols > max_columns) return null;
-    const max_rows: usize = if (p.rows > 0) @as(usize, p.rows) else @min(data.len * 8 + 1, 1 << 20);
+    if (cols == 0 or cols > max_scan_columns) return null;
+    const max_rows: usize = if (p.rows > 0) @min(@as(usize, p.rows), max_scan_rows) else @min(data.len * 8 + 1, max_scan_rows);
     const cap = @as(usize, cols) + 8;
     var ref = gpa.alloc(u32, cap) catch return null;
     defer gpa.free(ref);
@@ -461,8 +463,16 @@ pub fn scanEnd(gpa: Allocator, data: []const u8, p: Params) ?usize {
             }
             if (br.atEnd()) break;
             if (p.k > 0) {
+                // EOL + EOL sin bit de etiqueta, o RTC estándar ITU-T T.4 (EOL+1 repetido).
+                if (eol and br.peek(12) == 1) {
+                    br.skip(12);
+                    break;
+                }
                 two_d = br.bit() == 0;
-                if (eol and skipEol(&br)) break;
+                if (eol and skipEol(&br)) {
+                    if (!br.atEnd()) _ = br.bit();
+                    break;
+                }
             } else if (eol and skipEol(&br)) break;
             if (br.atEnd()) break;
         }
@@ -697,4 +707,39 @@ test "G4: fila más ancha que el tope del filtro de fax" {
     try std.testing.expectEqual(@as(u8, 0xf8), out[2560 * 800 / 8]);
     try std.testing.expect(std.mem.allEqual(u8, out[0 .. 2560 * 800 / 8], 0));
     try std.testing.expect(std.mem.allEqual(u8, out[2560 * 800 / 8 + 1 ..], 0));
+}
+
+test "scanEnd: G3 2-D (K>0) consume RTC completo y rechaza columnas excesivas" {
+    const gpa = std.testing.allocator;
+    // Columnas desmesuradas (DoS) se rechazan sin reservar 8 MiB
+    try std.testing.expectEqual(@as(?usize, null), scanEnd(gpa, "\x00\x01", .{ .k = -1, .columns = 1_000_000, .rows = 1 }));
+
+    // 1 fila 1-D (EOL + tag=1 + blanco 8 = 10011) seguida de RTC (6 × EOL+1) + " EI " basura
+    var bits: std.ArrayList(u8) = .empty;
+    defer bits.deinit(gpa);
+    var n: usize = 0;
+    const put = struct {
+        fn f(g: Allocator, b: *std.ArrayList(u8), k: *usize, len: u4, v: u16) !void {
+            var i: u4 = len;
+            while (i > 0) {
+                i -= 1;
+                if (k.* % 8 == 0) try b.append(g, 0);
+                b.items[k.* / 8] |= @as(u8, @intCast((v >> i) & 1)) << @intCast(7 - k.* % 8);
+                k.* += 1;
+            }
+        }
+    }.f;
+    // EOL + 1 (1D) + 8 blancos (10011)
+    try put(gpa, &bits, &n, 12, 0b000000000001);
+    try put(gpa, &bits, &n, 1, 1);
+    try put(gpa, &bits, &n, 5, 0b10011);
+    // RTC: 6 × (EOL + 1)
+    for (0..6) |_| {
+        try put(gpa, &bits, &n, 12, 0b000000000001);
+        try put(gpa, &bits, &n, 1, 1);
+    }
+    const expected_bytes = (n + 7) / 8;
+    try bits.appendSlice(gpa, " EI extra");
+    const got = scanEnd(gpa, bits.items, .{ .k = 2, .columns = 8, .rows = 0, .end_of_line = true, .end_of_block = true }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(expected_bytes, got);
 }

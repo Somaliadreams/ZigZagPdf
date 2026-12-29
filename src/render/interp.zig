@@ -21,6 +21,7 @@ const function = @import("function.zig");
 const shading = @import("shading.zig");
 const image = @import("image.zig");
 const text = @import("text.zig");
+const predefined_cmap = @import("predefined_cmap.zig");
 const pattern = @import("pattern.zig");
 const recorte = @import("recorte.zig");
 
@@ -1620,6 +1621,8 @@ pub const Renderer = struct {
     fonts_direct: std.ArrayList(*text.Font) = .empty,
     /// caché por puntero de diccionario para fuentes directas (evita re-parsear en cada Tf)
     fonts_direct_map: std.AutoHashMapUnmanaged(usize, ?*text.Font) = .empty,
+    /// caché de CMaps predefinidos ISO 32000-1 Tabla 118 descomprimidos bajo demanda
+    predefined_cmaps: predefined_cmap.Cache = .{},
     /// caché de listas de guiones (/ExtGState /D) por puntero de arreglo (evita repetir allocs en arena)
     dash_cache: std.AutoHashMapUnmanaged(usize, []const f64) = .empty,
     /// presupuesto acumulado de flujos FontFile* descomprimidos en la arena del renderizador
@@ -1935,6 +1938,7 @@ pub const Renderer = struct {
         for (r.fonts_direct.items) |f| f.deinit();
         r.fonts_direct.deinit(r.gpa);
         r.fonts_direct_map.deinit(r.gpa);
+        r.predefined_cmaps.deinit(r.gpa);
         r.dash_cache.deinit(r.gpa);
         r.fonts.deinit(r.gpa);
         r.glyph_cache.deinit(r.gpa);
@@ -5244,6 +5248,10 @@ pub const Renderer = struct {
         }
     }
 
+    pub fn getPredefinedCMap(r: *Renderer, name: []const u8) ?*const predefined_cmap.CMap {
+        return r.predefined_cmaps.get(r.gpa, r.arena(), name);
+    }
+
     pub fn getFont(r: *Renderer, o: Obj) ?*text.Font {
         if (o == .ref) {
             if (r.fonts.get(o.ref.num)) |v| return v;
@@ -6018,6 +6026,11 @@ pub const Ctx = struct {
     tf_font: ?*text.Font = null,
     mc_depth: u32 = 0,
     oc_hide_at: u32 = 0,
+    /// caché de /DefaultGray, /DefaultRGB y /DefaultCMYK de `c.res` (ISO 32000-1 §8.6.5.6)
+    has_default_cs: bool = false,
+    def_gray: ?*const CS = null,
+    def_rgb: ?*const CS = null,
+    def_cmyk: ?*const CS = null,
     /// el contenido es de un grupo de transparencia con /K true (knockout.zig)
     ko: ?*knockout.Ko = null,
 
@@ -6040,6 +6053,14 @@ pub const Ctx = struct {
     }
 
     pub fn init(r: *Renderer, dst: *Pixmap, res: Dict, ctm: Matrix) Ctx {
+        var has_def = false;
+        if (res.entries.len > 0) {
+            if (res.get("ColorSpace")) |o| {
+                if (r.doc.resolve(o).getDict()) |rcs| {
+                    has_def = rcs.get("DefaultGray") != null or rcs.get("DefaultRGB") != null or rcs.get("DefaultCMYK") != null;
+                }
+            }
+        }
         return .{
             .r = r,
             .dst = dst,
@@ -6047,6 +6068,7 @@ pub const Ctx = struct {
             .gs = .{ .ctm = ctm, .clip_box = dst.r },
             .base = ctm,
             .scratch = std.heap.ArenaAllocator.init(r.gpa),
+            .has_default_cs = has_def,
         };
     }
 
@@ -7257,28 +7279,43 @@ pub const Ctx = struct {
     // ------------------------------------------------------------ color
 
     /// ¿Definen los recursos actuales algún espacio por defecto (§8.6.5.6)?
-    pub fn hasDefaultCS(c: *const Ctx) bool {
-        const res_cs = if (c.res.get("ColorSpace")) |o| c.r.doc.resolve(o).getDict() else null;
-        const rcs = res_cs orelse return false;
-        return rcs.get("DefaultGray") != null or rcs.get("DefaultRGB") != null or rcs.get("DefaultCMYK") != null;
+    pub inline fn hasDefaultCS(c: *const Ctx) bool {
+        return c.has_default_cs;
     }
 
     /// Sustituye un espacio de dispositivo directo por /DefaultGray, /DefaultRGB o /DefaultCMYK si
     /// está definido en el diccionario /ColorSpace de los recursos actuales (ISO 32000-1 §8.6.5.6).
-    pub fn defaultCS(c: *Ctx, fallback: *const CS) *const CS {
-        const def_name: []const u8 = if (fallback == &color.gray_cs)
-            "DefaultGray"
+    pub inline fn defaultCS(c: *Ctx, fallback: *const CS) *const CS {
+        if (!c.has_default_cs) return fallback;
+        return c.defaultCSSlow(fallback);
+    }
+
+    fn defaultCSSlow(c: *Ctx, fallback: *const CS) *const CS {
+        const slot: *?*const CS, const def_name: []const u8 = if (fallback == &color.gray_cs)
+            .{ &c.def_gray, "DefaultGray" }
         else if (fallback == &color.rgb_cs)
-            "DefaultRGB"
+            .{ &c.def_rgb, "DefaultRGB" }
         else if (fallback == &color.cmyk_cs)
-            "DefaultCMYK"
+            .{ &c.def_cmyk, "DefaultCMYK" }
         else
             return fallback;
-        const res_cs = if (c.res.get("ColorSpace")) |o| c.r.doc.resolve(o).getDict() else return fallback;
-        const rcs = res_cs orelse return fallback;
-        const def_obj = rcs.get(def_name) orelse return fallback;
+        if (slot.*) |cached| return cached;
+        const res_cs = if (c.res.get("ColorSpace")) |o| c.r.doc.resolve(o).getDict() else null;
+        const rcs = res_cs orelse {
+            slot.* = fallback;
+            return fallback;
+        };
+        const def_obj = rcs.get(def_name) orelse {
+            slot.* = fallback;
+            return fallback;
+        };
         const loaded = c.r.loadColorSpace(def_obj, rcs);
-        return if (loaded.ncomps() == fallback.ncomps()) loaded else fallback;
+        // ISO 32000-1 §8.6.5.6: /Default* no puede ser Pattern ni Indexed, y debe tener el mismo
+        // número de componentes que el espacio de dispositivo al que sustituye.
+        const valid = loaded.* != .pattern and loaded.* != .indexed and loaded.ncomps() == fallback.ncomps();
+        const out = if (valid) loaded else fallback;
+        slot.* = out;
+        return out;
     }
 
     /// Resuelve un espacio de color de nivel superior (p. ej. de una imagen), aplicando §8.6.5.6
@@ -7472,16 +7509,16 @@ pub const Ctx = struct {
                             }
                             r.point_blend_work -|= pb.area();
                         }
-                        if (r.inNestedFanout()) {
+                        if (r.inNestedFanout() and c.gs.fill.cs.* != .pattern) {
                             if (r.nested_px_budget == 0) {
                                 same_clip_fill = false;
                                 break :fill_blk;
                             }
-                            if (r.point_blend and !r.point_in_tex) {
-                                r.nested_px_budget -|= @max(pb.area() / 16, 1);
-                            } else {
-                                r.nested_px_budget -|= pb.area();
-                            }
+                            const ss_div: usize = if (r.point_blend and !r.point_in_tex) 16 else blk: {
+                                const si: usize = @intFromFloat(@max(1.0, r.ss));
+                                break :blk si * si;
+                            };
+                            r.nested_px_budget -|= @max(pb.area() / ss_div, 1);
                         }
                     }
                     if (try c.fillSolidRect(ur, c.gs.ca)) break :fill_blk;
@@ -10007,11 +10044,11 @@ pub const Ctx = struct {
             }
             if (c.r.inNestedFanout()) {
                 if (c.r.nested_px_budget == 0) return;
-                if (c.r.point_blend and !c.r.point_in_tex) {
-                    c.r.nested_px_budget -|= @max(work_px / 16, 1);
-                } else {
-                    c.r.nested_px_budget -|= work_px;
-                }
+                const ss_div: usize = if (c.r.point_blend and !c.r.point_in_tex) 16 else blk: {
+                    const si: usize = @intFromFloat(@max(1.0, c.r.ss));
+                    break :blk si * si;
+                };
+                c.r.nested_px_budget -|= @max(work_px / ss_div, 1);
             }
         }
         // (construido en su sitio: devolverlo por valor copiaba los 8 KB en cada relleno)
@@ -11015,11 +11052,11 @@ pub const Ctx = struct {
             }
             if (c.r.inNestedFanout()) {
                 if (c.r.nested_px_budget == 0) return;
-                if (c.r.point_blend and !c.r.point_in_tex) {
-                    c.r.nested_px_budget -|= @max(region.area() / 16, 1);
-                } else {
-                    c.r.nested_px_budget -|= region.area();
-                }
+                const ss_div: usize = if (c.r.point_blend and !c.r.point_in_tex) 16 else blk: {
+                    const si: usize = @intFromFloat(@max(1.0, c.r.ss));
+                    break :blk si * si;
+                };
+                c.r.nested_px_budget -|= @max(region.area() / ss_div, 1);
             }
         }
         var inst = try shading.Inst.init(c.r, sh, c.gs.ctm, region, false);
@@ -11361,10 +11398,12 @@ pub const Ctx = struct {
                 .fdata = band_f32[0..ntex],
             };
             {
-                var sub = Ctx.init(r, &band_pix, res, m_s);
+                const sub = try r.gpa.create(Ctx);
+                defer r.gpa.destroy(sub);
+                sub.* = Ctx.init(r, &band_pix, res, m_s);
                 defer sub.finish();
                 sub.gs = c.childState();
-                c.resetGroupState(&sub);
+                c.resetGroupState(sub);
                 sub.gs.ctm = m_s;
                 sub.gs.clip_box = band_pix.r;
                 sub.t3_depth = c.t3_depth;
@@ -11650,10 +11689,12 @@ pub const Ctx = struct {
             no_partial_clip and !r.alpha_only and !r.shape_only and c.dst.fdata == null and
             r.rec == null and r.defer_dst == null and r.ss == 1 and !has_iso_blend)
         {
-            var sub = Ctx.init(r, c.dst, res, m);
+            const sub = try r.gpa.create(Ctx);
+            defer r.gpa.destroy(sub);
+            sub.* = Ctx.init(r, c.dst, res, m);
             defer sub.finish();
             sub.gs = c.childState();
-            c.resetGroupState(&sub);
+            c.resetGroupState(sub);
             sub.gs.ctm = m;
             sub.gs.clip_box = dev;
             sub.t3_depth = c.t3_depth;
@@ -11663,7 +11704,7 @@ pub const Ctx = struct {
             if (content_opt) |content| {
                 try sub.runCached(content);
             } else {
-                _ = try r.runStreamedMin(&sub, .{ .stream = s }, 0);
+                _ = try r.runStreamedMin(sub, .{ .stream = s }, 0);
             }
             try sub.onionEnd();
             return;
@@ -11705,11 +11746,13 @@ pub const Ctx = struct {
             defer if (content_opt == null and !is_ko) r.setSplatDst(prev_splat);
             var ko = knockout.Ko{};
             defer ko.deinit(r.gpa);
-            var sub = Ctx.init(r, &gp.pix, res, m);
+            const sub = try r.gpa.create(Ctx);
+            defer r.gpa.destroy(sub);
+            sub.* = Ctx.init(r, &gp.pix, res, m);
             defer sub.finish();
             if (is_ko) sub.ko = &ko;
             sub.gs = c.childState();
-            c.resetGroupState(&sub);
+            c.resetGroupState(sub);
             sub.gs.ctm = m;
             sub.gs.clip_box = dev;
             sub.t3_depth = c.t3_depth;
@@ -11719,7 +11762,7 @@ pub const Ctx = struct {
             if (content_opt) |content| {
                 try sub.runCached(content);
             } else {
-                _ = try r.runStreamedMin(&sub, .{ .stream = s }, 0);
+                _ = try r.runStreamedMin(sub, .{ .stream = s }, 0);
             }
             try sub.onionEnd();
         }
@@ -12364,11 +12407,13 @@ pub const Ctx = struct {
         defer r.os = old_os;
         var ko = knockout.Ko{};
         defer ko.deinit(r.gpa);
-        var sub = Ctx.init(r, &t.pix, res, to_tex);
+        const sub = try r.gpa.create(Ctx);
+        defer r.gpa.destroy(sub);
+        sub.* = Ctx.init(r, &t.pix, res, to_tex);
         defer sub.finish();
         if (is_ko) sub.ko = &ko;
         sub.gs = c.childState();
-        c.resetGroupState(&sub);
+        c.resetGroupState(sub);
         sub.gs.ctm = to_tex;
         sub.gs.clip_box = t.pix.r;
         if (r.point_blend) {
@@ -13478,11 +13523,17 @@ pub const Ctx = struct {
                         cp.encoded_byte_align = doc.getDictKey(dp, "EncodedByteAlign").getBool() orelse false;
                         cp.end_of_block = doc.getDictKey(dp, "EndOfBlock").getBool() orelse true;
                     }
-                    if (ccitt.scanEnd(c.r.gpa, data[pos..scan_end], cp)) |consumed| {
-                        end = @min(pos + consumed, data.len);
-                        c.r.inline_eod_budget -|= consumed;
+                    const col_cap: usize = @as(usize, @min(cp.columns, 65536)) + 8;
+                    const alloc_cost = col_cap * 8;
+                    if (alloc_cost <= c.r.inline_eod_budget) {
+                        if (ccitt.scanEnd(c.r.gpa, data[pos..scan_end], cp)) |consumed| {
+                            end = @min(pos + consumed, data.len);
+                            c.r.inline_eod_budget -|= @max(consumed, alloc_cost);
+                        } else {
+                            c.r.inline_eod_budget -|= @max(scan_end - pos, alloc_cost);
+                        }
                     } else {
-                        c.r.inline_eod_budget -|= scan_end - pos;
+                        c.r.inline_eod_budget = 0;
                     }
                 } else if (std.mem.eql(u8, fnm, "FlateDecode") or std.mem.eql(u8, fnm, "Fl")) {
                     const inflate_m = @import("../inflate.zig");
@@ -13523,28 +13574,34 @@ pub const Ctx = struct {
                     } else |_| {}
                     const consumed_in: usize = st_off + @as(usize, @intCast((inf.bitPos() + 7) / 8));
                     c.r.inline_eod_budget -|= @max(total_out, consumed_in);
+                } else {
+                    c.r.inline_eod_budget -|= scan_end - pos;
                 }
             };
         }
         var ei_after: usize = data.len;
         if (end == data.len) {
+            const fb_lim = @min(data.len, pos +| @max(@as(usize, 4096), c.r.inline_eod_budget));
             var i = pos;
-            while (std.mem.indexOfPos(u8, data, i, "EI")) |k| : (i = k + 1) {
+            while (std.mem.indexOfPos(u8, data[0..fb_lim], i, "EI")) |k| : (i = k + 1) {
                 if ((k == 0 or syn.isWs(data[k - 1])) and (k + 2 == data.len or syn.isWs(data[k + 2]) or syn.isDelim(data[k + 2]))) {
                     end = k;
                     ei_after = k + 2;
                     break;
                 }
             }
+            c.r.inline_eod_budget -|= (if (ei_after < data.len) ei_after else fb_lim) -| pos;
             if (end > pos and syn.isWs(data[end - 1]) and end != data.len) end -= 1;
         } else {
+            const ei_lim = @min(data.len, end +| @max(@as(usize, 4096), c.r.inline_eod_budget));
             var i = end;
-            while (std.mem.indexOfPos(u8, data, i, "EI")) |k| : (i = k + 1) {
+            while (std.mem.indexOfPos(u8, data[0..ei_lim], i, "EI")) |k| : (i = k + 1) {
                 if ((k == end or k == 0 or syn.isWs(data[k - 1]) or syn.isDelim(data[k - 1])) and (k + 2 == data.len or syn.isWs(data[k + 2]) or syn.isDelim(data[k + 2]))) {
                     ei_after = k + 2;
                     break;
                 }
             }
+            if (ei_after == data.len) c.r.inline_eod_budget -|= ei_lim -| end;
         }
         const img = data[pos..@min(end, data.len)];
         lex.pos = @min(ei_after, data.len);
@@ -14530,6 +14587,45 @@ test "interp: RLE de q/Q y /DefaultRGB (ISO 32000 §8.6.5.6)" {
     defer pix.deinit(gpa);
     const off = (8 * 16 + 8) * 4;
     // Debe pintar verde (0, 255, 0) gracias a /DefaultRGB + restauración exacta tras 5000 q
+    try std.testing.expectEqual(@as(u8, 0), pix.data[off]);
+    try std.testing.expectEqual(@as(u8, 255), pix.data[off + 1]);
+    try std.testing.expectEqual(@as(u8, 0), pix.data[off + 2]);
+}
+
+test "interp: 350 grupos de transparencia aislados anidados sin desbordar pila" {
+    const gpa = std.testing.allocator;
+    const N: usize = 350;
+    var pdf: std.ArrayList(u8) = .empty;
+    defer pdf.deinit(gpa);
+    const w = pdf.writer(gpa);
+    try w.print("%PDF-1.4\n" ++
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 16 16] /Contents 4 0 R " ++
+        "/Resources << /XObject << /F0 5 0 R >> >> >> endobj\n" ++
+        "4 0 obj << /Length 7 >> stream\n/F0 Do\nendstream endobj\n", .{});
+    // Cadena de N grupos aislados anidados: F0 -> F1 -> ... -> F{N-1}
+    for (0..N) |i| {
+        const obj_id = 5 + i;
+        if (i + 1 < N) {
+            try w.print("{d} 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 16 16] " ++
+                "/Group << /S /Transparency /I true >> " ++
+                "/Resources << /XObject << /F {d} 0 R >> >> /Length 6 >> stream\n/F Do\nendstream endobj\n", .{ obj_id, obj_id + 1 });
+        } else {
+            try w.print("{d} 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 16 16] " ++
+                "/Group << /S /Transparency /I true >> /Length 21 >> stream\n0 1 0 rg 0 0 16 16 re f\nendstream endobj\n", .{obj_id});
+        }
+    }
+    try w.print("trailer << /Root 1 0 R >>\n%%EOF\n", .{});
+
+    const doc = try Doc.openMemory(gpa, pdf.items);
+    defer doc.close();
+    const page = try doc.getPage(0);
+    var r = Renderer.init(gpa, doc);
+    defer r.deinit();
+    var pix = try r.renderPage(page, 16, 16);
+    defer pix.deinit(gpa);
+    const off = (8 * 16 + 8) * 4;
     try std.testing.expectEqual(@as(u8, 0), pix.data[off]);
     try std.testing.expectEqual(@as(u8, 255), pix.data[off + 1]);
     try std.testing.expectEqual(@as(u8, 0), pix.data[off + 2]);

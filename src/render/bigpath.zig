@@ -460,13 +460,55 @@ pub const Big = struct {
             const pts = q.pts.items;
             const max_dy: f64 = @floatFromInt(@max(b.h, 1));
             const m = b.p.m;
-            if (pts.len >= 2) {
-                var py = m.b * pts[0][0] + m.d * pts[0][1] + m.f;
-                for (pts[1..]) |pt| {
-                    const cy = m.b * pt[0] + m.d * pt[1] + m.f;
-                    const dy = @abs(cy - py);
-                    if (std.math.isFinite(dy)) dy_work +|= @intFromFloat(@min(dy, max_dy));
-                    py = cy;
+            var pi: usize = 0;
+            var sy: f64 = 0;
+            var py: f64 = 0;
+            var has_sub = false;
+            for (q.verbs.items) |v| {
+                switch (v) {
+                    .move => {
+                        if (pi < pts.len) {
+                            const pt = pts[pi];
+                            pi += 1;
+                            py = m.b * pt[0] + m.d * pt[1] + m.f;
+                            sy = py;
+                            has_sub = true;
+                        }
+                    },
+                    .line => {
+                        if (pi < pts.len) {
+                            const pt = pts[pi];
+                            pi += 1;
+                            const cy = m.b * pt[0] + m.d * pt[1] + m.f;
+                            if (has_sub) {
+                                const dy = @abs(cy - py);
+                                if (std.math.isFinite(dy)) dy_work +|= @intFromFloat(@min(dy, max_dy));
+                            }
+                            py = cy;
+                        }
+                    },
+                    .curve => {
+                        if (pi + 2 < pts.len) {
+                            const c1y = m.b * pts[pi][0] + m.d * pts[pi][1] + m.f;
+                            const c2y = m.b * pts[pi + 1][0] + m.d * pts[pi + 1][1] + m.f;
+                            const ey = m.b * pts[pi + 2][0] + m.d * pts[pi + 2][1] + m.f;
+                            pi += 3;
+                            if (has_sub) {
+                                const ylo = @min(@min(py, ey), @min(c1y, c2y));
+                                const yhi = @max(@max(py, ey), @max(c1y, c2y));
+                                const dy = yhi - ylo;
+                                if (std.math.isFinite(dy)) dy_work +|= @intFromFloat(@min(dy, max_dy));
+                            }
+                            py = ey;
+                        } else pi = pts.len;
+                    },
+                    .close => {
+                        if (has_sub) {
+                            const dy = @abs(sy - py);
+                            if (std.math.isFinite(dy)) dy_work +|= @intFromFloat(@min(dy, max_dy));
+                            py = sy;
+                        }
+                    },
                 }
             }
             if (b.store_verbs +| nv <= MAX_STORE_VERBS and b.store_dy_work +| dy_work <= MAX_STORE_DY_WORK) {
@@ -1424,6 +1466,7 @@ const TileKernel = struct {
                 const tt = (@as(f64, @floatFromInt(@as(u32, @intCast(i)))) + 0.5) * inv;
                 const px = ax + dx * tt - k.ox;
                 const py = ay + dy * tt - k.oy;
+                if (!(px >= 0 and py >= 0 and px < k.wf and py < k.hf)) continue;
                 const ix: usize = @intCast(@as(i32, @intFromFloat(px)));
                 const iy: usize = @intCast(@as(i32, @intFromFloat(py)));
                 k.thin[iy * k.w + ix] += v;
