@@ -37,10 +37,23 @@ const MAX_BINS: usize = 128;
 const PAR_MIN_OPS = 32;
 /// cruces en pila (L1) por subfila antes de desbordar a ArrayList
 const MAX_CROSS: usize = 8;
-/// tolerancia de aplanado para recortes 8×8 (error de sagita < 1/6 de subpíxel)
-pub const ONION_FLAT_TOL: f64 = 0.02;
+/// tolerancia de aplanado para recortes 16×16 (error de sagita < 1/6 de subpíxel)
+pub const ONION_FLAT_TOL: f64 = 0.01;
 /// tope de aristas por recorte incremental (mismo que raster.fill en interp.zig)
 pub const MAX_CLIP_EDGES: usize = 20_000;
+
+/// Máscara de 16×16 subpíxeles vivos por píxel (sub[sr] = 16 bits de la subfila sr).
+const SubMask = [16]u16;
+const SUB_ZERO: SubMask = .{0} ** 16;
+const SUB_FULL: SubMask = .{0xFFFF} ** 16;
+
+inline fn subEmpty(m: SubMask) bool {
+    return @reduce(.Or, @as(@Vector(16, u16), m)) == 0;
+}
+
+inline fn subCount(m: SubMask) u16 {
+    return @reduce(.Add, @as(@Vector(16, u16), @popCount(@as(@Vector(16, u16), m))));
+}
 
 /// Primer recorte (sin máscara previa) capturado antes de activar `Onion`, junto con el primer
 /// relleno opaco opcional que lo cubrió. Permite reconstruir la máscara 4×4 exacta y recuperar el
@@ -54,26 +67,28 @@ pub const InitClip = struct {
     fill_rgb: [3]f32,
 };
 
-/// Tabla de 65 máscaras 8×8 ordenadas según Bayer 8×8 para el respaldo sin `InitClip`.
-const MASK64: [65]u64 = blk: {
-    @setEvalBranchQuota(100000);
-    var t: [65]u64 = undefined;
-    for (0..65) |k| {
-        var bits: u64 = 0;
-        for (0..8) |sr| {
-            for (0..8) |sc| {
+/// Tabla de 257 máscaras 16×16 ordenadas según Bayer 16×16 para el respaldo sin `InitClip`.
+const MASK256: [257]SubMask = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var t: [257]SubMask = undefined;
+    for (0..257) |k| {
+        var m: SubMask = SUB_ZERO;
+        for (0..16) |sr| {
+            var row_bits: u16 = 0;
+            for (0..16) |sc| {
                 const x = sc;
                 const y = sr ^ sc;
                 var idx: usize = 0;
-                for (0..3) |bit| {
+                for (0..4) |bit| {
                     idx = (idx << 2) | (((y >> bit) & 1) << 1) | ((x >> bit) & 1);
                 }
                 if (idx < k) {
-                    bits |= @as(u64, 1) << @intCast(sr * 8 + sc);
+                    row_bits |= @as(u16, 1) << @intCast(sc);
                 }
             }
+            m[sr] = row_bits;
         }
-        t[k] = bits;
+        t[k] = m;
     }
     break :blk t;
 };
@@ -98,12 +113,12 @@ const Op = struct {
 
 const Cross = struct { x: f32, d: i8 };
 
-/// Memoria de trabajo de cada hilo: cruces de una banda de hasta `BAND * 8` subfilas.
+/// Memoria de trabajo de cada hilo: cruces de una banda de hasta `BAND * 16` subfilas.
 const Work = struct {
-    cn: [BAND * 8]u8 = undefined,
-    cx: [BAND * 8][MAX_CROSS]f32 = undefined,
-    cd: [BAND * 8][MAX_CROSS]i8 = undefined,
-    ov: [BAND * 8]std.ArrayList(Cross) = [_]std.ArrayList(Cross){.empty} ** (BAND * 8),
+    cn: [BAND * 16]u8 = undefined,
+    cx: [BAND * 16][MAX_CROSS]f32 = undefined,
+    cd: [BAND * 16][MAX_CROSS]i8 = undefined,
+    ov: [BAND * 16]std.ArrayList(Cross) = [_]std.ArrayList(Cross){.empty} ** (BAND * 16),
     ov_any: bool = false,
 
     fn deinit(w: *Work, gpa: std.mem.Allocator) void {
@@ -143,26 +158,33 @@ inline fn shrinkLive(bs: *BandState) void {
 }
 
 inline fn subCol(x: f32, rx0: f32, max_g: i32) i32 {
-    const t = (x - rx0) * 8.0 - 0.5;
+    const t = (x - rx0) * 16.0 - 0.5;
     if (!(t > 0.0)) return 0;
     const max_f: f32 = @floatFromInt(max_g);
     if (t >= max_f) return max_g;
     return @intFromFloat(@ceil(t));
 }
 
-inline fn killPixel(
-    sub_row: []u64,
+inline fn maskRange16(c0: u5, c1: u5) u16 {
+    const hi: u32 = (@as(u32, 1) << c1) - 1;
+    const lo: u32 = (@as(u32, 1) << c0) - 1;
+    return @truncate(hi & ~lo);
+}
+
+inline fn killPixelSubrow(
+    sub_row: []SubMask,
     acc_row: [][4]u16,
     drow: []const u8,
     x_off: i32,
     px: usize,
-    kill_mask: u64,
+    sr: usize,
+    kill_mask: u16,
     cur_rgb: [4]u16,
     has_fill: bool,
 ) void {
-    const dead = sub_row[px] & kill_mask;
+    const dead = sub_row[px][sr] & kill_mask;
     if (dead == 0) return;
-    sub_row[px] &= ~dead;
+    sub_row[px][sr] &= ~dead;
     const cnt: u16 = @popCount(dead);
     const col: [4]u16 = if (has_fill) cur_rgb else blk: {
         const off: usize = @intCast(x_off + @as(i32, @intCast(px)));
@@ -176,8 +198,32 @@ inline fn killPixel(
     ap[3] += cnt * col[3];
 }
 
+inline fn killPixelAll(
+    sub_row: []SubMask,
+    acc_row: [][4]u16,
+    drow: []const u8,
+    x_off: i32,
+    px: usize,
+    cur_rgb: [4]u16,
+    has_fill: bool,
+) void {
+    const cnt = subCount(sub_row[px]);
+    if (cnt == 0) return;
+    sub_row[px] = SUB_ZERO;
+    const col: [4]u16 = if (has_fill) cur_rgb else blk: {
+        const off: usize = @intCast(x_off + @as(i32, @intCast(px)));
+        const d = drow[off * 4 ..][0..4];
+        break :blk .{ d[0], d[1], d[2], d[3] };
+    };
+    const ap = &acc_row[px];
+    ap[0] += cnt * col[0];
+    ap[1] += cnt * col[1];
+    ap[2] += cnt * col[2];
+    ap[3] += cnt * col[3];
+}
+
 inline fn killSpan(
-    sub_row: []u64,
+    sub_row: []SubMask,
     acc_row: [][4]u16,
     drow: []const u8,
     x_off: i32,
@@ -188,52 +234,42 @@ inline fn killSpan(
     has_fill: bool,
 ) void {
     if (b <= a) return;
-    const p0: usize = @intCast(a >> 3);
-    const p1: usize = @intCast((b - 1) >> 3);
-    const sh: u6 = @intCast(sr * 8);
+    const p0: usize = @intCast(a >> 4);
+    const p1: usize = @intCast((b - 1) >> 4);
     if (p0 == p1) {
-        const c0: u4 = @intCast(a & 7);
-        const c1: u4 = @intCast(((b - 1) & 7) + 1);
-        const byte_m: u64 = ((@as(u64, 1) << c1) - 1) & ~((@as(u64, 1) << c0) - 1);
-        killPixel(sub_row, acc_row, drow, x_off, p0, byte_m << sh, cur_rgb, has_fill);
+        const c0: u5 = @intCast(a & 15);
+        const c1: u5 = @intCast(((b - 1) & 15) + 1);
+        killPixelSubrow(sub_row, acc_row, drow, x_off, p0, sr, maskRange16(c0, c1), cur_rgb, has_fill);
         return;
     }
-    const c0: u4 = @intCast(a & 7);
-    const m0: u64 = 0xFF & ~((@as(u64, 1) << c0) - 1);
-    killPixel(sub_row, acc_row, drow, x_off, p0, m0 << sh, cur_rgb, has_fill);
-    const full_mask: u64 = @as(u64, 0xFF) << sh;
+    const c0: u5 = @intCast(a & 15);
+    killPixelSubrow(sub_row, acc_row, drow, x_off, p0, sr, maskRange16(c0, 16), cur_rgb, has_fill);
     var px = p0 + 1;
     while (px < p1) : (px += 1) {
-        killPixel(sub_row, acc_row, drow, x_off, px, full_mask, cur_rgb, has_fill);
+        killPixelSubrow(sub_row, acc_row, drow, x_off, px, sr, 0xFFFF, cur_rgb, has_fill);
     }
-    const c1: u4 = @intCast(((b - 1) & 7) + 1);
-    const m1: u64 = (@as(u64, 1) << c1) - 1;
-    killPixel(sub_row, acc_row, drow, x_off, p1, m1 << sh, cur_rgb, has_fill);
+    const c1: u5 = @intCast(((b - 1) & 15) + 1);
+    killPixelSubrow(sub_row, acc_row, drow, x_off, p1, sr, maskRange16(0, c1), cur_rgb, has_fill);
 }
 
-inline fn setSpan(sub_row: []u64, a: i32, b: i32, sr: usize) void {
+inline fn setSpan(sub_row: []SubMask, a: i32, b: i32, sr: usize) void {
     if (b <= a) return;
-    const p0: usize = @intCast(a >> 3);
-    const p1: usize = @intCast((b - 1) >> 3);
-    const sh: u6 = @intCast(sr * 8);
+    const p0: usize = @intCast(a >> 4);
+    const p1: usize = @intCast((b - 1) >> 4);
     if (p0 == p1) {
-        const c0: u4 = @intCast(a & 7);
-        const c1: u4 = @intCast(((b - 1) & 7) + 1);
-        const byte_m: u64 = ((@as(u64, 1) << c1) - 1) & ~((@as(u64, 1) << c0) - 1);
-        sub_row[p0] |= byte_m << sh;
+        const c0: u5 = @intCast(a & 15);
+        const c1: u5 = @intCast(((b - 1) & 15) + 1);
+        sub_row[p0][sr] |= maskRange16(c0, c1);
         return;
     }
-    const c0: u4 = @intCast(a & 7);
-    const m0: u64 = 0xFF & ~((@as(u64, 1) << c0) - 1);
-    sub_row[p0] |= m0 << sh;
-    const full_mask: u64 = @as(u64, 0xFF) << sh;
+    const c0: u5 = @intCast(a & 15);
+    sub_row[p0][sr] |= maskRange16(c0, 16);
     var px = p0 + 1;
     while (px < p1) : (px += 1) {
-        sub_row[px] |= full_mask;
+        sub_row[px][sr] = 0xFFFF;
     }
-    const c1: u4 = @intCast(((b - 1) & 7) + 1);
-    const m1: u64 = (@as(u64, 1) << c1) - 1;
-    sub_row[p1] |= m1 << sh;
+    const c1: u5 = @intCast(((b - 1) & 15) + 1);
+    sub_row[p1][sr] |= maskRange16(0, c1);
 }
 
 inline fn addCrossing(gpa: std.mem.Allocator, w: *Work, s: usize, x: f32, d: i8, oom: *std.atomic.Value(bool)) void {
@@ -283,8 +319,8 @@ inline fn accOneEdge(
     const dir: i8 = if (up) 1 else -1;
     const ya0 = ya - y_base;
     const yb0 = yb - y_base;
-    const f0 = ya0 * 8.0 - 0.5;
-    const f1 = yb0 * 8.0 - 0.5;
+    const f0 = ya0 * 16.0 - 0.5;
+    const f1 = yb0 * 16.0 - 0.5;
     if (!(f1 > 0.0) or !(f0 < nsub_f)) return;
     const s0: i32 = if (f0 <= 0.0) 0 else @intFromFloat(@ceil(f0));
     const s1: i32 = if (f1 >= nsub_f) nsub_i else @intFromFloat(@ceil(f1));
@@ -292,9 +328,9 @@ inline fn accOneEdge(
     const dy = yb - ya;
     const dxdy = (xb - xa) / dy;
     if (!std.math.isFinite(dxdy)) return;
-    const ys0 = y_base + (@as(f32, @floatFromInt(s0)) + 0.5) * 0.125;
+    const ys0 = y_base + (@as(f32, @floatFromInt(s0)) + 0.5) * 0.0625;
     var x = xa + (ys0 - ya) * dxdy;
-    const xstep = dxdy * 0.125;
+    const xstep = dxdy * 0.0625;
     var s = s0;
     while (s < s1) : (s += 1) {
         addCrossing(gpa, w, @intCast(s), x, dir, oom);
@@ -311,7 +347,7 @@ inline fn accClipEdge(
     nsub_i: i32,
     band_nl_f: f32,
     band_nr_f: f32,
-    w_diff: *[BAND * 8 + 1]i32,
+    w_diff: *[BAND * 16 + 1]i32,
     any_mid: *bool,
     nsub: usize,
     oom: *std.atomic.Value(bool),
@@ -328,8 +364,8 @@ inline fn accClipEdge(
     const dir: i8 = if (up) 1 else -1;
     const ya0 = ya - y_base;
     const yb0 = yb - y_base;
-    const f0 = ya0 * 8.0 - 0.5;
-    const f1 = yb0 * 8.0 - 0.5;
+    const f0 = ya0 * 16.0 - 0.5;
+    const f1 = yb0 * 16.0 - 0.5;
     if (!(f1 > 0.0) or !(f0 < nsub_f)) return;
     const s0: i32 = if (f0 <= 0.0) 0 else @intFromFloat(@ceil(f0));
     const s1: i32 = if (f1 >= nsub_f) nsub_i else @intFromFloat(@ceil(f1));
@@ -348,9 +384,9 @@ inline fn accClipEdge(
     const dy = yb - ya;
     const dxdy = (xb - xa) / dy;
     if (!std.math.isFinite(dxdy)) return;
-    const ys0 = y_base + (@as(f32, @floatFromInt(s0)) + 0.5) * 0.125;
+    const ys0 = y_base + (@as(f32, @floatFromInt(s0)) + 0.5) * 0.0625;
     var x = xa + (ys0 - ya) * dxdy;
-    const xstep = dxdy * 0.125;
+    const xstep = dxdy * 0.0625;
     var s = s0;
     while (s < s1) : (s += 1) {
         addCrossing(gpa, w, @intCast(s), x, dir, oom);
@@ -397,9 +433,9 @@ pub const Onion = struct {
     box: IRect,
     /// recorte ajustado con los bbox exactos tras aplanar cada lote
     tight_box: IRect,
-    /// máscara exacta 8×8 de subpíxeles vivos por píxel de `mask.r`
-    sub: []u64,
-    /// suma RGBA de los subpíxeles ya muertos por píxel de `mask.r` (máx. 64·255 = 16320)
+    /// máscara exacta 16×16 de subpíxeles vivos por píxel de `mask.r`
+    sub: []SubMask,
+    /// suma RGBA de los subpíxeles ya muertos por píxel de `mask.r` (máx. 256·255 = 65280)
     acc: [][4]u16,
     /// por fila de mask.r, en x absoluta: fuera de [nl, nr) no queda ningún subpíxel vivo
     nl: []i32,
@@ -432,7 +468,7 @@ pub const Onion = struct {
         const npix = mw * mh;
         const o = try gpa.create(Onion);
         errdefer gpa.destroy(o);
-        const sub = try gpa.alloc(u64, npix);
+        const sub = try gpa.alloc(SubMask, npix);
         errdefer gpa.free(sub);
         const acc = try gpa.alloc([4]u16, npix);
         errdefer gpa.free(acc);
@@ -449,7 +485,7 @@ pub const Onion = struct {
         errdefer for (work) |*wk| wk.deinit(gpa);
         if (nt > 1 and npix >= (1 << 17)) {
             const ZJob = struct {
-                sub: []u64,
+                sub: []SubMask,
                 acc: [][4]u16,
                 mw: usize,
                 mh: usize,
@@ -457,14 +493,14 @@ pub const Onion = struct {
                 fn run(j: *const @This(), bi: usize) void {
                     const ya = bi * j.bh;
                     const yb = @min(j.mh, ya + j.bh);
-                    @memset(j.sub[ya * j.mw .. yb * j.mw], 0);
+                    @memset(j.sub[ya * j.mw .. yb * j.mw], SUB_ZERO);
                     @memset(j.acc[ya * j.mw .. yb * j.mw], .{ 0, 0, 0, 0 });
                 }
             };
             const zjob = ZJob{ .sub = sub, .acc = acc, .mw = mw, .mh = mh, .bh = bh };
             parallel.forEach((mh + bh - 1) / bh, &zjob, ZJob.run);
         } else {
-            @memset(sub, 0);
+            @memset(sub, SUB_ZERO);
             @memset(acc, .{ 0, 0, 0, 0 });
         }
         o.* = .{
@@ -490,12 +526,12 @@ pub const Onion = struct {
             };
             try raster.flattenPathTol(gpa, &path, ic.m, &edges, ONION_FLAT_TOL);
             const rx0: f32 = @floatFromInt(R.x0);
-            const max_g: i32 = @intCast(mw * 8);
+            const max_g: i32 = @intCast(mw * 16);
             const w0 = &o.work[0];
             var yi_base: usize = 0;
             while (yi_base < mh) : (yi_base += BAND) {
                 const bn: usize = @min(BAND, mh - yi_base);
-                const nsub: usize = bn * 8;
+                const nsub: usize = bn * 16;
                 @memset(w0.cn[0..nsub], 0);
                 w0.ov_any = false;
                 defer if (w0.ov_any) for (0..nsub) |s| w0.ov[s].clearRetainingCapacity();
@@ -505,8 +541,8 @@ pub const Onion = struct {
                 defer tmp_ov.deinit(gpa);
                 for (0..bn) |k| {
                     const sub_row = o.sub[(yi_base + k) * mw ..][0..mw];
-                    for (0..8) |sr| {
-                        const s = k * 8 + sr;
+                    for (0..16) |sr| {
+                        const s = k * 16 + sr;
                         const cnt: usize = w0.cn[s];
                         const has_ov = w0.ov_any and w0.ov[s].items.len > 0;
                         if (cnt == 0 and !has_ov) continue;
@@ -575,10 +611,10 @@ pub const Onion = struct {
                         const drow = oo.dst.row(rr.y0 + @as(i32, @intCast(yi)));
                         for (0..w) |xi| {
                             const m0 = mrow[xi];
-                            const s1 = srow[xi];
-                            if (m0 == 0 and s1 == 0) continue;
-                            if (s1 != 0 and m0 == 0) mrow[xi] = 1;
-                            const dead_cnt: u16 = 64 - @as(u16, @popCount(s1));
+                            const live = subCount(srow[xi]);
+                            if (m0 == 0 and live == 0) continue;
+                            if (live != 0 and m0 == 0) mrow[xi] = 1;
+                            const dead_cnt: u16 = 256 - live;
                             if (dead_cnt == 0) continue;
                             const d = drow[@as(usize, @intCast(j.x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
                             var bg: [4]u16 = undefined;
@@ -624,12 +660,12 @@ pub const Onion = struct {
                             const m0 = mrow[xi];
                             if (m0 == 0) continue;
                             if (m0 == 255) {
-                                srow[xi] = ~@as(u64, 0);
+                                srow[xi] = SUB_FULL;
                             } else {
-                                const k: usize = (@as(usize, m0) * 64 + 127) / 255;
-                                srow[xi] = MASK64[k];
-                                if (k < 64) {
-                                    const dead_cnt: u16 = @intCast(64 - k);
+                                const k: usize = (@as(usize, m0) * 256 + 127) / 255;
+                                srow[xi] = MASK256[k];
+                                if (k < 256) {
+                                    const dead_cnt: u16 = @intCast(256 - k);
                                     const d = drow[@as(usize, @intCast(j.x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
                                     arow[xi] = .{ dead_cnt * d[0], dead_cnt * d[1], dead_cnt * d[2], dead_cnt * d[3] };
                                 }
@@ -659,9 +695,9 @@ pub const Onion = struct {
                 for (ya..yb) |yi| {
                     const srow = oo.sub[yi * w ..][0..w];
                     var a: usize = 0;
-                    while (a < w and srow[a] == 0) a += 1;
+                    while (a < w and subEmpty(srow[a])) a += 1;
                     var b: usize = w;
-                    while (b > a and srow[b - 1] == 0) b -= 1;
+                    while (b > a and subEmpty(srow[b - 1])) b -= 1;
                     if (b <= a) {
                         oo.nl[yi] = 0;
                         oo.nr[yi] = 0;
@@ -734,27 +770,27 @@ pub const Onion = struct {
                     for (0..w) |xi| {
                         if (mrow[xi] == 0) continue;
                         row_wrote = true;
-                        const live_cnt: u16 = @popCount(srow[xi]);
-                        var sum = arow[xi];
+                        const live_cnt: u32 = subCount(srow[xi]);
+                        var sum = [4]u32{ arow[xi][0], arow[xi][1], arow[xi][2], arow[xi][3] };
                         const d = drow[@as(usize, @intCast(j.x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
                         if (live_cnt > 0) {
-                            const col: [4]u16 = if (j.has_fill) j.brgb else .{ d[0], d[1], d[2], d[3] };
+                            const col: [4]u32 = if (j.has_fill) .{ j.brgb[0], j.brgb[1], j.brgb[2], j.brgb[3] } else .{ d[0], d[1], d[2], d[3] };
                             sum[0] += live_cnt * col[0];
                             sum[1] += live_cnt * col[1];
                             sum[2] += live_cnt * col[2];
                             sum[3] += live_cnt * col[3];
                         }
-                        d[0] = @intCast((sum[0] + 32) >> 6);
-                        d[1] = @intCast((sum[1] + 32) >> 6);
-                        d[2] = @intCast((sum[2] + 32) >> 6);
-                        d[3] = @intCast((sum[3] + 32) >> 6);
+                        d[0] = @intCast((sum[0] + 128) >> 8);
+                        d[1] = @intCast((sum[1] + 128) >> 8);
+                        d[2] = @intCast((sum[2] + 128) >> 8);
+                        d[3] = @intCast((sum[3] + 128) >> 8);
                         if (oo.dst.fdata) |fd| {
                             const fy: usize = @intCast((rr.y0 + @as(i32, @intCast(yi))) - oo.dst.r.y0);
                             const fx: usize = @intCast(j.x_off + @as(i32, @intCast(xi)));
                             const fpx = fd[(fy * oo.dst.r.w() + fx) * 4 ..][0..4];
-                            inline for (0..4) |ch| fpx[ch] = @as(f32, @floatFromInt(sum[ch])) * (1.0 / 64.0);
+                            inline for (0..4) |ch| fpx[ch] = @as(f32, @floatFromInt(sum[ch])) * (1.0 / 256.0);
                         }
-                        mrow[xi] = @intCast((@as(u32, live_cnt) * 255 + 32) >> 6);
+                        mrow[xi] = @intCast((live_cnt * 255 + 128) >> 8);
                     }
                     if (row_wrote) {
                         if (oo.dst.dirty) |dr| dr[@intCast((rr.y0 + @as(i32, @intCast(yi))) - oo.dst.r.y0)] = 1;
@@ -1000,7 +1036,7 @@ pub const Onion = struct {
         const p1: usize = @intCast(nr - R.x0);
         var px = p0;
         while (px < p1) : (px += 1) {
-            killPixel(sub_row, acc_row, drow, x_off, px, ~@as(u64, 0), cur_rgb, has_fill);
+            killPixelAll(sub_row, acc_row, drow, x_off, px, cur_rgb, has_fill);
         }
         bs.nl[li] = 0;
         bs.nr[li] = 0;
@@ -1012,7 +1048,7 @@ pub const Onion = struct {
         const R = o.mask.r;
         const mw = R.w();
         const rx0: f32 = @floatFromInt(R.x0);
-        const max_g: i32 = @intCast(mw * 8);
+        const max_g: i32 = @intCast(mw * 16);
         const x_off = R.x0 - o.dst.r.x0;
         const region = op.region;
         const ry0 = @max(by0, region.y0);
@@ -1051,10 +1087,10 @@ pub const Onion = struct {
             }
         }
         if (band_nl >= band_nr) return;
-        const band_nl_f: f32 = @as(f32, @floatFromInt(band_nl)) + 0.0625;
-        const band_nr_f: f32 = @as(f32, @floatFromInt(band_nr)) - 0.0625;
-        const nsub = n * 8;
-        var w_diff: [BAND * 8 + 1]i32 = undefined;
+        const band_nl_f: f32 = @as(f32, @floatFromInt(band_nl)) + 0.03125;
+        const band_nr_f: f32 = @as(f32, @floatFromInt(band_nr)) - 0.03125;
+        const nsub = n * 16;
+        var w_diff: [BAND * 16 + 1]i32 = undefined;
         @memset(w_diff[0 .. nsub + 1], 0);
         var any_mid = false;
         defer if (any_mid and w.ov_any) for (0..nsub) |s| w.ov[s].clearRetainingCapacity();
@@ -1090,7 +1126,7 @@ pub const Onion = struct {
                 const nl = bs.nl[li];
                 const nr = bs.nr[li];
                 if (nl >= nr) {
-                    inline for (0..8) |sr| wind += w_diff[k * 8 + sr];
+                    inline for (0..16) |sr| wind += w_diff[k * 16 + sr];
                     continue;
                 }
                 const yr = y0 + @as(i32, @intCast(k));
@@ -1098,11 +1134,11 @@ pub const Onion = struct {
                 const sub_row = o.sub[yi * mw ..][0..mw];
                 const acc_row = o.acc[yi * mw ..][0..mw];
                 const drow = o.dst.row(yr);
-                const live_g0: i32 = (nl - R.x0) * 8;
-                const live_g1: i32 = (nr - R.x0) * 8;
+                const live_g0: i32 = (nl - R.x0) * 16;
+                const live_g1: i32 = (nr - R.x0) * 16;
                 var killed_any = false;
-                for (0..8) |sr| {
-                    wind += w_diff[k * 8 + sr];
+                for (0..16) |sr| {
+                    wind += w_diff[k * 16 + sr];
                     const in = if (op.rule == .nonzero) wind != 0 else (wind & 1) != 0;
                     if (!in) {
                         killSpan(sub_row, acc_row, drow, x_off, live_g0, live_g1, sr, cur_rgb, has_fill);
@@ -1112,8 +1148,8 @@ pub const Onion = struct {
                 if (killed_any) {
                     var a = nl;
                     var b = nr;
-                    while (a < b and sub_row[@intCast(a - R.x0)] == 0) a += 1;
-                    while (b > a and sub_row[@intCast(b - 1 - R.x0)] == 0) b -= 1;
+                    while (a < b and subEmpty(sub_row[@intCast(a - R.x0)])) a += 1;
+                    while (b > a and subEmpty(sub_row[@intCast(b - 1 - R.x0)])) b -= 1;
                     if (b <= a) {
                         bs.nl[li] = 0;
                         bs.nr[li] = 0;
@@ -1137,7 +1173,7 @@ pub const Onion = struct {
             const nl = bs.nl[li];
             const nr = bs.nr[li];
             if (nl >= nr) {
-                inline for (0..8) |sr| wind0 += w_diff[k * 8 + sr];
+                inline for (0..16) |sr| wind0 += w_diff[k * 16 + sr];
                 continue;
             }
             const yr = y0 + @as(i32, @intCast(k));
@@ -1145,11 +1181,11 @@ pub const Onion = struct {
             const sub_row = o.sub[yi * mw ..][0..mw];
             const acc_row = o.acc[yi * mw ..][0..mw];
             const drow = o.dst.row(yr);
-            const live_g0: i32 = (nl - R.x0) * 8;
-            const live_g1: i32 = (nr - R.x0) * 8;
+            const live_g0: i32 = (nl - R.x0) * 16;
+            const live_g1: i32 = (nr - R.x0) * 16;
             var killed_any = false;
-            for (0..8) |sr| {
-                const s = k * 8 + sr;
+            for (0..16) |sr| {
+                const s = k * 16 + sr;
                 wind0 += w_diff[s];
                 const start_in = if (op.rule == .nonzero) wind0 != 0 else (wind0 & 1) != 0;
                 const cnt: usize = w.cn[s];
@@ -1235,8 +1271,8 @@ pub const Onion = struct {
             if (killed_any) {
                 var a = nl;
                 var b = nr;
-                while (a < b and sub_row[@intCast(a - R.x0)] == 0) a += 1;
-                while (b > a and sub_row[@intCast(b - 1 - R.x0)] == 0) b -= 1;
+                while (a < b and subEmpty(sub_row[@intCast(a - R.x0)])) a += 1;
+                while (b > a and subEmpty(sub_row[@intCast(b - 1 - R.x0)])) b -= 1;
                 if (b <= a) {
                     bs.nl[li] = 0;
                     bs.nr[li] = 0;

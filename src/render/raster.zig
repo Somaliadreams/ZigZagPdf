@@ -434,7 +434,7 @@ pub const EdgeBuilder = struct {
     }
 };
 
-pub const FLAT_TOL: f64 = 0.2;
+pub const FLAT_TOL: f64 = 0.04;
 
 /// Tramos rectos en que cubicTo aplana una curva (de dispositivo) con tolerancia `tol`.
 pub inline fn cubicSegments(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, tol: f64) usize {
@@ -1757,13 +1757,32 @@ const Stroker = struct {
         const cross = ua[0] * ub[1] - ua[1] * ub[0];
         const dot = ua[0] * ub[0] + ua[1] * ub[1];
         if (@abs(cross) < 1e-12 and dot > 0) return; // colineales
-        if (s.style.join == .round) return s.circle(p);
-        // lado exterior
+        // lado exterior (ISO 32000-1 Tabla 55: también en round join, solo el arco exterior
+        // entre los bordes de ambos tramos, sin sobresalir por detrás de un remate a tope)
         const sgn: f64 = if (cross > 0) -1 else 1;
         const n0 = [2]f64{ -ua[1] * s.hw * sgn, ua[0] * s.hw * sgn };
         const n1 = [2]f64{ -ub[1] * s.hw * sgn, ub[0] * s.hw * sgn };
         const a = [2]f64{ p[0] + n0[0], p[1] + n0[1] };
         const b = [2]f64{ p[0] + n1[0], p[1] + n1[1] };
+        if (s.style.join == .round) {
+            const sweep_abs = std.math.atan2(@abs(cross), dot);
+            const sweep = -sgn * sweep_abs;
+            const a0 = std.math.atan2(n0[1], n0[0]);
+            const rdev = s.hw * s.m.maxScale();
+            const step = std.math.acos(std.math.clamp(1.0 - s.style.flat_tol / @max(rdev, 1e-9), -1.0, 1.0));
+            const nseg: usize = if (rdev < 0.5) 2 else @intFromFloat(std.math.clamp(@ceil(sweep_abs / @max(2.0 * step, 1e-6)), 2.0, 64.0));
+            s.poly.clearRetainingCapacity();
+            try s.poly.append(s.gpa, p);
+            try s.poly.append(s.gpa, a);
+            for (1..nseg) |i| {
+                const t = a0 + sweep * (@as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(nseg)));
+                try s.poly.append(s.gpa, .{ p[0] + @cos(t) * s.hw, p[1] + @sin(t) * s.hw });
+            }
+            try s.poly.append(s.gpa, b);
+            const tmp = try s.gpa.dupe([2]f64, s.poly.items);
+            defer s.gpa.free(tmp);
+            return s.emitPoly(tmp);
+        }
         if (s.style.join == .miter) {
             // ángulo: 1/sin(theta/2) <= miter_limit
             const cos_t = -dot; // ángulo entre segmentos
@@ -2825,4 +2844,33 @@ test "raster: isThinCloud detecta teselado de orientaciones opuestas con >1000 s
     try std.testing.expect(e.subpaths == 1600);
     try std.testing.expect(e.pos_area > 0 and e.neg_area > 0);
     try std.testing.expect(e.isThinCloud());
+}
+
+test "raster: union redonda (1 j) solo dibuja el arco exterior sin sobresalir del remate a tope" {
+    const gpa = std.testing.allocator;
+    // L con giro de 90° y tramo final corto (2 px) con ancho 20 px y remate a tope (0 J):
+    // un disco completo en (50,50) invadiria x > 52 en y = 50; el arco exterior solo cubre
+    // el cuadrante x >= 50, y <= 50 (no llega a y > 50 en x > 52).
+    var p = Path{};
+    defer p.deinit(gpa);
+    try p.moveTo(gpa, 50, 10);
+    try p.lineTo(gpa, 50, 50);
+    try p.lineTo(gpa, 52, 50);
+    var e = Edges{};
+    defer e.deinit(gpa);
+    _ = try strokePath(gpa, &p, .{}, .{ .width = 20, .cap = .butt, .join = .round }, &e);
+    const W = 100;
+    var cov = [_]f32{0} ** (W * W);
+    const Sink = struct {
+        c: []f32,
+        pub fn span(k: *const @This(), y: i32, x0: i32, cv: []const f32) void {
+            @memcpy(k.c[@as(usize, @intCast(y)) * W + @as(usize, @intCast(x0)) ..][0..cv.len], cv);
+        }
+    };
+    try fill(gpa, &e, .nonzero, .center, .{ .x1 = W, .y1 = W }, &Sink{ .c = &cov });
+    // Cuadrante exterior (x=43, y=57, dist=sqrt(98)=9.9 < 10): cubierto por el arco exterior
+    try std.testing.expect(cov[57 * W + 43] > 0.5);
+    // Pasado el remate a tope en x=55, y=50: un disco completo lo pintaria; el arco exterior NO
+    try std.testing.expectEqual(@as(f32, 0), cov[50 * W + 55]);
+    try std.testing.expectEqual(@as(f32, 0), cov[55 * W + 55]);
 }

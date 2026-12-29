@@ -7281,6 +7281,16 @@ pub const Ctx = struct {
         if (close) try r.path.close(r.gpa);
         // (el blanco en curso: solo los trazos y los mosaicos esperan más adentro, al pintar)
         if (fill != null and c.gs.fill.cs.* != .pattern) r.canvasReady(c.dst);
+        var same_clip_fill = false;
+        var same_clip_rgb: [3]f32 = .{ 0, 0, 0 };
+        if (!r.path.isEmpty() and fill != null and c.pending_clip != null and fill.? == c.pending_clip.? and
+            !stroke and c.gs.clip == null and c.gs.clip_pend == null and c.gs.clip_rect == null and
+            c.gs.fill.cs.* != .pattern and !(c.gs.fill.cs.* == .sep and c.gs.fill.cs.sep.none) and
+            @as(f32, @floatCast(c.gs.ca)) == 1 and c.gs.blend == .normal and !c.hasSmask())
+        {
+            same_clip_fill = true;
+            same_clip_rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
+        }
         if (!r.path.isEmpty()) {
             if (fill) |rule| fill_blk: {
                 if (c.gs.fill.cs.* == .sep and c.gs.fill.cs.sep.none) break :fill_blk;
@@ -7522,6 +7532,10 @@ pub const Ctx = struct {
         if (c.pending_clip) |rule| {
             c.pending_clip = null;
             try c.clipPath(&r.path, rule);
+            if (same_clip_fill and r.first_clip.valid) {
+                r.first_clip.filled = true;
+                r.first_clip.fill_rgb = same_clip_rgb;
+            }
         }
     }
 
@@ -10014,16 +10028,36 @@ pub const Ctx = struct {
 
     /// ¿Se puede llevar el recorte (y los rellenos) con recorte.Onion?
     fn onionOk(c: *const Ctx) bool {
-        // (con la máscara compartida con un estado guardado no se puede recortar en su sitio)
+        // (con la máscara compartida con un estado guardado solo se permite clonar una vez si
+        // corresponde al primer recorte exacto: evita abrir/cerrar Onion en bucles q…clip…Q)
         const k = c.gs.clip orelse return false;
-        return k.rc == 1 and c.onionPaintOk();
+        const ok_rc = k.rc == 1 or (c.r.first_clip.valid and c.r.first_clip.mask == k.mask);
+        return ok_rc and c.onionPaintOk();
+    }
+
+    /// Si `c.gs.clip` está compartida (`rc > 1`, p. ej. tras `q`), la clona (COW) para que
+    /// `Onion` no modifique el recorte guardado; devuelve el puntero de máscara original para
+    /// emparejar `first_clip`.
+    fn ensureOnionMask(c: *Ctx) !*Mask {
+        const k = c.gs.clip.?;
+        const orig_mask = k.mask;
+        if (k.rc > 1) {
+            const nm = try Mask.init(c.r.gpa, orig_mask.r, orig_mask.outside);
+            errdefer nm.deinit(c.r.gpa);
+            @memcpy(nm.data, orig_mask.data);
+            const nk = try c.r.gpa.create(Clip);
+            nk.* = .{ .mask = nm, .depth = k.depth };
+            c.releaseClip(k);
+            c.gs.clip = nk;
+        }
+        return orig_mask;
     }
 
     /// Lo mismo, solo para pintar: vale también dentro de q ... Q y grupos de transparencia.
     fn onionPaintOk(c: *const Ctx) bool {
         const r = c.r;
         const k = c.gs.clip orelse return false;
-        return k.mask.outside == 0 and k.mask.r.area() <= (16 << 20) and !r.alpha_only and !r.shape_only and c.ko == null and
+        return k.mask.outside == 0 and k.mask.r.area() <= (4 << 20) and !r.alpha_only and !r.shape_only and c.ko == null and
             r.ss == 1 and !r.avg_all and !c.clip_center and !c.center_mode and c.gs.cvx == null and r.rec == null and
             r.defer_dst == null and !c.dst.dither;
     }
@@ -10082,14 +10116,12 @@ pub const Ctx = struct {
         } else {
             if (!ok or !c.onionOk()) return false;
             const k = c.gs.clip.?;
-            // En lienzos > 4M px (p. ej. 4000×4000 = 16M px), Onion reserva 160 MB: solo merece
-            // la pena abrirlo a partir del 3.er recorte seguido (depth >= 2), no en pares sueltos.
-            if (k.mask.r.area() > (4 << 20) and k.depth < 2) return false;
             const box = c.gs.clip_box.intersect(c.dst.r);
             if (box.isEmpty() or !k.mask.r.containsRect(box) or !c.dst.r.containsRect(k.mask.r)) return false;
             // (lee el lienzo aquí y lo reescribe al terminar: el blanco de la página tiene que estar)
             c.r.canvasReady(c.dst);
-            c.onion = try recorte.Onion.create(c.r.gpa, k.mask, c.dst, c.gs.clip_box, c.takeInitClip(k.mask));
+            const orig_mask = try c.ensureOnionMask();
+            c.onion = try recorte.Onion.create(c.r.gpa, c.gs.clip.?.mask, c.dst, c.gs.clip_box, c.takeInitClip(orig_mask));
         }
         try c.onion.?.clip(edges, rule, region);
         c.gs.clip_box = region;
@@ -10282,10 +10314,10 @@ pub const Ctx = struct {
                             return;
                         }
                         if (c.onion == null) {
-                            const k = c.gs.clip.?;
                             // (como en onionClip)
                             r.canvasReady(c.dst);
-                            c.onion = try recorte.Onion.create(r.gpa, k.mask, c.dst, c.gs.clip_box, c.takeInitClip(k.mask));
+                            const orig_mask = try c.ensureOnionMask();
+                            c.onion = try recorte.Onion.create(r.gpa, c.gs.clip.?.mask, c.dst, c.gs.clip_box, c.takeInitClip(orig_mask));
                         }
                         try c.onion.?.clipRaw(path, c.gs.ctm, rule, region);
                         c.gs.clip_box = region;
@@ -10319,7 +10351,7 @@ pub const Ctx = struct {
                 fc.m = c.gs.ctm;
                 fc.rule = rule;
             } else if (c.gs.clip_pend) |cp| {
-                if (cp.rc == 1 and cp.region.area() <= (16 << 20) and !r.alpha_only and !r.shape_only and c.ko == null and
+                if (cp.rc == 1 and cp.region.area() <= (4 << 20) and !r.alpha_only and !r.shape_only and c.ko == null and
                     r.ss == 1 and !r.avg_all and !c.clip_center and !c.center_mode and c.gs.cvx == null and r.rec == null and
                     r.defer_dst == null and !c.dst.dither)
                 {

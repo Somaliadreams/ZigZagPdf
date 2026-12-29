@@ -19,9 +19,9 @@ const Matrix = geom.Matrix;
 const IRect = geom.IRect;
 const Allocator = std.mem.Allocator;
 
-/// Líneas de muestras por fila. (256 líneas × 128 muestras = 32768 muestras/px, por bandas
-/// en caché L3: 4× más precisión y ~10× menos RAM que el búfer completo.)
-pub const SUB = 256;
+/// Líneas de muestras por fila. (512 líneas × 128 muestras = 65536 muestras/px, por bandas
+/// en caché L3: máxima precisión en nubes densas de agujas con memoria estrictamente acotada.)
+pub const SUB = 512;
 /// Vértices como mucho de una pieza.
 const MAXV = 16;
 /// Área de la región a partir de la cual no compensa.
@@ -50,7 +50,7 @@ const MAX_REST: usize = 1 << 18;
 /// Suma máxima de alturas (en filas de píxeles) de las aristas en `rest` (acota `lightRest` O(span × SUB)).
 const MAX_REST_SPAN: f64 = 400_000.0;
 /// Memoria máxima para los búferes de banda de `fillSpans`.
-pub const MAX_BAND_BYTES: usize = 64 << 20;
+pub const MAX_BAND_BYTES: usize = 128 << 20;
 const MAX_SPAN_REFS: usize = 128 << 20;
 
 /// Comprueba si `spans` cabe en los topes de `fillSpans` (refs por banda y búfer de banda).
@@ -59,7 +59,7 @@ pub fn fitsSpans(spans: []const Span, region: IRect) bool {
     const h = region.h();
     if (w == 0 or h == 0) return true;
     const BH: usize = if (w <= 1536) 2 else 1;
-    const band_bytes: usize = BH *| w *| SUB *| @sizeOf(u64);
+    const band_bytes: usize = BH *| w *| SUB *| @sizeOf(u128);
     if (band_bytes == 0 or band_bytes > MAX_BAND_BYTES) return false;
     var total: usize = 0;
     for (spans) |s| {
@@ -474,8 +474,8 @@ pub fn emitRows(comptime W: type, buf: []const W, w: usize, region: IRect, y0: u
     }
 }
 
-/// Rellena las filas de `region` con `spans` y `b.rest` por bandas paralelas en `u64`
-/// (`SUB × 64 = 16384` muestras/px con van der Corput, 1–2 filas por banda en caché L3).
+/// Rellena las filas de `region` con `spans` y `b.rest` por bandas paralelas en `u128`
+/// (`SUB × 128 = 65536` muestras/px con van der Corput, 1-2 filas por banda en caché L3).
 pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region: IRect, sink: anytype) !void {
     const w = region.w();
     const h = region.h();
@@ -483,7 +483,7 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
     const BH: usize = if (w <= 1536) 2 else 1;
     const nb = (h + BH - 1) / BH;
     const band_len: usize = BH *| w *| SUB;
-    const band_bytes: usize = band_len *| @sizeOf(u64);
+    const band_bytes: usize = band_len *| @sizeOf(u128);
     if (band_bytes == 0 or band_bytes > MAX_BAND_BYTES) return error.OutOfMemory;
     // Reparto por bandas en O(spans.len) para que cada banda solo recorra las agujas que la tocan.
     const off = try gpa.alloc(usize, nb + 1);
@@ -529,7 +529,7 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
     const par_slots = @min(nt, nb);
     const slot_cap: usize = @max(@as(usize, 1), @min(par_slots, MAX_BAND_BYTES / band_bytes));
     const run_par = slot_cap > 1;
-    const pool = try hgpa.alloc([]u64, slot_cap);
+    const pool = try hgpa.alloc([]u128, slot_cap);
     defer {
         for (pool) |p| if (p.len > 0) hgpa.free(p);
         hgpa.free(pool);
@@ -549,7 +549,7 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
         region: IRect,
         bh: usize,
         band_len: usize,
-        pool: [][]u64,
+        pool: [][]u128,
         free_stack: []usize,
         free_top: *usize,
         next_alloc: *usize,
@@ -575,7 +575,7 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
                     const s = j.next_alloc.*;
                     j.next_alloc.* += 1;
                     j.pool_mu.unlock();
-                    j.pool[s] = tgpa.alloc(u64, j.band_len) catch {
+                    j.pool[s] = tgpa.alloc(u128, j.band_len) catch {
                         j.failed.store(true, .monotonic);
                         j.pool_mu.lock();
                         j.pool_cond.broadcast();
@@ -605,17 +605,17 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
             const slot = j.acquire() orelse return;
             defer j.release(slot);
             const need = (y1 - y0) * ww * SUB;
-            const buf: []u64 = j.pool[slot][0..need];
+            const buf: []u128 = j.pool[slot][0..need];
             @memset(buf, 0);
-            for (seg) |si| add(u64, buf, ww, y0, j.spans[si], y0, y1);
-            _ = j.b.lightRest(u64, tgpa, buf, ww, y0, y1) catch {
+            for (seg) |si| add(u128, buf, ww, y0, j.spans[si], y0, y1);
+            _ = j.b.lightRest(u128, tgpa, buf, ww, y0, y1) catch {
                 j.failed.store(true, .monotonic);
                 j.pool_mu.lock();
                 j.pool_cond.broadcast();
                 j.pool_mu.unlock();
                 return;
             };
-            emitRows(u64, buf, ww, j.region, y0, y1, j.sink);
+            emitRows(u128, buf, ww, j.region, y0, y1, j.sink);
         }
     };
     var job = Job{
@@ -651,7 +651,7 @@ pub fn fill(gpa: Allocator, path: *const Path, m: Matrix, region: IRect, sink: a
     defer list.deinit(gpa);
     if (!try b.feed(gpa, path, &list) or !try b.finish(gpa, &list) or !b.isCloud() or list.items.len > 8_000_000) return false;
     // (antes de pintar nada)
-    if (b.rest.items.len > 0 and try b.lightRest(u64, gpa, null, region.w(), 0, region.h()) > MAX_BACK_BITS * 16) return false;
+    if (b.rest.items.len > 0 and try b.lightRest(u128, gpa, null, region.w(), 0, region.h()) > MAX_BACK_BITS * 64) return false;
     fillSpans(gpa, list.items, &b, region, sink) catch |e| switch (e) {
         error.OutOfMemory => return false,
     };

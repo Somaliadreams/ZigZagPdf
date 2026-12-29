@@ -522,14 +522,14 @@ pub const Big = struct {
                 const bb = j.b;
                 const y0 = bi * BH;
                 const y1 = @min(bb.h, y0 + BH);
-                const n = bb.ndl_b.lightRest(u64, heap.gpa, null, bb.w, y0, y1) catch return j.failed.store(true, .monotonic);
+                const n = bb.ndl_b.lightRest(u128, heap.gpa, null, bb.w, y0, y1) catch return j.failed.store(true, .monotonic);
                 _ = j.back.fetchAdd(n, .monotonic);
             }
         };
         var job = Job{ .b = b };
         parallel.forEach(b.nb, &job, Job.run);
         if (job.failed.load(.monotonic)) return error.OutOfMemory;
-        return job.back.load(.monotonic) <= nube.MAX_BACK_BITS * 16;
+        return job.back.load(.monotonic) <= nube.MAX_BACK_BITS * 64;
     }
 
     /// Verbos de todo el path.

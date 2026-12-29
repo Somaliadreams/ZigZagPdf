@@ -1690,7 +1690,7 @@ fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo
     const entry: GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
         const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };
         const em = @sqrt(@abs(trm.det()));
-        const flat_tol: f64 = if (big_canvas) raster.FLAT_TOL else if (em < 14.0) 0.12 else 0.03;
+        const flat_tol: f64 = if (big_canvas) 0.2 else if (em < 14.0) 0.12 else 0.03;
         gc.edges.reset();
         try raster.flattenPathTol(r.gpa, &g.path, qm, &gc.edges, flat_tol);
         const bb = gc.edges.bbox();
