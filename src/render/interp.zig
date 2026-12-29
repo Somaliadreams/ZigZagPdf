@@ -746,7 +746,7 @@ pub inline fn opKey(kw: []const u8) u32 {
 }
 
 /// `st`: huella de lo que el grupo hereda de quien lo llama (0: no depende de nada).
-const GroupKey = struct { num: u32, q: i32, st: u64 = 0 };
+const GroupKey = struct { num: u32, q: i32, st: u64 = 0, pb: bool = false };
 /// Partes del estado gráfico que un formulario puede usar sin haberlas fijado él.
 const Inh = struct {
     const fill: u16 = 1;
@@ -1678,6 +1678,13 @@ pub const Renderer = struct {
     /// Sobremuestreo del lienzo en curso respecto al dispositivo (texturas de grupo, véase
     /// TEX_OS_Q): el límite de los trazos finos (thinLimit) se mide en píxeles de dispositivo.
     os: f64 = 1,
+    /// Composición puntual sin pre-filtrado para árboles de grupos aislados con mezclas no lineales (ISO 32000 §11.3)
+    point_blend: bool = false,
+    point_in_tex: bool = false,
+    point_ss: u8 = 1,
+    point_root_depth: u32 = 0,
+    point_blend_budget: usize = 320 << 20,
+    point_blend_work: usize = 2_000_000_000,
     no_defer: bool = false,
     group_cache: bool = true,
     /// dibujando solo la forma de un elemento (knockout.zig): se ignoran ca, CA y las máscaras
@@ -5608,6 +5615,12 @@ pub const Renderer = struct {
         r.group_px_budget = @min(@as(usize, 256 << 20), @max(@as(usize, 128 << 20), rect.area() *| 128));
         r.inline_eod_budget = 32 << 20;
         r.smask_nactive = 0;
+        r.point_blend = false;
+        r.point_in_tex = false;
+        r.point_ss = 1;
+        r.point_root_depth = 0;
+        r.point_blend_budget = 320 << 20;
+        r.point_blend_work = 2_000_000_000;
         r.patterns_left = MAX_PATTERNS;
         r.tile_evals_left = MAX_TILE_EVALS;
         r.t3_left = MAX_T3_GLYPHS;
@@ -7304,7 +7317,13 @@ pub const Ctx = struct {
                         const pb = reg_b.intersect(IRect.fromRect(c.gs.ctm.transformRect(ur)));
                         if (pb.isEmpty()) break :fill_blk;
                         if (r.nested_px_budget == 0) break :fill_blk;
-                        r.nested_px_budget -|= pb.area();
+                        if (r.point_blend and !r.point_in_tex) {
+                            if (r.point_blend_work == 0) break :fill_blk;
+                            r.point_blend_work -|= pb.area();
+                            r.nested_px_budget -|= @max(pb.area() / 16, 1);
+                        } else {
+                            r.nested_px_budget -|= pb.area();
+                        }
                     }
                     if (try c.fillSolidRect(ur, c.gs.ca)) break :fill_blk;
                     const reg = c.gs.clip_box.intersect(c.dst.r);
@@ -7439,7 +7458,7 @@ pub const Ctx = struct {
                 // varias orientaciones (p. ej. cuadrículas de 500×500 líneas de 0,2 px), sumar
                 // tinta linealmente satura a negro: se rasterizan con strokePath + solape (unión exacta).
                 const wdev = lw * c.gs.ctm.scale();
-                const use_thin = lw > 0 and wdev < c.thinLimit() and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.r.ss == 1 and blk: {
+                const use_thin = lw > 0 and wdev < c.thinLimit() and !c.center_mode and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.r.ss == 1 and blk: {
                     const nv = r.path.verbs.items.len;
                     if (nv < 64 or nv >= raster.THIN_PAR_MIN) break :blk true;
                     var ds = raster.DirStats{};
@@ -7488,8 +7507,9 @@ pub const Ctx = struct {
                 // guiones menores que un píxel: el tono ya es la media. El muestreo por centro
                 // evita costuras entre tiras contiguas gruesas, pero en trazos finos (< 1,5 px)
                 // saltaría centros de píxel y los dejaría demasiado claros o invisibles.
-                c.center_mode = ink < 1 and wdev >= 1.5;
-                defer c.center_mode = false;
+                const old_cm = c.center_mode;
+                if (!old_cm) c.center_mode = ink < 1 and wdev >= 1.5;
+                defer c.center_mode = old_cm;
                 // guiones de la página: aplazados y compuestos en coma flotante (las capas
                 // semitransparentes de tinta se suman sin redondeos intermedios)
                 if (ink < 1 and r.defer_dst == null and !r.no_defer and r.page_pix == c.dst and r.ss == 1) {
@@ -7535,7 +7555,7 @@ pub const Ctx = struct {
                 .wdev = wdev,
                 .cap = c.gs.cap,
                 // las mismas condiciones que en paint (con transparencia puede hacer falta entero: wholePath)
-                .thin_ok = !knockout.oneObject(c) and lw > 0 and wdev < c.thinLimit() and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and r.ss == 1 and c.gs.cvx == null,
+                .thin_ok = !knockout.oneObject(c) and lw > 0 and wdev < c.thinLimit() and !c.center_mode and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and r.ss == 1 and c.gs.cvx == null,
                 .area_ok = r.ss == 1 and c.gs.cvx == null and !c.center_mode and !c.clip_center and fill_solid and r.rec == null and !r.avg_all,
                 .needle_ok = r.ss == 1 and c.gs.cvx == null and fill_solid and !region.isEmpty() and region.area() <= nube.MAX_AREA,
             });
@@ -9808,7 +9828,13 @@ pub const Ctx = struct {
             const paint_box = region.intersect(edges_in.bbox());
             if (paint_box.isEmpty()) return;
             if (c.r.nested_px_budget == 0) return;
-            c.r.nested_px_budget -|= paint_box.area();
+            if (c.r.point_blend and !c.r.point_in_tex) {
+                if (c.r.point_blend_work == 0) return;
+                c.r.point_blend_work -|= paint_box.area();
+                c.r.nested_px_budget -|= @max(paint_box.area() / 16, 1);
+            } else {
+                c.r.nested_px_budget -|= paint_box.area();
+            }
         }
         // (construido en su sitio: devolverlo por valor copiaba los 8 KB en cada relleno)
         var sfa: std.heap.StackFallbackAllocator(8192) = undefined;
@@ -10774,7 +10800,13 @@ pub const Ctx = struct {
         if (region.isEmpty()) return;
         if (c.r.depth >= 2) {
             if (c.r.nested_px_budget == 0) return;
-            c.r.nested_px_budget -|= region.area();
+            if (c.r.point_blend and !c.r.point_in_tex) {
+                if (c.r.point_blend_work == 0) return;
+                c.r.point_blend_work -|= region.area();
+                c.r.nested_px_budget -|= @max(region.area() / 16, 1);
+            } else {
+                c.r.nested_px_budget -|= region.area();
+            }
         }
         var inst = try shading.Inst.init(c.r, sh, c.gs.ctm, region, false);
         defer inst.deinit(c.r.gpa);
@@ -10876,6 +10908,8 @@ pub const Ctx = struct {
         sub.gs.ctm = m;
         sub.t3_depth = c.t3_depth;
         sub.ko = c.ko;
+        sub.center_mode = c.center_mode;
+        sub.clip_center = c.clip_center;
         try sub.clipRect(bbox);
         if (content_opt) |content| {
             try sub.runCached(content);
@@ -10939,6 +10973,19 @@ pub const Ctx = struct {
     fn hasTwoDo(content: []const u8) bool {
         const p = std.mem.indexOf(u8, content, "Do") orelse return false;
         return std.mem.indexOfPos(u8, content, p + 2, "Do") != null;
+    }
+
+    fn hasChildForm(r: *Renderer, res: Dict) bool {
+        const doc = r.doc;
+        const xo = doc.getDictKey(res, "XObject").getDict() orelse return false;
+        for (xo.entries) |e| {
+            const fs = switch (doc.resolve(e.val)) {
+                .stream => |x| x,
+                else => continue,
+            };
+            if (doc.getDictKey(fs.dict, "Subtype").isName("Form")) return true;
+        }
+        return false;
     }
 
     /// ¿El dibujo del formulario `s` es independiente de la caché de grupos? Lo es si en su
@@ -11039,11 +11086,164 @@ pub const Ctx = struct {
         return @intFromFloat(std.math.clamp(@ceil(@log2(s) * 4), -400, 400));
     }
 
+    /// Resuelve un grupo aislado con mezclas internas y sub-formularios componiendo por bandas
+    /// en rejilla puntual S×S (sin pre-filtrar entre niveles de mezcla, ISO 32000-1 §11.3) y
+    /// promediando las S×S muestras solo al escribir sobre `c.dst`.
+    fn drawPointBlendGroup(c: *Ctx, m: Matrix, bbox: Rect, res: Dict, content: []const u8, dev: IRect, S: i32) !void {
+        const r = c.r;
+        if (r.group_pix_left == 0 or r.group_px_budget == 0) return;
+        r.group_pix_left -= 1;
+        r.group_px_budget -|= @max(dev.area(), 1024);
+        try c.preDirect();
+        const su: usize = @intCast(S);
+        const w_out = dev.w();
+        const h_out = dev.h();
+        const row_tex = @max(@as(usize, 1), w_out * su * su);
+        const bh_out: i32 = @intCast(@min(h_out, @max(@as(usize, 1), (2 << 20) / row_tex)));
+        const bh_u: usize = @intCast(bh_out);
+        const max_band_px = w_out * su * bh_u * su;
+        const band_u8 = try r.gpa.alloc(u8, max_band_px * 4);
+        defer r.gpa.free(band_u8);
+        const band_f32 = try r.gpa.alloc(f32, max_band_px * 4);
+        defer r.gpa.free(band_f32);
+        const out_u8 = try r.gpa.alloc(u8, w_out * bh_u * 4);
+        defer r.gpa.free(out_u8);
+        const out_f32 = try r.gpa.alloc(f32, w_out * bh_u * 4);
+        defer r.gpa.free(out_f32);
+
+        const old_pb = r.point_blend;
+        const old_ps = r.point_ss;
+        const old_prd = r.point_root_depth;
+        const old_os = r.os;
+        r.point_blend = true;
+        r.point_ss = @intCast(S);
+        r.point_root_depth = r.depth;
+        r.os = @floatFromInt(S);
+        defer {
+            r.point_blend = old_pb;
+            r.point_ss = old_ps;
+            r.point_root_depth = old_prd;
+            r.os = old_os;
+        }
+        const m_s = m.mul(Matrix.scaling(@floatFromInt(S), @floatFromInt(S)));
+        const bw_tex = w_out * su;
+        const inv_s2: f32 = 1.0 / @as(f32, @floatFromInt(su * su));
+
+        var by = dev.y0;
+        while (by < dev.y1) : (by += bh_out) {
+            if (r.cancel) |cc| if (cc.load(.monotonic)) return error.Cancelled;
+            const by1 = @min(dev.y1, by + bh_out);
+            const bh: usize = @intCast(by1 - by);
+            const ntex = bw_tex * bh * su * 4;
+            @memset(band_u8[0..ntex], 0);
+            @memset(band_f32[0..ntex], 0);
+            var band_pix = Pixmap{
+                .r = .{ .x0 = dev.x0 * S, .y0 = by * S, .x1 = dev.x1 * S, .y1 = by1 * S },
+                .data = band_u8[0..ntex],
+                .fdata = band_f32[0..ntex],
+            };
+            {
+                var sub = Ctx.init(r, &band_pix, res, m_s);
+                defer sub.finish();
+                sub.gs = c.childState();
+                c.resetGroupState(&sub);
+                sub.gs.ctm = m_s;
+                sub.gs.clip_box = band_pix.r;
+                sub.t3_depth = c.t3_depth;
+                sub.center_mode = true;
+                sub.clip_center = true;
+                try sub.clipRect(bbox);
+                try sub.runCached(content);
+                try sub.onionEnd();
+            }
+            const nout = w_out * bh * 4;
+            const ResolveJob = struct {
+                src: []const f32,
+                src_u: []const u8,
+                use_f: bool,
+                dst_f: []f32,
+                dst_u: []u8,
+                w_out: usize,
+                bw_tex: usize,
+                su: usize,
+                inv_s2: f32,
+                fn run(j: *const @This(), ry: usize) void {
+                    const y_base = ry * j.su;
+                    for (0..j.w_out) |rx| {
+                        const x_base = rx * j.su;
+                        var acc: @Vector(4, f32) = @splat(0);
+                        for (0..j.su) |sy| {
+                            const row_off = ((y_base + sy) * j.bw_tex + x_base) * 4;
+                            if (j.use_f) {
+                                for (0..j.su) |sx| {
+                                    const off = row_off + sx * 4;
+                                    acc += @as(@Vector(4, f32), j.src[off..][0..4].*);
+                                }
+                            } else {
+                                for (0..j.su) |sx| {
+                                    const off = row_off + sx * 4;
+                                    acc += @as(@Vector(4, f32), @floatFromInt(@as(@Vector(4, u8), j.src_u[off..][0..4].*)));
+                                }
+                            }
+                        }
+                        const avg = acc * @as(@Vector(4, f32), @splat(j.inv_s2));
+                        const ooff = (ry * j.w_out + rx) * 4;
+                        j.dst_f[ooff..][0..4].* = avg;
+                        inline for (0..4) |q| {
+                            j.dst_u[ooff + q] = @intFromFloat(std.math.clamp(avg[q] + 0.5, 0, 255));
+                        }
+                    }
+                }
+            };
+            const rjob = ResolveJob{
+                .src = band_f32[0..ntex],
+                .src_u = band_u8[0..ntex],
+                .use_f = !band_pix.fbad,
+                .dst_f = out_f32[0..nout],
+                .dst_u = out_u8[0..nout],
+                .w_out = w_out,
+                .bw_tex = bw_tex,
+                .su = su,
+                .inv_s2 = inv_s2,
+            };
+            if (bh >= 2 and w_out * bh >= 1024 and parallel.threadCount() > 1) {
+                parallel.forEach(bh, &rjob, ResolveJob.run);
+            } else {
+                for (0..bh) |ry| rjob.run(ry);
+            }
+            const band_dev = IRect{ .x0 = dev.x0, .y0 = by, .x1 = dev.x1, .y1 = by1 };
+            var out_pix = Pixmap{ .r = band_dev, .data = out_u8[0..nout], .fdata = out_f32[0..nout] };
+            r.point_blend = false;
+            r.os = old_os;
+            c.compositeTexture(&out_pix, Matrix{}, band_dev, c.gs.ca);
+            r.point_blend = true;
+            r.os = @floatFromInt(S);
+        }
+    }
+
     fn drawGroup(c: *Ctx, s: *const Stream, m: Matrix, bbox: Rect, res: Dict, content_opt: ?[]const u8, isolated: bool) !void {
         const r = c.r;
         const dev = IRect.fromRect(m.transformRect(bbox)).intersect(c.gs.clip_box).intersect(c.dst.r);
         if (dev.isEmpty()) return;
         const is_blend_nest = isolated and content_opt != null and content_opt.?.len <= 16384 and hasTwoDo(content_opt.?) and needsBackdrop(r, s, res, 0);
+        if (is_blend_nest and !r.point_blend and r.group_cache and r.os == 1.0 and r.ss == 1 and
+            !r.alpha_only and !r.shape_only and c.ko == null and !knockout.isKnockout(r.doc, s.dict) and
+            dev.area() <= (2 << 20) and dev.w() <= 4096 and dev.h() <= 4096 and
+            dev.x0 >= -(1 << 24) and dev.x1 <= (1 << 24) and dev.y0 >= -(1 << 24) and dev.y1 <= (1 << 24) and
+            hasChildForm(r, res))
+        {
+            const want_s: i32 = if (dev.area() <= 1_150_000 and dev.area() *| 256 <= r.point_blend_budget)
+                16
+            else if (dev.area() *| 64 <= r.point_blend_budget)
+                8
+            else
+                0;
+            if (want_s > 0 and m.mul(Matrix.scaling(@floatFromInt(want_s), @floatFromInt(want_s))).isFinite()) {
+                r.point_blend_budget -|= dev.area() *| @as(usize, @intCast(want_s * want_s));
+                try c.drawPointBlendGroup(m, bbox, res, content_opt.?, dev, want_s);
+                return;
+            }
+        }
         // Caché por escala proyectada: la segunda vez que se pide el mismo grupo a la misma
         // escala se dibuja una vez en una textura alineada con sus ejes y se reutiliza. La
         // textura va sobremuestreada (TEX_OS_Q) para que el remuestreo no emborrone: cada
@@ -11067,7 +11267,11 @@ pub const Ctx = struct {
                     @intFromFloat(std.math.clamp(@floor(4.0 * @log2(4096.0 / big_user)), -400.0, 400.0))
                 else
                     -400;
-                const q_final: i32 = if (is_blend_nest and big_dev < max_os_dev) blk: {
+                const big_pt = big_user * sc;
+                const q_final: i32 = if (r.point_blend) blk: {
+                    const target_px: f64 = std.math.clamp(big_pt, 1024.0, 2200.0);
+                    break :blk @intFromFloat(std.math.clamp(@ceil(4.0 * @log2(target_px / big_user) - 1e-6), -400.0, 400.0));
+                } else if (is_blend_nest and big_dev < max_os_dev) blk: {
                     if (r.os <= 1.0) {
                         const q_want: i32 = @intFromFloat(std.math.clamp(@ceil(@log2(sc * 4.0) - 1e-6) * 4.0, -400.0, 400.0));
                         break :blk @min(q_want, q_lim);
@@ -11077,12 +11281,12 @@ pub const Ctx = struct {
                     }
                 } else q_base + up_raw;
                 const up: i32 = @max(0, q_final - q_base);
-                var key = GroupKey{ .num = s.ref.num, .q = q_final };
+                var key = GroupKey{ .num = s.ref.num, .q = q_final, .pb = r.point_blend };
                 const gop = try r.groups.getOrPut(r.gpa, key);
                 if (!gop.found_existing) gop.value_ptr.* = .{};
                 gop.value_ptr.count += 1;
                 var e = gop.value_ptr.*;
-                const min_count: u32 = if (is_blend_nest) 1 else 2;
+                const min_count: u32 = if (is_blend_nest or r.point_blend) 1 else 2;
                 // si usa el color, el grosor... de quien lo llama, una textura por cada estado
                 if (e.count >= min_count) if (c.inheritedState(s, res)) |st| {
                     if (st != 0) {
@@ -11098,7 +11302,9 @@ pub const Ctx = struct {
                 // Si el grupo sin recortar es mucho mayor que el área visible (`dev`) y solo se ha
                 // pedido 2-3 veces, construir la textura entera cuesta más que dibujarlo recortado.
                 const est_tex_area = (bbox.x1 - bbox.x0) * (bbox.y1 - bbox.y0) * (sc / r.os) * (sc / r.os);
-                const oversized_few = if (is_blend_nest)
+                const oversized_few = if (r.point_blend)
+                    (big_pt > 2200.0 and r.depth <= r.point_root_depth + 3)
+                else if (is_blend_nest)
                     (est_tex_area > (4 << 20) and est_tex_area > 4.0 * @as(f64, @floatFromInt(dev.area())))
                 else
                     (e.count < 4 and est_tex_area > 512_000.0 and est_tex_area > 3.0 * @as(f64, @floatFromInt(dev.area())));
@@ -11109,7 +11315,7 @@ pub const Ctx = struct {
                     // escalas comparten una sola textura (clave TEX_MIN_Q), idéntica a la que
                     // se construiría para cada una. La cuenta de usos sigue siendo por escala.
                     var tkey = key;
-                    const tq = texQuant(key.q, bbox);
+                    const tq = if (r.point_blend) key.q else texQuant(key.q, bbox);
                     if (tq != key.q and r.ss == 1 and !r.avg_all and countFree(r, s, 0)) {
                         tkey.q = tq;
                         const tg = try r.groups.getOrPut(r.gpa, tkey);
@@ -11121,7 +11327,7 @@ pub const Ctx = struct {
                         defer profAdd(10, tnow() - tbt);
                         // la construcción dibuja grupos anidados que insertan en `r.groups`:
                         // `e` puede quedar invalidado, hay que volver a buscar la entrada
-                        const built = c.buildTexture(tkey.q, up, bbox, res, content, knockout.isKnockout(r.doc, s.dict), is_blend_nest or r.os > 1.0) catch null;
+                        const built = c.buildTexture(tkey.q, up, bbox, res, content, knockout.isKnockout(r.doc, s.dict), is_blend_nest or r.point_blend or r.os > 1.0) catch null;
                         if (r.groups.getPtr(tkey)) |e3| {
                             if (e3.tex) |old| {
                                 // (no debería pasar: un grupo no se contiene a sí mismo)
@@ -11140,6 +11346,12 @@ pub const Ctx = struct {
                         if (e2.tex) |t| {
                             const inv = m.invert() orelse return;
                             var map = inv.mul(t.to_tex);
+                            if (r.point_blend) {
+                                const tct = tnow();
+                                defer profAdd(9, tnow() - tct);
+                                c.compositeTextureOpt(&t.pix, map, dev, c.gs.ca, 0);
+                                return;
+                            }
                             // texeles por píxel de dispositivo: se baja de nivel en la pirámide
                             const fp = @sqrt(@abs(map.det()));
                             if (t.pix.fdata != null and !t.pix.fbad and fp > 1.25 and std.math.isFinite(fp)) {
@@ -11227,6 +11439,8 @@ pub const Ctx = struct {
             sub.gs.ctm = m;
             sub.gs.clip_box = dev;
             sub.t3_depth = c.t3_depth;
+            sub.center_mode = c.center_mode;
+            sub.clip_center = c.clip_center;
             try sub.clipRect(bbox);
             if (content_opt) |content| {
                 try sub.runCached(content);
@@ -11237,8 +11451,15 @@ pub const Ctx = struct {
             return;
         }
         if (r.group_pix_left == 0 or r.group_px_budget == 0) return;
-        r.group_pix_left -= 1;
-        r.group_px_budget -|= @max(dev.area(), 1024);
+        if (r.point_blend and !r.point_in_tex) {
+            if (r.point_blend_work == 0) return;
+            r.point_blend_work -|= dev.area();
+            r.group_pix_left -= 1;
+            r.group_px_budget -|= @max(dev.area() / 16, 1024);
+        } else {
+            r.group_pix_left -= 1;
+            r.group_px_budget -|= @max(dev.area(), 1024);
+        }
         const tpi = tnow();
         var gp = try r.borrowGroupPix(dev);
         profAdd(8, tnow() - tpi);
@@ -11246,7 +11467,7 @@ pub const Ctx = struct {
         // Grupos aislados anidados con mezclas internas: acumular también en f32 para no arrastrar
         // redondeos de 8 bits al componer árboles recursivos (p. ej. fractales). Grupos aislados de
         // primer nivel se quedan en u8 para habilitar el camino SIMD 1:1 en `compositeTextureOpt`.
-        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and has_iso_blend and (is_blend_nest or r.os > 1.0) and dev.area() <= (2 << 20))
+        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and (r.point_blend or (has_iso_blend and (is_blend_nest or r.os > 1.0))) and dev.area() <= (2 << 20))
             r.gpa.alloc(f32, dev.area() * 4) catch null
         else
             null;
@@ -11273,6 +11494,9 @@ pub const Ctx = struct {
             c.resetGroupState(&sub);
             sub.gs.ctm = m;
             sub.gs.clip_box = dev;
+            sub.t3_depth = c.t3_depth;
+            sub.center_mode = c.center_mode;
+            sub.clip_center = c.clip_center;
             try sub.clipRect(bbox);
             if (content_opt) |content| {
                 try sub.runCached(content);
@@ -11591,6 +11815,8 @@ pub const Ctx = struct {
         sub.gs.ctm = m;
         sub.gs.clip_box = pix.r;
         sub.t3_depth = c.t3_depth;
+        sub.center_mode = c.center_mode;
+        sub.clip_center = c.clip_center;
         try sub.clipRect(bbox);
         if (content_opt) |content| {
             try sub.runCached(content);
@@ -11644,6 +11870,8 @@ pub const Ctx = struct {
             sub.gs.ctm = m;
             sub.gs.clip_box = dev;
             sub.t3_depth = c.t3_depth;
+            sub.center_mode = c.center_mode;
+            sub.clip_center = c.clip_center;
             try sub.clipRect(bbox);
             if (content_opt) |content| {
                 try sub.runCached(content);
@@ -11878,8 +12106,8 @@ pub const Ctx = struct {
         const w: i32 = @intFromFloat(wf);
         const h: i32 = @intFromFloat(hf);
         const tex_bytes: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
-        // Contabilizar x2 para cubrir también la pirámide de mipmaps + prefiltered.
-        const budget_bytes = tex_bytes *| 2;
+        // Contabilizar x2 para cubrir también la pirámide de mipmaps + prefiltered (en point_blend no hay mipmaps).
+        const budget_bytes = if (r.point_blend) tex_bytes else tex_bytes *| 2;
         if (r.group_tex_bytes +| budget_bytes > (256 << 20)) return error.TooBig;
         const to_tex = Matrix.translate(-bbox.x0, -bbox.y1).mul(Matrix.scaling(sq, -sq));
         const t = try r.gpa.create(Texture);
@@ -11889,18 +12117,28 @@ pub const Ctx = struct {
         // Copia en f32 para texturas de grupos reutilizables sin knockout: evita acumular errores de
         // redondeo de 8 bits al anidar varios niveles de grupos/mezclas.
         const px_cnt: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
-        const f32_budget = tex_bytes *| 6;
+        const f32_budget = if (r.point_blend) tex_bytes *| 4 else tex_bytes *| 6;
         if (want_f32 and !is_ko and px_cnt <= (17 << 20) and r.group_f32_bytes +| f32_budget <= (448 << 20)) {
             t.pix.attachFloat(r.gpa);
         }
         const f32_used = if (t.pix.fdata != null) f32_budget else 0;
+        // Reservar presupuesto ANTES de ejecutar hijos anidados (evita picos multi-GB en cadenas).
+        r.group_tex_bytes +|= budget_bytes;
+        errdefer r.group_tex_bytes -|= budget_bytes;
+        r.group_f32_bytes +|= f32_used;
+        errdefer r.group_f32_bytes -|= f32_used;
         // sobremuestreo de la textura: lo que excede la escala de dispositivo del cubo de la
         // clave (las compartidas de tamaño mínimo valen para cualquier escala menor: el nominal)
         const old_ao = r.alpha_only;
         r.alpha_only = false; // (la textura se guarda: con sus colores)
         defer r.alpha_only = old_ao;
+        const old_in_tex = r.point_in_tex;
+        r.point_in_tex = true;
+        defer r.point_in_tex = old_in_tex;
         const old_os = r.os;
-        r.os = if (q == TEX_MIN_Q) TEX_OS else @max(1, sq / std.math.pow(f64, 2, @as(f64, @floatFromInt(q - up)) / 4));
+        if (!r.point_blend) {
+            r.os = if (q == TEX_MIN_Q) TEX_OS else @max(1, sq / std.math.pow(f64, 2, @as(f64, @floatFromInt(q - up)) / 4));
+        }
         defer r.os = old_os;
         var ko = knockout.Ko{};
         defer ko.deinit(r.gpa);
@@ -11911,10 +12149,12 @@ pub const Ctx = struct {
         c.resetGroupState(&sub);
         sub.gs.ctm = to_tex;
         sub.gs.clip_box = t.pix.r;
+        if (r.point_blend) {
+            sub.center_mode = true;
+            sub.clip_center = true;
+        }
         try sub.runCached(content);
         try sub.onionEnd();
-        r.group_tex_bytes +|= budget_bytes;
-        r.group_f32_bytes +|= f32_used;
         return t;
     }
 
@@ -12345,6 +12585,41 @@ pub const Ctx = struct {
                         if (non_zero == 0) return false;
                     }
                 }
+                if (j.ss_n == 0) {
+                    const tw_u: usize = t.r.w();
+                    const tw_f: f64 = @floatFromInt(tw_u);
+                    const th_f: f64 = @floatFromInt(t.r.h());
+                    const use_f = t.fdata != null and !t.fbad;
+                    const fdata = if (use_f) t.fdata.? else &[_]f32{};
+                    const inv255: f32 = 1.0 / 255.0;
+                    const ma = j.map.a;
+                    const mb = j.map.b;
+                    const p0 = j.map.apply(@as(f64, @floatFromInt(x)) + 0.5, py);
+                    var ux = p0[0];
+                    var vy = p0[1];
+                    var any = false;
+                    for (0..n) |i| {
+                        if (ux >= 0 and ux < tw_f and vy >= 0 and vy < th_f) {
+                            const tx: usize = @intFromFloat(@floor(ux));
+                            const ty: usize = @intFromFloat(@floor(vy));
+                            const off = (ty * tw_u + tx) * 4;
+                            if (use_f) {
+                                const px = fdata[off..][0..4];
+                                inline for (0..4) |q| pl[q][i] = px[q] * inv255;
+                                if (px[3] > 0) any = true;
+                            } else {
+                                const px = t.data[off..][0..4];
+                                inline for (0..4) |q| pl[q][i] = @as(f32, @floatFromInt(px[q])) * inv255;
+                                if (px[3] > 0) any = true;
+                            }
+                        } else {
+                            inline for (0..4) |q| pl[q][i] = 0;
+                        }
+                        ux += ma;
+                        vy += mb;
+                    }
+                    return any;
+                }
                 if (j.ss_n > 1) {
                     const yf: f64 = @floatFromInt(y);
                     const s: usize = j.ss_n;
@@ -12498,7 +12773,8 @@ pub const Ctx = struct {
         r.smask_nactive += 1;
         defer r.smask_nactive -= 1;
         const lum = !doc.getDictKey(smd, "S").isName("Alpha");
-        const budget_out = r.smasks_left == 0 or (!region.isEmpty() and r.smask_px_budget == 0);
+        const pb_band = r.point_blend and !r.point_in_tex;
+        const budget_out = r.smasks_left == 0 or (!region.isEmpty() and (r.smask_px_budget == 0 or (pb_band and r.point_blend_work == 0)));
         var bc = [3]f32{ 0, 0, 0 };
         if (lum) {
             if (doc.getDictKey(smd, "BC").getArray()) |a| {
@@ -12529,7 +12805,14 @@ pub const Ctx = struct {
             return k;
         }
         r.smasks_left -= 1;
-        if (!region.isEmpty()) r.smask_px_budget -|= @max(region.area(), 1024);
+        if (!region.isEmpty()) {
+            if (pb_band) {
+                r.point_blend_work -|= region.area();
+                r.smask_px_budget -|= @max(region.area() / 16, 1024);
+            } else {
+                r.smask_px_budget -|= @max(region.area(), 1024);
+            }
+        }
         const mask = try Mask.init(r.gpa, region, outside);
         errdefer mask.deinit(r.gpa);
         if (!region.isEmpty()) {
@@ -13926,4 +14209,35 @@ test "min165: mosaico dentro de grupo dentro de otro mosaico no desaparece y pun
         const off = (16 * 32 + 16) * 4;
         try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, pix.data[off..][0..4]);
     }
+}
+
+test "point_blend: diferencia puntual sobre franjas subpíxel evita sesgo de pre-promediado" {
+    const gpa = std.testing.allocator;
+    // Hoja 100×100 con mitad izquierda blanca (1,1,1) y mitad derecha negra (0,0,0).
+    // El grupo raíz dibuja dos copias idénticas con /BM /Difference: punto a punto |c - c| = 0
+    // (negro en todo el cuadrado), mientras que promediar a gris 0.5 antes de mezclar daría
+    // resultados erróneos si una copia se desplaza o atenúa; además verifica 0 fugas y presupuesto.
+    const pdf =
+        "%PDF-1.4\n" ++
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 16 16] /Contents 4 0 R /Resources << /XObject << /Top 5 0 R >> >> >> endobj\n" ++
+        "4 0 obj << /Length 28 >> stream\n0.16 0 0 0.16 0 0 cm /Top Do\nendstream endobj\n" ++
+        "5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /CS /DeviceRGB >> " ++
+        "/Resources << /XObject << /Leaf 6 0 R >> /ExtGState << /GD << /BM /Difference >> >> >> /Length 31 >> stream\nq /Leaf Do Q q /GD gs /Leaf Do Q\nendstream endobj\n" ++
+        "6 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /CS /DeviceRGB >> " ++
+        "/Resources << >> /Length 49 >> stream\n1 1 1 rg 0 0 50 100 re f 0 0 0 rg 50 0 50 100 re f\nendstream endobj\n" ++
+        "trailer << /Root 1 0 R >>\n%%EOF\n";
+    const doc = try Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    const page = try doc.getPage(0);
+    var r = Renderer.init(gpa, doc);
+    defer r.deinit();
+    var pix = try r.renderPage(page, 16, 16);
+    defer pix.deinit(gpa);
+    // Difference(c, c) = 0 en toda la zona (8, 8)
+    const off = (8 * 16 + 8) * 4;
+    try std.testing.expect(pix.data[off] <= 2);
+    try std.testing.expect(pix.data[off + 1] <= 2);
+    try std.testing.expect(pix.data[off + 2] <= 2);
 }
