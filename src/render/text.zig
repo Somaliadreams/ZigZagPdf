@@ -1648,7 +1648,7 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
         try transformPath(r.gpa, &g.path, to_user, &up);
         const shift = Matrix.translate(kinfo.sx - m.e, kinfo.sy - m.f);
         const ctm_q = c.gs.ctm.mul(shift);
-        const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = &.{}, .dash_phase = 0, .flat_tol = if (big_canvas) raster.FLAT_TOL else 0.03 };
+        const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = &.{}, .dash_phase = 0, .flat_tol = if (big_canvas) 0.2 else 0.03 };
         gc.edges.reset();
         const ink = try raster.strokePath(r.gpa, &up, ctm_q, style, &gc.edges);
         if (ink < 0.999) return false;

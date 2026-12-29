@@ -7286,14 +7286,20 @@ pub const Ctx = struct {
         if (!r.path.isEmpty() and fill != null and c.pending_clip != null and fill.? == c.pending_clip.? and
             !stroke and c.gs.clip == null and c.gs.clip_pend == null and c.gs.clip_rect == null and
             c.gs.fill.cs.* != .pattern and !(c.gs.fill.cs.* == .sep and c.gs.fill.cs.sep.none) and
-            @as(f32, @floatCast(c.gs.ca)) == 1 and c.gs.blend == .normal and !c.hasSmask())
+            @as(f32, @floatCast(c.gs.ca)) == 1 and c.gs.blend == .normal and !c.hasSmask() and
+            !r.alpha_only and !r.shape_only and c.ko == null and r.ss == 1 and !r.avg_all and
+            !c.clip_center and !c.center_mode and c.gs.cvx == null and r.rec == null and
+            r.defer_dst == null and !c.dst.dither)
         {
             same_clip_fill = true;
             same_clip_rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
         }
         if (!r.path.isEmpty()) {
             if (fill) |rule| fill_blk: {
-                if (c.gs.fill.cs.* == .sep and c.gs.fill.cs.sep.none) break :fill_blk;
+                if (c.gs.fill.cs.* == .sep and c.gs.fill.cs.sep.none) {
+                    same_clip_fill = false;
+                    break :fill_blk;
+                }
                 if (c.onion != null) {
                     if (try c.onionFill(rule)) break :fill_blk;
                     try c.onionEnd();
@@ -7317,18 +7323,33 @@ pub const Ctx = struct {
                     r.first_clip.filled = true;
                     r.first_clip.fill_rgb = rec_fc_rgb;
                 };
-                if (c.fillTiny()) break :fill_blk;
-                if (!stroke and c.queueSmallFill(rule)) break :fill_blk;
+                if (c.fillTiny()) {
+                    same_clip_fill = false;
+                    break :fill_blk;
+                }
+                if (!stroke and c.queueSmallFill(rule)) {
+                    same_clip_fill = false;
+                    break :fill_blk;
+                }
                 c.flushSplats();
                 r.edges.reset();
                 if (r.path.asRect()) |ur| {
                     if (r.depth >= 2) {
                         const reg_b = c.gs.clip_box.intersect(c.dst.r);
                         const pb = reg_b.intersect(IRect.fromRect(c.gs.ctm.transformRect(ur)));
-                        if (pb.isEmpty()) break :fill_blk;
-                        if (r.nested_px_budget == 0) break :fill_blk;
+                        if (pb.isEmpty()) {
+                            same_clip_fill = false;
+                            break :fill_blk;
+                        }
+                        if (r.nested_px_budget == 0) {
+                            same_clip_fill = false;
+                            break :fill_blk;
+                        }
                         if (r.point_blend and !r.point_in_tex) {
-                            if (r.point_blend_work == 0) break :fill_blk;
+                            if (r.point_blend_work == 0) {
+                                same_clip_fill = false;
+                                break :fill_blk;
+                            }
                             r.point_blend_work -|= pb.area();
                             r.nested_px_budget -|= @max(pb.area() / 16, 1);
                         } else {
@@ -7338,7 +7359,10 @@ pub const Ctx = struct {
                     if (try c.fillSolidRect(ur, c.gs.ca)) break :fill_blk;
                     const reg = c.gs.clip_box.intersect(c.dst.r);
                     switch (rectCoverage(ur, c.gs.ctm, reg)) {
-                        .none => break :fill_blk,
+                        .none => {
+                            same_clip_fill = false;
+                            break :fill_blk;
+                        },
                         .full => {
                             // la zona entera, con aristas exactas
                             var p = Path{};
@@ -7531,6 +7555,7 @@ pub const Ctx = struct {
         }
         if (c.pending_clip) |rule| {
             c.pending_clip = null;
+            if (same_clip_fill) r.first_clip.valid = false;
             try c.clipPath(&r.path, rule);
             if (same_clip_fill and r.first_clip.valid) {
                 r.first_clip.filled = true;
@@ -10118,8 +10143,9 @@ pub const Ctx = struct {
             const k = c.gs.clip.?;
             const box = c.gs.clip_box.intersect(c.dst.r);
             if (box.isEmpty() or !k.mask.r.containsRect(box) or !c.dst.r.containsRect(k.mask.r)) return false;
-            // (lee el lienzo aquí y lo reescribe al terminar: el blanco de la página tiene que estar)
+            // (lee el lienzo aquí y lo reescribe al terminar: el blanco de la página y splats pendientes tienen que estar)
             c.r.canvasReady(c.dst);
+            c.flushSplats();
             const orig_mask = try c.ensureOnionMask();
             c.onion = try recorte.Onion.create(c.r.gpa, c.gs.clip.?.mask, c.dst, c.gs.clip_box, c.takeInitClip(orig_mask));
         }
@@ -10316,6 +10342,7 @@ pub const Ctx = struct {
                         if (c.onion == null) {
                             // (como en onionClip)
                             r.canvasReady(c.dst);
+                            c.flushSplats();
                             const orig_mask = try c.ensureOnionMask();
                             c.onion = try recorte.Onion.create(r.gpa, c.gs.clip.?.mask, c.dst, c.gs.clip_box, c.takeInitClip(orig_mask));
                         }

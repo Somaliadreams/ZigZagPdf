@@ -58,6 +58,7 @@ pub fn fitsSpans(spans: []const Span, region: IRect) bool {
     const w = region.w();
     const h = region.h();
     if (w == 0 or h == 0) return true;
+    if (h > std.math.maxInt(i32) / SUB) return false;
     const BH: usize = if (w <= 1536) 2 else 1;
     const band_bytes: usize = BH *| w *| SUB *| @sizeOf(u128);
     if (band_bytes == 0 or band_bytes > MAX_BAND_BYTES) return false;
@@ -480,6 +481,7 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
     const w = region.w();
     const h = region.h();
     if (w == 0 or h == 0) return;
+    if (h > std.math.maxInt(i32) / SUB) return error.OutOfMemory;
     const BH: usize = if (w <= 1536) 2 else 1;
     const nb = (h + BH - 1) / BH;
     const band_len: usize = BH *| w *| SUB;
@@ -644,7 +646,7 @@ pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region:
 
 /// Rellena `path` (regla no nula) si es una nube de agujas. false: no lo es y no se ha pintado nada.
 pub fn fill(gpa: Allocator, path: *const Path, m: Matrix, region: IRect, sink: anytype) !bool {
-    if (path.verbs.items.len < 4000 or region.isEmpty() or region.area() > MAX_AREA) return false;
+    if (path.verbs.items.len < 4000 or region.isEmpty() or region.area() > MAX_AREA or region.h() > std.math.maxInt(i32) / SUB) return false;
     var b = Builder{ .m = m, .region = region };
     defer b.deinit(gpa);
     var list: std.ArrayList(Span) = .empty;

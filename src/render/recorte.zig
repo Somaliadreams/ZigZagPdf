@@ -587,6 +587,7 @@ pub const Onion = struct {
                     }
                 }
             }
+            if (o.oom.load(.acquire)) return error.OutOfMemory;
             var pxb: [4]u8 = .{ 0, 0, 0, 0 };
             canvas.compositeSolid(&pxb, ic.fill_rgb, &[_]f32{1}, .normal);
             o.batch_has_fill = ic.filled;

@@ -1766,11 +1766,13 @@ const Stroker = struct {
         const b = [2]f64{ p[0] + n1[0], p[1] + n1[1] };
         if (s.style.join == .round) {
             const sweep_abs = std.math.atan2(@abs(cross), dot);
-            const sweep = -sgn * sweep_abs;
             const a0 = std.math.atan2(n0[1], n0[0]);
+            if (!std.math.isFinite(sweep_abs) or !(sweep_abs > 0) or !std.math.isFinite(a0)) return;
+            const sweep = -sgn * sweep_abs;
             const rdev = s.hw * s.m.maxScale();
             const step = std.math.acos(std.math.clamp(1.0 - s.style.flat_tol / @max(rdev, 1e-9), -1.0, 1.0));
-            const nseg: usize = if (rdev < 0.5) 2 else @intFromFloat(std.math.clamp(@ceil(sweep_abs / @max(2.0 * step, 1e-6)), 2.0, 64.0));
+            const est = @ceil(sweep_abs / @max(2.0 * step, 1e-6));
+            const nseg: usize = if (rdev < 0.5 or !std.math.isFinite(est)) 2 else @intFromFloat(std.math.clamp(est, 2.0, 64.0));
             s.poly.clearRetainingCapacity();
             try s.poly.append(s.gpa, p);
             try s.poly.append(s.gpa, a);
