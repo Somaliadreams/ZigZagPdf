@@ -425,6 +425,82 @@ fn seekEol(br: *BitReader) bool {
     return false;
 }
 
+/// Recorre los datos CCITT (sin reservar la imagen) y devuelve cuántos bytes consume el flujo
+/// (para localizar el final real de una imagen en línea `/F /CCF` que contiene `" EI "` dentro).
+pub fn scanEnd(gpa: Allocator, data: []const u8, p: Params) ?usize {
+    const cols = p.columns;
+    if (cols == 0 or cols > max_columns) return null;
+    const max_rows: usize = if (p.rows > 0) @as(usize, p.rows) else @min(data.len * 8 + 1, 1 << 20);
+    const cap = @as(usize, cols) + 8;
+    var ref = gpa.alloc(u32, cap) catch return null;
+    defer gpa.free(ref);
+    var cur = gpa.alloc(u32, cap) catch return null;
+    defer gpa.free(cur);
+    @memset(ref, cols);
+    var nref: usize = 0;
+
+    var br = BitReader{ .data = data };
+    var rows: usize = 0;
+    while (rows < max_rows) {
+        var two_d = false;
+        if (p.k < 0) {
+            if (p.encoded_byte_align) br.alignByte();
+            if (br.atEnd()) break;
+            if (br.peek(12) == 1) {
+                br.skip(12);
+                if (br.peek(12) == 1) br.skip(12); // EOFB (2 × EOL)
+                break;
+            }
+            two_d = true;
+        } else {
+            if (p.encoded_byte_align and !p.end_of_line) br.alignByte();
+            var eol = skipEol(&br);
+            if (!eol and p.encoded_byte_align) {
+                br.alignByte();
+                eol = skipEol(&br);
+            }
+            if (br.atEnd()) break;
+            if (p.k > 0) {
+                two_d = br.bit() == 0;
+                if (eol and skipEol(&br)) break;
+            } else if (eol and skipEol(&br)) break;
+            if (br.atEnd()) break;
+        }
+        const res = if (two_d)
+            line2D(&br, ref[0 .. nref + 3], cur[0 .. cap - 4], cols)
+        else
+            line1D(&br, cur[0 .. cap - 4], cols);
+        if (res) |n| {
+            std.mem.swap([]u32, &ref, &cur);
+            nref = n;
+            @memset(ref[n .. n + 4], cols);
+            rows += 1;
+        } else |_| {
+            if (p.k < 0) break;
+            rows += 1;
+            if (!seekEol(&br)) break;
+            br.pos -= 12;
+        }
+    }
+    if (rows == 0) return null;
+    if (p.end_of_block) {
+        if (p.k < 0) {
+            if (p.encoded_byte_align) br.alignByte();
+            if (br.peek(12) == 1) {
+                br.skip(12);
+                if (br.peek(12) == 1) br.skip(12);
+            }
+        } else {
+            // Saltar posible RTC (secuencia de EOLs al final)
+            var eols: usize = 0;
+            while (eols < 6 and skipEol(&br)) : (eols += 1) {
+                if (p.k > 0 and !br.atEnd()) _ = br.bit();
+            }
+        }
+    }
+    return @min((br.pos + 7) / 8, data.len);
+}
+
 // ---------------------------------------------------------------------------
 // Entrada principal
 

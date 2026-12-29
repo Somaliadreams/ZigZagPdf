@@ -198,9 +198,17 @@ fn decodeHash(info: *const Info) u64 {
 /// crea uno nuevo en cada llamada, salvo los de dispositivo.)
 fn csKey(c: *interp.Ctx, d: Dict) usize {
     const doc = c.r.doc;
-    const n = doc.resolve(d.get("ColorSpace") orelse return 0).getName() orelse return 0;
     const rd = doc.resolve(c.res.get("ColorSpace") orelse return 0).getDict() orelse return 0;
-    const v = rd.get(n) orelse return 0;
+    const n = if (d.get("ColorSpace")) |co| (doc.resolve(co).getName() orelse return 0) else "DeviceGray";
+    const key_name: []const u8 = if (std.mem.eql(u8, n, "DeviceGray"))
+        "DefaultGray"
+    else if (std.mem.eql(u8, n, "DeviceRGB"))
+        "DefaultRGB"
+    else if (std.mem.eql(u8, n, "DeviceCMYK"))
+        "DefaultCMYK"
+    else
+        n;
+    const v = rd.get(key_name) orelse return 0;
     return if (v == .ref) v.ref.num else @intFromPtr(rd.entries.ptr);
 }
 
@@ -301,6 +309,9 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
     if (doc.crypt != null or parallel.threadCount() < 2 or data.len == 0 or data.len > (2 << 20)) return;
     if (page_box.isEmpty()) return;
     if (doc.getDictKey(res, "XObject").getDict() == null and doc.getDictKey(res, "Pattern").getDict() == null) return;
+    if (doc.getDictKey(res, "ColorSpace").getDict()) |rcs| {
+        if (rcs.get("DefaultGray") != null or rcs.get("DefaultRGB") != null or rcs.get("DefaultCMYK") != null) return;
+    }
     const gpa = r.gpa;
 
     const FilterKind = enum { none, flate, dct, flate_dct, jpx };
@@ -1101,7 +1112,7 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const axis_aligned = ctm.b == 0 and ctm.c == 0 and ctm.a != 0 and ctm.d != 0;
     const rot90 = ctm.a == 0 and ctm.d == 0 and ctm.b != 0 and ctm.c != 0;
     const rot90_small_area = rot90 and if (area) |ar| (ar[0] <= 2.0 and ar[1] <= 2.0) else true;
-    if (((axis_aligned and area == null) or rot90_small_area) and alpha == null and !is_mask and info.key == null and img.opaque_all and
+    if (((axis_aligned and area == null and @abs(ctm.a) >= 1.0 and @abs(ctm.d) >= 1.0) or rot90_small_area) and alpha == null and !is_mask and info.key == null and img.opaque_all and
         c.gs.blend == .normal and c.gs.ca >= 1.0 and c.gs.clip == null and c.gs.clip_pend == null and
         !c.hasSmask() and c.gs.cvx == null and r.rec == null and r.defer_dst != c.dst and
         !r.alpha_only and !r.shape_only and r.ss == 1 and
@@ -1233,13 +1244,17 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         }
     }
 
+    // ISO 32000-1 §10.6.5: una imagen más fina que un píxel de dispositivo pinta todo píxel que toca.
+    const thin_x = @abs(ctm.a) < 1.0;
+    const thin_y = @abs(ctm.d) < 1.0;
+
     const gpa = r.gpa;
     const cov_x = try gpa.alloc(u16, dw);
     defer gpa.free(cov_x);
     for (0..dw) |i| {
         const xf: f64 = @floatFromInt(dev.x0 + @as(i32, @intCast(i)));
         const cx = std.math.clamp(@min(rx1, xf + 1.0) - @max(rx0, xf), 0.0, 1.0);
-        cov_x[i] = @intFromFloat(cx * 256.0 + 0.5);
+        cov_x[i] = if (thin_x and cx > 1e-6) 256 else @intFromFloat(cx * 256.0 + 0.5);
     }
 
     const XTap = struct { x0: u32, cnt: u8, w: [5]u16 };
@@ -1307,6 +1322,7 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         inv: Matrix,
         ry0: f64,
         ry1: f64,
+        thin_y: bool,
         cov_x: []const u16,
         xtabs: []const XTap,
 
@@ -1325,7 +1341,7 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
                 const y = j.dev.y0 + @as(i32, @intCast(yi));
                 const yf: f64 = @floatFromInt(y);
                 const cy_f = std.math.clamp(@min(j.ry1, yf + 1.0) - @max(j.ry0, yf), 0.0, 1.0);
-                const cov_y: u32 = @intFromFloat(cy_f * 256.0 + 0.5);
+                const cov_y: u32 = if (j.thin_y and cy_f > 1e-6) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
                 if (cov_y == 0) continue;
                 const row_full = cov_y == 256;
                 const py = yf + 0.5;
@@ -1460,6 +1476,7 @@ fn tryBlit1BitAxisDirect(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info,
         .inv = inv,
         .ry0 = ry0,
         .ry1 = ry1,
+        .thin_y = thin_y,
         .cov_x = cov_x,
         .xtabs = xtabs,
     };
@@ -1513,7 +1530,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
     const dh = dev.h();
     if (dw == 0 or dh == 0 or dw > 16384) return false;
     if (sh.area) |b| {
-        if (b[0] > 8.0 or b[1] > 8.0) return false;
+        if ((b[0] > 8.0 and img.w > 9) or (b[1] > 8.0 and img.h > 9)) return false;
     }
 
     const clip_mask: ?*const canvas.Mask = if (c.gs.clip == null and c.gs.clip_pend == null) null else switch (try c.clipMaskFor(dev)) {
@@ -1545,13 +1562,17 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
     const sb_u: u32 = if (sh.stencil) |sc| @intFromFloat(std.math.clamp(sc[2] * 255.0 + 0.5, 0.0, 255.0)) else 0;
     const solid_px = [4]u8{ @intCast(sr_u), @intCast(sg_u), @intCast(sb_u), 255 };
 
+    // ISO 32000-1 §10.6.5: una imagen más fina que un píxel de dispositivo pinta todo píxel que toca.
+    const thin_x = @abs(ctm.a) < 1.0;
+    const thin_y = @abs(ctm.d) < 1.0;
+
     const gpa = r.gpa;
     const cov_x = try gpa.alloc(u16, dw);
     defer gpa.free(cov_x);
     for (0..dw) |i| {
         const xf: f64 = @floatFromInt(dev.x0 + @as(i32, @intCast(i)));
         const cx = std.math.clamp(@min(rx1, xf + 1.0) - @max(rx0, xf), 0.0, 1.0);
-        cov_x[i] = @intFromFloat(cx * 256.0 + 0.5);
+        cov_x[i] = if (thin_x and cx > 1e-6) 256 else @intFromFloat(cx * 256.0 + 0.5);
     }
 
     const wf, const hf = img.size();
@@ -1619,6 +1640,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             by: f64,
             ry0: f64,
             ry1: f64,
+            thin_y: bool,
             ca_u: u32,
             is_mask: bool,
             solid_px: [4]u8,
@@ -1634,7 +1656,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                     const y = j.dev.y0 + @as(i32, @intCast(yi));
                     const yf: f64 = @floatFromInt(y);
                     const cy_f = std.math.clamp(@min(j.ry1, yf + 1.0) - @max(j.ry0, yf), 0.0, 1.0);
-                    const cov_y: u32 = @intFromFloat(cy_f * 256.0 + 0.5);
+                    const cov_y: u32 = if (j.thin_y and cy_f > 1e-6) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
                     if (cov_y == 0) continue;
                     const row_cov: u32 = (cov_y * j.ca_u + 128) >> 8;
                     if (row_cov == 0) continue;
@@ -1842,6 +1864,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             .by = b[1],
             .ry0 = ry0,
             .ry1 = ry1,
+            .thin_y = thin_y,
             .ca_u = ca_u,
             .is_mask = is_mask,
             .solid_px = solid_px,
@@ -1876,6 +1899,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             max_yi: f64,
             ry0: f64,
             ry1: f64,
+            thin_y: bool,
             ca_u: u32,
             is_mask: bool,
             solid_px: [4]u8,
@@ -1891,7 +1915,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                     const y = j.dev.y0 + @as(i32, @intCast(yi));
                     const yf: f64 = @floatFromInt(y);
                     const cy_f = std.math.clamp(@min(j.ry1, yf + 1.0) - @max(j.ry0, yf), 0.0, 1.0);
-                    const cov_y: u32 = @intFromFloat(cy_f * 256.0 + 0.5);
+                    const cov_y: u32 = if (j.thin_y and cy_f > 1e-6) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
                     if (cov_y == 0) continue;
                     const row_cov: u32 = (cov_y * j.ca_u + 128) >> 8;
                     if (row_cov == 0) continue;
@@ -2004,6 +2028,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
             .max_yi = max_yi,
             .ry0 = ry0,
             .ry1 = ry1,
+            .thin_y = thin_y,
             .ca_u = ca_u,
             .is_mask = is_mask,
             .solid_px = solid_px,
@@ -2042,6 +2067,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
         max_yi: f64,
         ry0: f64,
         ry1: f64,
+        thin_y: bool,
         ca_u: u32,
         is_mask: bool,
         solid_px: [4]u8,
@@ -2057,7 +2083,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
                 const y = j.dev.y0 + @as(i32, @intCast(yi));
                 const yf: f64 = @floatFromInt(y);
                 const cy_f = std.math.clamp(@min(j.ry1, yf + 1.0) - @max(j.ry0, yf), 0.0, 1.0);
-                const cov_y: u32 = @intFromFloat(cy_f * 256.0 + 0.5);
+                const cov_y: u32 = if (j.thin_y and cy_f > 1e-6) 256 else @intFromFloat(cy_f * 256.0 + 0.5);
                 if (cov_y == 0) continue;
                 const row_cov: u32 = (cov_y * j.ca_u + 128) >> 8;
                 if (row_cov == 0) continue;
@@ -2195,6 +2221,7 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
         .max_yi = max_yi,
         .ry0 = ry0,
         .ry1 = ry1,
+        .thin_y = thin_y,
         .ca_u = ca_u,
         .is_mask = is_mask,
         .solid_px = solid_px,
@@ -2680,8 +2707,7 @@ fn readInfo(c: *interp.Ctx, d: Dict, s: *const Stream, kind: Kind) !Info {
         info.cs = &color.gray_cs;
     } else {
         const cso = d.get("ColorSpace") orelse Obj{ .name = "DeviceGray" };
-        const res_cs = if (c.res.get("ColorSpace")) |o| doc.resolve(o).getDict() else null;
-        info.cs = c.r.loadColorSpace(cso, res_cs);
+        info.cs = c.resolveDirectCS(cso);
     }
     info.nc = info.cs.?.ncomps();
     if (info.nc == 0) return error.Bad;

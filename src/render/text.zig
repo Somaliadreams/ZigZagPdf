@@ -630,72 +630,109 @@ pub const Font = struct {
         return if (f.vertical) gid else narrowed(tt, gid, f.width(code, cid));
     }
 
-    /// CMap incrustado: rangos de códigos y cidrange/cidchar.
+    /// CMap incrustado: rangos de códigos y cidrange/cidchar (con soporte de herencia /UseCMap).
     fn parseCMap(f: *Font, r: *interp.Renderer, s: *const syn.Stream) !void {
         const MAX_CODE_RANGES: usize = 65_536;
         const MAX_CID_RANGES: usize = 262_144;
         const OrdCid = struct { cr: CidRange, ord: u32 };
-        f.vertical = vmetrics.wmodeOf(r.doc, s.dict, "");
-        const data = r.doc.decodeStreamRaw(s, r.gpa, 8 << 20) catch return;
-        defer r.gpa.free(data);
-        f.vertical = vmetrics.wmodeOf(r.doc, s.dict, data);
         const gpa = r.gpa;
         var codes: std.ArrayList(CodeRange) = .empty;
         defer codes.deinit(gpa);
         var cids: std.ArrayList(OrdCid) = .empty;
         defer cids.deinit(gpa);
         const alloc = r.arena();
-        var lex = syn.Lexer.init(data);
-        var mode: u8 = 0; // 1 codespace, 2 cidrange, 3 cidchar
-        var vals: [3]syn.Tok = undefined;
-        var nv: usize = 0;
-        while (true) {
-            const t = lex.next();
-            switch (t) {
-                .eof => break,
-                .keyword => |kw| {
-                    if (std.mem.eql(u8, kw, "begincodespacerange")) mode = 1 else if (std.mem.eql(u8, kw, "begincidrange")) mode = 2 else if (std.mem.eql(u8, kw, "begincidchar")) mode = 3 else if (std.mem.startsWith(u8, kw, "end")) mode = 0;
-                    nv = 0;
-                },
-                .hex_string, .int => {
-                    if (mode == 0) continue;
-                    vals[nv] = t;
-                    nv += 1;
-                    const need: usize = if (mode == 1 or mode == 3) 2 else 3;
-                    if (nv == need) {
-                        nv = 0;
-                        switch (mode) {
-                            1 => {
-                                if (codes.items.len < MAX_CODE_RANGES) {
-                                    const a = hexVal(vals[0]);
-                                    const b = hexVal(vals[1]);
-                                    if (a[0] <= b[0]) try codes.append(gpa, .{ .lo = a[0], .hi = b[0], .len = @intCast(@min(a[1], 4)) });
-                                }
-                            },
-                            2 => {
-                                if (cids.items.len < MAX_CID_RANGES) {
-                                    const lo = hexVal(vals[0])[0];
-                                    const hi = hexVal(vals[1])[0];
-                                    if (lo <= hi) try cids.append(gpa, .{
-                                        .cr = .{ .lo = lo, .hi = hi, .cid = intVal(vals[2]), .len = @min(codeLen(vals[0]), 4) },
-                                        .ord = @intCast(cids.items.len),
-                                    });
-                                }
-                            },
-                            3 => {
-                                if (cids.items.len < MAX_CID_RANGES) {
-                                    const a = hexVal(vals[0])[0];
-                                    try cids.append(gpa, .{
-                                        .cr = .{ .lo = a, .hi = a, .cid = intVal(vals[1]), .len = @min(codeLen(vals[0]), 4) },
-                                        .ord = @intCast(cids.items.len),
-                                    });
-                                }
-                            },
-                            else => {},
-                        }
+
+        // Recoger cadena de herencia /UseCMap (padre -> hijo) para que el hijo prevalezca sobre el padre.
+        var chain: [8]*const syn.Stream = undefined;
+        var nchain: usize = 0;
+        var cur_s: ?*const syn.Stream = s;
+        while (cur_s) |cs| {
+            if (nchain >= chain.len) break;
+            var dup = false;
+            for (chain[0..nchain]) |prev| {
+                if (prev == cs or (prev.ref.num != 0 and prev.ref.num == cs.ref.num)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) break;
+            chain[nchain] = cs;
+            nchain += 1;
+            const uo = cs.dict.get("UseCMap") orelse break;
+            const ur = r.doc.resolve(uo);
+            if (ur == .stream) {
+                cur_s = ur.stream;
+            } else {
+                if (ur.getName()) |unm| {
+                    if (std.mem.eql(u8, unm, "Identity-H") or std.mem.eql(u8, unm, "Identity-V")) {
+                        f.identity = true;
+                        f.vertical = std.mem.endsWith(u8, unm, "-V");
                     }
-                },
-                else => {},
+                }
+                break;
+            }
+        }
+
+        // Parsear del ancestro más lejano al hijo (los últimos ganan por `ord` mayor).
+        var ci: usize = nchain;
+        while (ci > 0) {
+            ci -= 1;
+            const cs = chain[ci];
+            const data = r.doc.decodeStreamRaw(cs, r.gpa, 8 << 20) catch continue;
+            defer r.gpa.free(data);
+            if (ci == 0) f.vertical = vmetrics.wmodeOf(r.doc, cs.dict, data);
+            var lex = syn.Lexer.init(data);
+            var mode: u8 = 0; // 1 codespace, 2 cidrange, 3 cidchar
+            var vals: [3]syn.Tok = undefined;
+            var nv: usize = 0;
+            while (true) {
+                const t = lex.next();
+                switch (t) {
+                    .eof => break,
+                    .keyword => |kw| {
+                        if (std.mem.eql(u8, kw, "begincodespacerange")) mode = 1 else if (std.mem.eql(u8, kw, "begincidrange")) mode = 2 else if (std.mem.eql(u8, kw, "begincidchar")) mode = 3 else if (std.mem.startsWith(u8, kw, "end")) mode = 0;
+                        nv = 0;
+                    },
+                    .hex_string, .int => {
+                        if (mode == 0) continue;
+                        vals[nv] = t;
+                        nv += 1;
+                        const need: usize = if (mode == 1 or mode == 3) 2 else 3;
+                        if (nv == need) {
+                            nv = 0;
+                            switch (mode) {
+                                1 => {
+                                    if (codes.items.len < MAX_CODE_RANGES) {
+                                        const a = hexVal(vals[0]);
+                                        const b = hexVal(vals[1]);
+                                        if (a[0] <= b[0]) try codes.append(gpa, .{ .lo = a[0], .hi = b[0], .len = @intCast(@min(a[1], 4)) });
+                                    }
+                                },
+                                2 => {
+                                    if (cids.items.len < MAX_CID_RANGES) {
+                                        const lo = hexVal(vals[0])[0];
+                                        const hi = hexVal(vals[1])[0];
+                                        if (lo <= hi) try cids.append(gpa, .{
+                                            .cr = .{ .lo = lo, .hi = hi, .cid = intVal(vals[2]), .len = @min(codeLen(vals[0]), 4) },
+                                            .ord = @intCast(cids.items.len),
+                                        });
+                                    }
+                                },
+                                3 => {
+                                    if (cids.items.len < MAX_CID_RANGES) {
+                                        const a = hexVal(vals[0])[0];
+                                        try cids.append(gpa, .{
+                                            .cr = .{ .lo = a, .hi = a, .cid = intVal(vals[1]), .len = @min(codeLen(vals[0]), 4) },
+                                            .ord = @intCast(cids.items.len),
+                                        });
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    else => {},
+                }
             }
         }
         // Si hay muchos rangos, ordenar de forma estable y volverlos disjuntos para búsqueda binaria O(log N)
@@ -1325,19 +1362,19 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
         const tm0 = c.t.tm;
         errdefer c.t.tm = tm0;
         if (vg) |g| c.t.tm = Matrix.translate(-g.vx / 1000 * gs.fsize * gs.th, -g.vy / 1000 * gs.fsize).mul(tm0);
-        if (gs.tr != 3) {
-            const trm = fmat.mul(c.t.tm).mul(gs.ctm);
-            if (f.kind == .type3) {
-                // (los glifos Type 3 no aportan al recorte de texto)
-                if (gs.tr != 7) {
-                    c.flushSplats();
-                    try drawType3(c, f, code, trm);
-                }
-            } else {
-                const gid = f.gidOf(code, cid);
-                if (gs.tr >= 4) try clipGlyph(c, f, gid, trm);
-                if (gs.tr != 7) try drawGlyphRgb(c, f, gid, trm, fill_rgb, stroke_rgb);
+        if (f.kind == .type3) {
+            // ISO 32000-1 §9.3.6: el modo de renderizado de texto (`Tr`, incluido `3 Tr`)
+            // no afecta a fuentes Type 3; solo se suprimen si están en una capa `/OC` oculta.
+            if (!c.ocHidden()) {
+                const trm = fmat.mul(c.t.tm).mul(gs.ctm);
+                c.flushSplats();
+                try drawType3(c, f, code, trm);
             }
+        } else if (gs.tr != 3) {
+            const trm = fmat.mul(c.t.tm).mul(gs.ctm);
+            const gid = f.gidOf(code, cid);
+            if (gs.tr >= 4) try clipGlyph(c, f, gid, trm);
+            if (gs.tr != 7) try drawGlyphRgb(c, f, gid, trm, fill_rgb, stroke_rgb);
         }
         // avance
         const single_space = cl[1] == 1 and code == 32;

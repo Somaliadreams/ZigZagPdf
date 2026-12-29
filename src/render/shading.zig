@@ -79,10 +79,16 @@ pub const Shading = struct {
         return null;
     }
 
-    /// Color (rgb) para los valores de entrada de las funciones.
+    /// Color (rgb) para los valores de entrada de las funciones (o tinte directo si no hay funciones).
     fn evalColor(sh: *const Shading, in: []const f64) [3]f32 {
-        var out: [color.MAX_COMPS]f64 = [_]f64{0} ** color.MAX_COMPS;
         const n = sh.cs.ncomps();
+        if (sh.funcs.len == 0) {
+            var direct: [color.MAX_COMPS]f64 = [_]f64{0} ** color.MAX_COMPS;
+            const k = @min(n, in.len);
+            @memcpy(direct[0..k], in[0..k]);
+            return sh.cs.toRGB(direct[0..n]);
+        }
+        var out: [color.MAX_COMPS]f64 = [_]f64{0} ** color.MAX_COMPS;
         if (sh.funcs.len == 1) {
             sh.funcs[0].eval(in, out[0..@max(n, sh.funcs[0].n)]);
         } else {
@@ -182,7 +188,9 @@ pub fn load(r: *interp.Renderer, o_in: Obj) !*Shading {
                 .stream => |s| s,
                 else => return error.Bad,
             };
-            sh.mesh_func = sh.funcs.len > 0;
+            // ISO 32000-1 §8.7.4.5.5: en mallas con /Function o con espacio Separation (1 tinte),
+            // se interpola el parámetro escalar por píxel y se evalúa el color después mediante LUT.
+            sh.mesh_func = sh.funcs.len > 0 or (sh.cs.* == .sep and sh.cs.sep.n == 1);
             if (sh.mesh_func) {
                 sh.domain = .{ 0, 1, 0, 1 };
                 // el dominio de t lo da Decode[4..6]

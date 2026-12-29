@@ -2175,32 +2175,55 @@ fn thinStrokeSparse(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev:
 
         fn seg(a: *@This(), ax: f64, ay: f64, bx: f64, by: f64) void {
             if (a.overflow or a.oom) return;
-            const dx = bx - ax;
-            const dy = by - ay;
-            const len = @sqrt(dx * dx + dy * dy);
-            if (!(len > 0) or !std.math.isFinite(len)) return;
+            if (!std.math.isFinite(ax) or !std.math.isFinite(ay) or !std.math.isFinite(bx) or !std.math.isFinite(by)) return;
             const wf: f64 = @floatFromInt(a.w);
             const hf: f64 = @floatFromInt(a.h);
-            const lx = @min(ax, bx) - a.x0;
-            const hx = @max(ax, bx) - a.x0;
-            const ly = @min(ay, by) - a.y0;
-            const hy = @max(ay, by) - a.y0;
-            if (hx < 0 or hy < 0 or lx >= wf or ly >= hf) return;
-            const n: usize = @intFromFloat(@min(@ceil(len * 2), 1e6));
-            const nn = @max(n, 1);
-            const ink: f32 = @floatCast(a.wd * len / @as(f64, @floatFromInt(nn)));
-            if (!(ink > 0)) return;
-            const inv = 1.0 / @as(f64, @floatFromInt(nn));
-            var k: usize = 0;
-            while (k < nn) : (k += 1) {
-                const tt = (@as(f64, @floatFromInt(k)) + 0.5) * inv;
-                const px = ax + dx * tt - a.x0;
-                const py = ay + dy * tt - a.y0;
-                if (!(px >= 0 and px < wf and py >= 0 and py < hf)) continue;
-                const ix: usize = @intFromFloat(px);
-                const iy: usize = @intFromFloat(py);
-                a.push(ix, iy, ink);
-                if (a.overflow or a.oom) return;
+            const ts = clipSegT(ax, ay, bx, by, a.x0, a.y0, a.x0 + wf, a.y0 + hf) orelse return;
+            const dx0 = bx - ax;
+            const dy0 = by - ay;
+            const len0 = @sqrt(dx0 * dx0 + dy0 * dy0);
+            if (!(len0 > 0) or !std.math.isFinite(len0)) return;
+            if (len0 <= 500_000.0) {
+                const nf = @max(@ceil(len0 * 2), 1.0);
+                const nn: usize = @intFromFloat(nf);
+                const ink: f32 = @floatCast(a.wd * len0 / nf);
+                if (!(ink > 0)) return;
+                const inv = 1.0 / nf;
+                const k0: usize = @intFromFloat(@max(0.0, @floor(ts[0] * nf - 1.0)));
+                const k1: usize = @min(nn, @as(usize, @intFromFloat(@ceil(ts[1] * nf + 1.0))));
+                var k = k0;
+                while (k < k1) : (k += 1) {
+                    const tt = (@as(f64, @floatFromInt(k)) + 0.5) * inv;
+                    const px = ax + dx0 * tt - a.x0;
+                    const py = ay + dy0 * tt - a.y0;
+                    if (!(px >= 0 and px < wf and py >= 0 and py < hf)) continue;
+                    const ix: usize = @intFromFloat(px);
+                    const iy: usize = @intFromFloat(py);
+                    a.push(ix, iy, ink);
+                    if (a.overflow or a.oom) return;
+                }
+            } else {
+                const cax = ax + dx0 * ts[0];
+                const cay = ay + dy0 * ts[0];
+                const dx = dx0 * (ts[1] - ts[0]);
+                const dy = dy0 * (ts[1] - ts[0]);
+                const len = @sqrt(dx * dx + dy * dy);
+                if (!(len > 0) or !std.math.isFinite(len)) return;
+                const nn: usize = @max(@as(usize, @intFromFloat(@min(@ceil(len * 2), 1e6))), 1);
+                const ink: f32 = @floatCast(a.wd * len / @as(f64, @floatFromInt(nn)));
+                if (!(ink > 0)) return;
+                const inv = 1.0 / @as(f64, @floatFromInt(nn));
+                var k: usize = 0;
+                while (k < nn) : (k += 1) {
+                    const tt = (@as(f64, @floatFromInt(k)) + 0.5) * inv;
+                    const px = cax + dx * tt - a.x0;
+                    const py = cay + dy * tt - a.y0;
+                    if (!(px >= 0 and px < wf and py >= 0 and py < hf)) continue;
+                    const ix: usize = @intFromFloat(px);
+                    const iy: usize = @intFromFloat(py);
+                    a.push(ix, iy, ink);
+                    if (a.overflow or a.oom) return;
+                }
             }
         }
     };
@@ -2326,6 +2349,48 @@ fn thinStrokeSparse(gpa: std.mem.Allocator, path: *const Path, m: Matrix, w_dev:
     }
     return true;
 }
+/// Recorta el parámetro t ∈ [0, 1] de un segmento (ax,ay)-(bx,by) al rectángulo [x0,x1]×[y0,y1]
+/// (Liang-Barsky). Devuelve null si no entra en la caja; si entra, devuelve [t0, t1].
+pub inline fn clipSegT(ax: f64, ay: f64, bx: f64, by: f64, x0: f64, y0: f64, x1: f64, y1: f64) ?[2]f64 {
+    const dx = bx - ax;
+    const dy = by - ay;
+    var t0: f64 = 0.0;
+    var t1: f64 = 1.0;
+    const checks = [4][2]f64{
+        .{ -dx, ax - x0 },
+        .{ dx, x1 - ax },
+        .{ -dy, ay - y0 },
+        .{ dy, y1 - ay },
+    };
+    inline for (checks) |ch| {
+        const p = ch[0];
+        const q = ch[1];
+        if (p == 0.0) {
+            if (q < 0.0) return null;
+        } else {
+            const r = q / p;
+            if (p < 0.0) {
+                if (r > t1) return null;
+                if (r > t0) t0 = r;
+            } else {
+                if (r < t0) return null;
+                if (r < t1) t1 = r;
+            }
+        }
+    }
+    if (t1 < t0) return null;
+    return .{ t0, t1 };
+}
+
+/// Recorta un segmento (ax,ay)-(bx,by) al rectángulo [x0,x1]×[y0,y1] (Liang-Barsky).
+/// Devuelve null si no entra en la caja; si entra, devuelve los extremos recortados.
+pub inline fn clipSegBox(ax: f64, ay: f64, bx: f64, by: f64, x0: f64, y0: f64, x1: f64, y1: f64) ?[4]f64 {
+    const ts = clipSegT(ax, ay, bx, by, x0, y0, x1, y1) orelse return null;
+    const dx = bx - ax;
+    const dy = by - ay;
+    return .{ ax + dx * ts[0], ay + dy * ts[0], ax + dx * ts[1], ay + dy * ts[1] };
+}
+
 pub const THIN_CHUNK = 512;
 const THIN_BH = 16;
 
@@ -2397,36 +2462,64 @@ pub const ThinAcc = struct {
         }
     }
     fn seg(t: *ThinAcc, ax: f64, ay: f64, bx: f64, by: f64) void {
+        if (!std.math.isFinite(ax) or !std.math.isFinite(ay) or !std.math.isFinite(bx) or !std.math.isFinite(by)) return;
         // fuera de las filas de este recorrido (con margen): nada
         const ly = @min(ay, by) - t.y0;
         const hy = @max(ay, by) - t.y0;
         if (hy < t.band_lo - t.seg_mg or ly >= t.band_hi + t.seg_mg) return;
-        const dx = bx - ax;
-        const dy = by - ay;
-        const len = @sqrt(dx * dx + dy * dy);
-        if (!(len > 0) or !std.math.isFinite(len)) return;
-        // fuera de la zona: nada
         const wf: f64 = @floatFromInt(t.w);
         const hf: f64 = @floatFromInt(t.h);
-        const lx = @min(ax, bx) - t.x0;
-        const hx = @max(ax, bx) - t.x0;
-        if (hx < 0 or hy < 0 or lx >= wf or ly >= hf) return;
-        const n: usize = @intFromFloat(@min(@ceil(len * 2), 1e6));
-        const nn = @max(n, 1);
-        const ink: f32 = @floatCast(t.wd * len / @as(f64, @floatFromInt(nn)));
-        const inv = 1.0 / @as(f64, @floatFromInt(nn));
-        var k: usize = 0;
-        while (k < nn) : (k += 1) {
-            const tt = (@as(f64, @floatFromInt(k)) + 0.5) * inv;
-            const px = ax + dx * tt - t.x0;
-            const py = ay + dy * tt - t.y0;
-            if (px < 0 or py < 0 or px >= wf or py >= hf) continue;
-            const ix: usize = @intFromFloat(px);
-            const iy: usize = @intFromFloat(py);
-            const fy: f64 = @floatFromInt(iy);
-            if (fy < t.band_lo or fy >= t.band_hi) continue;
-            t.acc[iy * t.w + ix] += ink;
-            t.rows[iy] = 1;
+        const ylo = @max(0.0, t.band_lo);
+        const yhi = @min(hf, t.band_hi);
+        if (!(yhi > ylo)) return;
+        const ts = clipSegT(ax, ay, bx, by, t.x0, t.y0 + ylo, t.x0 + wf, t.y0 + yhi) orelse return;
+        const dx0 = bx - ax;
+        const dy0 = by - ay;
+        const len0 = @sqrt(dx0 * dx0 + dy0 * dy0);
+        if (!(len0 > 0) or !std.math.isFinite(len0)) return;
+        if (len0 <= 500_000.0) {
+            const nf = @max(@ceil(len0 * 2), 1.0);
+            const nn: usize = @intFromFloat(nf);
+            const ink: f32 = @floatCast(t.wd * len0 / nf);
+            const inv = 1.0 / nf;
+            const k0: usize = @intFromFloat(@max(0.0, @floor(ts[0] * nf - 1.0)));
+            const k1: usize = @min(nn, @as(usize, @intFromFloat(@ceil(ts[1] * nf + 1.0))));
+            var k = k0;
+            while (k < k1) : (k += 1) {
+                const tt = (@as(f64, @floatFromInt(k)) + 0.5) * inv;
+                const px = ax + dx0 * tt - t.x0;
+                const py = ay + dy0 * tt - t.y0;
+                if (px < 0 or py < 0 or px >= wf or py >= hf) continue;
+                const ix: usize = @intFromFloat(px);
+                const iy: usize = @intFromFloat(py);
+                const fy: f64 = @floatFromInt(iy);
+                if (fy < t.band_lo or fy >= t.band_hi) continue;
+                t.acc[iy * t.w + ix] += ink;
+                t.rows[iy] = 1;
+            }
+        } else {
+            const cax = ax + dx0 * ts[0];
+            const cay = ay + dy0 * ts[0];
+            const dx = dx0 * (ts[1] - ts[0]);
+            const dy = dy0 * (ts[1] - ts[0]);
+            const len = @sqrt(dx * dx + dy * dy);
+            if (!(len > 0) or !std.math.isFinite(len)) return;
+            const nn: usize = @max(@as(usize, @intFromFloat(@min(@ceil(len * 2), 1e6))), 1);
+            const ink: f32 = @floatCast(t.wd * len / @as(f64, @floatFromInt(nn)));
+            const inv = 1.0 / @as(f64, @floatFromInt(nn));
+            var k: usize = 0;
+            while (k < nn) : (k += 1) {
+                const tt = (@as(f64, @floatFromInt(k)) + 0.5) * inv;
+                const px = cax + dx * tt - t.x0;
+                const py = cay + dy * tt - t.y0;
+                if (px < 0 or py < 0 or px >= wf or py >= hf) continue;
+                const ix: usize = @intFromFloat(px);
+                const iy: usize = @intFromFloat(py);
+                const fy: f64 = @floatFromInt(iy);
+                if (fy < t.band_lo or fy >= t.band_hi) continue;
+                t.acc[iy * t.w + ix] += ink;
+                t.rows[iy] = 1;
+            }
         }
     }
 };
@@ -2920,4 +3013,15 @@ test "raster: segmento tras h abre nuevo subtrazado desde el punto actual (ISO 3
     try fill(gpa, &e, .nonzero, .center, .{ .x1 = W, .y1 = W }, &Sink{ .c = &cov });
     // Interior del triangulo (x=35, y=20): cubierto
     try std.testing.expect(cov[20 * W + 35] > 0.5);
+}
+
+test "raster: clipSegBox recorta segmentos lejanos a la caja visible" {
+    // Segmento horizontal de -1e7 a +1e7 cruzando [0, 100] x [0, 100] en y=50
+    const cl = clipSegBox(-1e7, 50, 1e7, 50, 0, 0, 100, 100) orelse return error.TestUnexpectedResult;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), cl[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), cl[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), cl[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), cl[3], 1e-6);
+    // Segmento completamente fuera
+    try std.testing.expect(clipSegBox(-1e7, 200, 1e7, 200, 0, 0, 100, 100) == null);
 }

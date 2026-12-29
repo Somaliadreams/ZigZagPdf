@@ -232,6 +232,9 @@ pub const Big = struct {
     ndl_skip: bool = false,
     /// bloques guardados (modo almacén)
     store: std.ArrayList(Path) = .empty,
+    store_verbs: usize = 0,
+    store_dy_work: usize = 0,
+    store_truncated: bool = false,
     nverbs: usize = 0,
     dir_stats: raster.DirStats = .{},
     // cola de bloques para el hilo: los primeros `nprep`, ya preparados, suman sus bandas en la
@@ -443,15 +446,39 @@ pub const Big = struct {
         b.cv.broadcast();
     }
 
+    /// Topes de almacén en modo `.store` (corta paths hostiles de 20M de segmentos largos sin
+    /// afectar a los caminos en flujo `b.thin` ni `b.ndl`, que consumen los bloques antes de `recycle`).
+    const MAX_STORE_VERBS: usize = 2_000_000;
+    const MAX_STORE_DY_WORK: usize = 200_000_000;
+
     /// Bloque ya procesado: al almacén o de vuelta como búfer libre.
     fn recycle(b: *Big, blk: Path) void {
         var q = blk;
-        if (b.mode == .store) {
-            b.store.append(b.gpa, q) catch {
-                q.deinit(b.gpa);
-                b.failed = true;
-            };
-            return;
+        if (b.mode == .store and !b.store_truncated) {
+            const nv = q.verbs.items.len;
+            var dy_work: usize = 0;
+            const pts = q.pts.items;
+            const max_dy: f64 = @floatFromInt(@max(b.h, 1));
+            const m = b.p.m;
+            if (pts.len >= 2) {
+                var py = m.b * pts[0][0] + m.d * pts[0][1] + m.f;
+                for (pts[1..]) |pt| {
+                    const cy = m.b * pt[0] + m.d * pt[1] + m.f;
+                    const dy = @abs(cy - py);
+                    if (std.math.isFinite(dy)) dy_work +|= @intFromFloat(@min(dy, max_dy));
+                    py = cy;
+                }
+            }
+            if (b.store_verbs +| nv <= MAX_STORE_VERBS and b.store_dy_work +| dy_work <= MAX_STORE_DY_WORK) {
+                b.store_verbs += nv;
+                b.store_dy_work += dy_work;
+                b.store.append(b.gpa, q) catch {
+                    q.deinit(b.gpa);
+                    b.failed = true;
+                };
+                return;
+            }
+            b.store_truncated = true;
         }
         q.verbs.clearRetainingCapacity();
         q.pts.clearRetainingCapacity();
@@ -1379,29 +1406,67 @@ const TileKernel = struct {
     }
 
     inline fn ink(k: *TileKernel, comptime inside: bool, a: [2]f64, e: [2]f64) void {
-        const dx = e[0] - a[0];
-        const dy = e[1] - a[1];
+        const ax = a[0];
+        const ay = a[1];
+        const bx = e[0];
+        const by = e[1];
+        if (!std.math.isFinite(ax) or !std.math.isFinite(ay) or !std.math.isFinite(bx) or !std.math.isFinite(by)) return;
+        const dx = bx - ax;
+        const dy = by - ay;
         const len = if (dx == 0 or dy == 0) @abs(dx) + @abs(dy) else @sqrt(dx * dx + dy * dy);
-        if (!std.math.isFinite(len) or !std.math.isFinite(a[0]) or !std.math.isFinite(a[1])) return;
-        if (!inside) {
-            const lx = @min(a[0], e[0]) - k.ox;
-            const hx = @max(a[0], e[0]) - k.ox;
-            const ly = @min(a[1], e[1]) - k.oy;
-            const hy = @max(a[1], e[1]) - k.oy;
-            if (hx < 0 or hy < 0 or lx >= k.wf or ly >= k.hf) return;
+        if (!(len > 0) or !std.math.isFinite(len)) return;
+        if (inside) {
+            const nf = @max(@ceil(len * 2), 1);
+            const n: usize = @intCast(@as(i32, @intFromFloat(std.math.clamp(nf, 1.0, 1e6))));
+            const inv = if (n < INV.len) INV_P[n] else 1.0 / nf;
+            const v: f32 = @floatCast(k.wd * len * inv);
+            for (0..n) |i| {
+                const tt = (@as(f64, @floatFromInt(@as(u32, @intCast(i)))) + 0.5) * inv;
+                const px = ax + dx * tt - k.ox;
+                const py = ay + dy * tt - k.oy;
+                const ix: usize = @intCast(@as(i32, @intFromFloat(px)));
+                const iy: usize = @intCast(@as(i32, @intFromFloat(py)));
+                k.thin[iy * k.w + ix] += v;
+            }
+            return;
         }
-        const nf = @max(@ceil(len * 2), 1);
-        const n: usize = @intCast(@as(i32, @intFromFloat(std.math.clamp(nf, 1.0, 1e6))));
-        const inv = if (n < INV.len) INV_P[n] else 1.0 / nf;
-        const v: f32 = @floatCast(k.wd * len * inv);
-        for (0..n) |i| {
-            const tt = (@as(f64, @floatFromInt(@as(u32, @intCast(i)))) + 0.5) * inv;
-            const px = a[0] + dx * tt - k.ox;
-            const py = a[1] + dy * tt - k.oy;
-            if (!(px >= 0 and py >= 0 and px < k.wf and py < k.hf)) continue;
-            const ix: usize = @intCast(@as(i32, @intFromFloat(px)));
-            const iy: usize = @intCast(@as(i32, @intFromFloat(py)));
-            k.thin[iy * k.w + ix] += v;
+        const ts = raster.clipSegT(ax, ay, bx, by, k.ox, k.oy, k.ox + k.wf, k.oy + k.hf) orelse return;
+        if (len <= 500_000.0) {
+            const nf = @max(@ceil(len * 2), 1.0);
+            const n: usize = @intCast(@as(i32, @intFromFloat(nf)));
+            const inv = if (n < INV.len) INV_P[n] else 1.0 / nf;
+            const v: f32 = @floatCast(k.wd * len * inv);
+            const s0: usize = @intFromFloat(@max(0.0, @floor(ts[0] * nf - 1.0)));
+            const s1: usize = @min(n, @as(usize, @intFromFloat(@ceil(ts[1] * nf + 1.0))));
+            for (s0..s1) |i| {
+                const tt = (@as(f64, @floatFromInt(@as(u32, @intCast(i)))) + 0.5) * inv;
+                const px = ax + dx * tt - k.ox;
+                const py = ay + dy * tt - k.oy;
+                if (!(px >= 0 and py >= 0 and px < k.wf and py < k.hf)) continue;
+                const ix: usize = @intCast(@as(i32, @intFromFloat(px)));
+                const iy: usize = @intCast(@as(i32, @intFromFloat(py)));
+                k.thin[iy * k.w + ix] += v;
+            }
+        } else {
+            const cax = ax + dx * ts[0];
+            const cay = ay + dy * ts[0];
+            const cdx = dx * (ts[1] - ts[0]);
+            const cdy = dy * (ts[1] - ts[0]);
+            const clen = if (cdx == 0 or cdy == 0) @abs(cdx) + @abs(cdy) else @sqrt(cdx * cdx + cdy * cdy);
+            if (!(clen > 0) or !std.math.isFinite(clen)) return;
+            const nf = @max(@ceil(clen * 2), 1.0);
+            const n: usize = @intCast(@as(i32, @intFromFloat(std.math.clamp(nf, 1.0, 1e6))));
+            const inv = if (n < INV.len) INV_P[n] else 1.0 / nf;
+            const v: f32 = @floatCast(k.wd * clen * inv);
+            for (0..n) |i| {
+                const tt = (@as(f64, @floatFromInt(@as(u32, @intCast(i)))) + 0.5) * inv;
+                const px = cax + cdx * tt - k.ox;
+                const py = cay + cdy * tt - k.oy;
+                if (!(px >= 0 and py >= 0 and px < k.wf and py < k.hf)) continue;
+                const ix: usize = @intCast(@as(i32, @intFromFloat(px)));
+                const iy: usize = @intCast(@as(i32, @intFromFloat(py)));
+                k.thin[iy * k.w + ix] += v;
+            }
         }
     }
 

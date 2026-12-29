@@ -1013,7 +1013,7 @@ fn eligibleState(c: *Ctx) bool {
 fn eligibleStateNoClipPend(c: *Ctx) bool {
     const r = c.r;
     return r.cancel == null and !r.lex_only and r.rec == null and r.defer_dst == null and r.splat_dst == c.dst and
-        !c.ocHidden() and c.onion == null and r.ss == 1 and r.os == 1 and !c.center_mode and
+        !c.ocHidden() and !c.hasDefaultCS() and c.onion == null and r.ss == 1 and r.os == 1 and !c.center_mode and
         c.gs.cvx == null and c.gs.smask == null and c.gs.smask_pend == null and c.gs.blend == .normal and
         c.t3_depth == 0 and c.text_clip == null;
 }
