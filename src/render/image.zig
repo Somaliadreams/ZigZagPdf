@@ -4638,7 +4638,7 @@ const Converter = struct {
     tint_cost: i64 = 0,
     tint_budget: ?*std.atomic.Value(i64) = null,
 
-    const TINT_OPS_BUDGET: i64 = 50_000_000;
+    const TINT_OPS_BUDGET: i64 = 500_000_000;
 
     fn init(gpa: Allocator, info: *const Info) !Converter {
         var cv = Converter{ .info = info, .maxv = @floatFromInt((@as(u64, 1) << @intCast(info.bpc)) - 1) };
@@ -4647,7 +4647,9 @@ const Converter = struct {
             if (info.cs) |cs| {
                 if (cs.* == .sep) {
                     if (cs.sep.func) |fn_ptr| {
-                        const cst = fn_ptr.cost();
+                        const raw_cst = fn_ptr.cost();
+                        const compiled_ps = fn_ptr.kind == .postscript and fn_ptr.kind.postscript.compiled != null;
+                        const cst = if (compiled_ps) @max(@as(usize, 1), raw_cst / 16) else raw_cst;
                         if (cst >= 64) {
                             const b = try gpa.create(std.atomic.Value(i64));
                             b.* = std.atomic.Value(i64).init(TINT_OPS_BUDGET);
@@ -4872,6 +4874,11 @@ const Converter = struct {
                 var prev_raw: [color.MAX_COMPS]u32 = undefined;
                 var prev_rgb: [3]u8 = .{ 0, 0, 0 };
                 var have_prev = false;
+                const TintSlot = struct { key: u64 = 0, valid: bool = false, rgb: [3]u8 = .{ 0, 0, 0 }, raw: [color.MAX_COMPS]u32 = undefined };
+                var tint_cache: [256]TintSlot = undefined;
+                if (cv.tint_budget != null) {
+                    for (&tint_cache) |*sl| sl.valid = false;
+                }
                 for (xa..xb) |x| {
                     var masked = info.key != null;
                     var rgb8: [3]u8 = undefined;
@@ -4893,20 +4900,40 @@ const Converter = struct {
                         if (same) {
                             rgb8 = prev_rgb;
                         } else {
-                            var rgb: [3]f32 = undefined;
-                            if (cv.tint_budget) |tb| {
-                                if (tb.fetchSub(cv.tint_cost, .monotonic) <= 0) {
-                                    var tsum: f64 = 0;
-                                    for (comps[0..nc]) |cv_i| tsum += cv_i;
-                                    const g: f32 = @floatCast(1.0 - std.math.clamp(tsum / @as(f64, @floatFromInt(@max(nc, 1))), 0.0, 1.0));
-                                    rgb = .{ g, g, g };
+                            var cached_hit = false;
+                            var slot_idx: usize = 0;
+                            var kh: u64 = 0xcbf29ce484222325;
+                            if (cv.tint_budget != null) {
+                                for (raw_s[0..nc]) |rv| kh = (kh ^ rv) *% 0x100000001b3;
+                                slot_idx = @intCast(kh & 255);
+                                const sl = &tint_cache[slot_idx];
+                                if (sl.valid and sl.key == kh and std.mem.eql(u32, sl.raw[0..nc], raw_s[0..nc])) {
+                                    rgb8 = sl.rgb;
+                                    cached_hit = true;
+                                }
+                            }
+                            if (!cached_hit) {
+                                var rgb: [3]f32 = undefined;
+                                if (cv.tint_budget) |tb| {
+                                    if (tb.fetchSub(cv.tint_cost, .monotonic) <= 0) {
+                                        var tsum: f64 = 0;
+                                        for (comps[0..nc]) |cv_i| tsum += cv_i;
+                                        const g: f32 = @floatCast(1.0 - std.math.clamp(tsum / @as(f64, @floatFromInt(@max(nc, 1))), 0.0, 1.0));
+                                        rgb = .{ g, g, g };
+                                    } else {
+                                        rgb = info.cs.?.toRGB(comps[0..nc]);
+                                    }
                                 } else {
                                     rgb = info.cs.?.toRGB(comps[0..nc]);
                                 }
-                            } else {
-                                rgb = info.cs.?.toRGB(comps[0..nc]);
+                                for (0..3) |k| rgb8[k] = if (std.math.isFinite(rgb[k])) @intFromFloat(std.math.clamp(rgb[k] * 255 + 0.5, 0, 255)) else 0;
+                                if (cv.tint_budget != null) {
+                                    tint_cache[slot_idx].key = kh;
+                                    tint_cache[slot_idx].valid = true;
+                                    tint_cache[slot_idx].rgb = rgb8;
+                                    @memcpy(tint_cache[slot_idx].raw[0..nc], raw_s[0..nc]);
+                                }
                             }
-                            for (0..3) |k| rgb8[k] = if (std.math.isFinite(rgb[k])) @intFromFloat(std.math.clamp(rgb[k] * 255 + 0.5, 0, 255)) else 0;
                             @memcpy(prev_raw[0..nc], raw_s[0..nc]);
                             prev_rgb = rgb8;
                             have_prev = true;

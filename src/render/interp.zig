@@ -995,8 +995,8 @@ pub const MAX_PATTERNS: usize = 4096;
 pub const MAX_TILE_EVALS: usize = 65_536;
 pub const MAX_T3_GLYPHS: usize = 250_000;
 pub const MAX_Q_DEPTH: usize = 4096;
-pub const MAX_SMASKS: usize = 32_768;
-pub const MAX_GROUP_PIX: usize = 32_768;
+pub const MAX_SMASKS: usize = 131_072;
+pub const MAX_GROUP_PIX: usize = 262_144;
 const CONTENT_MEM_CAP: usize = 256 << 20;
 
 pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
@@ -1633,8 +1633,8 @@ pub const Renderer = struct {
     /// Presupuesto de píxeles pintados dentro de Forms en profundidad >= 3 (frena cadenas exponenciales con rellenos grandes)
     nested_px_budget: usize = 64 << 20,
     /// Presupuesto acumulado de píxeles en máscaras suaves y grupos intermedios por página
-    smask_px_budget: usize = 64 << 20,
-    group_px_budget: usize = 128 << 20,
+    smask_px_budget: usize = 128 << 20,
+    group_px_budget: usize = 256 << 20,
     /// Patrones (texturas / medias nuevas) que se pueden construir aún en esta página
     patterns_left: usize = MAX_PATTERNS,
     /// Evaluaciones directas de contenido de mosaico restantes en esta página (corta DAGs exponenciales)
@@ -4541,6 +4541,10 @@ pub const Renderer = struct {
         const cx: f32 = @as(f32, @floatFromInt(e.x)) + e.a[0];
         const cy: f32 = @as(f32, @floatFromInt(e.y)) + e.a[1];
         const rad = e.a[2];
+        const is_sq = e.a[3] != 0;
+        // Por debajo de 1/16 px (cuadrado) o 0.089 px (disco), la figura puede caer entre centros
+        // de la rejilla 8×8 (paso 0.125 px) y desaparecer por completo: cae a `dotToAlphas` exacto.
+        if (if (is_sq) !(rad >= 0.0625) else !(rad >= 0.089)) return false;
         const r2 = rad * rad;
         const c_x0 = @max(cell.x0, dst.r.x0);
         const c_y0 = @max(cell.y0, dst.r.y0);
@@ -4553,7 +4557,6 @@ pub const Renderer = struct {
         const sy1 = @min(c_y1 * 8 - 1, @as(i32, @intFromFloat(@floor((cy + rad) * 8.0))));
         if (sx0 > sx1 or sy0 > sy1) return true;
         const w = dst.r.w();
-        const is_sq = e.a[3] != 0;
         var sy = sy0;
         while (sy <= sy1) : (sy += 1) {
             const dy = (@as(f32, @floatFromInt(sy)) + 0.5) * 0.125 - cy;
@@ -5594,8 +5597,8 @@ pub const Renderer = struct {
         r.forms_left = MAX_FORMS;
         r.nested_forms_left = MAX_NESTED_FORMS;
         r.nested_px_budget = @max(@as(usize, 64 << 20), rect.area() *| 64);
-        r.smask_px_budget = @max(@as(usize, 64 << 20), rect.area() *| 64);
-        r.group_px_budget = @max(@as(usize, 128 << 20), rect.area() *| 128);
+        r.smask_px_budget = @max(@as(usize, 128 << 20), rect.area() *| 128);
+        r.group_px_budget = @max(@as(usize, 256 << 20), rect.area() *| 256);
         r.patterns_left = MAX_PATTERNS;
         r.tile_evals_left = MAX_TILE_EVALS;
         r.t3_left = MAX_T3_GLYPHS;
@@ -6136,7 +6139,7 @@ pub const Ctx = struct {
         if (nk == null) {
             nk = c.makeSoftMask(p.smd, p.ctm, reg, p.res) catch null;
             if (nk) |built| {
-                if (sm_key) |key| {
+                if (sm_key) |key| if (!built.mask.r.isEmpty() or reg.isEmpty()) {
                     const sz = built.mask.data.len;
                     var replaced = false;
                     for (r.smask_cache[0..r.smask_cache_n]) |*ent| {
@@ -6163,13 +6166,13 @@ pub const Ctx = struct {
                         r.smask_cache_n += 1;
                         r.smask_cache_bytes +|= sz;
                     }
-                }
+                };
             }
         }
         c.releaseClip(c.gs.smask);
         c.gs.smask = nk;
-        // región entera dibujada (o fallo): nada más pendiente
-        if (nk == null or reg.eql(p.region)) c.gs.smask_pend = null;
+        // región entera dibujada, fallo o presupuesto agotado: nada más pendiente
+        if (nk == null or reg.eql(p.region) or (nk.?.mask.r.isEmpty() and !reg.isEmpty())) c.gs.smask_pend = null;
         return if (nk) |k| k.mask else null;
     }
 
@@ -8504,6 +8507,7 @@ pub const Ctx = struct {
             try sub.onionEnd();
         }
         try c.preDirect();
+        if (c.dst.fdata != null) c.dst.fbad = true;
         const clip = if (c.gs.clip) |k| k.mask else null;
         const box = c.gs.clip_box.intersect(c.dst.r);
         const tw = R0.w();
@@ -8520,6 +8524,7 @@ pub const Ctx = struct {
                 while (y < ir.y1) : (y += 1) {
                     const src = tex.data[(@as(usize, @intCast(y - oy - R0.y0)) * tw + @as(usize, @intCast(ir.x0 - ox - R0.x0))) * 4 ..][0 .. ir.w() * 4];
                     const drow = c.dst.row(y)[@as(usize, @intCast(ir.x0 - c.dst.r.x0)) * 4 ..][0 .. ir.w() * 4];
+                    var row_wrote = false;
                     var x: usize = 0;
                     while (x < ir.w()) : (x += 1) {
                         const sa: u32 = src[x * 4 + 3];
@@ -8527,6 +8532,7 @@ pub const Ctx = struct {
                         var cov: u32 = 255;
                         if (clip) |mk| cov = mk.at(ir.x0 + @as(i32, @intCast(x)), y);
                         if (cov == 0) continue;
+                        row_wrote = true;
                         if (cov == 255 and sa == 255) {
                             @memcpy(drow[x * 4 ..][0..4], src[x * 4 ..][0..4]);
                             continue;
@@ -8538,6 +8544,9 @@ pub const Ctx = struct {
                             drow[x * 4 + q] = @intCast(@min(255, sv + (dv * (255 - a) + 127) / 255));
                         }
                     }
+                    if (row_wrote) if (c.dst.dirty) |drt| {
+                        drt[@intCast(y - c.dst.r.y0)] = 1;
+                    };
                 }
             }
         }
@@ -12454,8 +12463,6 @@ pub const Ctx = struct {
     /// que había al fijarla.
     fn makeSoftMask(c: *Ctx, smd: Dict, ctm: Matrix, region: IRect, cres: Dict) !*Clip {
         const r = c.r;
-        if (r.smasks_left == 0) return error.Bad;
-        r.smasks_left -= 1;
         const doc = r.doc;
         const go = doc.resolve(smd.get("G") orelse return error.Bad);
         const gs_ = switch (go) {
@@ -12483,6 +12490,16 @@ pub const Ctx = struct {
         }
         const tr = if (smd.get("TR")) |t| (if (doc.resolve(t).isName("Identity")) null else r.getFunction(t)) else null;
         const outside: u8 = if (lum) maskVal(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]) }, tr) else maskAlpha(0, tr);
+        // Si se agota el presupuesto de máscaras suaves, devolver una máscara 0×0 uniforme con `outside`
+        // en vez de `error.Bad` (fallar quitaría la máscara y revelaría contenido que la máscara tapaba).
+        if (r.smasks_left == 0) {
+            const empty_m = try Mask.init(r.gpa, .{}, outside);
+            errdefer empty_m.deinit(r.gpa);
+            const k = try r.gpa.create(Clip);
+            k.* = .{ .mask = empty_m };
+            return k;
+        }
+        r.smasks_left -= 1;
         const mask = try Mask.init(r.gpa, region, outside);
         errdefer mask.deinit(r.gpa);
         if (!region.isEmpty()) {
@@ -12502,12 +12519,11 @@ pub const Ctx = struct {
                 region.intersect(IRect.fromRect(tb).outset(1))
             else
                 region;
-            if (work_reg.isEmpty()) {
+            if (work_reg.isEmpty() or r.smask_px_budget == 0) {
                 const k = try r.gpa.create(Clip);
                 k.* = .{ .mask = mask };
                 return k;
             }
-            if (r.smask_px_budget == 0) return error.Bad;
             r.smask_px_budget -|= work_reg.area();
             // (el lienzo, solo si hay que dibujar el grupo: la vía del sombreado no lo usa)
             var gp = try r.borrowGroupPix(work_reg);
@@ -13549,7 +13565,7 @@ pub fn dotSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alpha: f
         }
     }
     if (a[0] == 0 and a[1] == 0 and a[2] == 0 and a[3] == 0) return .skip;
-    const sub: ?[3]f32 = if (full_cov) .{ @floatCast(p[0] - x0_f), @floatCast(p[1] - y0_f), @floatCast(rad) } else null;
+    const sub: ?[3]f32 = if (full_cov and rad >= 0.095) .{ @floatCast(p[0] - x0_f), @floatCast(p[1] - y0_f), @floatCast(rad) } else null;
     return .{ .ok = .{ .x = x0, .y = y0, .a = a, .sub = sub } };
 }
 
@@ -13560,6 +13576,9 @@ pub const PolySub = struct { x: i32, y: i32, a: [4]f32 };
 pub fn tinyPolySub(x: f64, y: f64, area: f64, alpha: f64, box: IRect, clip_rect: ?Rect, clip_mask: ?*const canvas.Mask) ?PolySub {
     if (!(alpha >= 1.0 and area > 0 and area < 1.0 and std.math.isFinite(x) and std.math.isFinite(y))) return null;
     const half = @sqrt(area) * 0.5;
+    // Con semilado < 0.08 px, un cuadrado puede caer entre centros de la rejilla 8×8 (paso 0.125 px)
+    // y desaparecer; devolver null usa el splat exacto por área (en 16 bits).
+    if (!(half >= 0.08)) return null;
     const x_min = x - half;
     const x_max = x + half;
     const y_min = y - half;
@@ -13625,37 +13644,39 @@ pub fn tinySegSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alph
         const len_dev = std.math.hypot(b[0] - a[0], b[1] - a[1]);
         if (len_dev <= 0.15 * wd) {
             const rad = @sqrt(area / std.math.pi);
-            const x_min = cx - rad;
-            const x_max = cx + rad;
-            const y_min = cy - rad;
-            const y_max = cy + rad;
-            const x0_f = @floor(x_min);
-            const y0_f = @floor(y_min);
-            const ok_cr = if (clip_rect) |cr|
-                (x_min >= cr.x0 and x_max <= cr.x1 and y_min >= cr.y0 and y_max <= cr.y1)
-            else
-                true;
-            if (ok_cr and std.math.isFinite(x0_f) and std.math.isFinite(y0_f) and
-                x_min >= @as(f64, @floatFromInt(box.x0)) and x_max <= @as(f64, @floatFromInt(box.x1)) and
-                y_min >= @as(f64, @floatFromInt(box.y0)) and y_max <= @as(f64, @floatFromInt(box.y1)))
-            {
-                const sx0: i32 = @intFromFloat(x0_f);
-                const sy0: i32 = @intFromFloat(y0_f);
-                var ok_mk = true;
-                if (clip_mask) |mk| {
-                    const sx1: i32 = @intFromFloat(@floor(x_max));
-                    const sy1: i32 = @intFromFloat(@floor(y_max));
-                    var py = sy0;
-                    while (py <= sy1) : (py += 1) {
-                        var px = sx0;
-                        while (px <= sx1) : (px += 1) {
-                            if (mk.at(px, py) != 255) ok_mk = false;
+            if (rad >= 0.095) {
+                const x_min = cx - rad;
+                const x_max = cx + rad;
+                const y_min = cy - rad;
+                const y_max = cy + rad;
+                const x0_f = @floor(x_min);
+                const y0_f = @floor(y_min);
+                const ok_cr = if (clip_rect) |cr|
+                    (x_min >= cr.x0 and x_max <= cr.x1 and y_min >= cr.y0 and y_max <= cr.y1)
+                else
+                    true;
+                if (ok_cr and std.math.isFinite(x0_f) and std.math.isFinite(y0_f) and
+                    x_min >= @as(f64, @floatFromInt(box.x0)) and x_max <= @as(f64, @floatFromInt(box.x1)) and
+                    y_min >= @as(f64, @floatFromInt(box.y0)) and y_max <= @as(f64, @floatFromInt(box.y1)))
+                {
+                    const sx0: i32 = @intFromFloat(x0_f);
+                    const sy0: i32 = @intFromFloat(y0_f);
+                    var ok_mk = true;
+                    if (clip_mask) |mk| {
+                        const sx1: i32 = @intFromFloat(@floor(x_max));
+                        const sy1: i32 = @intFromFloat(@floor(y_max));
+                        var py = sy0;
+                        while (py <= sy1) : (py += 1) {
+                            var px = sx0;
+                            while (px <= sx1) : (px += 1) {
+                                if (mk.at(px, py) != 255) ok_mk = false;
+                            }
                         }
                     }
-                }
-                if (ok_mk) {
-                    sub = .{ @floatCast(cx - @as(f64, @floatFromInt(g.x0))), @floatCast(cy - @as(f64, @floatFromInt(g.y0))), @floatCast(rad) };
-                    return .{ .ok = .{ .x = g.x0, .y = g.y0, .a = al, .sub = sub } };
+                    if (ok_mk) {
+                        sub = .{ @floatCast(cx - @as(f64, @floatFromInt(g.x0))), @floatCast(cy - @as(f64, @floatFromInt(g.y0))), @floatCast(rad) };
+                        return .{ .ok = .{ .x = g.x0, .y = g.y0, .a = al, .sub = sub } };
+                    }
                 }
             }
         }
@@ -13765,4 +13786,94 @@ test "loadColorSpace cachea arrays directos de recursos y resMayHaveBlend inspec
     try std.testing.expectEqual(cs1, cs2);
     try std.testing.expectEqual(@as(usize, 1), r.cspaces_direct.count());
     try std.testing.expect(Ctx.resMayHaveBlend(&r, page.resources));
+}
+
+test "min165: mosaico dentro de grupo dentro de otro mosaico no desaparece y puntos 0.12pt son visibles" {
+    const gpa = std.testing.allocator;
+    // 1) Mosaico exterior (P1) -> Grupo transparencia (G1) -> Mosaico interior (P2)
+    const pdf1 =
+        "%PDF-1.4\n" ++
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 80 80] /Contents 4 0 R /Resources << /Pattern << /P1 5 0 R >> >> >> endobj\n" ++
+        "4 0 obj << /Length 31 >> stream\n/Pattern cs /P1 scn 0 0 80 80 re f\nendstream endobj\n" ++
+        "5 0 obj << /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 40 40] /XStep 40 /YStep 40 " ++
+        "/Resources << /XObject << /G1 6 0 R >> >> /Length 7 >> stream\n/G1 Do\nendstream endobj\n" ++
+        "6 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 40 40] /Group << /S /Transparency /I true >> " ++
+        "/Resources << /Pattern << /P2 7 0 R >> >> /Length 31 >> stream\n/Pattern cs /P2 scn 0 0 40 40 re f\nendstream endobj\n" ++
+        "7 0 obj << /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 " ++
+        "/Resources << >> /Length 25 >> stream\n1 0 0 rg 0 0 10 10 re f\nendstream endobj\n" ++
+        "trailer << /Root 1 0 R >>\n%%EOF\n";
+    {
+        const doc = try Doc.openMemory(gpa, pdf1);
+        defer doc.close();
+        const page = try doc.getPage(0);
+        var r = Renderer.init(gpa, doc);
+        defer r.deinit();
+        var pix = try r.renderPage(page, 80, 80);
+        defer pix.deinit(gpa);
+        // El centro debe ser rojo (255, 0, 0), no blanco (255, 255, 255)
+        const off = (40 * 80 + 40) * 4;
+        try std.testing.expect(pix.data[off] > 240);
+        try std.testing.expect(pix.data[off + 1] < 20);
+        try std.testing.expect(pix.data[off + 2] < 20);
+    }
+
+    // 2) 5000 cuadraditos de 0.12 pt justo entre centros de la rejilla 8x8 (50.125, 50.125): no desaparecen
+    var strm: std.ArrayList(u8) = .empty;
+    defer strm.deinit(gpa);
+    try strm.appendSlice(gpa, "0 0 0 rg\n");
+    for (0..5000) |_| {
+        try strm.appendSlice(gpa, "50.065 50.065 0.12 0.12 re f\n");
+    }
+    var pdf2: std.ArrayList(u8) = .empty;
+    defer pdf2.deinit(gpa);
+    try pdf2.appendSlice(gpa, "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << >> >> endobj\n");
+    var hdr: [64]u8 = undefined;
+    try pdf2.appendSlice(gpa, try std.fmt.bufPrint(&hdr, "4 0 obj << /Length {d} >> stream\n", .{strm.items.len}));
+    try pdf2.appendSlice(gpa, strm.items);
+    try pdf2.appendSlice(gpa, "\nendstream endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n");
+    {
+        const doc = try Doc.openMemory(gpa, pdf2.items);
+        defer doc.close();
+        const page = try doc.getPage(0);
+        var r = Renderer.init(gpa, doc);
+        defer r.deinit();
+        var pix = try r.renderPage(page, 100, 100);
+        defer pix.deinit(gpa);
+        const off = (49 * 100 + 50) * 4;
+        // Debe haber tinta negra visible (<< 255), no desaparecer a 255
+        try std.testing.expect(pix.data[off] < 100);
+    }
+
+    // 3) SMask sin presupuesto restante no quita la máscara (tapa con `outside` = 0 en Alpha)
+    const pdf3 =
+        "%PDF-1.4\n" ++
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 32 32] /Contents 4 0 R /Resources << /ExtGState << /GS1 << /SMask << /Type /Mask /S /Alpha /G 5 0 R >> >> >> >> >> endobj\n" ++
+        "4 0 obj << /Length 31 >> stream\n/GS1 gs 1 0 0 rg 0 0 32 32 re f\nendstream endobj\n" ++
+        "5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 32 32] /Group << /S /Transparency >> /Length 0 >> stream\n\nendstream endobj\n" ++
+        "trailer << /Root 1 0 R >>\n%%EOF\n";
+    {
+        const doc = try Doc.openMemory(gpa, pdf3);
+        defer doc.close();
+        const page = try doc.getPage(0);
+        var r = Renderer.init(gpa, doc);
+        defer r.deinit();
+        var pix = try Pixmap.init(gpa, .{ .x1 = 32, .y1 = 32 });
+        defer pix.deinit(gpa);
+        pix.fill(.{ 255, 255, 255, 255 });
+        r.smasks_left = 0;
+        var ctx = Ctx.init(&r, &pix, page.resources, Renderer.pageMatrix(page, 32, 32));
+        defer ctx.finish();
+        ctx.gs.clip_box = pix.r;
+        const cobj = doc.getDictKey(page.dict, "Contents");
+        try ctx.run(r.getContent(cobj.stream));
+        // Al estar sin presupuesto, la máscara Alpha devuelve outside=0 y NO revela el rectángulo rojo
+        const off = (16 * 32 + 16) * 4;
+        try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, pix.data[off..][0..4]);
+    }
 }

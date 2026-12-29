@@ -299,7 +299,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
         }
     };
     const MAX_MESH_VERTS: usize = 32_000_000;
-    const MAX_PATCH_VERTS: usize = 6_000_000;
+    const MAX_PATCH_VERTS: usize = 24_000_000;
     const rd = Rd{ .br = &br, .bpcoord = bpcoord, .bpcomp = bpcomp, .ncomp = ncomp, .dec = dec[0..nd], .sx = sx, .sy = sy, .kmax = kmax, .sh = sh };
     // Construir en gpa temporal y copiar una sola vez a la arena para evitar retener búferes
     // intermedios del crecimiento exponencial de ArrayList en la arena de la página.
@@ -378,9 +378,8 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
             var p: [16][2]f64 = undefined;
             var cl: [4][4]f32 = undefined;
             var have = false;
-            var patch_idx: usize = 0;
             patches: while (true) {
-                if (tris.items.len + 384 > MAX_PATCH_VERTS) break :patches;
+                if (tris.items.len + 6 > MAX_PATCH_VERTS) break :patches;
                 const flag = br.read(bpflag) orelse break :patches;
                 var np: [16][2]f64 = undefined;
                 var nc: [4][4]f32 = undefined;
@@ -414,8 +413,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                 p = np;
                 cl = nc;
                 have = true;
-                try tessellatePatch(tmp_gpa, &tris, sh.kind, sh.mesh_func, p, cl, patch_idx);
-                patch_idx += 1;
+                try tessellatePatch(tmp_gpa, &tris, sh.kind, sh.mesh_func, p, cl, MAX_PATCH_VERTS);
             }
         },
         else => {},
@@ -432,7 +430,7 @@ fn contour(kind: u8, p: [16][2]f64) [12][2]f64 {
     return o;
 }
 
-fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, mesh_func: bool, p: [16][2]f64, cl: [4][4]f32, patch_idx: usize) !void {
+fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, mesh_func: bool, p: [16][2]f64, cl: [4][4]f32, max_verts: usize) !void {
     // Puntos de control en rejilla 4x4: g[i][j], i = u (0..3), j = v (0..3).
     // Orden del contorno (tipo 6): p0..p3 lado u=0 (v crece), p3..p6 lado v=1, p6..p9 lado u=1
     // (v decrece), p9..p11,p0 lado v=0.
@@ -500,14 +498,21 @@ fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, mes
         if (tw > max_ctwist) max_ctwist = tw;
     }
     const is_flat = max_dev <= 1e-3 * span and !mesh_func and max_ctwist <= 0.04;
-    const N: usize = if (is_flat)
-        (if (patch_idx >= 16_000) 1 else 2)
-    else if (patch_idx < 4_000)
+    // Subdivisión por curvatura y presupuesto real de vértices emitidos (no por índice de parche):
+    // así parches vacíos previos no degradan un parche grande posterior y caben 250k+ parches sin cortar.
+    const used = tris.items.len;
+    var N: usize = if (is_flat)
+        1
+    else if (used < 8_000_000)
         8
-    else if (patch_idx < 16_000)
+    else if (used < 16_000_000)
         4
+    else if (used < 22_000_000)
+        2
     else
-        2;
+        1;
+    while (N > 1 and used + 6 * N * N > max_verts) N /= 2;
+    if (used + 6 * N * N > max_verts) return;
     var grid: [9][9]Vertex = undefined;
     const nf: f64 = @floatFromInt(N);
     for (0..N + 1) |iu| {
@@ -2432,3 +2437,32 @@ const LatRaster = struct {
         }
     };
 };
+
+test "min165: parche tipo 6 curvo tras 16000 vacíos mantiene subdivisión N=8" {
+    const gpa = std.testing.allocator;
+    var tris: std.ArrayList(Vertex) = .empty;
+    defer tris.deinit(gpa);
+    const empty_p = [_][2]f64{.{ 0, 0 }} ** 16;
+    const cl = [4][4]f32{ .{ 1, 0, 0, 1 }, .{ 0, 1, 0, 1 }, .{ 0, 0, 1, 1 }, .{ 1, 1, 0, 1 } };
+    for (0..16_000) |_| {
+        try tessellatePatch(gpa, &tris, 6, false, empty_p, cl, 24_000_000);
+    }
+    try std.testing.expectEqual(@as(usize, 0), tris.items.len);
+    // Parche curvo grande tras los 16.000 vacíos
+    var curved = [_][2]f64{.{ 0, 0 }} ** 16;
+    curved[0] = .{ 0, 0 };
+    curved[1] = .{ -40, 33 };
+    curved[2] = .{ -40, 66 };
+    curved[3] = .{ 0, 100 };
+    curved[4] = .{ 33, 140 };
+    curved[5] = .{ 66, 140 };
+    curved[6] = .{ 100, 100 };
+    curved[7] = .{ 140, 66 };
+    curved[8] = .{ 140, 33 };
+    curved[9] = .{ 100, 0 };
+    curved[10] = .{ 66, -40 };
+    curved[11] = .{ 33, -40 };
+    try tessellatePatch(gpa, &tris, 6, false, curved, cl, 24_000_000);
+    // N=8 -> 8*8*6 = 384 vértices
+    try std.testing.expectEqual(@as(usize, 384), tris.items.len);
+}
