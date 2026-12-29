@@ -347,9 +347,13 @@ fn elementEx(c: *Ctx, w: What, alpha: f64, inner: bool, non_iso_group: bool, reg
         while (y < region.y1) : (y += 1) {
             @memcpy(ko.elem.?.row(y)[ex0..][0..wb], b.row(y)[bx0..][0..wb]);
         }
+        // Con `from_back`, el grupo hijo se compone directamente sobre `ko.back` con el modo de
+        // fusión externo `blend`, y `Merge` interpola con `o` entre `bv` y `ev` (ISO §11.4.6).
+        c.gs.blend = blend;
     }
     c.dst = &ko.elem.?;
     const res = exec(c, w);
+    c.gs.blend = .normal;
     c.dst = dst;
     c.gs.ca = old.ca;
     c.gs.CA = old.CA;

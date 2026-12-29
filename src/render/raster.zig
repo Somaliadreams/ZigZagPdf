@@ -127,7 +127,8 @@ pub const Edges = struct {
         const box = @as(f64, e.maxx - e.minx) * @as(f64, e.maxy - e.miny);
         // Piezas adyacentes con orientaciones opuestas en un solo path (p. ej. teselado/ajedrez):
         // sumar áreas con signo cancelaría la cobertura en las juntas; solape evalúa el winding exacto.
-        if (e.subpaths >= 32 and @min(e.pos_area, e.neg_area) > 0.1 * e.abs_area and box > 0 and e.perim > 0.15 * box and e.perim < 1e8) return true;
+        // Exigir >= 64 subpaths, equilibrio >= 25% y densidad >= 35% de la caja evita disparar en texto contorneado normal.
+        if (e.subpaths >= 64 and @min(e.pos_area, e.neg_area) > 0.25 * e.abs_area and box > 0 and e.abs_area > 0.35 * box and e.perim > 0.15 * box and e.perim < 1e8) return true;
         if (e.subpaths >= 1000 or e.lines.items.len >= 4000) {
             if (mean_w < 0.5) return true;
             return e.perim > 0.7 * box and e.perim < 1e8;
@@ -228,7 +229,9 @@ pub fn toTrapezoids(gpa: std.mem.Allocator, src: *const Edges, rule: FillRule, o
                 out.miny = @min(out.miny, fy0);
                 out.maxy = @max(out.maxy, fy1);
                 out.subpaths += 1;
-                out.abs_area += ((a.x0 - l.x0) + (a.x1 - l.x1)) * 0.5 * (y1 - y0);
+                const ta = ((a.x0 - l.x0) + (a.x1 - l.x1)) * 0.5 * (y1 - y0);
+                out.abs_area += ta;
+                out.pos_area += ta;
             }
         }
     }
@@ -2509,7 +2512,7 @@ pub fn clipHalfPlanes(gpa: std.mem.Allocator, src: *const Edges, planes: []const
     dst.abs_area = src.abs_area;
     dst.pos_area = src.pos_area;
     dst.neg_area = src.neg_area;
-    dst.perim = src.perim;
+    dst.perim = 0;
     const Seg = [4]f64;
     var stack: [64]struct { s: Seg, k: usize } = undefined;
     for (src.lines.items) |l| {
@@ -2582,6 +2585,7 @@ pub fn clipHalfPlanes(gpa: std.mem.Allocator, src: *const Edges, planes: []const
             dst.maxx = @max(dst.maxx, @max(fx0, fx1));
             dst.miny = @min(dst.miny, @min(fy0, fy1));
             dst.maxy = @max(dst.maxy, @max(fy0, fy1));
+            dst.perim += std.math.hypot(s[2] - s[0], s[3] - s[1]);
             try dst.lines.append(gpa, .{ .x0 = fx0, .y0 = fy0, .x1 = fx1, .y1 = fy1 });
         }
     }

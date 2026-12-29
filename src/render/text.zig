@@ -1360,7 +1360,9 @@ fn showTiny(c: *interp.Ctx, f: *Font, s: []const u8) bool {
     const gs = &c.gs;
     switch (tinyText(f, gs, c.t.tm, s, true)) {
         .ok => |t| {
-            if (t.ink > 0) splat(c, t.px, t.py, t.area, gs.fill.cs.toRGB(gs.fill.c[0..]), gs.ca);
+            if (t.ink > 0 and !(gs.fill.cs.* == .sep and gs.fill.cs.sep.none)) {
+                splat(c, t.px, t.py, t.area, gs.fill.cs.toRGB(gs.fill.c[0..]), gs.ca);
+            }
             c.t.tm = Matrix.translate(t.x, 0).mul(c.t.tm);
             return true;
         },
@@ -1527,6 +1529,11 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
     if (fill_mode and stroke_mode and knockout.oneObject(c)) return knockout.glyph(c, f, gid, &g.path, m, trm);
     if (c.r.splatPending()) c.flushSplats();
     const r = c.r;
+    if (r.depth >= 2) {
+        if (r.nested_px_budget == 0) return;
+        const est_px: usize = @intFromFloat(@min(@as(f64, 1e9), @max(1.0, em * em)));
+        r.nested_px_budget -|= est_px;
+    }
     if (fill_mode) {
         const can_cache = em <= 224.0 and c.gs.fill.cs.* != .pattern and r.ss == 1 and !r.avg_all and
             !c.center_mode and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and

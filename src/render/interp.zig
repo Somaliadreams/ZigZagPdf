@@ -105,6 +105,8 @@ pub const Recording = struct {
         bb: [4]f32,
         subpaths: u32,
         abs_area: f64,
+        pos_area: f64 = 0,
+        neg_area: f64 = 0,
         perim: f64,
         /// copia de otra grabación ya compartida (Renderer.gfills[l0..l1]) desplazada (dx, dy),
         /// con los semiplanos planes[p0..p1]; la caja es la de todo su contenido
@@ -797,7 +799,7 @@ fn smaskCacheKey(doc: *Doc, smd: Dict, ctm: Matrix, cres: Dict, ss: f64, avg_all
             bc_hash = h ^ @as(u64, nn);
         }
     }
-    const res_ptr: usize = if (gs_.dict.get("Resources") != null) 0 else @intFromPtr(cres.entries.ptr);
+    const res_ptr: usize = if (doc.getDictKey(gs_.dict, "Resources").getDict() != null) 0 else @intFromPtr(cres.entries.ptr);
     const vals = [6]f64{ ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f };
     var cb: [6]u64 = undefined;
     for (vals, 0..) |v, i| cb[i] = if (v == 0) 0 else @bitCast(v);
@@ -1630,11 +1632,13 @@ pub const Renderer = struct {
     forms_left: usize = MAX_FORMS,
     /// Forms en profundidad >= 3 que se pueden dibujar aún en esta página (véase MAX_NESTED_FORMS)
     nested_forms_left: usize = MAX_NESTED_FORMS,
-    /// Presupuesto de píxeles pintados dentro de Forms en profundidad >= 3 (frena cadenas exponenciales con rellenos grandes)
+    /// Presupuesto de píxeles pintados dentro de Forms anidados (`depth >= 2`)
     nested_px_budget: usize = 64 << 20,
     /// Presupuesto acumulado de píxeles en máscaras suaves y grupos intermedios por página
     smask_px_budget: usize = 64 << 20,
     group_px_budget: usize = 128 << 20,
+    /// Presupuesto acumulado de escaneo EOD en imágenes en línea por página
+    inline_eod_budget: usize = 32 << 20,
     /// Patrones (texturas / medias nuevas) que se pueden construir aún en esta página
     patterns_left: usize = MAX_PATTERNS,
     /// Evaluaciones directas de contenido de mosaico restantes en esta página (corta DAGs exponenciales)
@@ -1665,6 +1669,9 @@ pub const Renderer = struct {
     /// objetos (formularios y mosaicos) que se están dibujando, de fuera a dentro (véase enter)
     active: [128]u32 = undefined,
     nactive: usize = 0,
+    /// grupos /SMask /G en evaluación actualmente (nunca se borra en máscaras anidadas: corta ciclos SMask->SMask)
+    smask_active: [16]u32 = undefined,
+    smask_nactive: usize = 0,
     /// copias de celdas dibujadas o repetidas en la página
     tile_copies: usize = 0,
     no_ss: bool = false,
@@ -5593,9 +5600,11 @@ pub const Renderer = struct {
         r.ops_count = 0;
         r.forms_left = MAX_FORMS;
         r.nested_forms_left = MAX_NESTED_FORMS;
-        r.nested_px_budget = @max(@as(usize, 64 << 20), rect.area() *| 64);
-        r.smask_px_budget = @max(@as(usize, 64 << 20), rect.area() *| 64);
-        r.group_px_budget = @max(@as(usize, 128 << 20), rect.area() *| 128);
+        r.nested_px_budget = @min(@as(usize, 256 << 20), @max(@as(usize, 64 << 20), rect.area() *| 64));
+        r.smask_px_budget = @min(@as(usize, 256 << 20), @max(@as(usize, 64 << 20), rect.area() *| 64));
+        r.group_px_budget = @min(@as(usize, 512 << 20), @max(@as(usize, 128 << 20), rect.area() *| 128));
+        r.inline_eod_budget = 32 << 20;
+        r.smask_nactive = 0;
         r.patterns_left = MAX_PATTERNS;
         r.tile_evals_left = MAX_TILE_EVALS;
         r.t3_left = MAX_T3_GLYPHS;
@@ -6122,7 +6131,10 @@ pub const Ctx = struct {
         const tsm = tnow();
         defer profAdd(5, tnow() - tsm);
         const r = c.r;
-        const sm_key = smaskCacheKey(r.doc, p.smd, p.ctm, p.res, r.ss, r.avg_all, r.alpha_only, r.shape_only);
+        const sm_key = if (r.os == 1.0 and r.depth < 47)
+            smaskCacheKey(r.doc, p.smd, p.ctm, p.res, r.ss, r.avg_all, r.alpha_only, r.shape_only)
+        else
+            null;
         var nk: ?*Clip = null;
         if (sm_key) |key| {
             for (r.smask_cache[0..r.smask_cache_n]) |ent| {
@@ -7214,6 +7226,7 @@ pub const Ctx = struct {
         if (ptype == 2) {
             const sho = pd.get("Shading") orelse return null;
             const sh = c.r.getShading(sho) orelse return null;
+            if (sh.cs.* == .sep and sh.cs.sep.none) return null;
             if (sh.constantColor()) |rgb| return .{ .solid = rgb };
             holder.inst = shading.Inst.init(c.r, sh, m, c.gs.clip_box.intersect(c.dst.r), true) catch return null;
             holder.has_inst = true;
@@ -7243,7 +7256,9 @@ pub const Ctx = struct {
         if (r.big != null or stroke) r.first_clip.valid = false;
         if (r.big) |b| {
             r.big = null;
-            return c.paintBig(b, fill, stroke, close);
+            const f_eff = if (c.gs.fill.cs.* == .sep and c.gs.fill.cs.sep.none) null else fill;
+            const s_eff = stroke and !(c.gs.stroke.cs.* == .sep and c.gs.stroke.cs.sep.none);
+            return c.paintBig(b, f_eff, s_eff, close);
         }
         defer r.path.reset();
         if (close) try r.path.close(r.gpa);
@@ -7280,7 +7295,7 @@ pub const Ctx = struct {
                 c.flushSplats();
                 r.edges.reset();
                 if (r.path.asRect()) |ur| {
-                    if (r.depth >= 3) {
+                    if (r.depth >= 2) {
                         const reg_b = c.gs.clip_box.intersect(c.dst.r);
                         const pb = reg_b.intersect(IRect.fromRect(c.gs.ctm.transformRect(ur)));
                         if (pb.isEmpty()) break :fill_blk;
@@ -8457,6 +8472,8 @@ pub const Ctx = struct {
             e.maxy = f.bb[3] + dy;
             e.subpaths = f.subpaths;
             e.abs_area = f.abs_area;
+            e.pos_area = f.pos_area;
+            e.neg_area = f.neg_area;
             e.perim = f.perim;
             try c.fillWith(&e, f.rule, .{ .solid = f.rgb }, f.alpha);
         }
@@ -9782,7 +9799,7 @@ pub const Ctx = struct {
     pub fn fillWith(c: *Ctx, edges_in: *raster.Edges, rule_in: raster.FillRule, p: canvas.Paint, alpha: f64) !void {
         var region = c.gs.clip_box.intersect(c.dst.r);
         if (region.isEmpty()) return;
-        if (c.r.depth >= 3) {
+        if (c.r.depth >= 2) {
             const paint_box = region.intersect(edges_in.bbox());
             if (paint_box.isEmpty()) return;
             if (c.r.nested_px_budget == 0) return;
@@ -9853,7 +9870,7 @@ pub const Ctx = struct {
                 } else {
                     const l0: u32 = @intCast(rc.lines.items.len);
                     try rc.lines.appendSlice(c.r.gpa, edges.lines.items);
-                    try rc.fills.append(c.r.gpa, .{ .l0 = l0, .l1 = @intCast(rc.lines.items.len), .rule = rule, .rgb = p.solid, .alpha = alpha, .bb = .{ edges.minx, edges.miny, edges.maxx, edges.maxy }, .subpaths = edges.subpaths, .abs_area = edges.abs_area, .perim = edges.perim });
+                    try rc.fills.append(c.r.gpa, .{ .l0 = l0, .l1 = @intCast(rc.lines.items.len), .rule = rule, .rgb = p.solid, .alpha = alpha, .bb = .{ edges.minx, edges.miny, edges.maxx, edges.maxy }, .subpaths = edges.subpaths, .abs_area = edges.abs_area, .pos_area = edges.pos_area, .neg_area = edges.neg_area, .perim = edges.perim });
                 }
             }
         }
@@ -10750,6 +10767,10 @@ pub const Ctx = struct {
         if (sh.bbox) |bb| region = region.intersect(IRect.fromRect(c.gs.ctm.transformRect(bb)));
         dbg("sh tipo {d} region {d},{d}-{d},{d} m {d} {d} {d} {d} {d} {d} funcs {d}", .{ sh.kind, region.x0, region.y0, region.x1, region.y1, sh.matrix.a, sh.matrix.b, sh.matrix.c, sh.matrix.d, sh.matrix.e, sh.matrix.f, sh.funcs.len });
         if (region.isEmpty()) return;
+        if (c.r.depth >= 2) {
+            if (c.r.nested_px_budget == 0) return;
+            c.r.nested_px_budget -|= region.area();
+        }
         var inst = try shading.Inst.init(c.r, sh, c.gs.ctm, region, false);
         defer inst.deinit(c.r.gpa);
         var edges = raster.Edges{};
@@ -10811,8 +10832,9 @@ pub const Ctx = struct {
         const r = c.r;
         if (r.depth > 48) return;
         if (r.forms_left == 0) return;
-        if (r.depth >= 3) {
-            if (r.nested_forms_left == 0 or r.nested_px_budget == 0) return;
+        if (r.depth >= 1 and r.nested_px_budget == 0) return;
+        if (r.depth >= 2) {
+            if (r.nested_forms_left == 0) return;
             r.nested_forms_left -= 1;
         }
         r.forms_left -= 1;
@@ -11694,7 +11716,7 @@ pub const Ctx = struct {
                     if (j.c.dst.fdata == null and !j.clip_rect_center) {
                         var eff_alpha: f64 = j.c.gs.ca;
                         if (j.clip_rect) |cr| {
-                            if (!std.math.isFinite(cr.x0 + cr.y0 + cr.x1 + cr.y1)) return;
+                            if (!std.math.isFinite(cr.x0) or !std.math.isFinite(cr.y0) or !std.math.isFinite(cr.x1) or !std.math.isFinite(cr.y1)) return;
                             const fy: f64 = @floatFromInt(yy);
                             const cy_f = std.math.clamp(@min(fy + 1.0, cr.y1) - @max(fy, cr.y0), 0.0, 1.0);
                             if (!(cy_f > 0.0)) return;
@@ -11986,7 +12008,7 @@ pub const Ctx = struct {
                             var ix0_in = x0;
                             var ix1_in = x1;
                             if (j.clip_rect) |cr| {
-                                if (!std.math.isFinite(cr.x0 + cr.y0 + cr.x1 + cr.y1)) return;
+                                if (!std.math.isFinite(cr.x0) or !std.math.isFinite(cr.y0) or !std.math.isFinite(cr.x1) or !std.math.isFinite(cr.y1)) return;
                                 const fy: f64 = @floatFromInt(y);
                                 const cy_f = std.math.clamp(@min(fy + 1.0, cr.y1) - @max(fy, cr.y0), 0.0, 1.0);
                                 if (!(cy_f > 0.0)) return;
@@ -12462,6 +12484,20 @@ pub const Ctx = struct {
             .stream => |s| s,
             else => return error.Bad,
         };
+        // Cortar ciclos directos o mutuos de /SMask (/G -> /SMask -> /G) y limitar anidamiento.
+        if (r.smask_nactive >= 8) return error.Bad;
+        if (gs_.ref.num != 0) {
+            for (r.smask_active[0..r.smask_nactive]) |sn| {
+                if (sn == gs_.ref.num) return error.Bad;
+            }
+        }
+        r.smask_active[r.smask_nactive] = gs_.ref.num;
+        r.smask_nactive += 1;
+        defer r.smask_nactive -= 1;
+        if (!region.isEmpty()) {
+            if (r.smask_px_budget == 0) return error.Bad;
+            r.smask_px_budget -|= region.area();
+        }
         const lum = !doc.getDictKey(smd, "S").isName("Alpha");
         var bc = [3]f32{ 0, 0, 0 };
         if (lum) {
@@ -12507,8 +12543,6 @@ pub const Ctx = struct {
                 k.* = .{ .mask = mask };
                 return k;
             }
-            if (r.smask_px_budget == 0) return error.Bad;
-            r.smask_px_budget -|= work_reg.area();
             // (el lienzo, solo si hay que dibujar el grupo: la vía del sombreado no lo usa)
             var gp = try r.borrowGroupPix(work_reg);
             defer r.returnGroupPix(&gp.pix, gp.slot);
@@ -12546,9 +12580,15 @@ pub const Ctx = struct {
                 defer r.depth -= 1;
                 // ISO 32000-1 §11.6.5.2: la máscara suave evalúa su propio grupo independiente;
                 // puede volver a dibujar el mismo Form que se está enmascarando sin que sea bucle.
+                // Guardamos y restauramos la pila `r.active` completa para no corromperla al volver.
                 const old_nactive = r.nactive;
+                var saved_active: [128]u32 = undefined;
+                @memcpy(saved_active[0..old_nactive], r.active[0..old_nactive]);
                 r.nactive = 0;
-                defer r.nactive = old_nactive;
+                defer {
+                    @memcpy(r.active[0..old_nactive], saved_active[0..old_nactive]);
+                    r.nactive = old_nactive;
+                }
                 const entered_sm = gs_.ref.num != 0 and r.enter(gs_.ref.num);
                 defer if (entered_sm) r.leave();
                 if (r.depth < 48) {
@@ -12876,11 +12916,14 @@ pub const Ctx = struct {
             if (uncomp_len <= data.len - pos) end = pos + uncomp_len;
         } else if (filt_obj) |fo| {
             const first_f: ?[]const u8 = if (fo.getName()) |fnm| fnm else if (fo.getArray()) |fa| (if (fa.len > 0) doc.resolve(fa[0]).getName() else null) else null;
-            // Ventana acotada para buscar el marcador EOD del filtro: evita O(N²) en PDFs hostiles
-            // con miles de imágenes en línea sin marcador de cierre (p. ej. `BI ... /F /A85 ID !! EI`).
-            const eod_win = @max(@as(usize, 512), uncomp_len *| 4);
-            const scan_end = @min(data.len, pos +| eod_win);
-            if (first_f) |fnm| {
+            // Ventana acotada (tope duro 1 MiB + presupuesto por página) para buscar el EOD del filtro:
+            // evita O(N²) en PDFs hostiles incluso con /W 100000 /H 100000 sin marcador de cierre.
+            const eod_win = @min(@as(usize, 1 << 20), @max(@as(usize, 512), uncomp_len *| 4));
+            const scan_end = @min(data.len, pos +| @min(eod_win, c.r.inline_eod_budget));
+            if (scan_end > pos) {
+                c.r.inline_eod_budget -|= (scan_end - pos);
+            }
+            if (first_f) |fnm| if (scan_end > pos) {
                 if (std.mem.eql(u8, fnm, "RunLengthDecode") or std.mem.eql(u8, fnm, "RL")) {
                     var q = pos;
                     while (q < scan_end) {
@@ -12904,7 +12947,7 @@ pub const Ctx = struct {
                     const st_off = inflate_m.skipZlibHeader(data[pos..scan_end]);
                     var inf = inflate_m.Inflater(u8).init(data[pos + st_off .. scan_end]);
                     const WIN: usize = 32768;
-                    const max_steps: usize = @min(@as(usize, 4096), @max(@as(usize, 16), uncomp_len / 1024 + 16));
+                    const max_steps: usize = @min(@as(usize, 512), @max(@as(usize, 16), @min(uncomp_len, 1 << 20) / 1024 + 16));
                     if (c.r.gpa.alloc(u8, WIN + 4096)) |sbuf| {
                         defer c.r.gpa.free(sbuf);
                         var o_pos: usize = 0;
@@ -12913,7 +12956,15 @@ pub const Ctx = struct {
                             const ir = inf.run(sbuf, o_pos, null, false) catch break;
                             if (ir.status == .done) {
                                 var q = pos + st_off + @as(usize, @intCast((inf.bitPos() + 7) / 8));
-                                if (st_off > 0 and q + 4 <= data.len) q += 4;
+                                // Saltar Adler-32 de 4 bytes solo si no precede ya directamente a "EI"
+                                // (algunos PDFs válidos omiten el tráiler Adler-32 en imágenes en línea).
+                                if (st_off > 0 and q + 4 <= data.len) {
+                                    var tq = q;
+                                    while (tq < data.len and syn.isWs(data[tq])) tq += 1;
+                                    const ei_here = tq + 2 <= data.len and data[tq] == 'E' and data[tq + 1] == 'I' and
+                                        (tq + 2 == data.len or syn.isWs(data[tq + 2]) or syn.isDelim(data[tq + 2]));
+                                    if (!ei_here) q += 4;
+                                }
                                 end = @min(q, data.len);
                                 break;
                             }
@@ -12925,7 +12976,7 @@ pub const Ctx = struct {
                         }
                     } else |_| {}
                 }
-            }
+            };
         }
         var ei_after: usize = data.len;
         if (end == data.len) {
@@ -12941,7 +12992,7 @@ pub const Ctx = struct {
         } else {
             var i = end;
             while (std.mem.indexOfPos(u8, data, i, "EI")) |k| : (i = k + 1) {
-                if ((k == 0 or syn.isWs(data[k - 1])) and (k + 2 == data.len or syn.isWs(data[k + 2]) or syn.isDelim(data[k + 2]))) {
+                if ((k == end or k == 0 or syn.isWs(data[k - 1]) or syn.isDelim(data[k - 1])) and (k + 2 == data.len or syn.isWs(data[k + 2]) or syn.isDelim(data[k + 2]))) {
                     ei_after = k + 2;
                     break;
                 }
@@ -12991,8 +13042,12 @@ fn expandVal(alloc: Allocator, key: []const u8, v: Obj) Obj {
         if (v.getName()) |n| return .{ .name = expandCsName(n) };
         if (v.getArray()) |a| {
             const out = alloc.alloc(Obj, a.len) catch return v;
+            const head: []const u8 = if (a.len > 0 and a[0] == .name) expandCsName(a[0].name) else "";
+            const is_indexed = std.mem.eql(u8, head, "Indexed");
+            const is_sep = std.mem.eql(u8, head, "Separation");
             for (a, 0..) |item, idx| {
-                out[idx] = if (idx <= 1 and item == .name) .{ .name = expandCsName(item.name) } else item;
+                const do_exp = (idx == 0) or (idx == 1 and is_indexed) or (idx == 2 and is_sep);
+                out[idx] = if (do_exp and item == .name) .{ .name = expandCsName(item.name) } else item;
             }
             return .{ .array = out };
         }

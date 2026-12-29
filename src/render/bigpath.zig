@@ -781,6 +781,8 @@ pub const Big = struct {
         a.edges.maxy = @max(a.edges.maxy, e.maxy);
         a.edges.subpaths += e.subpaths;
         a.edges.abs_area += e.abs_area;
+        a.edges.pos_area += e.pos_area;
+        a.edges.neg_area += e.neg_area;
         a.edges.perim += e.perim;
         a.nlines += e.lines.items.len;
     }

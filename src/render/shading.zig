@@ -62,7 +62,7 @@ pub const Shading = struct {
             const dx = sh.coords[2] - sh.coords[0];
             const dy = sh.coords[3] - sh.coords[1];
             const d2 = dx * dx + dy * dy;
-            if (d2 > 0 and std.math.isFinite(d2)) return c0;
+            if (d2 > 0 and std.math.isFinite(d2) and std.math.isFinite(1.0 / d2)) return c0;
             return null;
         }
         if (sh.kind == 3) {
@@ -214,9 +214,37 @@ pub fn load(r: *interp.Renderer, o_in: Obj) !*Shading {
 
 fn buildLut(sh: *Shading, alloc: Allocator) !void {
     const lut = try alloc.alloc([3]f32, LUT_N);
-    for (lut, 0..) |*c, i| {
+    var cost: usize = switch (sh.cs.*) {
+        .sep => |s| if (s.func) |fn_| fn_.cost() else 1,
+        else => 1,
+    };
+    for (sh.funcs) |fn_| cost = @max(cost, fn_.cost());
+    // Si evaluar cada punto es muy caro (p. ej. DeviceN muestreado de 14 tintas), muestrear una
+    // malla más gruesa (65 nodos) e interpolar linealmente para acotar el tiempo de construcción.
+    const step: usize = if (cost > 4096) 16 else 1;
+    var i: usize = 0;
+    while (i < LUT_N) : (i += step) {
         const t = sh.domain[0] + (sh.domain[1] - sh.domain[0]) * @as(f64, @floatFromInt(i)) / (LUT_N - 1);
-        c.* = sh.evalColor(&.{t});
+        lut[i] = sh.evalColor(&.{t});
+    }
+    if (step > 1) {
+        lut[LUT_N - 1] = sh.evalColor(&.{sh.domain[1]});
+        var a: usize = 0;
+        while (a + 1 < LUT_N) {
+            const b = @min(LUT_N - 1, a + step);
+            const ca = lut[a];
+            const cb = lut[b];
+            const span: f32 = @floatFromInt(b - a);
+            for (a + 1..b) |k| {
+                const w: f32 = @as(f32, @floatFromInt(k - a)) / span;
+                lut[k] = .{
+                    ca[0] + (cb[0] - ca[0]) * w,
+                    ca[1] + (cb[1] - ca[1]) * w,
+                    ca[2] + (cb[2] - ca[2]) * w,
+                };
+            }
+            a = b;
+        }
     }
     sh.lut = lut;
 }
@@ -614,31 +642,39 @@ pub const Inst = struct {
             const sm = sh.matrix;
             const cdet = ctm.det();
             if (cdet != 0 and std.math.isFinite(cdet)) {
+                var cand: [4]f64 = .{ 1, 0, 0, 1 };
+                var got = false;
                 if (sm.b == 0 and sm.c == 0) {
                     if (sm.a != 0 and sm.d != 0 and std.math.isFinite(sm.a) and std.math.isFinite(sm.d)) {
-                        sh_inv2 = .{ 1.0 / sm.a, 0, 0, 1.0 / sm.d };
-                        sh_inv_ok = true;
+                        cand = .{ 1.0 / sm.a, 0, 0, 1.0 / sm.d };
+                        got = true;
                     }
                 } else if (sm.a == 0 and sm.d == 0) {
                     if (sm.b != 0 and sm.c != 0 and std.math.isFinite(sm.b) and std.math.isFinite(sm.c)) {
-                        sh_inv2 = .{ 0, 1.0 / sm.c, 1.0 / sm.b, 0 };
-                        sh_inv_ok = true;
+                        cand = .{ 0, 1.0 / sm.c, 1.0 / sm.b, 0 };
+                        got = true;
                     }
                 } else {
                     const dt = sm.a * sm.d - sm.b * sm.c;
                     if (dt != 0 and std.math.isFinite(dt)) {
-                        sh_inv2 = .{ sm.d / dt, -sm.b / dt, -sm.c / dt, sm.a / dt };
-                        sh_inv_ok = true;
+                        cand = .{ sm.d / dt, -sm.b / dt, -sm.c / dt, sm.a / dt };
+                        got = true;
                     }
+                }
+                if (got and std.math.isFinite(cand[0]) and std.math.isFinite(cand[1]) and std.math.isFinite(cand[2]) and std.math.isFinite(cand[3])) {
+                    sh_inv2 = cand;
+                    sh_inv_ok = true;
                 }
             }
         }
-        const ctm_near_page = @abs(ctm.a - r.page_ctm.a) <= 1e-11 * @max(1.0, @abs(r.page_ctm.a)) and
-            @abs(ctm.b - r.page_ctm.b) <= 1e-11 * @max(1.0, @abs(r.page_ctm.b)) and
-            @abs(ctm.c - r.page_ctm.c) <= 1e-11 * @max(1.0, @abs(r.page_ctm.c)) and
-            @abs(ctm.d - r.page_ctm.d) <= 1e-11 * @max(1.0, @abs(r.page_ctm.d)) and
-            @abs(ctm.e - r.page_ctm.e) <= 1e-11 * @max(1.0, @abs(r.page_ctm.e)) and
-            @abs(ctm.f - r.page_ctm.f) <= 1e-11 * @max(1.0, @abs(r.page_ctm.f));
+        const tol = 64.0 * std.math.floatEps(f64);
+        const s_scale = @max(@abs(r.page_ctm.a), @abs(r.page_ctm.d));
+        const ctm_near_page = @abs(ctm.a - r.page_ctm.a) <= tol * @abs(r.page_ctm.a) and
+            @abs(ctm.d - r.page_ctm.d) <= tol * @abs(r.page_ctm.d) and
+            @abs(ctm.b - r.page_ctm.b) <= tol * s_scale and
+            @abs(ctm.c - r.page_ctm.c) <= tol * s_scale and
+            @abs(ctm.e - r.page_ctm.e) <= tol * @max(1.0, @abs(r.page_ctm.e)) and
+            @abs(ctm.f - r.page_ctm.f) <= tol * @max(1.0, @abs(r.page_ctm.f));
         const exact_page = sh_inv_ok and r.page_exact_ok and ctm_near_page;
         var inst = Inst{
             .sh = sh,
@@ -833,9 +869,10 @@ pub const Inst = struct {
                 const dx = c[2] - c[0];
                 const dy = c[3] - c[1];
                 const den = dx * dx + dy * dy;
-                // ISO 32000-1 §8.7.4.5.3: si ambos puntos coinciden, el sombreado axial no pinta nada.
+                // ISO 32000-1 §8.7.4.5.3: si ambos puntos coinciden, el sombreado axial no pinta nada
+                // (en patrones de sombreado con /Background, corresponde el color de fondo).
                 if (!(den > 0) or !std.math.isFinite(den)) {
-                    @memset(out, .{ 0, 0, 0, 0 });
+                    for (out) |*o| inst.setBg(o);
                     return;
                 }
                 const inv_den = 1.0 / den;

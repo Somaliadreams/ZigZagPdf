@@ -197,7 +197,7 @@ pub const Inst = struct {
             const row0 = pix.data[y0 * stride ..][0..stride];
             const row1 = pix.data[y1 * stride ..][0..stride];
             // Camino rápido 1:1 alineado con la rejilla de texeles (p. ej. patrones de página entera)
-            if (ty < 1e-4 and @abs(dx - 1.0) < 1e-4 and @abs(fx - @round(fx)) < 1e-4) {
+            if (ty < 1e-4 and @abs(dx - 1.0) * @as(f64, @floatFromInt(out.len)) < 1e-3 and @abs(fx - @round(fx)) < 1e-4) {
                 var xi: usize = @as(usize, @intFromFloat(@round(fx))) % w;
                 for (out) |*o| {
                     const sp = row0[xi * 4 ..][0..4];

@@ -30,7 +30,7 @@ pub const Function = struct {
     pub fn cost(f: *const Function) usize {
         return switch (f.kind) {
             .exponential => 1,
-            .sampled => @as(usize, 1) << @intCast(@min(f.m, 12)),
+            .sampled => @as(usize, 1) << @intCast(@min(f.m, 14)),
             .stitching => |s| blk: {
                 var mx: usize = 1;
                 for (s.fns) |sub| mx = @max(mx, sub.cost());
@@ -125,9 +125,9 @@ pub const Function = struct {
 };
 
 fn evalSampled(f: *const Function, s: anytype, x: []const f64, out: []f64) void {
-    // interpolación multilineal exacta sobre las dimensiones con parte fraccionaria > 0
-    // (soporta hasta 16 dimensiones fraccionarias simultáneas, p. ej. DeviceN de 13 tintas,
-    // y evita visitar esquinas de peso 0).
+    // Interpolación multilineal exacta en O(2^k_act) por plegado iterativo 1D sobre las
+    // dimensiones con parte fraccionaria > 0 (soporta hasta 14 dims fraccionarias simultáneas,
+    // p. ej. DeviceN de 13 tintas, sin el factor k_act ni visitar esquinas de peso 0).
     var ib: [MAX_IO]usize = undefined;
     var fr: [MAX_IO]f64 = undefined;
     var strides: [MAX_IO]usize = undefined;
@@ -136,6 +136,10 @@ fn evalSampled(f: *const Function, s: anytype, x: []const f64, out: []f64) void 
     var act: [MAX_IO]usize = undefined;
     var n_act: usize = 0;
     for (0..f.m) |i| {
+        if (s.size[i] == 0) {
+            @memset(out[0..f.n], 0);
+            return;
+        }
         const d0 = f.domain[2 * i];
         const d1 = f.domain[2 * i + 1];
         const sz: f64 = @floatFromInt(s.size[i]);
@@ -150,39 +154,54 @@ fn evalSampled(f: *const Function, s: anytype, x: []const f64, out: []f64) void 
         }
         strides[i] = cur_stride;
         base_idx += ib[i] * cur_stride;
-        cur_stride *= s.size[i];
+        cur_stride *|= s.size[i];
         if (fr[i] > 0) {
             act[n_act] = i;
             n_act += 1;
         }
     }
-    var acc: [MAX_IO]f64 = [_]f64{0} ** MAX_IO;
-    // Tope de 16 dimensiones activas simultáneas (65 536 esquinas máx) para proteger contra hostiles de m=32.
-    const k_act = @min(n_act, 16);
+    const MAX_ACT = 14;
+    const k_act = @min(n_act, MAX_ACT);
     if (n_act > k_act) {
         // Las dimensiones sobrantes se redondean al vecino más cercano
         for (act[k_act..n_act]) |di| {
             if (fr[di] >= 0.5) base_idx += strides[di];
         }
     }
-    const corners: usize = @as(usize, 1) << @intCast(k_act);
-    for (0..corners) |cmask| {
-        var w: f64 = 1;
-        var idx: usize = base_idx;
-        for (0..k_act) |ai| {
-            const di = act[ai];
-            const bit = (cmask >> @intCast(ai)) & 1;
-            if (bit == 1) {
-                w *= fr[di];
-                idx += strides[di];
-            } else {
-                w *= 1.0 - fr[di];
-            }
+    if (k_act == 0) {
+        for (0..f.n) |j| {
+            const p = base_idx * f.n + j;
+            const sv: f64 = if (p < s.samples.len) s.samples[p] else 0;
+            out[j] = s.decode[2 * j] + sv * (s.decode[2 * j + 1] - s.decode[2 * j]);
         }
-        if (w == 0) continue;
-        for (0..f.n) |j| acc[j] += w * s.samples[idx * f.n + j];
+        return;
     }
-    for (0..f.n) |j| out[j] = s.decode[2 * j] + acc[j] * (s.decode[2 * j + 1] - s.decode[2 * j]);
+    const corners: usize = @as(usize, 1) << @intCast(k_act);
+    // Plegado iterativo por ejes: para cada salida j, recoge los `corners` valores en O(2^k)
+    // (cálculo incremental de índice por código Gray / subdivisión) y pliega eje a eje en O(2^k).
+    var buf: [1 << MAX_ACT]f64 = undefined;
+    var idxs: [1 << MAX_ACT]usize = undefined;
+    idxs[0] = base_idx;
+    for (0..k_act) |ai| {
+        const span = @as(usize, 1) << @intCast(ai);
+        const st = strides[act[ai]];
+        for (0..span) |m| idxs[span + m] = idxs[m] + st;
+    }
+    for (0..f.n) |j| {
+        for (0..corners) |m| {
+            const p = idxs[m] * f.n + j;
+            buf[m] = if (p < s.samples.len) s.samples[p] else 0;
+        }
+        var half = corners >> 1;
+        var ai: usize = k_act;
+        while (ai > 0) {
+            ai -= 1;
+            const t = fr[act[ai]];
+            for (0..half) |m| buf[m] += t * (buf[m + half] - buf[m]);
+            half >>= 1;
+        }
+        out[j] = s.decode[2 * j] + buf[0] * (s.decode[2 * j + 1] - s.decode[2 * j]);
+    }
 }
 
 /// Intervalos [mín, máx] en su orden (std.math.clamp lo exige).

@@ -47,16 +47,19 @@ const PD_MAX = 16;
 
 pub const Kind = enum(u8) { input, konst, un, bin, sel };
 
+pub const BoolKind = enum(u8) { num, boolean, mixed };
+
 pub const Node = struct {
     kind: Kind,
     op: Op = .push,
+    bkind: BoolKind = .num,
     a: u32 = 0,
     b: u32 = 0,
     c: u32 = 0,
     val: f64 = 0,
 };
 
-const Key = struct { kind: Kind, op: Op, a: u32, b: u32, c: u32, bits: u64 };
+const Key = struct { kind: Kind, op: Op, bkind: BoolKind, a: u32, b: u32, c: u32, bits: u64 };
 
 const Err = error{ Unsupported, OutOfMemory };
 
@@ -91,7 +94,7 @@ const Builder = struct {
     }
 
     fn intern(b: *Builder, n: Node) Err!u32 {
-        const key = Key{ .kind = n.kind, .op = n.op, .a = n.a, .b = n.b, .c = n.c, .bits = @bitCast(n.val) };
+        const key = Key{ .kind = n.kind, .op = n.op, .bkind = n.bkind, .a = n.a, .b = n.b, .c = n.c, .bits = @bitCast(n.val) };
         const gop = try b.map.getOrPut(b.gpa, key);
         if (gop.found_existing) return gop.value_ptr.*;
         if (b.nodes.items.len >= MAX_NODES) return error.Unsupported;
@@ -102,15 +105,15 @@ const Builder = struct {
     }
 
     fn input(b: *Builder, k: usize) Err!u32 {
-        return b.intern(.{ .kind = .input, .a = @intCast(k) });
+        return b.intern(.{ .kind = .input, .bkind = .mixed, .a = @intCast(k) });
     }
 
     fn konst(b: *Builder, v: f64) Err!u32 {
-        return b.intern(.{ .kind = .konst, .val = v });
+        return b.intern(.{ .kind = .konst, .bkind = .num, .val = v });
     }
 
     fn konstBool(b: *Builder, v: bool) Err!u32 {
-        return b.intern(.{ .kind = .konst, .op = .true, .val = if (v) 1 else 0 });
+        return b.intern(.{ .kind = .konst, .op = .true, .bkind = .boolean, .val = if (v) 1 else 0 });
     }
 
     fn isK(b: *Builder, id: u32) ?f64 {
@@ -119,15 +122,20 @@ const Builder = struct {
     }
 
     fn un(b: *Builder, op_in: Op, a: u32) Err!u32 {
-        const op: Op = if (op_in == .not and b.isBool(a)) .not_boolean else op_in;
+        const a_bk = b.nodes.items[a].bkind;
+        const op: Op = if (op_in == .not) switch (a_bk) {
+            .boolean => .not_boolean,
+            .num => .not,
+            .mixed => return error.Unsupported,
+        } else op_in;
         if (b.isK(a)) |va| {
             return if (op == .not_boolean) b.konstBool(va == 0) else b.konst(ps.op1(op, va));
         }
-        if (op == .cvr) return a;
+        if (op == .cvr) return if (a_bk == .num) a else error.Unsupported;
         const n = b.nodes.items[a];
         switch (op) {
             .neg => {
-                if (n.kind == .un and n.op == .neg) return n.a;
+                if (n.kind == .un and n.op == .neg and b.nodes.items[n.a].bkind == .num) return n.a;
                 if (n.kind == .bin) switch (n.op) {
                     // -(x·k) = x·(-k)
                     .mul => {
@@ -160,27 +168,16 @@ const Builder = struct {
             },
             else => {},
         }
-        return b.intern(.{ .kind = .un, .op = op, .a = a });
+        return b.intern(.{ .kind = .un, .op = op, .bkind = if (op == .not_boolean) .boolean else .num, .a = a });
     }
 
     fn zerosSame(b: *Builder) bool {
         return if (b.zeros) |z| z.interchangeable() else false;
     }
 
-    /// ¿Es un booleano de PostScript (true/false, comparación o combinación lógica de booleanos)?
+    /// ¿Es un booleano de PostScript (true/false, comparación o combinación lógica de booleanos)? En O(1).
     fn isBool(b: *const Builder, id: u32) bool {
-        const n = b.nodes.items[id];
-        return switch (n.kind) {
-            .konst => n.op == .true,
-            .un => n.op == .not_boolean,
-            .bin => switch (n.op) {
-                .lt, .le, .eq, .ne => true,
-                .@"and", .@"or", .xor => b.isBool(n.a) and b.isBool(n.b),
-                else => false,
-            },
-            .sel => b.isBool(n.b) and b.isBool(n.c),
-            else => false,
-        };
+        return b.nodes.items[id].bkind == .boolean;
     }
 
     /// El operando de un cambio de signo.
@@ -231,7 +228,7 @@ const Builder = struct {
         if (op == .mul) {
             if (b.isK(x) != null) std.mem.swap(u32, &x, &y);
             if (b.isK(y)) |v| {
-                if (v == 1) return x;
+                if (v == 1 and b.nodes.items[x].bkind == .num) return x;
                 if (v == -1) return b.un(.neg, x);
                 if (b.negated(x)) |q| return b.bin(.mul, q, try b.konst(-v));
             } else if (b.negated(x)) |p| {
@@ -248,7 +245,7 @@ const Builder = struct {
             if (x == y) return b.bin(.mul, x, try b.konst(2));
             if (b.isK(y)) |v| {
                 // x + (-0) = x; x + 0 también, salvo con x = -0
-                if (v == 0 and (std.math.signbit(v) or b.zerosSame())) return x;
+                if (v == 0 and (std.math.signbit(v) or b.zerosSame()) and b.nodes.items[x].bkind == .num) return x;
             } else if (b.negated(y)) |q| {
                 return b.bin(.sub, x, q);
             } else if (b.negated(x)) |p| return b.bin(.sub, y, p);
@@ -257,7 +254,18 @@ const Builder = struct {
             .add, .mul, .eq, .ne, .@"and", .@"or", .xor => if (x > y) std.mem.swap(u32, &x, &y),
             else => {},
         }
-        return b.intern(.{ .kind = .bin, .op = op, .a = x, .b = y });
+        const bk: BoolKind = switch (op) {
+            .lt, .le, .eq, .ne => .boolean,
+            .@"and", .@"or", .xor => blk_bk: {
+                const bx = b.nodes.items[x].bkind;
+                const by = b.nodes.items[y].bkind;
+                if (bx == .boolean and by == .boolean) break :blk_bk .boolean;
+                if (bx == .num and by == .num) break :blk_bk .num;
+                break :blk_bk .mixed;
+            },
+            else => .num,
+        };
+        return b.intern(.{ .kind = .bin, .op = op, .bkind = bk, .a = x, .b = y });
     }
 
     fn sel(b: *Builder, c: u32, t: u32, e: u32) Err!u32 {
@@ -271,7 +279,8 @@ const Builder = struct {
             .le => if (b.nonan) return b.sel(try b.bin(.lt, n.b, n.a), e, t),
             else => {},
         };
-        return b.intern(.{ .kind = .sel, .a = c, .b = t, .c = e });
+        const bk: BoolKind = if (b.nodes.items[t].bkind == b.nodes.items[e].bkind) b.nodes.items[t].bkind else .mixed;
+        return b.intern(.{ .kind = .sel, .bkind = bk, .a = c, .b = t, .c = e });
     }
 
     fn stackOperand(b: *Builder, st: *std.ArrayList(u32)) Err!i64 {

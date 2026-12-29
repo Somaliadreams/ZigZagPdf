@@ -436,7 +436,11 @@ pub fn run(code: []const Ins, stack: []f64, n_in: usize) usize {
             .exch => {
                 if (sp < 2) return sp;
                 std.mem.swap(f64, &stack[sp - 1], &stack[sp - 2]);
-                if (sp - 1 < is_b.len) std.mem.swap(bool, &is_b[sp - 1], &is_b[sp - 2]);
+                if (sp - 1 < is_b.len) {
+                    std.mem.swap(bool, &is_b[sp - 1], &is_b[sp - 2]);
+                } else if (sp - 2 < is_b.len) {
+                    is_b[sp - 2] = false;
+                }
             },
             .pop => {
                 if (sp < 1) return sp;
@@ -469,7 +473,11 @@ pub fn run(code: []const Ins, stack: []f64, n_in: usize) usize {
                 const s = stack[sp - n .. sp];
                 const jj: usize = @intCast(@mod(j, @as(i64, @intCast(n))));
                 std.mem.rotate(f64, s, n - jj);
-                if (sp <= is_b.len) std.mem.rotate(bool, is_b[sp - n .. sp], n - jj);
+                if (sp <= is_b.len) {
+                    std.mem.rotate(bool, is_b[sp - n .. sp], n - jj);
+                } else if (sp - n < is_b.len) {
+                    @memset(is_b[sp - n .. is_b.len], false);
+                }
             },
             .not => {
                 if (sp < 1) return sp;
@@ -650,6 +658,11 @@ test "ps: not niega bits en enteros y niega valor logico en booleanos" {
         .{ "{ pop false not }", 1.0 },
         .{ "{ 1 eq not }", 0.0 },
         .{ "{ 0 eq not }", 1.0 },
+        .{ "{ 1 eq 1 mul not }", -2.0 },
+        .{ "{ 1 eq 0 add not }", -2.0 },
+        .{ "{ 1 eq cvr not }", -2.0 },
+        .{ "{ 0 gt { true } { 1 } ifelse not }", 0.0 },
+        .{ "{ true exch dup 0 gt { 1 add } if dup 0 gt { 1 add } if dup 0 gt { 1 add } if dup 0 gt { 1 add } if pop not }", 0.0 },
     };
     inline for (cases) |tc| {
         var prog = try parse(gpa, tc[0]);

@@ -195,18 +195,7 @@ const Eval = struct {
     }
 
     fn isBool(e: *const Eval, id: u32) bool {
-        const n = e.nodes[id];
-        return switch (n.kind) {
-            .bin => switch (n.op) {
-                .lt, .le, .eq, .ne => true,
-                .@"and", .@"or", .xor => e.isBool(n.a) and e.isBool(n.b),
-                else => false,
-            },
-            .un => n.op == .not_boolean,
-            .konst => n.op == .true,
-            .sel => e.isBool(n.b) and e.isBool(n.c),
-            else => false,
-        };
+        return e.nodes[id].bkind == .boolean;
     }
 
     /// Añade a `lim` lo que se deduce de que `id` sea cierto o falso. false: contradicción.

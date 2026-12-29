@@ -1327,11 +1327,12 @@ fn output(d: *Dec, want_rgba: bool, color_transform: ?i32) !Image {
     if (@as(u64, out_w) *| @as(u64, out_h) *| @as(u64, out_nc) > Dec.MAX_MEM_BYTES) return error.TooBig;
     const out = try gpa.alloc(u8, out_w * out_h * out_nc);
     errdefer gpa.free(out);
-    const ycc = if (color_transform) |ct|
+    const ycc = if (d.adobe)
+        ((d.nc == 3 and d.transform == 1) or (d.nc == 4 and d.transform == 2))
+    else if (color_transform) |ct|
         (ct != 0 and (d.nc == 3 or d.nc == 4))
     else
-        ((d.nc == 3 and (d.transform == 1 or (d.transform == -1 and !(d.comps[0].id == 'R' and d.comps[1].id == 'G' and d.comps[2].id == 'B')))) or
-            (d.nc == 4 and d.transform == 2));
+        (d.nc == 3 and !(d.comps[0].id == 'R' and d.comps[1].id == 'G' and d.comps[2].id == 'B'));
     const CJob = struct {
         d: *const Dec,
         out: []u8,
@@ -1362,7 +1363,9 @@ fn output(d: *Dec, want_rgba: bool, color_transform: ?i32) !Image {
             var heap: ?[]u8 = null;
             if (big) heap = @import("../heap.zig").page.alloc(u8, w * 4) catch return;
             defer if (heap) |hp| @import("../heap.zig").page.free(hp);
-            for (0..nc) |k| rowbuf[k] = if (heap) |hp| hp[k * w ..][0..w] else bufs[k][0..w];
+            for (0..nc) |k| {
+                if (!full_plane[k]) rowbuf[k] = if (heap) |hp| hp[k * w ..][0..w] else bufs[k][0..w];
+            }
             const V16i = @Vector(16, i32);
             const k128i: V16i = @splat(128);
             const k32768: V16i = @splat(32768);

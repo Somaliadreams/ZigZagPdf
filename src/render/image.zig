@@ -394,7 +394,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                     for (0..2 * info.nc) |i| info.decode[i] = doc_.resolve(a[i]).asNum() orelse info.decode[i];
                 }
             }
-            if (kind == .color and d.get("SMask") == null) {
+            if (kind == .color and doc_.getDictKey(d, "SMask") != .stream) {
                 if (doc_.getDictKey(d, "Mask").getArray()) |a| {
                     if (a.len >= 2 * info.nc) {
                         var k: [2 * color.MAX_COMPS]i64 = .{0} ** (2 * color.MAX_COMPS);
@@ -770,7 +770,11 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                     } else jb.raw;
                     const j_red: u8 = if (indexed) 0 else jb.reduce;
                     const max_f = @as(usize, 1) << @intCast(@min(j_red, 3));
-                    const direct_rgba = info.kind == .color and info.key == null and info.cs.?.* == .rgb and
+                    const ok_jdim = if (peekJpegDim(jraw)) |jd|
+                        (jd[0] <= w_old and jd[1] <= h_old and jd[2] == 3 and jd[0] >= 16 * max_f and jd[1] >= 16 * max_f)
+                    else
+                        false;
+                    const direct_rgba = ok_jdim and info.kind == .color and info.key == null and info.cs.?.* == .rgb and
                         jb.fx <= max_f and jb.fy <= max_f and
                         info.decode[0] == 0 and info.decode[1] == 1 and
                         info.decode[2] == 0 and info.decode[3] == 1 and
@@ -989,7 +993,7 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const unit = geom.Rect{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 };
     const dev = IRect.fromRect(ctm.transformRect(unit)).intersect(c.gs.clip_box).intersect(c.dst.r);
     if (dev.isEmpty()) return;
-    if (r.depth >= 3) {
+    if (r.depth >= 2) {
         if (r.nested_px_budget == 0) return;
         r.nested_px_budget -|= dev.area();
     }
@@ -1019,11 +1023,12 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
         info.key == null and info.cs != null and info.cs.?.* == .rgb and
         d.get("SMask") == null and d.get("Mask") == null and
         s.raw.len >= (16 << 20) and parallel.threadCount() >= 2 and
-        dev.w() <= 8192 and dev.h() <= 8192 and
+        dev.w() <= 8192 and dev.h() <= 8192 and dev.area() <= (2 << 20) and
         info.decode[0] == 0 and info.decode[1] == 1 and
         info.decode[2] == 0 and info.decode[3] == 1 and
         info.decode[4] == 0 and info.decode[5] == 1 and
-        !r.alpha_only and !r.shape_only and c.ko == null and r.rec == null)
+        !r.alpha_only and !r.shape_only and c.ko == null and r.rec == null and
+        !r.img_cache.markOrSeen1Bit(r.gpa, s.ref.num))
     {
         if (try decodeReducedParallelEx(c, d, s, &info, f[0], f[1], .{ .dev = dev, .ctm = ctm })) |ex_red| {
             var pix = canvas.Pixmap{ .r = dev, .data = ex_red.px };
@@ -2686,7 +2691,7 @@ fn readInfo(c: *interp.Ctx, d: Dict, s: *const Stream, kind: Kind) !Info {
             for (0..2 * info.nc) |i| info.decode[i] = doc.resolve(a[i]).asNum() orelse info.decode[i];
         }
     }
-    if (kind == .color and d.get("SMask") == null) {
+    if (kind == .color and doc.getDictKey(d, "SMask") != .stream) {
         if (doc.getDictKey(d, "Mask").getArray()) |a| {
             if (a.len >= 2 * info.nc) {
                 var k: [2 * color.MAX_COMPS]i64 = .{0} ** (2 * color.MAX_COMPS);
@@ -2794,15 +2799,53 @@ const RowSource = struct {
         if (n == 0) return null;
         if (n < rs.row.len) @memset(rs.row[n..], 0);
         if (rs.pred == 2) {
-            // TIFF: diferencias horizontales (8 bits)
+            // TIFF: diferencias horizontales (1, 2, 4, 8 o 16 bits por componente)
             // (/Colors no tiene por qué cuadrar con la imagen: puede pasar de la fila entera)
             if (rs.bpc == 8 and rs.colors < rs.row_bytes) {
                 unfilterTiffRow(rs.row, rs.colors);
+            } else if (rs.bpc == 16 and rs.colors * 2 < rs.row_bytes) {
+                unfilterTiffRow16(rs.row, rs.colors);
+            } else if ((rs.bpc == 1 or rs.bpc == 2 or rs.bpc == 4) and rs.colors > 0) {
+                unfilterTiffRowSub(rs.row, rs.colors, rs.bpc);
             }
         }
         return rs.row;
     }
 };
+
+fn unfilterTiffRow16(row: []u8, colors: usize) void {
+    const stride = colors * 2;
+    if (stride == 0 or stride >= row.len) return;
+    var i: usize = stride;
+    while (i + 1 < row.len) : (i += 2) {
+        const prev = (@as(u16, row[i - stride]) << 8) | row[i - stride + 1];
+        const cur = (@as(u16, row[i]) << 8) | row[i + 1];
+        const sum = prev +% cur;
+        row[i] = @truncate(sum >> 8);
+        row[i + 1] = @truncate(sum);
+    }
+}
+
+fn unfilterTiffRowSub(row: []u8, colors: usize, bpc: usize) void {
+    const total_bits = row.len * 8;
+    const pixel_bits = colors * bpc;
+    if (pixel_bits == 0 or total_bits <= pixel_bits) return;
+    const cols = total_bits / pixel_bits;
+    const mask: u8 = @intCast((@as(u16, 1) << @intCast(bpc)) - 1);
+    const sh_u3: u3 = @intCast(8 - bpc);
+    var x: usize = 1;
+    while (x < cols) : (x += 1) {
+        for (0..colors) |k| {
+            const pbit = ((x - 1) * colors + k) * bpc;
+            const cbit = (x * colors + k) * bpc;
+            const pv = (row[pbit >> 3] >> @intCast(sh_u3 - @as(u3, @truncate(pbit & 7)))) & mask;
+            const cv = (row[cbit >> 3] >> @intCast(sh_u3 - @as(u3, @truncate(cbit & 7)))) & mask;
+            const nv = (pv +% cv) & mask;
+            const shift: u3 = sh_u3 - @as(u3, @truncate(cbit & 7));
+            row[cbit >> 3] = (row[cbit >> 3] & ~(@as(u8, mask) << shift)) | (nv << shift);
+        }
+    }
+}
 
 fn unfilterTiffRow(row: []u8, colors: usize) void {
     if (colors == 0 or colors >= row.len) return;
@@ -3000,7 +3043,6 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
     const row_bytes = (info.w * info.nc * info.bpc + 7) / 8;
     var rs = RowSource{ .gpa = gpa, .row_bytes = row_bytes };
     errdefer rs.deinit();
-    rs.row = try gpa.alloc(u8, row_bytes);
     // ¿un único FlateDecode? -> streaming (con predictor fila a fila)
     const fo = doc.resolve(d.get("Filter") orelse .null);
     var flate_only = false;
@@ -3026,12 +3068,13 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
                 const pcols: usize = @intCast(@max(1, doc.getInt(p, "Columns", 1)));
                 const pcolors: usize = @intCast(@max(1, doc.getInt(p, "Colors", 1)));
                 const pbpc: usize = @intCast(@max(1, doc.getInt(p, "BitsPerComponent", 8)));
-                if (pred == 2 and pbpc != 8) stream_ok = false;
+                if (pred == 2 and pbpc != 1 and pbpc != 2 and pbpc != 4 and pbpc != 8 and pbpc != 16) stream_ok = false;
                 const pred_rb = (pcols *| pcolors *| pbpc +| 7) / 8;
                 if (pred_rb != row_bytes) stream_ok = false;
             }
         }
         if (stream_ok) {
+            rs.row = try gpa.alloc(u8, row_bytes);
             rs.streaming = true;
             rs.release_input = doc.isMapped(s.raw);
             const start = inflate.skipZlibHeader(s.raw);
@@ -3061,9 +3104,10 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
         if (std.mem.eql(u8, f, "DCTDecode") or std.mem.eql(u8, f, "DCT")) {
             const indexed = info.kind == .color and info.cs.?.* == .indexed;
             const j_red: u8 = if (indexed) 0 else reduce_hint;
+            const max_f = @as(usize, 1) << @intCast(@min(j_red, 3));
             const ok_dim = if (want_rgba and !indexed) blk: {
                 const dim = peekJpegDim(dec.data) orelse break :blk false;
-                break :blk dim[0] <= info.w and dim[1] <= info.h and dim[2] == 3;
+                break :blk dim[0] <= info.w and dim[1] <= info.h and dim[2] == 3 and dim[0] >= 16 * max_f and dim[1] >= 16 * max_f;
             } else false;
             const dct_ct: ?i32 = if (dec.image_parms) |pp| blk_ct: {
                 const cto = pp.get("ColorTransform") orelse break :blk_ct null;
@@ -3096,10 +3140,8 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
             // CMYK con marcador Adobe: en PDF no se invierte (como PDFium y pdf.js); quien
             // escribe un CMYK invertido lo indica con /Decode [1 0 1 0 1 0 1 0]
             const new_rb = info.w * info.nc;
-            const new_row = try gpa.alloc(u8, new_rb);
-            gpa.free(rs.row);
             rs.row_bytes = new_rb;
-            rs.row = new_row;
+            rs.row = try gpa.alloc(u8, new_rb);
             rs.full_owned = jinfo.data;
             rs.full = jinfo.data;
             jinfo.data = &.{};
@@ -3149,10 +3191,8 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
             };
             errdefer gpa.free(out);
             const new_rb = info.w * tn;
-            const new_row = try gpa.alloc(u8, new_rb);
-            gpa.free(rs.row);
             rs.row_bytes = new_rb;
-            rs.row = new_row;
+            rs.row = try gpa.alloc(u8, new_rb);
             rs.full_owned = out;
             rs.full = out[0 .. info.w * info.h * tn];
             return rs;
@@ -3210,16 +3250,19 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
             info.cs.?.defaultDecode(1, &info.decode);
         }
         const new_rb = (bw + 7) / 8;
-        const new_row = try gpa.alloc(u8, new_rb);
-        gpa.free(rs.row);
         rs.row_bytes = new_rb;
-        rs.row = new_row;
+        rs.row = try gpa.alloc(u8, new_rb);
         rs.full_owned = bits;
         rs.full = bits[0 .. rs.row_bytes * bh];
         return rs;
     }
+    if (dec.data.len == 0) {
+        gpa.free(dec.data);
+        return null;
+    }
     rs.full_owned = dec.data;
     rs.full = dec.data;
+    rs.row = try gpa.alloc(u8, row_bytes);
     return rs;
 }
 
@@ -3242,7 +3285,8 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     const h_old = info.h;
     const max_f = @as(usize, 1) << @intCast(@min(reduce, 3));
     const want_rgba = info.kind == .color and info.key == null and info.cs.?.* == .rgb and
-        fx_in <= max_f and fy_in <= max_f and w_old *| h_old <= (16 << 20) and
+        fx_in <= max_f and fy_in <= max_f and w_old >= 16 * max_f and h_old >= 16 * max_f and
+        w_old *| h_old <= (16 << 20) and
         info.decode[0] == 0 and info.decode[1] == 1 and
         info.decode[2] == 0 and info.decode[3] == 1 and
         info.decode[4] == 0 and info.decode[5] == 1;
@@ -3255,10 +3299,50 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     var fy = boxRows(fx, @max(1, @min(if (h != h_old) fy_in *| h / @max(h_old, 1) else fy_in, h)));
     var w2 = (w + fx - 1) / fx;
     var h2 = (h + fy - 1) / fy;
-    if (src.full_rgba and fx == 1 and fy == 1 and src.full_owned != null and w2 *| h2 <= (64 << 20)) {
-        const px = src.full_owned.?;
-        src.full_owned = null;
-        return .{ .w = w, .h = h, .px = px, .opaque_all = true, .fw = @floatFromInt(w), .fh = @floatFromInt(h) };
+    if (src.full_rgba and src.full_owned != null) {
+        if (fx == 1 and fy == 1 and w2 *| h2 <= (64 << 20)) {
+            const px = src.full_owned.?;
+            src.full_owned = null;
+            return .{ .w = w, .h = h, .px = px, .opaque_all = true, .fw = @floatFromInt(w), .fh = @floatFromInt(h) };
+        }
+        // Fallback seguro si el códec redujo menos de lo esperado (p. ej. dimensión < 16*sc):
+        // promediar directamente el búfer RGBA8 por cajas fx×fy en vez de descartar la imagen.
+        const rgba_in = src.full_owned.?;
+        if (w2 == 0 or h2 == 0 or w2 *| h2 > (64 << 20)) return null;
+        const out_rgba = try gpa.alloc(u8, w2 * h2 * 4);
+        errdefer gpa.free(out_rgba);
+        for (0..h2) |oy| {
+            const y0 = oy * fy;
+            const y1 = @min(h, y0 + fy);
+            for (0..w2) |ox| {
+                const x0 = ox * fx;
+                const x1 = @min(w, x0 + fx);
+                var s0: u32 = 0;
+                var s1: u32 = 0;
+                var s2: u32 = 0;
+                var s3: u32 = 0;
+                for (y0..y1) |yy| {
+                    const rrow = rgba_in[yy * w * 4 ..];
+                    for (x0..x1) |xx| {
+                        const q = rrow[xx * 4 ..][0..4];
+                        s0 += q[0];
+                        s1 += q[1];
+                        s2 += q[2];
+                        s3 += q[3];
+                    }
+                }
+                const nn: u32 = @intCast((y1 - y0) * (x1 - x0));
+                const half = nn / 2;
+                const dst_p = out_rgba[(oy * w2 + ox) * 4 ..][0..4];
+                dst_p.* = .{
+                    @intCast((s0 + half) / nn),
+                    @intCast((s1 + half) / nn),
+                    @intCast((s2 + half) / nn),
+                    @intCast((s3 + half) / nn),
+                };
+            }
+        }
+        return .{ .w = w2, .h = h2, .px = out_rgba, .opaque_all = true, .fw = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(fx)), .fh = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(fy)) };
     }
     if (src.full_rgba) return null;
     // Tope de 64M píxeles reducidos (256 MiB RGBA8) para neutralizar bombas 65k×65k a escala 1:1.
@@ -3509,9 +3593,9 @@ const ExactBin = struct {
 fn exactReduceCol16(xbins: []const ExactBin, local_f: []f64, col: []const u16) void {
     for (xbins, 0..) |bn, j| {
         if (bn.cov <= 0) continue;
-        var s0: u32 = 0;
-        var s1: u32 = 0;
-        var s2: u32 = 0;
+        var s0: u64 = 0;
+        var s1: u64 = 0;
+        var s2: u64 = 0;
         var x = bn.xin0;
         while (x < bn.xin1) : (x += 1) {
             const p = col[x * 3 ..][0..3];
