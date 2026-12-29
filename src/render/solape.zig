@@ -246,7 +246,14 @@ fn band(edges: *const Edges, rule: FillRule, region: IRect, y0: i32, y1: i32, si
             const P = p / SUB;
             const N = n / SUB;
             const one_sign = @abs(N) >= P - 1e-3;
-            const c = if (!have) @abs(ar[x]) else if (one_sign and P <= 1) @abs(ar[x]) - (P - U) else U;
+            const c = if (!have) blk: {
+                const a = @abs(ar[x]);
+                if (rule == .evenodd) {
+                    const m = @mod(a, 2.0);
+                    break :blk if (m > 1.0) 2.0 - m else m;
+                }
+                break :blk a;
+            } else if (one_sign and P <= 1) @abs(ar[x]) - (P - U) else U;
             cov[x] = std.math.clamp(c, 0, 1);
             if (cov[x] > 1e-4) {
                 lo = @min(lo, x);
