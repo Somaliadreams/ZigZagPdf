@@ -249,6 +249,7 @@ pub const EdgeBuilder = struct {
     cy: f64 = 0,
     area: f64 = 0,
     open: bool = false,
+    has_cur: bool = false,
 
     pub fn moveTo(b: *EdgeBuilder, x: f64, y: f64) !void {
         try b.closeSub();
@@ -258,9 +259,17 @@ pub const EdgeBuilder = struct {
         b.cy = y;
         b.area = 0;
         b.open = true;
+        b.has_cur = true;
     }
     pub fn lineTo(b: *EdgeBuilder, x: f64, y: f64) !void {
-        if (!b.open) return b.moveTo(x, y);
+        if (!b.has_cur) return b.moveTo(x, y);
+        if (!b.open) {
+            // ISO 32000-1 §8.5.2.1: tras `h`, un segmento nuevo abre un subtrazado desde el punto actual.
+            b.sx = b.cx;
+            b.sy = b.cy;
+            b.area = 0;
+            b.open = true;
+        }
         try b.addLine(b.cx, b.cy, x, y);
         b.cx = x;
         b.cy = y;
@@ -351,6 +360,13 @@ pub const EdgeBuilder = struct {
     }
 
     pub fn cubicTo(b: *EdgeBuilder, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, tol: f64) !void {
+        if (!b.has_cur) try b.moveTo(x1, y1);
+        if (!b.open) {
+            b.sx = b.cx;
+            b.sy = b.cy;
+            b.area = 0;
+            b.open = true;
+        }
         const x0 = b.cx;
         const y0 = b.cy;
         const n = cubicSegments(x0, y0, x1, y1, x2, y2, x3, y3, tol);
@@ -2875,4 +2891,33 @@ test "raster: union redonda (1 j) solo dibuja el arco exterior sin sobresalir de
     // Pasado el remate a tope en x=55, y=50: un disco completo lo pintaria; el arco exterior NO
     try std.testing.expectEqual(@as(f32, 0), cov[50 * W + 55]);
     try std.testing.expectEqual(@as(f32, 0), cov[55 * W + 55]);
+}
+
+test "raster: segmento tras h abre nuevo subtrazado desde el punto actual (ISO 32000 8.5.2.1)" {
+    const gpa = std.testing.allocator;
+    var p = Path{};
+    defer p.deinit(gpa);
+    // Cuadrado [10,20]x[10,20] cerrado con h, seguido inmediatamente de l sin m:
+    // debe abrir triangulo (10,10) -> (40,10) -> (40,40) -> (10,10).
+    try p.moveTo(gpa, 10, 10);
+    try p.lineTo(gpa, 20, 10);
+    try p.lineTo(gpa, 20, 20);
+    try p.lineTo(gpa, 10, 20);
+    try p.close(gpa);
+    try p.lineTo(gpa, 40, 10);
+    try p.lineTo(gpa, 40, 40);
+    var e = Edges{};
+    defer e.deinit(gpa);
+    try flattenPath(gpa, &p, .{}, &e);
+    const W = 50;
+    var cov = [_]f32{0} ** (W * W);
+    const Sink = struct {
+        c: []f32,
+        pub fn span(k: *const @This(), y: i32, x0: i32, cv: []const f32) void {
+            @memcpy(k.c[@as(usize, @intCast(y)) * W + @as(usize, @intCast(x0)) ..][0..cv.len], cv);
+        }
+    };
+    try fill(gpa, &e, .nonzero, .center, .{ .x1 = W, .y1 = W }, &Sink{ .c = &cov });
+    // Interior del triangulo (x=35, y=20): cubierto
+    try std.testing.expect(cov[20 * W + 35] > 0.5);
 }

@@ -1637,6 +1637,9 @@ pub const Renderer = struct {
     /// Presupuesto acumulado de píxeles en máscaras suaves y grupos intermedios por página
     smask_px_budget: usize = 128 << 20,
     group_px_budget: usize = 256 << 20,
+    /// Presupuesto acumulado de píxeles para `Onion` (recortes 16×16) y `nube` (512×128) por página
+    onion_px_budget: usize = 32 << 20,
+    nube_px_budget: usize = 4 << 20,
     /// Presupuesto acumulado de escaneo EOD en imágenes en línea por página
     inline_eod_budget: usize = 32 << 20,
     /// Patrones (texturas / medias nuevas) que se pueden construir aún en esta página
@@ -1741,6 +1744,12 @@ pub const Renderer = struct {
     pub fn init(gpa: Allocator, doc: *Doc) Renderer {
         env_once.call();
         return .{ .gpa = gpa, .arena_state = std.heap.ArenaAllocator.init(gpa), .doc = doc, .group_cache = !std.process.hasEnvVarConstant("ZPDF_NOCACHE"), .lex_only = std.process.hasEnvVarConstant("ZPDF_LEXONLY"), .tex_small = std.process.hasEnvVarConstant("ZPDF_TEX"), .no_ss = std.process.hasEnvVarConstant("ZPDF_NOSS"), .no_defer = std.process.hasEnvVarConstant("ZPDF_NODEFER"), .no_rec = std.process.hasEnvVarConstant("ZPDF_NOREC"), .avg_k = if (std.process.getEnvVarOwned(@import("../heap.zig").page, "ZPDF_AVGK")) |v| (std.fmt.parseFloat(f64, v) catch 1) else |_| 1 };
+    }
+
+    /// ¿Estamos dentro de una expansión anidada real de Forms (DAG / rejilla, no un simple
+    /// envoltorio `grupo -> form` de 2 niveles)? Solo entonces se aplica `nested_px_budget`.
+    inline fn inNestedFanout(r: *const Renderer) bool {
+        return r.depth >= 3 or (r.depth >= 2 and MAX_FORMS -| r.forms_left >= 64);
     }
 
     const GroupBuf = struct { data: []u8, dirty: []u8 };
@@ -5613,6 +5622,8 @@ pub const Renderer = struct {
         r.nested_px_budget = @min(@as(usize, 256 << 20), @max(@as(usize, 64 << 20), rect.area() *| 64));
         r.smask_px_budget = @min(@as(usize, 128 << 20), @max(@as(usize, 64 << 20), rect.area() *| 64));
         r.group_px_budget = @min(@as(usize, 256 << 20), @max(@as(usize, 128 << 20), rect.area() *| 128));
+        r.onion_px_budget = 32 << 20;
+        r.nube_px_budget = 4 << 20;
         r.inline_eod_budget = 32 << 20;
         r.smask_nactive = 0;
         r.point_blend = false;
@@ -7334,14 +7345,10 @@ pub const Ctx = struct {
                 c.flushSplats();
                 r.edges.reset();
                 if (r.path.asRect()) |ur| {
-                    if (r.depth >= 2) {
+                    if ((r.point_blend and !r.point_in_tex) or r.inNestedFanout()) {
                         const reg_b = c.gs.clip_box.intersect(c.dst.r);
                         const pb = reg_b.intersect(IRect.fromRect(c.gs.ctm.transformRect(ur)));
                         if (pb.isEmpty()) {
-                            same_clip_fill = false;
-                            break :fill_blk;
-                        }
-                        if (r.nested_px_budget == 0) {
                             same_clip_fill = false;
                             break :fill_blk;
                         }
@@ -7351,9 +7358,17 @@ pub const Ctx = struct {
                                 break :fill_blk;
                             }
                             r.point_blend_work -|= pb.area();
-                            r.nested_px_budget -|= @max(pb.area() / 16, 1);
-                        } else {
-                            r.nested_px_budget -|= pb.area();
+                        }
+                        if (r.inNestedFanout()) {
+                            if (r.nested_px_budget == 0) {
+                                same_clip_fill = false;
+                                break :fill_blk;
+                            }
+                            if (r.point_blend and !r.point_in_tex) {
+                                r.nested_px_budget -|= @max(pb.area() / 16, 1);
+                            } else {
+                                r.nested_px_budget -|= pb.area();
+                            }
                         }
                     }
                     if (try c.fillSolidRect(ur, c.gs.ca)) break :fill_blk;
@@ -7377,29 +7392,32 @@ pub const Ctx = struct {
                     }
                 }
                 // nube de agujas (miles de triángulos finísimos que se solapan): su unión
-                if (rule == .nonzero and r.path.verbs.items.len >= 4000 and r.ss == 1 and c.gs.cvx == null and c.gs.fill.cs.* != .pattern) {
+                if (rule == .nonzero and r.path.verbs.items.len >= 4000 and r.ss == 1 and !r.point_blend and c.gs.cvx == null and c.gs.fill.cs.* != .pattern) {
                     const reg = c.gs.clip_box.intersect(c.dst.r);
-                    const cl_mask: ?*const Mask = switch (try c.clipMaskFor(reg)) {
-                        .none => break :fill_blk,
-                        .full => null,
-                        .mask => |m| m,
-                    };
-                    const sink = canvas.FillSink{
-                        .dst = c.dst,
-                        .paint = .{ .solid = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]) },
-                        .alpha = @floatCast(c.gs.ca),
-                        .clip = cl_mask,
-                        .clip_rect = if (c.clipRectCovers(reg)) null else c.gs.clip_rect,
-                        .clip_rect_center = c.gs.clip_rect_center,
-                        .smask = c.smaskFor(reg),
-                        .blend = c.gs.blend,
-                    };
-                    try c.preDirect();
-                    c.recBad();
-                    const tn = tnow();
-                    const done = try nube.fill(r.gpa, &r.path, c.gs.ctm, reg, &sink);
-                    profAdd(4, tnow() - tn);
-                    if (done) break :fill_blk;
+                    if (r.nube_px_budget >= reg.area()) {
+                        const cl_mask: ?*const Mask = switch (try c.clipMaskFor(reg)) {
+                            .none => break :fill_blk,
+                            .full => null,
+                            .mask => |m| m,
+                        };
+                        const sink = canvas.FillSink{
+                            .dst = c.dst,
+                            .paint = .{ .solid = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]) },
+                            .alpha = @floatCast(c.gs.ca),
+                            .clip = cl_mask,
+                            .clip_rect = if (c.clipRectCovers(reg)) null else c.gs.clip_rect,
+                            .clip_rect_center = c.gs.clip_rect_center,
+                            .smask = c.smaskFor(reg),
+                            .blend = c.gs.blend,
+                        };
+                        try c.preDirect();
+                        c.recBad();
+                        const tn = tnow();
+                        r.nube_px_budget -|= @max(reg.area(), 4096);
+                        const done = try nube.fill(r.gpa, &r.path, c.gs.ctm, reg, &sink);
+                        profAdd(4, tnow() - tn);
+                        if (done) break :fill_blk;
+                    }
                 }
                 if (c.r.os > 1.0 or c.r.avg_all or c.r.ss > 1) {
                     try raster.flattenPathTol(r.gpa, &r.path, c.gs.ctm, &r.edges, 0.03);
@@ -7634,13 +7652,14 @@ pub const Ctx = struct {
         };
         const region = c.gs.clip_box.intersect(c.dst.r);
         const same = region.eql(b.p.region) and std.meta.eql(c.gs.ctm, b.p.m);
-        const needles_now = r.ss == 1 and c.gs.cvx == null and c.gs.fill.cs.* != .pattern;
+        const needles_now = r.ss == 1 and !r.point_blend and c.gs.cvx == null and c.gs.fill.cs.* != .pattern and r.nube_px_budget >= region.area();
         if (b.mode == .store) {
             // nube de agujas que solo se rellena: sus muestras ya están encendidas
             if (fill == .nonzero and !stroke and c.pending_clip == null and b.hasNeedles() and same and needles_now) {
                 defer r.path.reset();
                 c.flushSplats();
                 r.edges.reset();
+                r.nube_px_budget -|= @max(region.area(), 4096);
                 try c.paintNeedlesBig(b, region);
                 return;
             }
@@ -7679,7 +7698,8 @@ pub const Ctx = struct {
         if (fill) |rule| fill_blk: {
             c.flushSplats();
             r.edges.reset();
-            if (rule == .nonzero and b.hasNeedles() and needles_now) {
+            if (rule == .nonzero and b.hasNeedles() and needles_now and r.nube_px_budget >= b.p.region.area()) {
+                r.nube_px_budget -|= @max(b.p.region.area(), 4096);
                 try c.paintNeedlesBig(b, b.p.region);
                 break :fill_blk;
             }
@@ -9863,16 +9883,22 @@ pub const Ctx = struct {
     pub fn fillWith(c: *Ctx, edges_in: *raster.Edges, rule_in: raster.FillRule, p: canvas.Paint, alpha: f64) !void {
         var region = c.gs.clip_box.intersect(c.dst.r);
         if (region.isEmpty()) return;
-        if (c.r.depth >= 2) {
+        if ((c.r.point_blend and !c.r.point_in_tex) or c.r.inNestedFanout()) {
             const paint_box = region.intersect(edges_in.bbox());
             if (paint_box.isEmpty()) return;
-            if (c.r.nested_px_budget == 0) return;
+            const area_px: usize = if (std.math.isFinite(edges_in.abs_area) and edges_in.abs_area > 0) @intFromFloat(@min(edges_in.abs_area, 1e12)) else 0;
+            const work_px = @min(paint_box.area(), @max(area_px, edges_in.lines.items.len *| 16));
             if (c.r.point_blend and !c.r.point_in_tex) {
                 if (c.r.point_blend_work == 0) return;
-                c.r.point_blend_work -|= paint_box.area();
-                c.r.nested_px_budget -|= @max(paint_box.area() / 16, 1);
-            } else {
-                c.r.nested_px_budget -|= paint_box.area();
+                c.r.point_blend_work -|= work_px;
+            }
+            if (c.r.inNestedFanout()) {
+                if (c.r.nested_px_budget == 0) return;
+                if (c.r.point_blend and !c.r.point_in_tex) {
+                    c.r.nested_px_budget -|= @max(work_px / 16, 1);
+                } else {
+                    c.r.nested_px_budget -|= work_px;
+                }
             }
         }
         // (construido en su sitio: devolverlo por valor copiaba los 8 KB en cada relleno)
@@ -10057,7 +10083,7 @@ pub const Ctx = struct {
         // corresponde al primer recorte exacto: evita abrir/cerrar Onion en bucles q…clip…Q)
         const k = c.gs.clip orelse return false;
         const ok_rc = k.rc == 1 or (c.r.first_clip.valid and c.r.first_clip.mask == k.mask);
-        return ok_rc and c.onionPaintOk();
+        return ok_rc and c.r.onion_px_budget >= k.mask.r.area() and c.onionPaintOk();
     }
 
     /// Si `c.gs.clip` está compartida (`rc > 1`, p. ej. tras `q`), la clona (COW) para que
@@ -10148,6 +10174,7 @@ pub const Ctx = struct {
             c.flushSplats();
             const orig_mask = try c.ensureOnionMask();
             c.onion = try recorte.Onion.create(c.r.gpa, c.gs.clip.?.mask, c.dst, c.gs.clip_box, c.takeInitClip(orig_mask));
+            c.r.onion_px_budget -|= c.gs.clip.?.mask.r.area();
         }
         try c.onion.?.clip(edges, rule, region);
         c.gs.clip_box = region;
@@ -10298,6 +10325,11 @@ pub const Ctx = struct {
                             .line => {
                                 const q = c.gs.ctm.apply(pts[pi][0], pts[pi][1]);
                                 pi += 1;
+                                if (!has_sub) {
+                                    start = cur;
+                                    sub_area2 = 0;
+                                    has_sub = true;
+                                }
                                 sub_area2 += cur[0] * q[1] - q[0] * cur[1];
                                 perim += std.math.hypot(q[0] - cur[0], q[1] - cur[1]);
                                 cur = q;
@@ -10308,6 +10340,11 @@ pub const Ctx = struct {
                                 const p2 = c.gs.ctm.apply(pts[pi + 1][0], pts[pi + 1][1]);
                                 const p3 = c.gs.ctm.apply(pts[pi + 2][0], pts[pi + 2][1]);
                                 pi += 3;
+                                if (!has_sub) {
+                                    start = cur;
+                                    sub_area2 = 0;
+                                    has_sub = true;
+                                }
                                 has_curve = true;
                                 est_edges += raster.cubicSegments(cur[0], cur[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], recorte.ONION_FLAT_TOL);
                                 cur = p3;
@@ -10345,6 +10382,7 @@ pub const Ctx = struct {
                             c.flushSplats();
                             const orig_mask = try c.ensureOnionMask();
                             c.onion = try recorte.Onion.create(r.gpa, c.gs.clip.?.mask, c.dst, c.gs.clip_box, c.takeInitClip(orig_mask));
+                            r.onion_px_budget -|= c.gs.clip.?.mask.r.area();
                         }
                         try c.onion.?.clipRaw(path, c.gs.ctm, rule, region);
                         c.gs.clip_box = region;
@@ -10857,14 +10895,18 @@ pub const Ctx = struct {
         if (sh.bbox) |bb| region = region.intersect(IRect.fromRect(c.gs.ctm.transformRect(bb)));
         dbg("sh tipo {d} region {d},{d}-{d},{d} m {d} {d} {d} {d} {d} {d} funcs {d}", .{ sh.kind, region.x0, region.y0, region.x1, region.y1, sh.matrix.a, sh.matrix.b, sh.matrix.c, sh.matrix.d, sh.matrix.e, sh.matrix.f, sh.funcs.len });
         if (region.isEmpty()) return;
-        if (c.r.depth >= 2) {
-            if (c.r.nested_px_budget == 0) return;
+        if ((c.r.point_blend and !c.r.point_in_tex) or c.r.inNestedFanout()) {
             if (c.r.point_blend and !c.r.point_in_tex) {
                 if (c.r.point_blend_work == 0) return;
                 c.r.point_blend_work -|= region.area();
-                c.r.nested_px_budget -|= @max(region.area() / 16, 1);
-            } else {
-                c.r.nested_px_budget -|= region.area();
+            }
+            if (c.r.inNestedFanout()) {
+                if (c.r.nested_px_budget == 0) return;
+                if (c.r.point_blend and !c.r.point_in_tex) {
+                    c.r.nested_px_budget -|= @max(region.area() / 16, 1);
+                } else {
+                    c.r.nested_px_budget -|= region.area();
+                }
             }
         }
         var inst = try shading.Inst.init(c.r, sh, c.gs.ctm, region, false);
@@ -11191,6 +11233,7 @@ pub const Ctx = struct {
         var by = dev.y0;
         while (by < dev.y1) : (by += bh_out) {
             if (r.cancel) |cc| if (cc.load(.monotonic)) return error.Cancelled;
+            if (r.point_blend_work == 0) break;
             const by1 = @min(dev.y1, by + bh_out);
             const bh: usize = @intCast(by1 - by);
             const ntex = bw_tex * bh * su * 4;
