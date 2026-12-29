@@ -30,7 +30,7 @@ pub const Function = struct {
     pub fn cost(f: *const Function) usize {
         return switch (f.kind) {
             .exponential => 1,
-            .sampled => @as(usize, 1) << @intCast(@min(f.m, 14)),
+            .sampled => (@as(usize, 1) << @intCast(@min(f.m, 14))) *| @max(f.n, 1),
             .stitching => |s| blk: {
                 var mx: usize = 1;
                 for (s.fns) |sub| mx = @max(mx, sub.cost());
@@ -178,9 +178,16 @@ fn evalSampled(f: *const Function, s: anytype, x: []const f64, out: []f64) void 
     }
     const corners: usize = @as(usize, 1) << @intCast(k_act);
     // Plegado iterativo por ejes: para cada salida j, recoge los `corners` valores en O(2^k)
-    // (cálculo incremental de índice por código Gray / subdivisión) y pliega eje a eje en O(2^k).
-    var buf: [1 << MAX_ACT]f64 = undefined;
-    var idxs: [1 << MAX_ACT]usize = undefined;
+    // y pliega eje a eje en O(2^k). Para k_act <= 8 usa pila pequeña (4 KiB); para k_act > 8
+    // usa almacenamiento threadlocal (evalSampled no es reentrante) para no inflar la pila.
+    var s_buf: [256]f64 = undefined;
+    var s_idxs: [256]usize = undefined;
+    const Big = struct {
+        threadlocal var buf: [1 << MAX_ACT]f64 = undefined;
+        threadlocal var idxs: [1 << MAX_ACT]usize = undefined;
+    };
+    const buf: []f64 = if (k_act <= 8) s_buf[0..corners] else Big.buf[0..corners];
+    const idxs: []usize = if (k_act <= 8) s_idxs[0..corners] else Big.idxs[0..corners];
     idxs[0] = base_idx;
     for (0..k_act) |ai| {
         const span = @as(usize, 1) << @intCast(ai);

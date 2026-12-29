@@ -4721,8 +4721,10 @@ const Converter = struct {
     /// coste por píxel de funciones DeviceN/Separation caras y presupuesto compartido entre hilos
     tint_cost: i64 = 0,
     tint_budget: ?*std.atomic.Value(i64) = null,
+    tint_cache_id: u64 = 0,
 
-    const TINT_OPS_BUDGET: i64 = 50_000_000;
+    const TINT_OPS_BUDGET: i64 = 100_000_000;
+    var next_tint_cache_id = std.atomic.Value(u64).init(1);
 
     fn init(gpa: Allocator, info: *const Info) !Converter {
         var cv = Converter{ .info = info, .maxv = @floatFromInt((@as(u64, 1) << @intCast(info.bpc)) - 1) };
@@ -4737,6 +4739,9 @@ const Converter = struct {
                             b.* = std.atomic.Value(i64).init(TINT_OPS_BUDGET);
                             cv.tint_cost = @intCast(@min(cst, @as(usize, TINT_OPS_BUDGET)));
                             cv.tint_budget = b;
+                            var cid = next_tint_cache_id.fetchAdd(1, .monotonic);
+                            if (cid == 0) cid = next_tint_cache_id.fetchAdd(1, .monotonic);
+                            cv.tint_cache_id = cid;
                         }
                     }
                 }
@@ -4845,6 +4850,43 @@ const Converter = struct {
                 return v;
             },
         }
+    }
+
+    /// Evalúa una función de tinta cara con caché thread-local persistente entre filas (sin usar pila).
+    noinline fn evalTintCached(cv: *const Converter, nc: usize, raw_s: []const u32, comps: []const f64) [3]u8 {
+        const TintSlot = struct {
+            cid: u64 = 0,
+            key: u64 = 0,
+            rgb: [3]u8 = .{ 0, 0, 0 },
+            raw: [color.MAX_COMPS]u32 = undefined,
+        };
+        const S = struct {
+            threadlocal var cache: [256]TintSlot = [_]TintSlot{.{}} ** 256;
+        };
+        var kh: u64 = 0xcbf29ce484222325;
+        for (raw_s[0..nc]) |rv| kh = (kh ^ rv) *% 0x100000001b3;
+        const slot_idx: usize = @intCast(kh & 255);
+        const sl = &S.cache[slot_idx];
+        if (sl.cid == cv.tint_cache_id and sl.key == kh and std.mem.eql(u32, sl.raw[0..nc], raw_s[0..nc])) {
+            return sl.rgb;
+        }
+        var rgb: [3]f32 = undefined;
+        const tb = cv.tint_budget.?;
+        if (tb.load(.monotonic) <= 0 or tb.fetchSub(cv.tint_cost, .monotonic) <= 0) {
+            var tsum: f64 = 0;
+            for (comps[0..nc]) |cv_i| tsum += cv_i;
+            const g: f32 = @floatCast(1.0 - std.math.clamp(tsum / @as(f64, @floatFromInt(@max(nc, 1))), 0.0, 1.0));
+            rgb = .{ g, g, g };
+        } else {
+            rgb = cv.info.cs.?.toRGB(comps[0..nc]);
+        }
+        var rgb8: [3]u8 = undefined;
+        for (0..3) |k| rgb8[k] = if (std.math.isFinite(rgb[k])) @intFromFloat(std.math.clamp(rgb[k] * 255 + 0.5, 0, 255)) else 0;
+        sl.cid = cv.tint_cache_id;
+        sl.key = kh;
+        sl.rgb = rgb8;
+        @memcpy(sl.raw[0..nc], raw_s[0..nc]);
+        return rgb8;
     }
 
     fn convert(cv: *const Converter, row: []const u8, out: []u8) void {
@@ -4977,20 +5019,12 @@ const Converter = struct {
                         if (same) {
                             rgb8 = prev_rgb;
                         } else {
-                            var rgb: [3]f32 = undefined;
-                            if (cv.tint_budget) |tb| {
-                                if (tb.fetchSub(cv.tint_cost, .monotonic) <= 0) {
-                                    var tsum: f64 = 0;
-                                    for (comps[0..nc]) |cv_i| tsum += cv_i;
-                                    const g: f32 = @floatCast(1.0 - std.math.clamp(tsum / @as(f64, @floatFromInt(@max(nc, 1))), 0.0, 1.0));
-                                    rgb = .{ g, g, g };
-                                } else {
-                                    rgb = info.cs.?.toRGB(comps[0..nc]);
-                                }
+                            if (cv.tint_budget != null) {
+                                rgb8 = cv.evalTintCached(nc, raw_s[0..nc], comps[0..nc]);
                             } else {
-                                rgb = info.cs.?.toRGB(comps[0..nc]);
+                                const rgb = info.cs.?.toRGB(comps[0..nc]);
+                                for (0..3) |k| rgb8[k] = if (std.math.isFinite(rgb[k])) @intFromFloat(std.math.clamp(rgb[k] * 255 + 0.5, 0, 255)) else 0;
                             }
-                            for (0..3) |k| rgb8[k] = if (std.math.isFinite(rgb[k])) @intFromFloat(std.math.clamp(rgb[k] * 255 + 0.5, 0, 255)) else 0;
                             @memcpy(prev_raw[0..nc], raw_s[0..nc]);
                             prev_rgb = rgb8;
                             have_prev = true;
