@@ -516,15 +516,21 @@ pub const Doc = struct {
         var ord = XrefOrdered{ .core = core };
         defer ord.deinit(gpa);
         if (pred) |p| try ord.initPng(gpa, p);
+        const expect_entries = core.total *| core.esz;
+        const expect_bytes = if (pred) |p| blk: {
+            const rows = if (p.row > 0) (expect_entries +| p.row - 1) / p.row else 0;
+            break :blk rows *| (p.row +| 1);
+        } else expect_entries;
+        const max_out: usize = @min(@as(usize, 1 << 30), @max(@as(usize, 64 << 10), expect_bytes +| (1 << 20)));
         if (z.len < (4 << 20)) {
-            // secuencial, con una ventana deslizante
+            // secuencial, con una ventana deslizante y tope de salida anti-bomba Zlib
             const WIN = 32768;
             const buf = try gpa.alloc(u8, WIN + (256 << 10));
             defer gpa.free(buf);
             var inf = inflate.Inflater(u8).init(z);
             var o: usize = 0;
             var n: usize = 0;
-            while (true) {
+            while (n < max_out and ord.e < core.total) {
                 if (o > WIN and o + 300 > buf.len) {
                     std.mem.copyForwards(u8, buf[0..WIN], buf[o - WIN .. o]);
                     o = WIN;
@@ -537,12 +543,12 @@ pub const Doc = struct {
             }
             return n;
         }
-        const expect = core.total * core.esz;
+        const expect = expect_entries;
         // salida de ~256 KB por trozo y poco en vuelo: la memoria la marcan las casillas
         // trozos de ~256 KB descomprimidos y como mucho 8 MB en vuelo: memoria acotada sin
         // perder paralelismo
         const chunk: usize = if (expect > 0) std.math.clamp(z.len * (256 << 10) / expect, 32 << 10, 2 << 20) else 0;
-        const opts = pinflate.Opts{ .expect = expect, .chunk = chunk, .inflight_max = 8 << 20, .release_input = self.isMapped(raw) };
+        const opts = pinflate.Opts{ .expect = expect, .max_out = max_out, .chunk = chunk, .inflight_max = 8 << 20, .release_input = self.isMapped(raw) };
         if (pred != null or core.overlapping()) {
             // con predictor (cada fila depende de la anterior) o subsecciones solapadas (gana la
             // primera en el orden del flujo): en orden
@@ -1197,10 +1203,10 @@ pub const Doc = struct {
         for (stm_list, 0..) |sn, i| {
             streams[i] = switch (self.getObj(.{ .num = sn })) {
                 .stream => |s| blk: {
-                    // Si /Filter, /F, /DecodeParms o /DP contienen alguna referencia indirecta
-                    // (directa o anidada en array/dict), decodeStreamRaw llamaría a doc.resolve()
-                    // desde el pool (carrera sobre doc.cache); omitir aquí para cargarlo en serie.
-                    for ([_][]const u8{ "Filter", "F", "DecodeParms", "DP" }) |k| {
+                    // Si /Filter, /F, /DecodeParms, /DP, /N o /First contienen alguna referencia indirecta
+                    // (directa o anidada en array/dict), decodeObjStmWith/decodeStreamRaw llamarían a
+                    // doc.resolve() desde el pool (carrera sobre doc.cache); omitir aquí para cargarlo en serie.
+                    for ([_][]const u8{ "Filter", "F", "DecodeParms", "DP", "N", "First" }) |k| {
                         if (s.dict.get(k)) |v| if (HasRef.check(v, 0)) break :blk null;
                     }
                     break :blk s;
@@ -1363,7 +1369,10 @@ pub const Doc = struct {
         defer if (visited) |*v| v.deinit(gpa);
         var kids_tmp: std.ArrayList(u32) = .empty;
         defer kids_tmp.deinit(gpa);
-        if (self.page_count > 0 and self.page_count < 100_000_000) try pages.ensureTotalCapacity(gpa, self.page_count);
+        // Acotar la pre-reserva para que un /Count falsificado (p. ej. 99 999 999 en un PDF
+        // diminuto) no reserve 400 MiB por adelantado; páginas reales crecen geométricamente.
+        const cap_hint = @min(self.page_count, @min(self.xref.len, @as(usize, 262_144)));
+        if (cap_hint > 0) try pages.ensureTotalCapacity(gpa, cap_hint);
         const Push = struct {
             fn frame(g: Allocator, got: NodeIndex.Got, parent: ?Frame) !Frame {
                 var kids = got.kids;
@@ -1586,6 +1595,7 @@ const XrefOrdered = struct {
     }
 
     pub fn consume(o: *XrefOrdered, b: []const u8) !void {
+        if (o.e >= o.core.total) return;
         if (o.png == null) return o.feed(b);
         var i: usize = 0;
         while (i < b.len) {
@@ -2374,7 +2384,7 @@ const NodeIndex = struct {
         defer _ = arena_state.reset(.retain_capacity);
         const ar = arena_state.allocator();
         const t0 = std.time.nanoTimestamp();
-        const os = decodeObjStmWith(ar, ar, doc, s) catch return;
+        const os = decodeObjStmWith(ar, ar, doc, s, false) catch return;
         // lo comprimido ya no hace falta: fuera del conjunto de trabajo
         doc.releaseRaw(s.raw);
         _ = scan_bytes.fetchAdd(os.data.len, .monotonic);
@@ -2508,14 +2518,15 @@ fn freeObjStm(gpa: Allocator, s: *ObjStm) void {
 }
 
 fn decodeObjStm(gpa: Allocator, doc: *Doc, s: *const Stream) !*ObjStm {
-    return decodeObjStmWith(gpa, gpa, doc, s);
+    return decodeObjStmWith(gpa, gpa, doc, s, true);
 }
 
-/// Decodifica un object stream. Seguro entre hilos si `doc` no necesita resolver nada
-/// (N y First directos, como es lo normal).
-fn decodeObjStmWith(gpa: Allocator, data_alloc: Allocator, doc: *Doc, s: *const Stream) !*ObjStm {
-    const n_o = s.dict.get("N") orelse return Error.Damaged;
-    const f_o = s.dict.get("First") orelse return Error.Damaged;
+/// Decodifica un object stream. Seguro entre hilos con `resolve_refs = false` (N y First directos).
+fn decodeObjStmWith(gpa: Allocator, data_alloc: Allocator, doc: *Doc, s: *const Stream, resolve_refs: bool) !*ObjStm {
+    const n_raw_o = s.dict.get("N") orelse return Error.Damaged;
+    const f_raw_o = s.dict.get("First") orelse return Error.Damaged;
+    const n_o = if (resolve_refs) doc.resolve(n_raw_o) else n_raw_o;
+    const f_o = if (resolve_refs) doc.resolve(f_raw_o) else f_raw_o;
     const n_raw: usize = @intCast(std.math.clamp(n_o.asInt() orelse 0, 0, 10_000_000));
     const first: usize = @intCast(std.math.clamp(f_o.asInt() orelse 0, 0, 64 << 20));
     const data = try doc.decodeStreamRaw(s, data_alloc, 64 << 20);
@@ -2675,4 +2686,30 @@ test "headerFast: número de más de 10 dígitos no desborda u64 en ReleaseSafe"
     try std.testing.expectEqual(@as(usize, 1), headerFast("4294967295 123", &nums, &offs));
     try std.testing.expectEqual(@as(u32, 4294967295), nums[0]);
     try std.testing.expectEqual(@as(u32, 123), offs[0]);
+}
+
+test "walkIndex no pre-reserva 400 MiB ante /Count falsificado" {
+    const d = try testDoc(&.{
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 99999999>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]>>",
+    }, "");
+    defer d.close();
+    try d.buildPageIndex();
+    try std.testing.expectEqual(@as(usize, 1), d.page_count);
+}
+
+test "ObjStm con /N y /First indirectos se resuelve correctamente" {
+    const d = try testDoc(&.{
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]>>",
+        "1",
+        "4",
+        "<</Type/ObjStm/N 4 0 R/First 5 0 R/Length 16>>stream\n7 0 <</Foo 42>>\nendstream",
+    }, "");
+    defer d.close();
+    const os = try d.getObjStm(6);
+    try std.testing.expectEqual(@as(usize, 1), os.nums.len);
+    try std.testing.expectEqual(@as(u32, 7), os.nums[0]);
 }

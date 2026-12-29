@@ -6134,7 +6134,7 @@ pub const Ctx = struct {
         const tsm = tnow();
         defer profAdd(5, tnow() - tsm);
         const r = c.r;
-        const sm_key = if (r.os == 1.0 and r.depth < 47)
+        const sm_key = if (r.os == 1.0 and r.depth == 0)
             smaskCacheKey(r.doc, p.smd, p.ctm, p.res, r.ss, r.avg_all, r.alpha_only, r.shape_only)
         else
             null;
@@ -6151,7 +6151,8 @@ pub const Ctx = struct {
         if (nk == null) {
             nk = c.makeSoftMask(p.smd, p.ctm, reg, p.res) catch null;
             if (nk) |built| {
-                if (sm_key) |key| if (!built.mask.r.isEmpty()) {
+                const budgets_ok = r.forms_left > 0 and r.nested_px_budget > 0 and r.smask_px_budget > 0 and r.group_px_budget > 0 and r.smasks_left > 0;
+                if (sm_key) |key| if (!built.mask.r.isEmpty() and budgets_ok) {
                     const sz = built.mask.data.len;
                     var replaced = false;
                     for (r.smask_cache[0..r.smask_cache_n]) |*ent| {

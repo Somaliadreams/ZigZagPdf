@@ -22,6 +22,9 @@ const SUB = 16;
 const BINS = 16;
 /// Filas por banda (fijas: el resultado no depende del número de hilos).
 const BH = 16;
+/// Tope de entradas arista×banda (~128 MiB) y aristas activas por fila para evitar OOM/timeout hostil.
+const MAX_BAND_EDGES: usize = 8_000_000;
+const MAX_ROW_EDGES: usize = 32_768;
 
 const Ed = struct { ya: f64, yb: f64, xa: f64, g: f64, d: i32 };
 const Cross = struct { x: f32, d: i32 };
@@ -40,7 +43,7 @@ const AreaSink = struct {
 };
 
 /// Como raster.fill. `region`: zona no vacía dentro de la caja de las aristas.
-pub fn fill(edges: *const Edges, rule: FillRule, region: IRect, sink: anytype) !void {
+pub fn fill(edges: *const Edges, rule: FillRule, region: IRect, sink: anytype) std.mem.Allocator.Error!void {
     const gpa = heap.gpa;
     const nb = (region.h() + BH - 1) / BH;
     // aristas de cada banda, en su orden
@@ -52,6 +55,9 @@ pub fn fill(edges: *const Edges, rule: FillRule, region: IRect, sink: anytype) !
         for (b[0]..b[1]) |i| off[i + 1] += 1;
     }
     for (1..nb + 1) |i| off[i] += off[i - 1];
+    if (off[nb] > MAX_BAND_EDGES) {
+        return raster.fillRows(gpa, edges, rule, .normal, region, region.y0, region.y1, sink);
+    }
     const lines = try gpa.alloc(raster.Line, off[nb]);
     defer gpa.free(lines);
     for (edges.lines.items) |l| {
@@ -130,7 +136,9 @@ fn band(edges: *const Edges, rule: FillRule, region: IRect, y0: i32, y1: i32, si
         if (@ceil(ya * SUB - 0.5) == @ceil(yb * SUB - 0.5)) continue;
         const xa = @as(f64, if (up) l.x0 else l.x1) - ox;
         const xb = @as(f64, if (up) l.x1 else l.x0) - ox;
-        try es.append(gpa, .{ .ya = ya, .yb = yb, .xa = xa, .g = (xb - xa) / (yb - ya), .d = if (up) 1 else -1 });
+        const g = (xb - xa) / (yb - ya);
+        if (!std.math.isFinite(xa) or !std.math.isFinite(g)) continue;
+        try es.append(gpa, .{ .ya = ya, .yb = yb, .xa = xa, .g = g, .d = if (up) 1 else -1 });
     }
     std.mem.sort(Ed, es.items, {}, struct {
         fn lt(_: void, a: Ed, b: Ed) bool {
@@ -167,7 +175,8 @@ fn band(edges: *const Edges, rule: FillRule, region: IRect, y0: i32, y1: i32, si
         while (k < act.items.len) {
             if (es.items[act.items[k]].yb <= fy) _ = act.swapRemove(k) else k += 1;
         }
-        if (act.items.len > 0) {
+        const use_samples = act.items.len > 0 and act.items.len <= MAX_ROW_EDGES;
+        if (use_samples) {
             @memset(du, 0);
             @memset(dp, 0);
             @memset(dn, 0);
@@ -179,6 +188,7 @@ fn band(edges: *const Edges, rule: FillRule, region: IRect, y0: i32, y1: i32, si
                     const e = es.items[ei];
                     if (e.ya > sy or e.yb <= sy) continue;
                     const x: f32 = @floatCast(e.xa + (sy - e.ya) * e.g);
+                    if (!std.math.isFinite(x)) continue;
                     xs.appendAssumeCapacity(.{ .x = std.math.clamp(x, 0, wf), .d = e.d });
                 }
                 const it = xs.items;
@@ -220,7 +230,7 @@ fn band(edges: *const Edges, rule: FillRule, region: IRect, y0: i32, y1: i32, si
         }
         // cobertura de la fila
         const ar = area[y * w ..][0..w];
-        const have = act.items.len > 0;
+        const have = use_samples;
         var u: f32 = 0;
         var p: f32 = 0;
         var n: f32 = 0;
@@ -236,7 +246,7 @@ fn band(edges: *const Edges, rule: FillRule, region: IRect, y0: i32, y1: i32, si
             const P = p / SUB;
             const N = n / SUB;
             const one_sign = @abs(N) >= P - 1e-3;
-            const c = if (one_sign and P <= 1) @abs(ar[x]) - (P - U) else U;
+            const c = if (!have) @abs(ar[x]) else if (one_sign and P <= 1) @abs(ar[x]) - (P - U) else U;
             cov[x] = std.math.clamp(c, 0, 1);
             if (cov[x] > 1e-4) {
                 lo = @min(lo, x);

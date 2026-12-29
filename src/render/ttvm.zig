@@ -90,8 +90,8 @@ pub const Program = struct {
             .pts = &.{},
             .end_pts = &.{},
         };
-        if (fpgm.len > 0) vm.run(fpgm, 0);
-        if (prep.len > 0) {
+        if (fpgm.len > 0 and fpgm.len <= (2 << 20)) vm.run(fpgm, 0);
+        if (prep.len > 0 and prep.len <= (2 << 20)) {
             vm.sp = 0;
             vm.steps = 0;
             vm.gs = .{};
@@ -338,10 +338,20 @@ const VM = struct {
         }
     }
 
-    fn skipBranch(code: []const u8, start: usize, stop_at_else: bool) usize {
+    inline fn charge(v: *VM, n: usize) bool {
+        v.steps +|= @intCast(@min(n, MAX_STEPS + 1));
+        if (v.steps > MAX_STEPS) {
+            v.err = true;
+            return false;
+        }
+        return true;
+    }
+
+    fn skipBranch(v: *VM, code: []const u8, start: usize, stop_at_else: bool) usize {
         var pc = start;
         var nest: u32 = 0;
         while (pc < code.len) {
+            if (!v.charge(1)) return code.len;
             const op = code[pc];
             pc += 1;
             switch (op) {
@@ -365,9 +375,10 @@ const VM = struct {
         return code.len;
     }
 
-    fn skipFdef(code: []const u8, start: usize) usize {
+    fn skipFdef(v: *VM, code: []const u8, start: usize) usize {
         var pc = start;
         while (pc < code.len) {
+            if (!v.charge(1)) return code.len;
             const op = code[pc];
             pc += 1;
             switch (op) {
@@ -396,6 +407,7 @@ const VM = struct {
             }
             const seg = v.pts[start..end];
             const n = seg.len;
+            if (!v.charge(n)) return;
             var first: ?usize = null;
             for (seg, 0..) |pt, k| {
                 if (if (is_x) pt.touch_x else pt.touch_y) {
@@ -582,7 +594,7 @@ const VM = struct {
                 0x18 => v.gs.round = .grid,
                 0x19 => v.gs.round = .half_grid,
                 0x1A => v.gs.min_dist = v.pop(),
-                0x1B => pc = skipBranch(code, pc, false), // ELSE (saltar hasta EIF)
+                0x1B => pc = v.skipBranch(code, pc, false), // ELSE (saltar hasta EIF)
                 0x1C => { // JMPR
                     const off = v.pop();
                     const np: i64 = @as(i64, @intCast(op_pc)) + off;
@@ -656,8 +668,8 @@ const VM = struct {
                 },
                 0x2C => { // FDEF
                     const fn_id: u32 = @bitCast(v.pop());
-                    const end_pc = skipFdef(code, pc);
-                    if (fn_id < v.fdefs.len and end_pc > pc) {
+                    const end_pc = v.skipFdef(code, pc);
+                    if (!v.err and fn_id < v.fdefs.len and end_pc > pc) {
                         v.fdefs[fn_id] = .{ .code = code[pc .. end_pc - 1] };
                     }
                     pc = end_pc;
@@ -685,7 +697,7 @@ const VM = struct {
                     const lp = @min(v.gs.loop, MAX_STACK);
                     v.gs.loop = 1;
                     for (0..lp) |_| {
-                        if (v.err) break;
+                        if (v.err or !v.charge(1)) break;
                         const p: u32 = @bitCast(v.pop());
                         v.movePoint(p, d);
                     }
@@ -697,8 +709,11 @@ const VM = struct {
                     if (cid < v.end_pts.len) {
                         const s0: usize = if (cid == 0) 0 else @as(usize, v.end_pts[cid - 1]) + 1;
                         const s1: usize = @min(v.pts.len, @as(usize, v.end_pts[cid]) + 1);
-                        for (s0..s1) |k| {
-                            if (k != rp) v.movePoint(@intCast(k), d);
+                        if (s0 < s1) {
+                            if (!v.charge(s1 - s0)) return;
+                            for (s0..s1) |k| {
+                                if (k != rp) v.movePoint(@intCast(k), d);
+                            }
                         }
                     }
                 },
@@ -706,6 +721,7 @@ const VM = struct {
                     _ = v.pop();
                     const rp = if ((op & 1) != 0) v.gs.rp1 else v.gs.rp2;
                     const d = if (rp < v.pts.len) v.proj(v.pts[rp].x -% v.pts[rp].ox, v.pts[rp].y -% v.pts[rp].oy) else 0;
+                    if (!v.charge(v.pts.len)) return;
                     for (0..v.pts.len) |k| {
                         if (k != rp) v.movePoint(@intCast(k), d);
                     }
@@ -715,7 +731,7 @@ const VM = struct {
                     const lp = @min(v.gs.loop, MAX_STACK);
                     v.gs.loop = 1;
                     for (0..lp) |_| {
-                        if (v.err) break;
+                        if (v.err or !v.charge(1)) break;
                         const p: u32 = @bitCast(v.pop());
                         if (p < v.pts.len) {
                             const dx: i32 = @intCast(std.math.clamp((@as(i64, d) * v.gs.fvx + 0x2000) >> 14, std.math.minInt(i32), std.math.maxInt(i32)));
@@ -738,7 +754,7 @@ const VM = struct {
                     const orng: i128 = @as(i128, o2) - o1;
                     const crng: i128 = @as(i128, c2) - c1;
                     for (0..lp) |_| {
-                        if (v.err) break;
+                        if (v.err or !v.charge(1)) break;
                         const p: u32 = @bitCast(v.pop());
                         if (!ok or p >= v.pts.len) continue;
                         const op_d = v.dualProj(v.pts[p].ox, v.pts[p].oy);
@@ -767,7 +783,7 @@ const VM = struct {
                     const ok = v.gs.rp0 < v.pts.len;
                     const c0 = if (ok) v.proj(v.pts[v.gs.rp0].x, v.pts[v.gs.rp0].y) else 0;
                     for (0..lp) |_| {
-                        if (v.err) break;
+                        if (v.err or !v.charge(1)) break;
                         const p: u32 = @bitCast(v.pop());
                         if (!ok or p >= v.pts.len) continue;
                         const cp = v.proj(v.pts[p].x, v.pts[p].y);
@@ -899,7 +915,7 @@ const VM = struct {
                 },
                 0x58 => { // IF
                     const cond = v.pop();
-                    if (cond == 0) pc = skipBranch(code, pc, true);
+                    if (cond == 0) pc = v.skipBranch(code, pc, true);
                 },
                 0x59 => {}, // EIF
                 0x5A => {
@@ -997,7 +1013,7 @@ const VM = struct {
                     const lp = @min(v.gs.loop, MAX_STACK);
                     v.gs.loop = 1;
                     for (0..lp) |_| {
-                        if (v.err) break;
+                        if (v.err or !v.charge(1)) break;
                         const p: u32 = @bitCast(v.pop());
                         if (p < v.pts.len) v.pts[p].on_curve = !v.pts[p].on_curve;
                     }
@@ -1007,6 +1023,7 @@ const VM = struct {
                     const lo: u32 = @bitCast(v.pop());
                     const val = op == 0x81;
                     if (lo <= hi and hi < v.pts.len) {
+                        if (!v.charge(@as(usize, hi - lo) + 1)) return;
                         for (lo..hi + 1) |k| v.pts[k].on_curve = val;
                     }
                 },
@@ -1024,7 +1041,7 @@ const VM = struct {
                 },
                 0x89 => { // IDEF
                     _ = v.pop();
-                    pc = skipFdef(code, pc);
+                    pc = v.skipFdef(code, pc);
                 },
                 0x8A => { // ROLL (a b c -> b c a)
                     const c = v.pop();
@@ -1162,4 +1179,18 @@ test "ttvm adversarial bytecode: huge SLOOP, empty LOOPCALL, extreme coords and 
         0xB0, 0x01, 0xB0, 0x00, 0xEC, // MIRP[min_dist, round]
     };
     try prog.runGlyph(gpa, &extremes, &pts, &on_c, &ends, 0, 1000, 0);
+
+    // 4. SHC con end_pts no monótonos ([3, 1]): no debe hacer panic (s0 > s1) en ReleaseSafe.
+    const bad_ends = [_]u16{ 3, 1 };
+    const shc_bad = [_]u8{ 0xB0, 0x01, 0x34 }; // PUSHB[0] 1, SHC[rp2]
+    try prog.runGlyph(gpa, &shc_bad, &pts, &on_c, &bad_ends, 0, 1000, 0);
+
+    // 5. Bucle infinito con SHZ + IUP + IF(0)...EIF: debe acotarse por MAX_STEPS en < 100 ms.
+    const loop_jmpr = [_]u8{
+        0xB0, 0x00, 0x36, // PUSHB 0, SHZ
+        0x30, 0x31, // IUP[y], IUP[x]
+        0xB0, 0x00, 0x58, 0x59, // PUSHB 0, IF, EIF
+        0xB8, 0xFF, 0xF4, 0x1C, // PUSHW -12, JMPR (salta al inicio)
+    };
+    try prog.runGlyph(gpa, &loop_jmpr, &pts, &on_c, &ends, 0, 1000, 0);
 }

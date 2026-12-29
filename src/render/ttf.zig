@@ -429,9 +429,13 @@ pub const Font = struct {
                 try pts.append(gpa, .{ tx, ty });
                 try on_c.append(gpa, (flags[k] & 1) != 0);
             }
+            var prev_ep: ?usize = if (ends.items.len > 0) ends.items[ends.items.len - 1] else null;
             for (0..ncont) |ci| {
                 const ep: usize = base_pt + @as(usize, rd16(g, 10 + ci * 2));
-                if (ep <= std.math.maxInt(u16)) try ends.append(gpa, @intCast(ep));
+                if (ep >= pts.items.len or ep > std.math.maxInt(u16)) break;
+                if (prev_ep) |pe| if (ep <= pe) continue;
+                try ends.append(gpa, @intCast(ep));
+                prev_ep = ep;
             }
             return;
         }

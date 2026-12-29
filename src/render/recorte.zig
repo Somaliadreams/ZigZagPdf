@@ -730,8 +730,10 @@ pub const Onion = struct {
                     const srow = oo.sub[yi * w ..][0..w];
                     const arow = oo.acc[yi * w ..][0..w];
                     const drow = oo.dst.row(rr.y0 + @as(i32, @intCast(yi)));
+                    var row_wrote = false;
                     for (0..w) |xi| {
                         if (mrow[xi] == 0) continue;
+                        row_wrote = true;
                         const live_cnt: u16 = @popCount(srow[xi]);
                         var sum = arow[xi];
                         const d = drow[@as(usize, @intCast(j.x_off + @as(i32, @intCast(xi)))) * 4 ..][0..4];
@@ -753,6 +755,9 @@ pub const Onion = struct {
                             inline for (0..4) |ch| fpx[ch] = @as(f32, @floatFromInt(sum[ch])) * (1.0 / 64.0);
                         }
                         mrow[xi] = @intCast((@as(u32, live_cnt) * 255 + 32) >> 6);
+                    }
+                    if (row_wrote) {
+                        if (oo.dst.dirty) |dr| dr[@intCast((rr.y0 + @as(i32, @intCast(yi))) - oo.dst.r.y0)] = 1;
                     }
                 }
             }
@@ -1342,4 +1347,30 @@ test "onion: actualiza dst.fdata con la media exacta 4x4" {
     try std.testing.expectEqual(@as(u8, 255), dst.data[out_idx]);
     try std.testing.expectApproxEqAbs(@as(f32, 255), fbuf[out_idx], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 0), fbuf[out_idx + 2], 0.01);
+}
+
+test "onion: marca dst.dirty en las filas pintadas" {
+    const gpa = std.testing.allocator;
+    const rect = IRect{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 8 };
+    var dst = try Pixmap.init(gpa, rect);
+    defer dst.deinit(gpa);
+    var dirty = [_]u8{0} ** 8;
+    dst.dirty = &dirty;
+    var mask = try Mask.init(gpa, rect, 255);
+    defer mask.deinit(gpa);
+    @memset(mask.data, 255);
+
+    var path = geom.Path{};
+    defer path.deinit(gpa);
+    try path.moveTo(gpa, 2, 2);
+    try path.lineTo(gpa, 6, 2);
+    try path.lineTo(gpa, 6, 6);
+    try path.lineTo(gpa, 2, 6);
+    try path.close(gpa);
+
+    const o = try Onion.create(gpa, mask, &dst, rect, null);
+    try o.clipRaw(&path, .identity, .nonzero, rect);
+    try o.fill(.{ 0, 1, 0 });
+    _ = try o.destroy();
+    for (dirty) |d| try std.testing.expectEqual(@as(u8, 1), d);
 }
