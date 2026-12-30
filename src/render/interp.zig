@@ -1002,6 +1002,9 @@ pub const MAX_FORMS: usize = 1 << 20;
 pub const MAX_NESTED_FORMS: usize = 65_536;
 pub const MAX_PATTERNS: usize = 4096;
 pub const MAX_TILE_EVALS: usize = 65_536;
+/// Evaluaciones directas de mosaicos planos (nivel raíz) por página: cubre decenas de miles de
+/// rellenos sueltos con patrón simple sin levantar el tope `MAX_TILE_EVALS` de mosaicos anidados.
+pub const MAX_FLAT_TILE_EVALS: usize = 1 << 20;
 pub const MAX_T3_GLYPHS: usize = 250_000;
 pub const MAX_Q_DEPTH: usize = 4096;
 pub const MAX_SMASKS: usize = 131_072;
@@ -1653,8 +1656,10 @@ pub const Renderer = struct {
     inline_eod_budget: usize = 32 << 20,
     /// Patrones (texturas / medias nuevas) que se pueden construir aún en esta página
     patterns_left: usize = MAX_PATTERNS,
-    /// Evaluaciones directas de contenido de mosaico restantes en esta página (corta DAGs exponenciales)
+    /// Evaluaciones directas de contenido de mosaico anidado restantes en esta página (corta DAGs exponenciales)
     tile_evals_left: usize = MAX_TILE_EVALS,
+    /// Evaluaciones directas de mosaicos planos (sin anidamiento) restantes en esta página
+    flat_tile_evals_left: usize = MAX_FLAT_TILE_EVALS,
     /// Glifos Type 3 sin caché restantes en esta página (corta DAGs exponenciales en Type 3)
     t3_left: usize = MAX_T3_GLYPHS,
     /// Máscaras suaves (/SMask) restantes en esta página (corta DAGs exponenciales de SMasks)
@@ -1759,6 +1764,17 @@ pub const Renderer = struct {
     /// envoltorio `grupo -> form` de 2 niveles)? Solo entonces se aplica `nested_px_budget`.
     inline fn inNestedFanout(r: *const Renderer) bool {
         return r.depth >= 3 or (r.depth >= 2 and MAX_FORMS -| r.forms_left >= 64);
+    }
+
+    inline fn hasTileEval(r: *const Renderer, nested: bool) bool {
+        return if (nested) r.tile_evals_left > 0 else r.flat_tile_evals_left > 0;
+    }
+
+    inline fn takeTileEval(r: *Renderer, nested: bool) bool {
+        const p = if (nested) &r.tile_evals_left else &r.flat_tile_evals_left;
+        if (p.* == 0) return false;
+        p.* -= 1;
+        return true;
     }
 
     const GroupBuf = struct { data: []u8, dirty: []u8 };
@@ -5651,6 +5667,7 @@ pub const Renderer = struct {
         r.point_blend_work = 2_000_000_000;
         r.patterns_left = MAX_PATTERNS;
         r.tile_evals_left = MAX_TILE_EVALS;
+        r.flat_tile_evals_left = MAX_FLAT_TILE_EVALS;
         r.t3_left = MAX_T3_GLYPHS;
         r.smasks_left = MAX_SMASKS;
         r.freeSmaskCache();
@@ -8553,8 +8570,7 @@ pub const Ctx = struct {
             r.depth += 1;
             defer r.depth -= 1;
             try sub.clipRect(tl.bbox);
-            if (!sub.gs.clip_box.isEmpty() and r.tile_evals_left > 0) {
-                r.tile_evals_left -= 1;
+            if (!sub.gs.clip_box.isEmpty() and r.takeTileEval(r.depth >= 2)) {
                 _ = copies_drawn.fetchAdd(1, .monotonic);
                 r.tile_copies += 1;
                 try sub.runCached(tl.content);
@@ -8620,7 +8636,7 @@ pub const Ctx = struct {
         if (r.ss == 1 and !r.avg_all and n.count() >= 16 and lx <= 1024 and ly <= 1024 and
             tl.res.get("Shading") != null and !hasNestedTiling(r.doc, tl.res)) return false;
         if (r.ss > 1 and tex_small and @max(lx, ly) <= 64 and n.count() > 8) return false;
-        if (r.depth > 40 or r.tile_evals_left == 0) return true;
+        if (r.depth > 40 or !r.hasTileEval(r.depth >= 1)) return true;
         if (!r.avg_all and r.ss == 1 and !r.no_ss and n.count() == 1 and !hasNestedTiling(r.doc, tl.res)) {
             if (try c.fillTilingSingle(edges, rule, tl, m, region, alpha)) return true;
         }
@@ -8686,7 +8702,7 @@ pub const Ctx = struct {
     /// por centro de píxel: las contiguas no dejan costuras).
     fn drawTileCopies(c: *Ctx, tl: *const pattern.Tiling, m: Matrix) !void {
         const r = c.r;
-        if (r.tile_evals_left == 0) return;
+        if (!r.hasTileEval(r.depth >= 1)) return;
         const cr = tileCopyRange(tl, m, c.gs.clip_box) orelse return;
         if (cr.count() > TILE_DIRECT_MAX * 4) return;
         r.depth += 1;
@@ -8804,8 +8820,7 @@ pub const Ctx = struct {
                 var cst = Cvx{};
                 try sub.pushCvxRect(&cst, tl.bbox, ctm);
                 if (sub.gs.clip_box.isEmpty()) continue;
-                if (r.tile_evals_left == 0) return;
-                r.tile_evals_left -= 1;
+                if (!r.takeTileEval(r.depth >= 2)) return;
                 _ = copies_drawn.fetchAdd(1, .monotonic);
                 r.tile_copies += 1;
                 if (interior and rec_state == .none) {
@@ -9189,7 +9204,7 @@ pub const Ctx = struct {
                     limit = @min(passes, std.math.clamp(TILE_PASS_WORK / @max(work, 1), 1, 16));
                 }
             }
-            if (r.tile_evals_left == 0 or std.time.nanoTimestamp() - t0 > 20 * std.time.ns_per_s) break;
+            if (!r.hasTileEval(r.depth >= 1) or std.time.nanoTimestamp() - t0 > 20 * std.time.ns_per_s) break;
         }
         const n: u32 = @intCast(done);
         for (small.data[0 .. w * h * 4], acc) |*v, a| v.* = @intCast((@as(u32, a) + n / 2) / n);
@@ -10329,8 +10344,7 @@ pub const Ctx = struct {
                 // (también las que solo rozan el lienzo por redondeo: no aportan nada a la media)
                 const eps = 1e-9;
                 if (br.x1 <= eps or br.y1 <= eps or br.x0 >= S - eps or br.y0 >= S - eps) continue;
-                if (r.tile_evals_left == 0) break;
-                r.tile_evals_left -= 1;
+                if (!r.takeTileEval(r.depth >= 2)) break;
                 var sub = Ctx.init(r, &pix, tl.res, ctm);
                 defer sub.finish();
                 sub.clipRect(tl.bbox) catch continue;
