@@ -11746,7 +11746,7 @@ pub const Ctx = struct {
         const w_out = dev.w();
         const h_out = dev.h();
         const row_tex = @max(@as(usize, 1), w_out * su * su);
-        const bh_out: i32 = @intCast(@min(h_out, @max(@as(usize, 1), (2 << 20) / row_tex)));
+        const bh_out: i32 = @intCast(@min(h_out, @max(@as(usize, 1), (4 << 20) / row_tex)));
         const bh_u: usize = @intCast(bh_out);
         const max_band_px = w_out * su * bh_u * su;
         const band_u8 = try r.gpa.alloc(u8, max_band_px * 4);
@@ -11882,9 +11882,7 @@ pub const Ctx = struct {
             dev.x0 >= -(1 << 24) and dev.x1 <= (1 << 24) and dev.y0 >= -(1 << 24) and dev.y1 <= (1 << 24) and
             hasChildForm(r, res))
         {
-            const want_s: i32 = if (dev.area() <= 1_150_000 and dev.area() *| 256 <= r.point_blend_budget)
-                16
-            else if (dev.area() *| 64 <= r.point_blend_budget)
+            const want_s: i32 = if (dev.area() *| 64 <= r.point_blend_budget)
                 8
             else
                 0;
@@ -13187,6 +13185,26 @@ pub const Ctx = struct {
                     const ty = y - t.r.y0;
                     const tx0 = x - t.r.x0;
                     if (t.fdata) |tfd| if (!t.fbad) {
+                        if (ty >= 0 and ty < t.r.h() and tx0 >= 0 and tx0 + @as(i32, @intCast(n)) <= t.r.w()) {
+                            const row = tfd[(@as(usize, @intCast(ty)) * t.r.w() + @as(usize, @intCast(tx0))) * 4 ..][0 .. n * 4];
+                            const inv255_v: @Vector(4, f32) = @splat(1.0 / 255.0);
+                            var i: usize = 0;
+                            var mx: LF = @splat(0);
+                            while (i + 8 <= n) : (i += 8) {
+                                var px: [8]@Vector(4, f32) = undefined;
+                                inline for (0..8) |l| px[l] = @as(@Vector(4, f32), row[(i + l) * 4 ..][0..4].*) * inv255_v;
+                                const pv = planes8(px);
+                                inline for (0..4) |q| pl[q][i..][0..8].* = pv[q];
+                                mx = @max(mx, pv[3]);
+                            }
+                            var any = @reduce(.Max, mx) > 0;
+                            while (i < n) : (i += 1) {
+                                const px = row[i * 4 ..][0..4];
+                                inline for (0..4) |q| pl[q][i] = px[q] * (1.0 / 255.0);
+                                if (px[3] > 0) any = true;
+                            }
+                            return any;
+                        }
                         var any = false;
                         for (0..n) |i| {
                             const tx = tx0 + @as(i32, @intCast(i));
@@ -13312,27 +13330,94 @@ pub const Ctx = struct {
                     const tw_f: f64 = @floatFromInt(tw_u);
                     const th_f: f64 = @floatFromInt(t.r.h());
                     const use_f = t.fdata != null and !t.fbad;
-                    const fdata = if (use_f) t.fdata.? else &[_]f32{};
                     const inv255: f32 = 1.0 / 255.0;
                     const ma = j.map.a;
                     const mb = j.map.b;
                     const p0 = j.map.apply(@as(f64, @floatFromInt(x)) + 0.5, py);
                     var ux = p0[0];
                     var vy = p0[1];
+                    const n_m1: f64 = @floatFromInt(n - 1);
+                    const ux_end = ux + ma * n_m1;
+                    const vy_end = vy + mb * n_m1;
+                    const all_in = ux >= 0 and ux < tw_f and vy >= 0 and vy < th_f and
+                        ux_end >= 0 and ux_end < tw_f and vy_end >= 0 and vy_end < th_f;
                     var any = false;
+                    if (all_in) {
+                        if (use_f) {
+                            const fdata = t.fdata.?;
+                            for (0..n) |i| {
+                                const tx: usize = @intFromFloat(ux);
+                                const ty: usize = @intFromFloat(vy);
+                                const off = (ty * tw_u + tx) * 4;
+                                const a_val = fdata[off + 3];
+                                if (a_val > 0) {
+                                    pl[0][i] = fdata[off] * inv255;
+                                    pl[1][i] = fdata[off + 1] * inv255;
+                                    pl[2][i] = fdata[off + 2] * inv255;
+                                    pl[3][i] = a_val * inv255;
+                                    any = true;
+                                } else {
+                                    pl[0][i] = 0;
+                                    pl[1][i] = 0;
+                                    pl[2][i] = 0;
+                                    pl[3][i] = 0;
+                                }
+                                ux += ma;
+                                vy += mb;
+                            }
+                        } else {
+                            const udata = t.data;
+                            for (0..n) |i| {
+                                const tx: usize = @intFromFloat(ux);
+                                const ty: usize = @intFromFloat(vy);
+                                const off = (ty * tw_u + tx) * 4;
+                                const a_val = udata[off + 3];
+                                if (a_val != 0) {
+                                    pl[0][i] = @as(f32, @floatFromInt(udata[off])) * inv255;
+                                    pl[1][i] = @as(f32, @floatFromInt(udata[off + 1])) * inv255;
+                                    pl[2][i] = @as(f32, @floatFromInt(udata[off + 2])) * inv255;
+                                    pl[3][i] = @as(f32, @floatFromInt(a_val)) * inv255;
+                                    any = true;
+                                } else {
+                                    pl[0][i] = 0;
+                                    pl[1][i] = 0;
+                                    pl[2][i] = 0;
+                                    pl[3][i] = 0;
+                                }
+                                ux += ma;
+                                vy += mb;
+                            }
+                        }
+                        return any;
+                    }
+                    const fdata = if (use_f) t.fdata.? else &[_]f32{};
                     for (0..n) |i| {
                         if (ux >= 0 and ux < tw_f and vy >= 0 and vy < th_f) {
-                            const tx: usize = @intFromFloat(@floor(ux));
-                            const ty: usize = @intFromFloat(@floor(vy));
+                            const tx: usize = @intFromFloat(ux);
+                            const ty: usize = @intFromFloat(vy);
                             const off = (ty * tw_u + tx) * 4;
                             if (use_f) {
-                                const px = fdata[off..][0..4];
-                                inline for (0..4) |q| pl[q][i] = px[q] * inv255;
-                                if (px[3] > 0) any = true;
+                                const a_val = fdata[off + 3];
+                                if (a_val > 0) {
+                                    pl[0][i] = fdata[off] * inv255;
+                                    pl[1][i] = fdata[off + 1] * inv255;
+                                    pl[2][i] = fdata[off + 2] * inv255;
+                                    pl[3][i] = a_val * inv255;
+                                    any = true;
+                                } else {
+                                    inline for (0..4) |q| pl[q][i] = 0;
+                                }
                             } else {
-                                const px = t.data[off..][0..4];
-                                inline for (0..4) |q| pl[q][i] = @as(f32, @floatFromInt(px[q])) * inv255;
-                                if (px[3] > 0) any = true;
+                                const a_val = t.data[off + 3];
+                                if (a_val != 0) {
+                                    pl[0][i] = @as(f32, @floatFromInt(t.data[off])) * inv255;
+                                    pl[1][i] = @as(f32, @floatFromInt(t.data[off + 1])) * inv255;
+                                    pl[2][i] = @as(f32, @floatFromInt(t.data[off + 2])) * inv255;
+                                    pl[3][i] = @as(f32, @floatFromInt(a_val)) * inv255;
+                                    any = true;
+                                } else {
+                                    inline for (0..4) |q| pl[q][i] = 0;
+                                }
                             }
                         } else {
                             inline for (0..4) |q| pl[q][i] = 0;
@@ -13497,22 +13582,31 @@ pub const Ctx = struct {
         const lum = !doc.getDictKey(smd, "S").isName("Alpha");
         const pb_band = r.point_blend and !r.point_in_tex;
         const budget_out = r.smasks_left == 0 or (!region.isEmpty() and (r.smask_px_budget == 0 or (pb_band and r.point_blend_work == 0)));
+        const d = gs_.dict;
+        const res = if (d.get("Resources")) |ro| (doc.resolve(ro).getDict() orelse cres) else cres;
         var bc = [3]f32{ 0, 0, 0 };
         if (lum) {
             if (doc.getDictKey(smd, "BC").getArray()) |a| {
-                var v: [color.MAX_COMPS]f64 = undefined;
+                var v: [color.MAX_COMPS]f64 = [_]f64{0} ** color.MAX_COMPS;
                 const nn = @min(a.len, color.MAX_COMPS);
                 for (0..nn) |i| v[i] = doc.resolve(a[i]).asNum() orelse 0;
-                // espacio del grupo
+                // espacio del grupo (ISO 32000-1 §11.6.5.2)
                 var cs: *const CS = switch (nn) {
                     1 => &color.gray_cs,
                     4 => &color.cmyk_cs,
                     else => &color.rgb_cs,
                 };
-                if (doc.getDictKey(gs_.dict, "Group").getDict()) |g| {
-                    if (g.get("CS")) |cso| cs = r.loadColorSpace(cso, null);
+                if (doc.getDictKey(d, "Group").getDict()) |g| {
+                    if (g.get("CS")) |cso| cs = r.loadColorSpace(cso, res);
                 }
-                if (cs.ncomps() <= nn) bc = cs.toRGB(v[0..nn]);
+                const nc = cs.ncomps();
+                if (nn >= nc) {
+                    bc = cs.toRGB(v[0..nn]);
+                } else if (nn == 1) {
+                    bc = color.gray_cs.toRGB(v[0..1]);
+                } else if (nn > 0) {
+                    bc = cs.toRGB(v[0..nc]);
+                }
             }
         }
         const tr = if (smd.get("TR")) |t| (if (doc.resolve(t).isName("Identity")) null else r.getFunction(t)) else null;
@@ -13538,10 +13632,8 @@ pub const Ctx = struct {
         const mask = try Mask.init(r.gpa, region, outside);
         errdefer mask.deinit(r.gpa);
         if (!region.isEmpty()) {
-            const d = gs_.dict;
             const m = c.formMatrix(d).mul(ctm);
             const bbox = readRect(doc, d.get("BBox") orelse .null) orelse Rect{ .x0 = -1e9, .y0 = -1e9, .x1 = 1e9, .y1 = 1e9 };
-            const res = if (d.get("Resources")) |ro| (doc.resolve(ro).getDict() orelse cres) else cres;
             if (lum and r.depth < 48 and try c.shadingMask(mask, gs_, m, bbox, res, bc, tr)) {
                 const k = try r.gpa.create(Clip);
                 k.* = .{ .mask = mask };
@@ -13691,7 +13783,8 @@ pub const Ctx = struct {
     /// degradado de fundido de siempre) con matriz sin giro: luminosidad directa del sombreado
     /// sobre el fondo BC, por filas y en paralelo, sin pixmap intermedio. false: no es el caso.
     fn shadingMask(c: *Ctx, mask: *Mask, gs_: *const Stream, m: Matrix, bbox: Rect, res: Dict, bc: [3]f32, tr: ?*const function.Function) !bool {
-        if (@abs(m.b) > 1e-9 or @abs(m.c) > 1e-9) return false;
+        const center = c.center_mode;
+        if (!center and (@abs(m.b) > 1e-9 or @abs(m.c) > 1e-9)) return false;
         const r = c.r;
         const doc = r.doc;
         const inv = m.invert() orelse return false;
@@ -13718,10 +13811,8 @@ pub const Ctx = struct {
         const sh = r.getShading(sho) orelse return false;
         // Solo sombreados evaluables por fila (tipos 1..3); las mallas (4..7) requieren el grupo general.
         if (sh.kind > 3) return false;
-        // fondo: BC en toda la máscara (con /TR aplicada); luego las filas de la zona pintada
-        const bcv = maskVal(.{ to8(bc[0]), to8(bc[1]), to8(bc[2]) }, tr);
-        @memset(mask.data, bcv);
-        // caja de la forma en dispositivo (eje alineado): cobertura exacta por píxel
+        // (`Mask.init` ya ha rellenado `mask.data` con `outside == maskVal(bc, tr)`)
+        // caja de la forma en dispositivo: cobertura exacta por píxel (o puntual en center_mode)
         const db = m.transformRect(bbox);
         var reg = mask.r.intersect(IRect.fromRect(db));
         if (sh.bbox) |bb| reg = reg.intersect(IRect.fromRect(m.transformRect(bb)));
@@ -13738,6 +13829,7 @@ pub const Ctx = struct {
             gy: f64,
             bc: [3]f32,
             tr: ?*const function.Function,
+            center: bool,
             fn run(j: *const @This(), yi: usize) void {
                 const y = j.reg.y0 + @as(i32, @intCast(yi));
                 const py = @as(f64, @floatFromInt(y)) + 0.5;
@@ -13770,16 +13862,24 @@ pub const Ctx = struct {
                             const pyv: F64 = @splat(py);
                             const q0 = @as(F64, @splat(j.inv.a)) * pxv + @as(F64, @splat(j.inv.c)) * pyv + @as(F64, @splat(j.inv.e));
                             const q1 = @as(F64, @splat(j.inv.b)) * pxv + @as(F64, @splat(j.inv.d)) * pyv + @as(F64, @splat(j.inv.f));
-                            const z64: F64 = @splat(0);
-                            const o64: F64 = @splat(1);
-                            const h64: F64 = @splat(0.5);
-                            const cx = @max(z64, @min(@min(q0 - @as(F64, @splat(j.bbox.x0)), @as(F64, @splat(j.bbox.x1)) - q0) / @as(F64, @splat(j.gx)) + h64, o64));
-                            const cy = @max(z64, @min(@min(q1 - @as(F64, @splat(j.bbox.y0)), @as(F64, @splat(j.bbox.y1)) - q1) / @as(F64, @splat(j.gy)) + h64, o64));
-                            const a = c3 * @as(F32, @floatCast(cx * cy));
                             const one: F32 = @splat(1);
                             const k255: F32 = @splat(255);
                             const h32: F32 = @splat(0.5);
                             const z32: F32 = @splat(0);
+                            const a: F32 = if (j.center) blk: {
+                                const f_v: @Vector(L, bool) = @splat(false);
+                                const in_x = @select(bool, q0 >= @as(F64, @splat(j.bbox.x0)), q0 <= @as(F64, @splat(j.bbox.x1)), f_v);
+                                const in_y = @select(bool, q1 >= @as(F64, @splat(j.bbox.y0)), q1 <= @as(F64, @splat(j.bbox.y1)), f_v);
+                                const in_b = @select(bool, in_x, in_y, f_v);
+                                break :blk @select(f32, in_b, c3, z32);
+                            } else blk: {
+                                const z64: F64 = @splat(0);
+                                const o64: F64 = @splat(1);
+                                const h64: F64 = @splat(0.5);
+                                const cx = @max(z64, @min(@min(q0 - @as(F64, @splat(j.bbox.x0)), @as(F64, @splat(j.bbox.x1)) - q0) / @as(F64, @splat(j.gx)) + h64, o64));
+                                const cy = @max(z64, @min(@min(q1 - @as(F64, @splat(j.bbox.y0)), @as(F64, @splat(j.bbox.y1)) - q1) / @as(F64, @splat(j.gy)) + h64, o64));
+                                break :blk c3 * @as(F32, @floatCast(cx * cy));
+                            };
                             // to8 por canal: clamp(v*255 + 0.5, 0, 255) y truncar
                             const r8: F32 = @floor(@max(z32, @min((@as(F32, @splat(j.bc[0])) * (one - a) + c0 * a) * k255 + h32, k255)));
                             const g8: F32 = @floor(@max(z32, @min((@as(F32, @splat(j.bc[1])) * (one - a) + c1 * a) * k255 + h32, k255)));
@@ -13793,11 +13893,15 @@ pub const Ctx = struct {
                     }
                     for (ib..n) |i| {
                         const xx = x + @as(i32, @intCast(i));
-                        // cobertura de la caja: distancia (en píxeles) del centro a cada borde
+                        // cobertura de la caja: puntual en center_mode o distancia del centro a cada borde
                         const q = j.inv.apply(@as(f64, @floatFromInt(xx)) + 0.5, py);
-                        const cx = std.math.clamp(@min(q[0] - j.bbox.x0, j.bbox.x1 - q[0]) / j.gx + 0.5, 0, 1);
-                        const cy = std.math.clamp(@min(q[1] - j.bbox.y0, j.bbox.y1 - q[1]) / j.gy + 0.5, 0, 1);
-                        const a = buf[i][3] * @as(f32, @floatCast(cx * cy));
+                        const a: f32 = if (j.center)
+                            (if (q[0] >= j.bbox.x0 and q[0] <= j.bbox.x1 and q[1] >= j.bbox.y0 and q[1] <= j.bbox.y1) buf[i][3] else 0)
+                        else blk: {
+                            const cx = std.math.clamp(@min(q[0] - j.bbox.x0, j.bbox.x1 - q[0]) / j.gx + 0.5, 0, 1);
+                            const cy = std.math.clamp(@min(q[1] - j.bbox.y0, j.bbox.y1 - q[1]) / j.gy + 0.5, 0, 1);
+                            break :blk buf[i][3] * @as(f32, @floatCast(cx * cy));
+                        };
                         const rgb = [3]u8{
                             to8(j.bc[0] * (1 - a) + buf[i][0] * a),
                             to8(j.bc[1] * (1 - a) + buf[i][1] * a),
@@ -13809,7 +13913,7 @@ pub const Ctx = struct {
                 }
             }
         };
-        const job = Job{ .inst = &inst, .mask = mask, .reg = reg, .inv = inv, .bbox = bbox, .gx = gx, .gy = gy, .bc = bc, .tr = tr };
+        const job = Job{ .inst = &inst, .mask = mask, .reg = reg, .inv = inv, .bbox = bbox, .gx = gx, .gy = gy, .bc = bc, .tr = tr, .center = center };
         if (reg.area() >= 16384 and parallel.threadCount() > 1) {
             const BH: usize = 8;
             const BandJob = struct {

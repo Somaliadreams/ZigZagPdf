@@ -142,6 +142,9 @@ const T3Info = struct {
     is_d1: bool = false,
     cache_ok: bool = false,
     d1_box: ?Rect = null,
+    has_d: bool = false,
+    wx: f64 = 0,
+    wy: f64 = 0,
 };
 
 const Kind = enum { simple, type0, type3 };
@@ -988,7 +991,8 @@ pub const Font = struct {
                 if (x1 > x0 and y1 > y0) f.t3_bbox = .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1 };
             }
         }
-        f.loadWidths(r, d, m[0] * 1000);
+        // En Type 3 las anchuras de /Widths están en espacio de glifo; las transforma FontMatrix completa.
+        f.loadWidths(r, d, 1.0);
         f.t3_procs = doc.getDictKey(d, "CharProcs").getDict() orelse .{};
         f.t3_res = doc.getDictKey(d, "Resources").getDict();
         const empty = [_]?[]const u8{null} ** 256;
@@ -1186,6 +1190,10 @@ pub const Font = struct {
                 return f.dw;
             }
             return f.wmap.get(cid) orelse f.dw;
+        }
+        if (f.kind == .type3) {
+            const raw_w = if (code < 256 and f.has_width[code]) f.widths[code] else f.missing_width;
+            return raw_w * f.t3_matrix.a * 1000.0;
         }
         if (code < 256 and f.has_width[code]) return f.widths[code];
         return f.missing_width;
@@ -1597,7 +1605,29 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
         }
         // avance
         const single_space = cl[1] == 1 and code == 32;
-        if (vg) |g| {
+        if (f.kind == .type3) {
+            // ISO 32000-1 §9.6.5: en Type 3 el desplazamiento viene de /Widths (o de d0/d1 si no hay /Widths)
+            // en espacio de glifo y se transforma por la FontMatrix completa (a, b, c, d).
+            const t3_inf = type3Info(f, c.r, code);
+            var gx: f64 = f.missing_width;
+            var gy: f64 = 0;
+            if (code < 256 and f.has_width[code]) {
+                gx = f.widths[code];
+                if (t3_inf) |inf| if (inf.has_d) {
+                    gy = inf.wy;
+                };
+            } else if (t3_inf) |inf| {
+                if (inf.has_d) {
+                    gx = inf.wx;
+                    gy = inf.wy;
+                }
+            }
+            const adv = f.t3_matrix.applyVec(gx, gy);
+            const tx = (adv[0] * gs.fsize + gs.tc + (if (single_space) gs.tw else 0)) * gs.th;
+            const ty = adv[1] * gs.fsize;
+            c.t.tm.e += tx * c.t.tm.a + ty * c.t.tm.c;
+            c.t.tm.f += tx * c.t.tm.b + ty * c.t.tm.d;
+        } else if (vg) |g| {
             c.t.tm = tm0;
             const ty = g.w1 / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0);
             c.t.tm.e += ty * c.t.tm.c;
@@ -2350,6 +2380,18 @@ fn type3Content(f: *Font, a: Allocator, code: u32, data: []const u8) T3Info {
     return info;
 }
 
+fn type3Info(f: *Font, r: *interp.Renderer, code: u32) ?T3Info {
+    if (code >= 256) return null;
+    if (f.t3_cache.get(code)) |s| return s;
+    const name = f.t3_names[code] orelse return null;
+    const po = r.doc.resolve(f.t3_procs.get(name) orelse return null);
+    const s = switch (po) {
+        .stream => |st| st,
+        else => return null,
+    };
+    return type3Content(f, r.arena(), code, r.getContent(s));
+}
+
 fn dropColors(a: Allocator, data: []const u8) ![]const u8 {
     return (try dropColorsInfo(a, data)).content;
 }
@@ -2362,6 +2404,9 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
     var d1 = false;
     var cache_ok = true;
     var d1_box: ?Rect = null;
+    var has_d = false;
+    var d_wx: f64 = 0;
+    var d_wy: f64 = 0;
     var nums: [6]f64 = .{ 0, 0, 0, 0, 0, 0 };
     var nnums: usize = 0;
     while (true) {
@@ -2394,9 +2439,19 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
                 if (!d1) {
                     if (eq(u8, kw, "d1")) {
                         d1 = true;
-                        if (nnums == 6 and nums[4] > nums[2] and nums[5] > nums[3]) {
-                            d1_box = .{ .x0 = nums[2], .y0 = nums[3], .x1 = nums[4], .y1 = nums[5] };
+                        if (nnums == 6) {
+                            has_d = true;
+                            d_wx = nums[0];
+                            d_wy = nums[1];
+                            if (nums[4] > nums[2] and nums[5] > nums[3]) {
+                                d1_box = .{ .x0 = nums[2], .y0 = nums[3], .x1 = nums[4], .y1 = nums[5] };
+                            }
                         }
+                    } else if (eq(u8, kw, "d0")) {
+                        if (nnums >= 2) {
+                            return .{ .content = data, .has_d = true, .wx = nums[nnums - 2], .wy = nums[nnums - 1] };
+                        }
+                        return .{ .content = data };
                     } else if (!eq(u8, kw, "q")) return .{ .content = data };
                     nnums = 0;
                 } else if (eq(u8, kw, "BI")) {
@@ -2446,9 +2501,9 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
             else => {},
         }
     }
-    if (done == 0) return .{ .content = data, .is_d1 = d1, .cache_ok = d1 and cache_ok, .d1_box = d1_box };
+    if (done == 0) return .{ .content = data, .is_d1 = d1, .cache_ok = d1 and cache_ok, .d1_box = d1_box, .has_d = has_d, .wx = d_wx, .wy = d_wy };
     try out.appendSlice(a, data[done..]);
-    return .{ .content = out.items, .is_d1 = d1, .cache_ok = d1 and cache_ok, .d1_box = d1_box };
+    return .{ .content = out.items, .is_d1 = d1, .cache_ok = d1 and cache_ok, .d1_box = d1_box, .has_d = has_d, .wx = d_wx, .wy = d_wy };
 }
 
 test "cjkSystemFont: no confunde fuentes latinas con Gothic o Kai" {
@@ -2467,6 +2522,14 @@ test "Type 3: tras d1 no cuentan los colores" {
     try std.testing.expectEqualStrings("9 0 1 2 3 4 d1\n\n [] 0 d\n\n1 2 m f BI 1 g", s);
     const c = "9 0 d0 1 g f";
     try std.testing.expectEqual(c.ptr, (try dropColors(a, c)).ptr);
+    const info0 = try dropColorsInfo(a, "500 120 d0 1 g f");
+    try std.testing.expect(info0.has_d);
+    try std.testing.expectEqual(@as(f64, 500), info0.wx);
+    try std.testing.expectEqual(@as(f64, 120), info0.wy);
+    const info1 = try dropColorsInfo(a, "600 50 0 0 600 700 d1 0 0 100 100 re f");
+    try std.testing.expect(info1.has_d);
+    try std.testing.expectEqual(@as(f64, 600), info1.wx);
+    try std.testing.expectEqual(@as(f64, 50), info1.wy);
 }
 
 fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {

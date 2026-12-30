@@ -116,20 +116,21 @@ pub const Mask = struct {
     pub fn init(gpa: std.mem.Allocator, r: IRect, outside: u8) !*Mask {
         const m = try gpa.create(Mask);
         const d = try gpa.alloc(u8, r.area());
-        if (!heap.freshZero(gpa, d.len)) {
+        if (outside != 0 or !heap.freshZero(gpa, d.len)) {
             if (d.len >= (1 << 18) and parallel.threadCount() > 1) {
                 const CH: usize = 1 << 18;
                 const Job = struct {
                     buf: []u8,
+                    val: u8,
                     fn run(j: *const @This(), ci: usize) void {
                         const a = ci * CH;
                         const b = @min(j.buf.len, a + CH);
-                        @memset(j.buf[a..b], 0);
+                        @memset(j.buf[a..b], j.val);
                     }
                 };
-                const job = Job{ .buf = d };
+                const job = Job{ .buf = d, .val = outside };
                 parallel.forEach((d.len + CH - 1) / CH, &job, Job.run);
-            } else @memset(d, 0);
+            } else @memset(d, outside);
         }
         m.* = .{ .r = r, .data = d, .outside = outside };
         return m;
@@ -1161,4 +1162,13 @@ test "FillSink.spanFull con clip_rect coincide byte a byte con span" {
         }
         try std.testing.expectEqualSlices(u8, pb.data, pa.data);
     }
+}
+
+test "Mask.init rellena data con outside cuando outside != 0" {
+    const gpa = std.testing.allocator;
+    const m = try Mask.init(gpa, .{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 8 }, 192);
+    defer m.deinit(gpa);
+    for (m.data) |v| try std.testing.expectEqual(@as(u8, 192), v);
+    try std.testing.expectEqual(@as(u8, 192), m.at(3, 3));
+    try std.testing.expectEqual(@as(u8, 192), m.at(-1, -1));
 }
