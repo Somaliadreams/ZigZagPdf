@@ -168,6 +168,8 @@ pub const GState = struct {
     CA: f64 = 1,
     /// /AIS: ca y la máscara suave son forma, no opacidad (solo importa en grupos de knockout)
     ais: bool = false,
+    /// /TK: knockout de texto (ISO 32000-1 §9.3.8; valor inicial true)
+    tk: bool = true,
     blend: Blend = .normal,
     smask: ?*Clip = null,
     /// máscara suave aún sin dibujar: se dibuja solo donde se pinta (véase Ctx.smaskFor)
@@ -6041,6 +6043,27 @@ pub const Ctx = struct {
     def_cmyk: ?*const CS = null,
     /// el contenido es de un grupo de transparencia con /K true (knockout.zig)
     ko: ?*knockout.Ko = null,
+    /// dentro de un objeto de texto BT..ET
+    in_text: bool = false,
+    /// grupo de knockout implícito de objeto de texto (/TK true con transparencia o mezcla, §9.3.8)
+    text_ko: ?TextKo = null,
+
+    const TextKo = struct {
+        dst: *Pixmap,
+        pix: Pixmap,
+        slot: Renderer.GroupBuf,
+        dev: IRect,
+        ca: f64,
+        CA: f64,
+        blend: Blend,
+        tr: u8,
+        smask: ?*Clip,
+        smask_pend: ?SmaskPend,
+        clip: ?*Clip,
+        clip_pend: ?*ClipPend,
+        clip_rect: ?Rect,
+        cvx: ?*const Cvx,
+    };
 
     pub inline fn ocHidden(c: *const Ctx) bool {
         return c.oc_hide_at != 0;
@@ -6082,6 +6105,7 @@ pub const Ctx = struct {
 
     /// Libera todo lo que retiene el contexto.
     pub fn finish(c: *Ctx) void {
+        c.dropTextKo();
         c.onionEnd() catch {};
         c.dropTextClip();
         c.q_overflow = 0;
@@ -6091,12 +6115,88 @@ pub const Ctx = struct {
         c.scratch.deinit();
     }
 
+    fn dropTextKo(c: *Ctx) void {
+        if (c.text_ko) |*tk| {
+            c.dst = tk.dst;
+            c.gs.ca = tk.ca;
+            c.gs.CA = tk.CA;
+            c.gs.blend = tk.blend;
+            c.gs.smask = tk.smask;
+            c.gs.smask_pend = tk.smask_pend;
+            c.gs.clip = tk.clip;
+            c.gs.clip_pend = tk.clip_pend;
+            c.gs.clip_rect = tk.clip_rect;
+            c.gs.cvx = tk.cvx;
+            c.r.returnGroupPix(&tk.pix, tk.slot);
+            c.text_ko = null;
+        }
+    }
+
+    noinline fn beginTextKo(c: *Ctx, dev: IRect) !void {
+        try c.preDirect();
+        c.flushSplats();
+        c.recBad();
+        const gp = try c.r.borrowGroupPix(dev);
+        c.text_ko = .{
+            .dst = c.dst,
+            .pix = gp.pix,
+            .slot = gp.slot,
+            .dev = dev,
+            .ca = c.gs.ca,
+            .CA = c.gs.CA,
+            .blend = c.gs.blend,
+            .tr = c.gs.tr,
+            .smask = c.gs.smask,
+            .smask_pend = c.gs.smask_pend,
+            .clip = c.gs.clip,
+            .clip_pend = c.gs.clip_pend,
+            .clip_rect = c.gs.clip_rect,
+            .cvx = c.gs.cvx,
+        };
+        c.dst = &c.text_ko.?.pix;
+        c.gs.ca = 1;
+        c.gs.CA = 1;
+        c.gs.blend = .normal;
+        c.gs.smask = null;
+        c.gs.smask_pend = null;
+        c.gs.clip = null;
+        c.gs.clip_pend = null;
+        c.gs.clip_rect = null;
+        c.gs.cvx = null;
+    }
+
+    noinline fn flushTextKo(c: *Ctx) void {
+        if (c.text_ko == null) return;
+        c.flushSplats();
+        var tk = c.text_ko.?;
+        c.text_ko = null;
+        c.dst = tk.dst;
+        c.gs.ca = tk.ca;
+        c.gs.CA = tk.CA;
+        c.gs.blend = tk.blend;
+        c.gs.smask = tk.smask;
+        c.gs.smask_pend = tk.smask_pend;
+        c.gs.clip = tk.clip;
+        c.gs.clip_pend = tk.clip_pend;
+        c.gs.clip_rect = tk.clip_rect;
+        c.gs.cvx = tk.cvx;
+        const alpha = if (tk.tr == 1 or tk.tr == 5) tk.CA else tk.ca;
+        c.r.canvasReady(c.dst);
+        c.compositeTexture(&tk.pix, Matrix{}, tk.dev, alpha);
+        c.r.returnGroupPix(&tk.pix, tk.slot);
+    }
+
     fn dropTextClip(c: *Ctx) void {
         if (c.text_clip) |*e| e.deinit(c.r.gpa);
         c.text_clip = null;
     }
 
     inline fn beginText(c: *Ctx) void {
+        if (c.text_ko != null) {
+            @branchHint(.unlikely);
+            c.flushTextKo();
+        }
+        c.in_text = true;
         c.t = .{};
         if (c.text_clip != null) {
             @branchHint(.unlikely);
@@ -6105,6 +6205,11 @@ pub const Ctx = struct {
     }
 
     inline fn endText(c: *Ctx) !void {
+        c.in_text = false;
+        if (c.text_ko != null) {
+            @branchHint(.unlikely);
+            c.flushTextKo();
+        }
         if (c.text_clip != null) {
             @branchHint(.unlikely);
             try c.applyTextClip();
@@ -7243,6 +7348,10 @@ pub const Ctx = struct {
             K("m"), K("l"), K("c"), K("v"), K("y"), K("h"), K("re"), K("q"), K("Q"), K("cm"), K("w"), K("J"), K("j"), K("M"), K("d"), K("ri"), K("i"), K("gs"), K("W"), K("W*"), K("n"), K("f"), K("F"), K("f*"), K("S"), K("s"), K("B"), K("B*"), K("b"), K("b*"), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k"), K("BT"), K("ET"), K("Tc"), K("Tw"), K("Tz"), K("TL"), K("Ts"), K("Tr"), K("Tf"), K("Td"), K("TD"), K("Tm"), K("T*"), K("d0"), K("d1"), K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX") => {},
             else => r.canvasReady(c.dst),
         };
+        if (c.text_ko != null) switch (k) {
+            K("Tc"), K("Tw"), K("Tz"), K("TL"), K("Ts"), K("Tf"), K("Td"), K("TD"), K("Tm"), K("T*"), K("Tj"), K("TJ"), K("'"), K("\""), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k"), K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX") => {},
+            else => c.flushTextKo(),
+        };
         if (r.defer_dst != null) switch (k) {
             K("Do"), K("sh"), K("Tj"), K("TJ"), K("'"), K("\""), K("ID"), K("EI") => try c.preDirect(),
             else => {},
@@ -7442,6 +7551,7 @@ pub const Ctx = struct {
     fn applyExtGState(c: *Ctx, d: Dict) !void {
         const doc = c.r.doc;
         if (doc.getDictKey(d, "AIS").getBool()) |b| c.gs.ais = b;
+        if (doc.getDictKey(d, "TK").getBool()) |b| c.gs.tk = b;
         const no_opacity = c.r.shape_only and !c.gs.ais;
         for (d.entries) |e| {
             const v = doc.resolve(e.val);
@@ -13742,6 +13852,18 @@ pub const Ctx = struct {
             defer c.gs.tr = old;
             try text.show(c, f, s);
             return;
+        }
+        if (c.text_ko != null and f.kind == .type3) c.flushTextKo();
+        if (c.in_text and c.text_ko == null and c.gs.tk and c.ko == null and
+            !c.r.shape_only and !c.r.alpha_only and c.r.ss == 1 and !c.r.avg_all and
+            f.kind != .type3)
+        {
+            const fill_ko = (c.gs.tr == 0 or c.gs.tr == 4) and (c.gs.ca < 1.0 or c.gs.blend != .normal or c.hasSmask());
+            const stroke_ko = (c.gs.tr == 1 or c.gs.tr == 5) and (c.gs.CA < 1.0 or c.gs.blend != .normal or c.hasSmask());
+            if (fill_ko or stroke_ko) {
+                const dev = c.gs.clip_box.intersect(c.dst.r);
+                if (!dev.isEmpty() and dev.area() <= (4 << 20)) try c.beginTextKo(dev);
+            }
         }
         try text.show(c, f, s);
     }

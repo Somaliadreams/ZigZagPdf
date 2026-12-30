@@ -164,6 +164,7 @@ pub const Font = struct {
     wmap: std.AutoHashMapUnmanaged(u32, f64) = .empty,
     code_ranges: []CodeRange = &.{},
     cid_ranges: []CidRange = &.{},
+    notdef_ranges: []CidRange = &.{},
     code_sorted: bool = false,
     cid_sorted: bool = false,
     identity: bool = true,
@@ -718,6 +719,8 @@ pub const Font = struct {
         defer codes.deinit(gpa);
         var cids: std.ArrayList(OrdCid) = .empty;
         defer cids.deinit(gpa);
+        var notdefs: std.ArrayList(CidRange) = .empty;
+        defer notdefs.deinit(gpa);
         const alloc = r.arena();
 
         // Recoger cadena de herencia /UseCMap (padre -> hijo) para que el hijo prevalezca sobre el padre.
@@ -766,7 +769,7 @@ pub const Font = struct {
             defer r.gpa.free(data);
             if (vmetrics.explicitWMode(r.doc, cs.dict, data)) |wm| f.vertical = wm;
             var lex = syn.Lexer.init(data);
-            var mode: u8 = 0; // 1 codespace, 2 cidrange, 3 cidchar
+            var mode: u8 = 0; // 1 codespace, 2 cidrange, 3 cidchar, 4 notdefrange, 5 notdefchar
             var vals: [3]syn.Tok = undefined;
             var nv: usize = 0;
             while (true) {
@@ -774,14 +777,25 @@ pub const Font = struct {
                 switch (t) {
                     .eof => break,
                     .keyword => |kw| {
-                        if (std.mem.eql(u8, kw, "begincodespacerange")) mode = 1 else if (std.mem.eql(u8, kw, "begincidrange")) mode = 2 else if (std.mem.eql(u8, kw, "begincidchar")) mode = 3 else if (std.mem.startsWith(u8, kw, "end")) mode = 0;
+                        if (std.mem.eql(u8, kw, "begincodespacerange"))
+                            mode = 1
+                        else if (std.mem.eql(u8, kw, "begincidrange"))
+                            mode = 2
+                        else if (std.mem.eql(u8, kw, "begincidchar"))
+                            mode = 3
+                        else if (std.mem.eql(u8, kw, "beginnotdefrange"))
+                            mode = 4
+                        else if (std.mem.eql(u8, kw, "beginnotdefchar"))
+                            mode = 5
+                        else if (std.mem.startsWith(u8, kw, "end"))
+                            mode = 0;
                         nv = 0;
                     },
                     .hex_string, .int => {
                         if (mode == 0) continue;
                         vals[nv] = t;
                         nv += 1;
-                        const need: usize = if (mode == 1 or mode == 3) 2 else 3;
+                        const need: usize = if (mode == 1 or mode == 3 or mode == 5) 2 else 3;
                         if (nv == need) {
                             nv = 0;
                             switch (mode) {
@@ -808,6 +822,29 @@ pub const Font = struct {
                                         try cids.append(gpa, .{
                                             .cr = .{ .lo = a, .hi = a, .cid = intVal(vals[1]), .len = @min(codeLen(vals[0]), 4) },
                                             .ord = @intCast(cids.items.len),
+                                        });
+                                    }
+                                },
+                                4 => {
+                                    if (notdefs.items.len < MAX_CID_RANGES) {
+                                        const lo = hexVal(vals[0])[0];
+                                        const hi = hexVal(vals[1])[0];
+                                        if (lo <= hi) try notdefs.append(gpa, .{
+                                            .lo = lo,
+                                            .hi = hi,
+                                            .cid = intVal(vals[2]),
+                                            .len = @min(codeLen(vals[0]), 4),
+                                        });
+                                    }
+                                },
+                                5 => {
+                                    if (notdefs.items.len < MAX_CID_RANGES) {
+                                        const a = hexVal(vals[0])[0];
+                                        try notdefs.append(gpa, .{
+                                            .lo = a,
+                                            .hi = a,
+                                            .cid = intVal(vals[1]),
+                                            .len = @min(codeLen(vals[0]), 4),
                                         });
                                     }
                                 },
@@ -872,7 +909,8 @@ pub const Font = struct {
         } else {
             f.cid_ranges = &.{};
         }
-        f.identity = f.cid_ranges.len == 0 and f.predefined == null;
+        f.notdef_ranges = if (notdefs.items.len > 0) try alloc.dupe(CidRange, notdefs.items) else &.{};
+        f.identity = f.cid_ranges.len == 0 and f.notdef_ranges.len == 0 and f.predefined == null;
     }
 
     fn hexVal(t: syn.Tok) [2]u32 {
@@ -1033,7 +1071,22 @@ pub const Font = struct {
                 }
             }
         }
-        // 4. Fallback Identity si el CMap embebido heredó de /Identity-H o /Identity-V.
+        // 4. Rangos notdef del CMap (ISO 32000-1 §9.7.6.2): mapean a un CID fijo (sin incrementar).
+        if (f.notdef_ranges.len > 0) {
+            var ni: usize = f.notdef_ranges.len;
+            while (ni > 0) {
+                ni -= 1;
+                const nr = f.notdef_ranges[ni];
+                if (code >= nr.lo and code <= nr.hi and (nr.len == len or nr.len == 0)) return nr.cid;
+            }
+            ni = f.notdef_ranges.len;
+            while (ni > 0) {
+                ni -= 1;
+                const nr = f.notdef_ranges[ni];
+                if (code >= nr.lo and code <= nr.hi) return nr.cid;
+            }
+        }
+        // 5. Fallback Identity si el CMap embebido heredó de /Identity-H o /Identity-V.
         if (f.identity_fallback) return code;
         return 0;
     }
@@ -1043,6 +1096,8 @@ pub const Font = struct {
         if (f.kind == .type0) {
             if (f.predefined != null) {
                 if (f.wmap.get(cid)) |w| return w;
+                // ISO 32000-1 §9.7.4.3: en CIDFont incrustada con CMap predefinido el ancho es /W o /DW.
+                if (!f.substitute) return f.dw;
             }
             if (f.uni_direct) {
                 const u = decodeUtf16Code(code);
@@ -1067,7 +1122,7 @@ pub const Font = struct {
                     if (f.wmap.get(code - 31)) |w| return w;
                     return 500;
                 }
-                if ((code >= 0xA1 and code <= 0xDF) or (code >> 8) == 0x8E) return 500;
+                if ((code >= 0xA1 and code <= 0xDF) or (f.cjk_enc == .euc_jp and (code >> 8) == 0x8E)) return 500;
                 return f.dw;
             }
             if (f.cjk_enc == .gbk) {
