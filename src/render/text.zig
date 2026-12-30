@@ -167,6 +167,7 @@ pub const Font = struct {
     notdef_ranges: []CidRange = &.{},
     code_sorted: bool = false,
     cid_sorted: bool = false,
+    notdef_sorted: bool = false,
     identity: bool = true,
     /// `/UseCMap /Identity-H` o `/Identity-V` combinado con sobreescrituras parciales.
     identity_fallback: bool = false,
@@ -719,7 +720,7 @@ pub const Font = struct {
         defer codes.deinit(gpa);
         var cids: std.ArrayList(OrdCid) = .empty;
         defer cids.deinit(gpa);
-        var notdefs: std.ArrayList(CidRange) = .empty;
+        var notdefs: std.ArrayList(OrdCid) = .empty;
         defer notdefs.deinit(gpa);
         const alloc = r.arena();
 
@@ -830,10 +831,8 @@ pub const Font = struct {
                                         const lo = hexVal(vals[0])[0];
                                         const hi = hexVal(vals[1])[0];
                                         if (lo <= hi) try notdefs.append(gpa, .{
-                                            .lo = lo,
-                                            .hi = hi,
-                                            .cid = intVal(vals[2]),
-                                            .len = @min(codeLen(vals[0]), 4),
+                                            .cr = .{ .lo = lo, .hi = hi, .cid = intVal(vals[2]), .len = @min(codeLen(vals[0]), 4) },
+                                            .ord = @intCast(notdefs.items.len),
                                         });
                                     }
                                 },
@@ -841,10 +840,8 @@ pub const Font = struct {
                                     if (notdefs.items.len < MAX_CID_RANGES) {
                                         const a = hexVal(vals[0])[0];
                                         try notdefs.append(gpa, .{
-                                            .lo = a,
-                                            .hi = a,
-                                            .cid = intVal(vals[1]),
-                                            .len = @min(codeLen(vals[0]), 4),
+                                            .cr = .{ .lo = a, .hi = a, .cid = intVal(vals[1]), .len = @min(codeLen(vals[0]), 4) },
+                                            .ord = @intCast(notdefs.items.len),
                                         });
                                     }
                                 },
@@ -909,7 +906,35 @@ pub const Font = struct {
         } else {
             f.cid_ranges = &.{};
         }
-        f.notdef_ranges = if (notdefs.items.len > 0) try alloc.dupe(CidRange, notdefs.items) else &.{};
+        if (notdefs.items.len > 64) {
+            std.mem.sort(OrdCid, notdefs.items, {}, struct {
+                fn lt(_: void, a: OrdCid, b: OrdCid) bool {
+                    if (a.cr.len != b.cr.len) return a.cr.len < b.cr.len;
+                    if (a.cr.lo != b.cr.lo) return a.cr.lo < b.cr.lo;
+                    return a.ord > b.ord; // el hijo (ord mayor) prevalece sobre el padre
+                }
+            }.lt);
+            var out_n: usize = 0;
+            for (notdefs.items) |oc| {
+                var cr = oc.cr;
+                if (out_n > 0 and notdefs.items[out_n - 1].cr.len == cr.len and cr.lo <= notdefs.items[out_n - 1].cr.hi) {
+                    const prev_hi = notdefs.items[out_n - 1].cr.hi;
+                    if (cr.hi <= prev_hi) continue;
+                    cr.lo = prev_hi + 1;
+                }
+                notdefs.items[out_n] = .{ .cr = cr, .ord = oc.ord };
+                out_n += 1;
+            }
+            notdefs.items.len = out_n;
+            f.notdef_sorted = true;
+        }
+        if (notdefs.items.len > 0) {
+            const ndst = try alloc.alloc(CidRange, notdefs.items.len);
+            for (notdefs.items, ndst) |oc, *d| d.* = oc.cr;
+            f.notdef_ranges = ndst;
+        } else {
+            f.notdef_ranges = &.{};
+        }
         f.identity = f.cid_ranges.len == 0 and f.notdef_ranges.len == 0 and f.predefined == null;
     }
 
@@ -1000,6 +1025,21 @@ pub const Font = struct {
         return null;
     }
 
+    fn matchNotdefRange(ranges: []const CidRange, len: u8, code: u32) ?u32 {
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const r = ranges[mid];
+            if (r.len < len or (r.len == len and r.lo <= code)) lo = mid + 1 else hi = mid;
+        }
+        if (lo > 0) {
+            const r = ranges[lo - 1];
+            if (r.len == len and code >= r.lo and code <= r.hi) return r.cid;
+        }
+        return null;
+    }
+
     /// Siguiente código de la cadena: {código, longitud en bytes}.
     pub fn nextCode(f: *const Font, s: []const u8, i: usize) [2]u32 {
         if (f.kind != .type0) return .{ s[i], 1 };
@@ -1073,17 +1113,29 @@ pub const Font = struct {
         }
         // 4. Rangos notdef del CMap (ISO 32000-1 §9.7.6.2): mapean a un CID fijo (sin incrementar).
         if (f.notdef_ranges.len > 0) {
-            var ni: usize = f.notdef_ranges.len;
-            while (ni > 0) {
-                ni -= 1;
-                const nr = f.notdef_ranges[ni];
-                if (code >= nr.lo and code <= nr.hi and (nr.len == len or nr.len == 0)) return nr.cid;
-            }
-            ni = f.notdef_ranges.len;
-            while (ni > 0) {
-                ni -= 1;
-                const nr = f.notdef_ranges[ni];
-                if (code >= nr.lo and code <= nr.hi) return nr.cid;
+            if (f.notdef_sorted) {
+                const l8: u8 = @intCast(@min(len, 255));
+                if (matchNotdefRange(f.notdef_ranges, l8, code)) |cid| return cid;
+                if (l8 != 0) {
+                    if (matchNotdefRange(f.notdef_ranges, 0, code)) |cid| return cid;
+                }
+                for ([_]u8{ 1, 2, 3, 4 }) |fl| {
+                    if (fl == l8) continue;
+                    if (matchNotdefRange(f.notdef_ranges, fl, code)) |cid| return cid;
+                }
+            } else {
+                var ni: usize = f.notdef_ranges.len;
+                while (ni > 0) {
+                    ni -= 1;
+                    const nr = f.notdef_ranges[ni];
+                    if (code >= nr.lo and code <= nr.hi and (nr.len == len or nr.len == 0)) return nr.cid;
+                }
+                ni = f.notdef_ranges.len;
+                while (ni > 0) {
+                    ni -= 1;
+                    const nr = f.notdef_ranges[ni];
+                    if (code >= nr.lo and code <= nr.hi) return nr.cid;
+                }
             }
         }
         // 5. Fallback Identity si el CMap embebido heredó de /Identity-H o /Identity-V.

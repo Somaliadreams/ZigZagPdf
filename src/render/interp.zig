@@ -6117,6 +6117,7 @@ pub const Ctx = struct {
 
     fn dropTextKo(c: *Ctx) void {
         if (c.text_ko) |*tk| {
+            c.flushSplats();
             c.dst = tk.dst;
             c.gs.ca = tk.ca;
             c.gs.CA = tk.CA;
@@ -6133,10 +6134,14 @@ pub const Ctx = struct {
     }
 
     noinline fn beginTextKo(c: *Ctx, dev: IRect) !void {
+        if (c.r.group_pix_left == 0 or c.r.group_px_budget == 0) return;
+        try c.onionEnd();
         try c.preDirect();
         c.flushSplats();
         c.recBad();
         const gp = try c.r.borrowGroupPix(dev);
+        c.r.group_pix_left -= 1;
+        c.r.group_px_budget -|= @max(dev.area() / 16, 1024);
         c.text_ko = .{
             .dst = c.dst,
             .pix = gp.pix,
