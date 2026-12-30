@@ -167,6 +167,8 @@ pub const Font = struct {
     code_sorted: bool = false,
     cid_sorted: bool = false,
     identity: bool = true,
+    /// `/UseCMap /Identity-H` o `/Identity-V` combinado con sobreescrituras parciales.
+    identity_fallback: bool = false,
     /// CMap predefinido (ISO 32000-1 Tabla 118) usado directamente en /Encoding o heredado vía /UseCMap.
     predefined: ?*const predefined_cmap.CMap = null,
     cid_to_gid: ?[]const u8 = null,
@@ -508,7 +510,7 @@ pub const Font = struct {
         if (desc.len == 0) return;
         const cd = doc.resolve(desc[0]).getDict() orelse return;
         const ord = if (doc.getDictKey(cd, "CIDSystemInfo").getDict()) |csi| doc.getDictKey(csi, "Ordering").getString() orelse "" else "";
-        f.cjk_enc = cjk_cmap.detect(enc_name, ord, f.identity and !f.uni_direct and enc_name.len > 0);
+        f.cjk_enc = cjk_cmap.detect(enc_name, ord, (f.identity or f.predefined != null) and !f.uni_direct and enc_name.len > 0);
         f.dw = doc.getNum(cd, "DW", 1000);
         if (f.vertical) f.vm = vmetrics.VMetrics.load(r.arena(), doc, cd);
         if (doc.getDictKey(cd, "W").getArray()) |w| {
@@ -609,6 +611,18 @@ pub const Font = struct {
         return false;
     }
 
+    inline fn decodeUtf16Code(code: u32) u32 {
+        if (code >= 0xD8000000) {
+            const hi = (code >> 16) & 0xFFFF;
+            const lo = code & 0xFFFF;
+            if (hi >= 0xD800 and hi <= 0xDBFF and lo >= 0xDC00 and lo <= 0xDFFF) {
+                return 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+            }
+            return 0;
+        }
+        return code;
+    }
+
     fn substituteGid(f: *const Font, code: u32, cid: u32) u32 {
         const tt = &(f.tt orelse return 0);
         var u: u32 = 0;
@@ -622,17 +636,9 @@ pub const Font = struct {
         }
         if (u == 0) {
             if (f.uni_direct) {
-                if (code >= 0xD8000000) {
-                    const hi = (code >> 16) & 0xFFFF;
-                    const lo = code & 0xFFFF;
-                    if (hi >= 0xD800 and hi <= 0xDBFF and lo >= 0xDC00 and lo <= 0xDFFF) {
-                        u = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
-                    }
-                } else {
-                    u = code;
-                }
+                u = decodeUtf16Code(code);
             } else if (f.cjk_enc != .none) {
-                u = cjk_cmap.toUnicode(f.cjk_enc, code);
+                u = cjk_cmap.toUnicode(f.cjk_enc, if (f.cjk_enc == .aj1_cid) cid else code);
             } else if (f.uni == null or f.uni.?.isEmpty()) {
                 // orden estándar de Macintosh (tabla post 1.0 de OpenType): 3 es el espacio
                 if (cid >= 3 and cid <= 97) {
@@ -683,6 +689,7 @@ pub const Font = struct {
                 if (ur.getName()) |unm| {
                     if (std.mem.eql(u8, unm, "Identity-H") or std.mem.eql(u8, unm, "Identity-V")) {
                         f.identity = true;
+                        f.identity_fallback = true;
                         f.vertical = std.mem.endsWith(u8, unm, "-V");
                     } else {
                         if (vmetrics.verticalName(unm)) f.vertical = true;
@@ -938,6 +945,7 @@ pub const Font = struct {
 
     pub fn cidOf(f: *const Font, code: u32, len: u32) u32 {
         if (f.identity) return code;
+        // 1. Coincidencia exacta por longitud (o longitud 0) en el CMap embebido.
         if (f.cid_ranges.len > 0) {
             if (f.cid_sorted) {
                 const l8: u8 = @intCast(@min(len, 255));
@@ -945,23 +953,33 @@ pub const Font = struct {
                 if (l8 != 0) {
                     if (matchCidRange(f.cid_ranges, 0, code)) |cid| return cid;
                 }
-                for ([_]u8{ 1, 2, 3, 4 }) |fl| {
-                    if (fl == l8) continue;
-                    if (matchCidRange(f.cid_ranges, fl, code)) |cid| return cid;
-                }
             } else {
                 // <20> y <0020> son códigos distintos
                 for (f.cid_ranges) |cr| {
                     if (code >= cr.lo and code <= cr.hi and (cr.len == len or cr.len == 0)) return cr.cid +| (code - cr.lo);
                 }
+            }
+        }
+        // 2. CMap predefinido heredado vía /UseCMap (o directo).
+        if (f.predefined) |pcm| {
+            if (pcm.lookupCid(code, len)) |cid| return cid;
+        }
+        // 3. Fallback tolerante de otras longitudes en el CMap embebido.
+        if (f.cid_ranges.len > 0) {
+            if (f.cid_sorted) {
+                const l8: u8 = @intCast(@min(len, 255));
+                for ([_]u8{ 1, 2, 3, 4 }) |fl| {
+                    if (fl == l8) continue;
+                    if (matchCidRange(f.cid_ranges, fl, code)) |cid| return cid;
+                }
+            } else {
                 for (f.cid_ranges) |cr| {
                     if (code >= cr.lo and code <= cr.hi) return cr.cid +| (code - cr.lo);
                 }
             }
         }
-        if (f.predefined) |pcm| {
-            if (pcm.lookupCid(code, len)) |cid| return cid;
-        }
+        // 4. Fallback Identity si el CMap embebido heredó de /Identity-H o /Identity-V.
+        if (f.identity_fallback) return code;
         return 0;
     }
 
@@ -972,20 +990,21 @@ pub const Font = struct {
                 if (f.wmap.get(cid)) |w| return w;
             }
             if (f.uni_direct) {
+                const u = decodeUtf16Code(code);
                 // En CMap Unicode predefinido (UniJIS/GB/CNS/KS-UTF16/UCS2), /W está indexado por
                 // CID de Adobe: ASCII 0x20..0x7E corresponde a CID 1..95.
-                if (code >= 0x20 and code <= 0x7E) {
-                    if (f.wmap.get(code - 31)) |w| return w;
+                if (u >= 0x20 and u <= 0x7E) {
+                    if (f.wmap.get(u - 31)) |w| return w;
                 }
-                if (code >= 0xFF61 and code <= 0xFF9F) return 500;
+                if (u >= 0xFF61 and u <= 0xFF9F) return 500;
                 if (f.tt) |*tt| {
-                    const g = tt.glyphForUnicode(code);
+                    const g = if (u > 0) tt.glyphForUnicode(u) else 0;
                     if (g != 0) {
                         const adv = tt.advance(g);
                         if (adv > 0) return adv;
                     }
                 }
-                return if (code < 0x80) 500 else f.dw;
+                return if (u > 0 and u < 0x80) 500 else f.dw;
             }
             if (f.cjk_enc == .euc_jp or f.cjk_enc == .sjis) {
                 if (code >= 0x20 and code <= 0x7E) {
@@ -2383,4 +2402,34 @@ test "CMap /UseCMap hereda WMode vertical del padre si el hijo no declara /WMode
     const s6 = doc.resolve(.{ .ref = .{ .num = 6, .gen = 0 } }).stream;
     try f2.parseCMap(&r, s6);
     try std.testing.expect(f2.vertical);
+}
+
+test "CMap /UseCMap respeta longitudes frente a predefinido y conserva fallback Identity" {
+    const gpa = std.testing.allocator;
+    const pdf =
+        "%PDF-1.4\n" ++
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 16 16] >> endobj\n" ++
+        "4 0 obj << /Type /CMap /UseCMap /UniJIS-UTF16-H /Length 55 >> stream\n" ++
+        "begincmap\n1 begincidchar\n<20> 999\nendcidchar\nendcmap\n\nendstream endobj\n" ++
+        "5 0 obj << /Type /CMap /UseCMap /Identity-H /Length 57 >> stream\n" ++
+        "begincmap\n1 begincidchar\n<0041> 999\nendcidchar\nendcmap\n\nendstream endobj\n" ++
+        "trailer << /Root 1 0 R >>\n%%EOF\n";
+    const Doc = @import("../doc.zig").Doc;
+    const doc = try Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    var r = interp.Renderer.init(gpa, doc);
+    defer r.deinit();
+
+    var f1 = Font{ .gpa = gpa, .kind = .type0, .identity = false };
+    try f1.parseCMap(&r, doc.resolve(.{ .ref = .{ .num = 4, .gen = 0 } }).stream);
+    try std.testing.expectEqual(@as(u32, 999), f1.cidOf(0x20, 1));
+    // 2 bytes <0020> debe caer en UniJIS-UTF16-H (CID 1), no en la sobreescritura de 1 byte <20>
+    try std.testing.expectEqual(@as(u32, 1), f1.cidOf(0x20, 2));
+
+    var f2 = Font{ .gpa = gpa, .kind = .type0, .identity = false };
+    try f2.parseCMap(&r, doc.resolve(.{ .ref = .{ .num = 5, .gen = 0 } }).stream);
+    try std.testing.expectEqual(@as(u32, 999), f2.cidOf(0x41, 2));
+    try std.testing.expectEqual(@as(u32, 0x42), f2.cidOf(0x42, 2));
 }

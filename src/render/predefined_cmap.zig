@@ -219,7 +219,7 @@ fn decodeEntry(gpa: Allocator, arena: Allocator, e: DirEntry, parent: ?*const CM
     defer gpa.free(raw);
     var inf = inflate.Inflater(u8).init(BLOB[start..end]);
     const ir = try inf.run(raw, 0, null, false);
-    if (ir.o != e.raw_len) return error.InvalidData;
+    if (ir.status != .done or ir.o != e.raw_len) return error.InvalidData;
 
     var pos: usize = 0;
     if (pos + 2 > raw.len) return error.InvalidData;
@@ -309,4 +309,12 @@ test "predefined_cmap: GBK, Big5, KSC, Shift-JIS, verticales y UTF-16" {
     // Unicode UTF-16 (UniJIS-UTF16-H)
     const unijis = cache.get(gpa, arena_state.allocator(), "UniJIS-UTF16-H") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(?u32, 3284), unijis.lookupCid(0x65e5, 2)); // U+65E5 '日'
+
+    // Todos los CMaps empaquetados en predefined_cmaps.bin deben descomprimir y cargar sin errores
+    const total: usize = dirCount();
+    try std.testing.expect(total >= 80);
+    for (0..total) |idx| {
+        const cm = cache.getByIndex(gpa, arena_state.allocator(), @intCast(idx), 0) orelse return error.TestUnexpectedResult;
+        _ = cm.lookupCid(0x20, 1);
+    }
 }

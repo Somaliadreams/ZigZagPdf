@@ -199,7 +199,16 @@ fn decodeHash(info: *const Info) u64 {
 fn csKey(c: *interp.Ctx, d: Dict) usize {
     const doc = c.r.doc;
     const rd = doc.resolve(c.res.get("ColorSpace") orelse return 0).getDict() orelse return 0;
-    const n = if (d.get("ColorSpace")) |co| (doc.resolve(co).getName() orelse return 0) else "DeviceGray";
+    const n: []const u8 = if (d.get("ColorSpace")) |co| blk: {
+        const ro = doc.resolve(co);
+        if (ro.getName()) |nm| break :blk nm;
+        if (ro.getArray()) |arr| {
+            if (arr.len == 1) {
+                if (doc.resolve(arr[0]).getName()) |nm| break :blk nm;
+            }
+        }
+        return 0;
+    } else "DeviceGray";
     const key_name: []const u8 = if (std.mem.eql(u8, n, "DeviceGray"))
         "DefaultGray"
     else if (std.mem.eql(u8, n, "DeviceRGB"))
