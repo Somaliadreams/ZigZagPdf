@@ -2383,7 +2383,10 @@ pub const Renderer = struct {
             // algo necesita el lienzo de muestras: se crea ahora (páginas nuevas del sistema, ya
             // a cero; o el de una banda anterior, ya borrado) y se sigue como siempre
             r.defer_virtual = false;
-            if (dst.data.len == 0) dst.data = try @import("../heap.zig").page.alloc(u8, dst.r.area() * 4);
+            if (dst.data.len == 0) {
+                dst.data = try @import("../heap.zig").page.alloc(u8, dst.r.area() * 4);
+                if (!@import("../heap.zig").pageFreshZero()) Ctx.parallelZero(dst.data);
+            }
         }
         if (r.dfills.items.len == 0) {
             if (r.defer_lazy) {
@@ -6716,6 +6719,8 @@ pub const Ctx = struct {
     /// de `rep` repeticiones idénticas: `α_total(cov) = 1 - (1 - α * cov)^rep`.
     fn canCollapseRepeatPaint(c: *const Ctx, k: u32) bool {
         if (c.ko != null or c.pending_clip != null or c.gs.blend != .normal or c.hasSmask()) return false;
+        // Con máscara de recorte suavizada, `(1 - (1 - a*cov)^k) * clip` difiere de `1 - (1 - a*cov*clip)^k`.
+        if (c.gs.clip != null or c.gs.clip_rect != null or c.gs.clip_pend != null) return false;
         if (c.gs.cvx != null or c.r.rec != null or c.r.ss != 1 or c.r.avg_all) return false;
         if (c.dst.dither or c.dst.fdata != null or c.r.defer_dst != null or c.center_mode) return false;
         if (c.onion != null or c.r.alpha_only or c.r.shape_only) return false;
@@ -9208,7 +9213,7 @@ pub const Ctx = struct {
         while (y0 < h_all) : (y0 += hs) {
             const hh = @min(hs, h_all - y0);
             const tq0 = tnow();
-            if (y0 > 0 and big.data.len > 0) parallelZero(big.data);
+            if ((y0 > 0 or !@import("../heap.zig").pageFreshZero()) and big.data.len > 0) parallelZero(big.data);
             const tq1 = tnow();
             const oy = region.y0 + @as(i32, @intCast(y0));
             const ox = region.x0;
@@ -12729,7 +12734,7 @@ pub const Ctx = struct {
                     }
                 }
             }
-            if (min_x > max_x or min_y > max_y) {
+            if (tw == 0 or th == 0 or min_x > max_x or min_y > max_y) {
                 t.ink_empty = true;
             } else if (to_tex.invert()) |inv_tex| {
                 const ink_r = inv_tex.transformRect(.{

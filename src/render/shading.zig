@@ -420,12 +420,46 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                 off: usize,
                 n: u8,
             };
+            const BATCH_MAX: usize = 16384;
             var patches: std.ArrayList(RawPatch) = .empty;
             defer patches.deinit(tmp_gpa);
+            const flushBatch = struct {
+                fn run(gpa_t: Allocator, out_tris: *std.ArrayList(Vertex), batch: *std.ArrayList(RawPatch), batch_verts: usize) !void {
+                    if (batch_verts == 0) {
+                        batch.clearRetainingCapacity();
+                        return;
+                    }
+                    const base = out_tris.items.len;
+                    try out_tris.resize(gpa_t, base + batch_verts);
+                    const dst = out_tris.items[base..];
+                    if (batch.items.len >= 64 and parallel.threadCount() > 1) {
+                        const PatchJob = struct {
+                            patches: []const RawPatch,
+                            out: []Vertex,
+                            const STEP = 64;
+                            fn work(j: *const @This(), ci: usize) void {
+                                const a = ci * STEP;
+                                const b = @min(a + STEP, j.patches.len);
+                                for (j.patches[a..b]) |*rp| {
+                                    tessellateInto(j.out[rp.off..], &rp.g, rp.cl, rp.n);
+                                }
+                            }
+                        };
+                        const job = PatchJob{ .patches = batch.items, .out = dst };
+                        parallel.forEach((batch.items.len + PatchJob.STEP - 1) / PatchJob.STEP, &job, PatchJob.work);
+                    } else {
+                        for (batch.items) |*rp| {
+                            tessellateInto(dst[rp.off..], &rp.g, rp.cl, rp.n);
+                        }
+                    }
+                    batch.clearRetainingCapacity();
+                }
+            }.run;
             var p: [16][2]f64 = undefined;
             var cl: [4][4]f32 = undefined;
             var have = false;
             var total_verts: usize = 0;
+            var batch_verts: usize = 0;
             patches_loop: while (true) {
                 if (total_verts + 6 > MAX_PATCH_VERTS) break :patches_loop;
                 const flag = br.read(bpflag) orelse break :patches_loop;
@@ -459,33 +493,43 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                 cl = nc;
                 have = true;
                 if (preparePatch(sh.kind, sh.mesh_func, p, cl, total_verts, MAX_PATCH_VERTS)) |prep| {
-                    try patches.append(tmp_gpa, .{ .g = prep.g, .cl = cl, .off = total_verts, .n = prep.n });
-                    total_verts += @as(usize, 6) * @as(usize, prep.n) * @as(usize, prep.n);
+                    const add = @as(usize, 6) * @as(usize, prep.n) * @as(usize, prep.n);
+                    try patches.append(tmp_gpa, .{ .g = prep.g, .cl = cl, .off = batch_verts, .n = prep.n });
+                    batch_verts += add;
+                    total_verts += add;
+                    if (patches.items.len >= BATCH_MAX) {
+                        try flushBatch(tmp_gpa, &tris, &patches, batch_verts);
+                        batch_verts = 0;
+                    }
                 }
             }
             if (total_verts == 0) return &.{};
-            const out = try alloc.alloc(Vertex, total_verts);
-            if (patches.items.len >= 64 and parallel.threadCount() > 1) {
-                const PatchJob = struct {
-                    patches: []const RawPatch,
-                    out: []Vertex,
-                    const STEP = 64;
-                    fn run(j: *const @This(), ci: usize) void {
-                        const a = ci * STEP;
-                        const b = @min(a + STEP, j.patches.len);
-                        for (j.patches[a..b]) |*rp| {
-                            tessellateInto(j.out[rp.off..], &rp.g, rp.cl, rp.n);
+            // Caso frecuente (un solo lote): escribir directo en `alloc` sin copia intermedia en `tris`.
+            if (tris.items.len == 0) {
+                const out = try alloc.alloc(Vertex, batch_verts);
+                if (patches.items.len >= 64 and parallel.threadCount() > 1) {
+                    const PatchJob = struct {
+                        patches: []const RawPatch,
+                        out: []Vertex,
+                        const STEP = 64;
+                        fn work(j: *const @This(), ci: usize) void {
+                            const a = ci * STEP;
+                            const b = @min(a + STEP, j.patches.len);
+                            for (j.patches[a..b]) |*rp| {
+                                tessellateInto(j.out[rp.off..], &rp.g, rp.cl, rp.n);
+                            }
                         }
+                    };
+                    const job = PatchJob{ .patches = patches.items, .out = out };
+                    parallel.forEach((patches.items.len + PatchJob.STEP - 1) / PatchJob.STEP, &job, PatchJob.work);
+                } else {
+                    for (patches.items) |*rp| {
+                        tessellateInto(out[rp.off..], &rp.g, rp.cl, rp.n);
                     }
-                };
-                const job = PatchJob{ .patches = patches.items, .out = out };
-                parallel.forEach((patches.items.len + PatchJob.STEP - 1) / PatchJob.STEP, &job, PatchJob.run);
-            } else {
-                for (patches.items) |*rp| {
-                    tessellateInto(out[rp.off..], &rp.g, rp.cl, rp.n);
                 }
+                return out;
             }
-            return out;
+            try flushBatch(tmp_gpa, &tris, &patches, batch_verts);
         },
         else => {},
     }
@@ -571,7 +615,7 @@ fn preparePatch(kind: u8, mesh_func: bool, p: [16][2]f64, cl: [4][4]f32, used: u
     }
     const is_flat = max_dev <= 1e-3 * span and !mesh_func and max_ctwist <= 0.04;
     var N: usize = if (is_flat)
-        (if (used < 1_000_000 and span > 2.0) @as(usize, 2) else 1)
+        (if (used < 1_000_000) @as(usize, 2) else 1)
     else if (used < 1_500_000)
         8
     else if (used < 3_000_000)

@@ -52,7 +52,11 @@ pub const XrefTab = struct {
 /// solo cuentan cuando se escriben.
 const XREF_BIG: usize = 1 << 16;
 fn xrefAlloc(gpa: Allocator, comptime T: type, n: usize) ![]T {
-    if (n >= XREF_BIG) return @import("heap.zig").page.alloc(T, n);
+    if (n >= XREF_BIG) {
+        const s = try @import("heap.zig").page.alloc(T, n);
+        if (!@import("heap.zig").pageFreshZero()) @memset(s, 0);
+        return s;
+    }
     const s = try gpa.alloc(T, n);
     @memset(s, 0);
     return s;

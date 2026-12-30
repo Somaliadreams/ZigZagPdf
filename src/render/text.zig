@@ -1472,13 +1472,13 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
                     else
                         @intFromFloat(@min(@as(f64, @floatFromInt(s.len)), @floor(1e-3 / step_px)));
                     var skipped: usize = 0;
-                    if (cl[1] == 1) {
+                    if (cl[1] == 1 and code <= 0xFF) {
                         const b: u8 = @intCast(code);
-                        const lim = @min(s.len, i + max_skip);
+                        const lim = @min(s.len, i +| max_skip);
                         const start_i = i;
                         while (i < lim and s[i] == b) i += 1;
                         skipped = i - start_i;
-                    } else if (cl[1] == 2) {
+                    } else if (cl[1] == 2 and code <= 0xFFFF) {
                         const b0: u8 = @intCast((code >> 8) & 0xFF);
                         const b1: u8 = @intCast(code & 0xFF);
                         while (skipped < max_skip and i + 1 < s.len and s[i] == b0 and s[i + 1] == b1) {

@@ -12,6 +12,13 @@ const tsan = @import("builtin").sanitize_thread;
 pub const gpa: std.mem.Allocator = if (tracking) memtrack.smp else if (tsan) std.heap.c_allocator else std.heap.smp_allocator;
 pub const page: std.mem.Allocator = if (tracking) memtrack.page else if (tsan) std.heap.c_allocator else std.heap.page_allocator;
 
+/// ¿Llegan ya a cero los bytes recién pedidos a `page`? En `ReleaseFast` sin `tsan` ni
+/// `memtrack`, `page_allocator` devuelve páginas nuevas del sistema a cero; con comprobaciones
+/// (`ReleaseSafe`/`Debug`), `Allocator.alloc` rellena con `0xAA`, y con `tsan` usa `c_allocator`.
+pub fn pageFreshZero() bool {
+    return !(comptime tracking or tsan or std.debug.runtime_safety);
+}
+
 /// ¿Llegan ya a cero `n` bytes recién pedidos a `a`? smp_allocator pide al sistema cada bloque
 /// de más de medio slab (max(página, 64 KB)) y lo devuelve al soltarlo: son páginas nuevas, a
 /// cero. Quien lo sabe se ahorra el memset, y las páginas que no se llegan a tocar ni se dan (en

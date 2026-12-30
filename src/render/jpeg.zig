@@ -442,7 +442,7 @@ const Dec = struct {
             else
                 d.mcux *| d.mcuy;
             if (d.restart > 0 and parallel.threadCount() > 1 and total_mcus > d.restart *| 3 and data.len - start >= 32768) dri_par: {
-                const nseg = (total_mcus + d.restart - 1) / d.restart;
+                const nseg = (total_mcus - 1) / d.restart + 1;
                 if (nseg < 4 or nseg > 65536) break :dri_par;
                 var seg_starts = d.gpa.alloc(usize, nseg) catch break :dri_par;
                 defer d.gpa.free(seg_starts);
@@ -456,14 +456,13 @@ const Dec = struct {
                 var ok_dri = true;
                 while (pos < data.len) {
                     const ff = std.mem.indexOfScalarPos(u8, data, pos, 0xFF) orelse break;
-                    if (ff + 1 >= data.len) break;
-                    const mk = data[ff + 1];
+                    // Saltar bytes de relleno 0xFF consecutivos (ISO/IEC 10918-1 §B.1.1.2)
+                    var mpos = ff + 1;
+                    while (mpos < data.len and data[mpos] == 0xFF) mpos += 1;
+                    if (mpos >= data.len) break;
+                    const mk = data[mpos];
                     if (mk == 0x00) {
-                        pos = ff + 2;
-                        continue;
-                    }
-                    if (mk == 0xFF) {
-                        pos = ff + 1;
+                        pos = mpos + 1;
                         continue;
                     }
                     if (mk >= 0xD0 and mk <= 0xD7) {
@@ -473,9 +472,9 @@ const Dec = struct {
                         }
                         seg_ends[si] = ff;
                         si += 1;
-                        seg_starts[si] = ff + 2;
+                        seg_starts[si] = mpos + 1;
                         exp_rst +%= 1;
-                        pos = ff + 2;
+                        pos = mpos + 1;
                         continue;
                     }
                     scan_end = ff;
