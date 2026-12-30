@@ -514,18 +514,22 @@ pub inline fn accLine(acc: []f32, stride: usize, w: usize, h: usize, rmin: []u32
 /// `tr.skip(k, c0)` o más allá no se guardan (no cuentan para nada a su izquierda); rmin y rmax,
 /// sí. Las cuentas son las mismas, en el mismo orden.
 pub inline fn accLineT(comptime Tr: type, tr: Tr, acc: []f32, stride: usize, w: usize, h: usize, rmin: []u32, rmax: []u32, lx0: f32, ly0: f32, lx1: f32, ly1: f32) void {
+    accLineGen(f32, Tr, tr, acc, stride, w, h, rmin, rmax, lx0, ly0, lx1, ly1);
+}
+
+inline fn accLineGen(comptime Acc: type, comptime Tr: type, tr: Tr, acc: []Acc, stride: usize, w: usize, h: usize, rmin: []u32, rmax: []u32, lx0: Acc, ly0: Acc, lx1: Acc, ly1: Acc) void {
     if (!(std.math.isFinite(lx0) and std.math.isFinite(ly0) and std.math.isFinite(lx1) and std.math.isFinite(ly1))) return;
     var xa = lx0;
     var ya = ly0;
     var xb = lx1;
     var yb = ly1;
-    var dir: f32 = 1;
+    var dir: Acc = 1;
     if (ya > yb) {
-        std.mem.swap(f32, &xa, &xb);
-        std.mem.swap(f32, &ya, &yb);
+        std.mem.swap(Acc, &xa, &xb);
+        std.mem.swap(Acc, &ya, &yb);
         dir = -1;
     }
-    const hf: f32 = @floatFromInt(h);
+    const hf: Acc = @floatFromInt(h);
     if (yb <= 0 or ya >= hf or ya == yb) return;
     const dxdy = (xb - xa) / (yb - ya);
     if (ya < 0) {
@@ -536,24 +540,24 @@ pub inline fn accLineT(comptime Tr: type, tr: Tr, acc: []f32, stride: usize, w: 
         xb -= dxdy * (yb - hf);
         yb = hf;
     }
-    const wf: f32 = @floatFromInt(w);
+    const wf: Acc = @floatFromInt(w);
     var row: usize = @intFromFloat(ya);
     var y = ya;
     var x = xa;
     while (y < yb and row < h) {
-        const rowend: f32 = @floatFromInt(row + 1);
+        const rowend: Acc = @floatFromInt(row + 1);
         const yn = @min(rowend, yb);
         const dy = yn - y;
         const xn = if (yn == yb) xb else x + dxdy * dy;
         if (Tr == void) {
             const base = row * stride;
-            accPiece(Tr, tr, row, acc[base .. base + stride], wf, w, &rmin[row], &rmax[row], x, xn, dir * dy);
+            accPiece(Acc, Tr, tr, row, acc[base .. base + stride], wf, w, &rmin[row], &rmax[row], x, xn, dir * dy);
         } else {
             if (row >= tr.end) break;
             if (row >= tr.start) {
                 const k = row - tr.start;
                 const base = k * stride;
-                accPiece(Tr, tr, k, acc[base .. base + stride], wf, w, &rmin[k], &rmax[k], x, xn, dir * dy);
+                accPiece(Acc, Tr, tr, k, acc[base .. base + stride], wf, w, &rmin[k], &rmax[k], x, xn, dir * dy);
             }
         }
         y = yn;
@@ -562,11 +566,11 @@ pub inline fn accLineT(comptime Tr: type, tr: Tr, acc: []f32, stride: usize, w: 
     }
 }
 
-inline fn accPiece(comptime Tr: type, tr: Tr, row: usize, r: []f32, wf: f32, w: usize, mn: *u32, mx: *u32, xs_in: f32, xe_in: f32, hgt: f32) void {
+inline fn accPiece(comptime Acc: type, comptime Tr: type, tr: Tr, row: usize, r: []Acc, wf: Acc, w: usize, mn: *u32, mx: *u32, xs_in: Acc, xe_in: Acc, hgt: Acc) void {
     if (mn.* == std.math.maxInt(u32)) mn.* = @intCast(w);
     var xs = xs_in;
     var xe = xe_in;
-    if (xs > xe) std.mem.swap(f32, &xs, &xe);
+    if (xs > xe) std.mem.swap(Acc, &xs, &xe);
     if (xe <= 0) {
         if (Tr == void) {
             r[0] += hgt;
@@ -593,12 +597,12 @@ inline fn accPiece(comptime Tr: type, tr: Tr, row: usize, r: []f32, wf: f32, w: 
             tr.touch(row, 0, 1);
         }
         xs = 0;
-        return accPiece2(Tr, tr, row, r, wf, w, mn, mx, xs, xe, hgt * (1 - frac));
+        return accPiece2(Acc, Tr, tr, row, r, wf, w, mn, mx, xs, xe, hgt * (1 - frac));
     }
-    accPiece2(Tr, tr, row, r, wf, w, mn, mx, xs, xe, hgt);
+    accPiece2(Acc, Tr, tr, row, r, wf, w, mn, mx, xs, xe, hgt);
 }
 
-inline fn accPiece2(comptime Tr: type, tr: Tr, row: usize, r: []f32, wf: f32, w: usize, mn: *u32, mx: *u32, xs: f32, xe_in: f32, hgt: f32) void {
+inline fn accPiece2(comptime Acc: type, comptime Tr: type, tr: Tr, row: usize, r: []Acc, wf: Acc, w: usize, mn: *u32, mx: *u32, xs: Acc, xe_in: Acc, hgt: Acc) void {
     _ = w;
     var xe = xe_in;
     var hh = hgt;
@@ -628,7 +632,7 @@ inline fn accPiece2(comptime Tr: type, tr: Tr, row: usize, r: []f32, wf: f32, w:
     var cx = xs;
     var c = c0;
     while (c <= c1) : (c += 1) {
-        const cf: f32 = @floatFromInt(c);
+        const cf: Acc = @floatFromInt(c);
         const nx = @min(xe, cf + 1);
         const hc = slope * (nx - cx);
         const xm = (cx + nx) * 0.5 - cf;
@@ -809,6 +813,75 @@ pub fn fillRowsIndexed(gpa: std.mem.Allocator, edges: *const Edges, indices: ?[]
     const hfull = region.h();
     const h: usize = @intCast(by1 - by0);
     const stride = w + 2;
+    // Con miles de aristas solapadas, la suma prefija en f32 pierde precisión y deja franjas
+    // fantasma en zonas vacías; acumular en f64 elimina la deriva (53 bits de mantisa).
+    // La decisión usa `edges.lines.items.len` (no `ix.len`) para que fillBand y fillRowsIndexed
+    // con cubetas sean bit a bit idénticos.
+    const use_f64 = edges.lines.items.len >= 2048;
+    if (use_f64) {
+        const acc = try gpa.alloc(f64, stride * h);
+        defer gpa.free(acc);
+        @memset(acc, 0);
+        const rmin = try gpa.alloc(u32, h * 2);
+        defer gpa.free(rmin);
+        const rmax = rmin[h..];
+        @memset(rmin[0..h], std.math.maxInt(u32));
+        @memset(rmax, 0);
+        const ox: f64 = @floatFromInt(region.x0);
+        const oy: f64 = @floatFromInt(region.y0);
+        const hf: f64 = @floatFromInt(hfull);
+        const ra: f64 = @floatFromInt(by0 - region.y0);
+        const rb: f64 = @floatFromInt(by1 - region.y0);
+        const Tr = struct {
+            start: usize,
+            end: usize,
+            inline fn skip(_: @This(), _: usize, _: usize) bool {
+                return false;
+            }
+            inline fn touch(_: @This(), _: usize, _: usize, _: usize) void {}
+        };
+        const tr = Tr{ .start = @intCast(by0 - region.y0), .end = @intCast(by1 - region.y0) };
+        if (indices) |ix| {
+            const lines = edges.lines.items;
+            for (ix) |ei| {
+                const l = lines[ei];
+                const ly0 = @as(f64, l.y0) - oy;
+                const ly1 = @as(f64, l.y1) - oy;
+                if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
+                if ((ly0 <= ra and ly1 <= ra) or (ly0 >= rb and ly1 >= rb)) continue;
+                accLineGen(f64, Tr, tr, acc, stride, w, hfull, rmin[0..h], rmax, @as(f64, l.x0) - ox, ly0, @as(f64, l.x1) - ox, ly1);
+            }
+        } else {
+            for (edges.lines.items) |l| {
+                const ly0 = @as(f64, l.y0) - oy;
+                const ly1 = @as(f64, l.y1) - oy;
+                if ((ly0 <= 0 and ly1 <= 0) or (ly0 >= hf and ly1 >= hf)) continue;
+                if ((ly0 <= ra and ly1 <= ra) or (ly0 >= rb and ly1 >= rb)) continue;
+                accLineGen(f64, Tr, tr, acc, stride, w, hfull, rmin[0..h], rmax, @as(f64, l.x0) - ox, ly0, @as(f64, l.x1) - ox, ly1);
+            }
+        }
+        const cov = try gpa.alloc(f32, w + 1);
+        defer gpa.free(cov);
+        var y: usize = 0;
+        while (y < h) : (y += 1) {
+            const mn = rmin[y];
+            if (mn == std.math.maxInt(u32)) continue;
+            const mx = @min(rmax[y], @as(u32, @intCast(w)));
+            const row = acc[y * stride .. (y + 1) * stride];
+            var sum: f64 = 0;
+            var x: usize = mn;
+            var any = false;
+            while (x < mx) : (x += 1) {
+                sum += row[x];
+                const sf: f32 = @floatCast(sum);
+                const c = if (comptime raw) sf else applyRule(sf, rule);
+                cov[x - mn] = c;
+                if (c != 0) any = true;
+            }
+            if (any) emitRow(sink, @as(i32, @intCast(y)) + by0, region.x0 + @as(i32, @intCast(mn)), cov[0 .. mx - mn]);
+        }
+        return;
+    }
     const need = stride * h + h * 2 + w + 1;
     var owned: []f32 = &.{};
     defer if (owned.len > 0) gpa.free(owned);
@@ -890,6 +963,9 @@ threadlocal var tl_scratch: []f32 = &.{};
 const TL_MAX = 4 << 20;
 
 fn fillBand(gpa: std.mem.Allocator, edges: *const Edges, rule: FillRule, region: IRect, by0: i32, by1: i32, sink: anytype) !void {
+    if (edges.lines.items.len >= 2048) {
+        return fillRowsIndexed(gpa, edges, null, rule, .normal, region, by0, by1, sink);
+    }
     const w = region.w();
     const h: usize = @intCast(by1 - by0);
     const stride = w + 2;
@@ -1720,6 +1796,28 @@ const Stroker = struct {
         return if (t0 > t1) 1 else t0;
     }
 
+    inline fn f64Key(v: f64) u64 {
+        return if (v == 0.0) 0 else @bitCast(v);
+    }
+
+    inline fn segKey(a: [2]f64, b: [2]f64) [4]u64 {
+        const ax = f64Key(a[0]);
+        const ay = f64Key(a[1]);
+        const bx = f64Key(b[0]);
+        const by = f64Key(b[1]);
+        return if (ax < bx or (ax == bx and ay <= by)) .{ ax, ay, bx, by } else .{ bx, by, ax, ay };
+    }
+
+    inline fn joinKey(prev: [2]f64, p: [2]f64, next: [2]f64) [6]u64 {
+        const px = f64Key(p[0]);
+        const py = f64Key(p[1]);
+        const ax = f64Key(prev[0]);
+        const ay = f64Key(prev[1]);
+        const bx = f64Key(next[0]);
+        const by = f64Key(next[1]);
+        return if (ax < bx or (ax == bx and ay <= by)) .{ px, py, ax, ay, bx, by } else .{ px, py, bx, by, ax, ay };
+    }
+
     fn polyline(s: *Stroker, pts: []const [2]f64, closed: bool) !void {
         const n = pts.len;
         if (n < 2) {
@@ -1728,6 +1826,13 @@ const Stroker = struct {
         }
         // (una línea cerrada de dos puntos vuelve por donde fue: un solo rectángulo, y en las puntas, uniones)
         const nseg = if (closed and n > 2) n else n - 1;
+        // En trazos largos con idas y vueltas repetidas, deduplicar tramos y uniones idénticas
+        // evita multiplicar aristas y deriva numérica sin alterar la unión geométrica del trazo.
+        const dedup = nseg >= 256;
+        var seen_seg: std.AutoHashMapUnmanaged([4]u64, void) = .empty;
+        defer seen_seg.deinit(s.gpa);
+        var seen_join: std.AutoHashMapUnmanaged([6]u64, void) = .empty;
+        defer seen_join.deinit(s.gpa);
         var k: usize = 0;
         while (k < nseg) : (k += 1) {
             const a = pts[k];
@@ -1738,6 +1843,15 @@ const Stroker = struct {
                 const dir = unit(a, b);
                 if (k == 0) a2 = .{ a[0] - dir[0] * s.hw, a[1] - dir[1] * s.hw };
                 if (k == nseg - 1) b2 = .{ b[0] + dir[0] * s.hw, b[1] + dir[1] * s.hw };
+            }
+            if (dedup) {
+                const kseg = segKey(a2, b2);
+                if (seen_seg.count() < 65536) {
+                    const gop = seen_seg.getOrPut(s.gpa, kseg) catch null;
+                    if (gop != null and gop.?.found_existing) continue;
+                } else if (seen_seg.contains(kseg)) {
+                    continue;
+                }
             }
             try s.segQuad(a2, b2, a, b);
         }
@@ -1750,6 +1864,15 @@ const Stroker = struct {
             const p = pts[j];
             const prev = pts[(j + n - 1) % n];
             const next = pts[(j + 1) % n];
+            if (dedup) {
+                const kjoin = joinKey(prev, p, next);
+                if (seen_join.count() < 65536) {
+                    const gop = seen_join.getOrPut(s.gpa, kjoin) catch null;
+                    if (gop != null and gop.?.found_existing) continue;
+                } else if (seen_join.contains(kjoin)) {
+                    continue;
+                }
+            }
             try s.join(prev, p, next);
         }
         if (!closed and s.style.cap == .round) {
@@ -3030,4 +3153,51 @@ test "raster: clipSegBox recorta segmentos lejanos a la caja visible" {
     // Coordenadas extremas que provocan dx = inf no deben devolver NaN
     try std.testing.expect(clipSegT(-1e308, 50, 1e308, 50, 0, 0, 100, 100) == null);
     try std.testing.expect(clipSegT(std.math.nan(f64), 50, 10, 50, 0, 0, 100, 100) == null);
+}
+
+test "raster: solape denso en f64 no deja franjas fantasma y Stroker deduplica ida y vuelta" {
+    const gpa = std.testing.allocator;
+    // 1) 1500 triángulos inclinados idénticos en [10, 20]x[10, 20] + uno en [40, 45]:
+    //    la zona vacía intermedia [25, 35] debe quedar exactamente a 0.0 (sin deriva f32).
+    var p = Path{};
+    defer p.deinit(gpa);
+    for (0..1500) |_| {
+        try p.moveTo(gpa, 10.3, 10.1);
+        try p.lineTo(gpa, 20.7, 15.3);
+        try p.lineTo(gpa, 12.1, 19.8);
+        try p.close(gpa);
+    }
+    try p.rect(gpa, 40, 10, 5, 10);
+    var e = Edges{};
+    defer e.deinit(gpa);
+    try flattenPath(gpa, &p, .{}, &e);
+    const W = 50;
+    var cov = [_]f32{0} ** (W * W);
+    const Sink = struct {
+        c: []f32,
+        pub fn span(k: *const @This(), y: i32, x0: i32, cv: []const f32) void {
+            @memcpy(k.c[@as(usize, @intCast(y)) * W + @as(usize, @intCast(x0)) ..][0..cv.len], cv);
+        }
+    };
+    try fill(gpa, &e, .nonzero, .normal, .{ .x1 = W, .y1 = W }, &Sink{ .c = &cov });
+    for (10..20) |y| {
+        for (25..36) |x| {
+            try std.testing.expectApproxEqAbs(@as(f32, 0.0), cov[y * W + x], 1e-6);
+        }
+    }
+    try std.testing.expect(cov[15 * W + 42] > 0.99);
+
+    // 2) Stroker deduplica 600 idas y vueltas repetidas en polyline
+    var sp = Path{};
+    defer sp.deinit(gpa);
+    try sp.moveTo(gpa, 5, 5);
+    for (0..600) |_| {
+        try sp.lineTo(gpa, 30, 20);
+        try sp.lineTo(gpa, 5, 5);
+    }
+    var se = Edges{};
+    defer se.deinit(gpa);
+    _ = try strokePath(gpa, &sp, .{}, .{ .width = 4, .cap = .round, .join = .round }, &se);
+    // Sin deduplicación serían > 20.000 aristas; deduplicado son < 200
+    try std.testing.expect(se.lines.items.len > 0 and se.lines.items.len < 200);
 }

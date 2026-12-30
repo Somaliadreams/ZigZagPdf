@@ -817,6 +817,9 @@ fn smaskCacheKey(doc: *Doc, smd: Dict, ctm: Matrix, cres: Dict, ss: f64, avg_all
 const Texture = struct {
     pix: Pixmap,
     to_tex: Matrix,
+    /// Caja apretada en espacio de usuario de los texeles con alfa > 0 (para no componer zonas vacías).
+    ink_user: ?Rect = null,
+    ink_empty: bool = false,
     mips: [MAX_MIPS]?Pixmap = [_]?Pixmap{null} ** MAX_MIPS,
     nmips: usize = 0,
     /// Cada nivel filtrado con una caja de 2x2 texeles sin diezmar (un texel más por lado, medio
@@ -6374,6 +6377,7 @@ pub const Ctx = struct {
     fn argString(c: *Ctx, a: Arg) []const u8 {
         switch (a) {
             .lit => |raw| {
+                if (std.mem.indexOfAny(u8, raw, "\\\r") == null) return raw;
                 const buf = c.scratch.allocator().alloc(u8, raw.len) catch return "";
                 return buf[0..syn.decodeLiteral(buf, raw)];
             },
@@ -8279,6 +8283,10 @@ pub const Ctx = struct {
         dbg("mosaico {d}: celda {d}x{d} px, {d} copias, region {d},{d}-{d},{d} ss {d}", .{ po.ref.num, lx, ly, n.count(), region.x0, region.y0, region.x1, region.y1, r.ss });
         if (n.count() == 0) return true;
         if (n.count() > TILE_DIRECT_MAX) return false;
+        // Patrón con sombreado y muchas copias solapadas sobre la región: construir la textura
+        // periódica una sola vez en `r.tile_tex` evita re-evaluar decenas de sombreados por relleno.
+        if (r.ss == 1 and !r.avg_all and n.count() >= 16 and lx <= 1024 and ly <= 1024 and
+            tl.res.get("Shading") != null and !hasNestedTiling(r.doc, tl.res)) return false;
         if (r.ss > 1 and tex_small and @max(lx, ly) <= 64 and n.count() > 8) return false;
         if (r.depth > 40 or r.tile_evals_left == 0) return true;
         if (!r.avg_all and r.ss == 1 and !r.no_ss and n.count() == 1 and !hasNestedTiling(r.doc, tl.res)) {
@@ -10686,7 +10694,15 @@ pub const Ctx = struct {
         errdefer m.deinit(r.gpa);
         const sink = canvas.MaskSink{ .m = m };
         try raster.fill(r.gpa, edges, rule, mode, region, &sink);
-        if (c.gs.clip) |old| intersectMask(m, old.mask);
+        if (c.gs.clip) |old| {
+            intersectMask(m, old.mask);
+            // Si el nuevo recorte no restringe nada la máscara actual, conservar `old` evita
+            // multiplicar máscaras en la pila y permite a la RLE de `q`/`Q` comprimir el estado.
+            if (m.r.eql(old.mask.r) and std.mem.eql(u8, m.data, old.mask.data)) {
+                m.deinit(r.gpa);
+                return;
+            }
+        }
         const k = try r.gpa.create(Clip);
         k.* = .{ .mask = m, .depth = if (c.gs.clip) |old| old.depth +| 1 else 1 };
         c.releaseClip(c.gs.clip);
@@ -11601,12 +11617,19 @@ pub const Ctx = struct {
                     }
                     if (r.groups.get(tkey)) |e2| {
                         if (e2.tex) |t| {
+                            if (c.ko == null and t.ink_empty) return;
+                            const dst_dev = if (c.ko == null) blk: {
+                                const iu = t.ink_user orelse break :blk dev;
+                                const mapped = dev.intersect(IRect.fromRect(m.transformRect(iu)).outset(2));
+                                if (mapped.isEmpty()) return;
+                                break :blk mapped;
+                            } else dev;
                             const inv = m.invert() orelse return;
                             var map = inv.mul(t.to_tex);
                             if (r.point_blend) {
                                 const tct = tnow();
                                 defer profAdd(9, tnow() - tct);
-                                c.compositeTextureOpt(&t.pix, map, dev, c.gs.ca, 0);
+                                c.compositeTextureOpt(&t.pix, map, dst_dev, c.gs.ca, 0);
                                 return;
                             }
                             // texeles por píxel de dispositivo: se baja de nivel en la pirámide
@@ -11618,12 +11641,12 @@ pub const Ctx = struct {
                                 if (fp <= 2.2) {
                                     const tct = tnow();
                                     defer profAdd(9, tnow() - tct);
-                                    c.compositeTextureOpt(&t.pix, map, dev, c.gs.ca, 2);
+                                    c.compositeTextureOpt(&t.pix, map, dst_dev, c.gs.ca, 2);
                                     return;
                                 } else if (fp <= 8.5) {
                                     const tct = tnow();
                                     defer profAdd(9, tnow() - tct);
-                                    c.compositeTextureOpt(&t.pix, map, dev, c.gs.ca, 4);
+                                    c.compositeTextureOpt(&t.pix, map, dst_dev, c.gs.ca, 4);
                                     return;
                                 } else {
                                     const ls: usize = @intFromFloat(@min(13, @max(1, @floor(@log2(fp / 4.25)))));
@@ -11636,7 +11659,7 @@ pub const Ctx = struct {
                                     }
                                     const tct = tnow();
                                     defer profAdd(9, tnow() - tct);
-                                    c.compositeTextureOpt(lv, mp, dev, c.gs.ca, 4);
+                                    c.compositeTextureOpt(lv, mp, dst_dev, c.gs.ca, 4);
                                     return;
                                 }
                             }
@@ -11657,7 +11680,7 @@ pub const Ctx = struct {
                                 mp = mp.mul(Matrix.translate(0.5, 0.5));
                                 const tct = tnow();
                                 defer profAdd(9, tnow() - tct);
-                                c.compositeTexture(pv, mp, dev, c.gs.ca);
+                                c.compositeTexture(pv, mp, dst_dev, c.gs.ca);
                                 return;
                             }
                             var l: usize = 0;
@@ -11670,7 +11693,7 @@ pub const Ctx = struct {
                             }
                             const tct = tnow();
                             defer profAdd(9, tnow() - tct);
-                            c.compositeTexture(lv, map, dev, c.gs.ca);
+                            c.compositeTexture(lv, map, dst_dev, c.gs.ca);
                             return;
                         }
                     }
@@ -12422,6 +12445,61 @@ pub const Ctx = struct {
         }
         try sub.runCached(content);
         try sub.onionEnd();
+        // Calcular la caja apretada con tinta (alfa > 0) para no componer texeles transparentes.
+        {
+            const tw: usize = @intCast(w);
+            const th: usize = @intCast(h);
+            var min_x: usize = tw;
+            var max_x: usize = 0;
+            var min_y: usize = th;
+            var max_y: usize = 0;
+            if (t.pix.fdata) |fd| {
+                for (0..th) |yi| {
+                    const row = fd[yi * tw * 4 ..][0 .. tw * 4];
+                    var row_hit = false;
+                    for (0..tw) |xi| {
+                        if (row[xi * 4 + 3] > 0.0) {
+                            if (xi < min_x) min_x = xi;
+                            if (xi > max_x) max_x = xi;
+                            row_hit = true;
+                        }
+                    }
+                    if (row_hit) {
+                        if (yi < min_y) min_y = yi;
+                        if (yi > max_y) max_y = yi;
+                    }
+                }
+            } else {
+                for (0..th) |yi| {
+                    const row = t.pix.data[yi * tw * 4 ..][0 .. tw * 4];
+                    var row_hit = false;
+                    for (0..tw) |xi| {
+                        if (row[xi * 4 + 3] != 0) {
+                            if (xi < min_x) min_x = xi;
+                            if (xi > max_x) max_x = xi;
+                            row_hit = true;
+                        }
+                    }
+                    if (row_hit) {
+                        if (yi < min_y) min_y = yi;
+                        if (yi > max_y) max_y = yi;
+                    }
+                }
+            }
+            if (min_x > max_x or min_y > max_y) {
+                t.ink_empty = true;
+            } else if (to_tex.invert()) |inv_tex| {
+                const ink_r = inv_tex.transformRect(.{
+                    .x0 = @floatFromInt(min_x),
+                    .y0 = @floatFromInt(min_y),
+                    .x1 = @floatFromInt(max_x + 1),
+                    .y1 = @floatFromInt(max_y + 1),
+                });
+                if (std.math.isFinite(ink_r.x0 + ink_r.y0 + ink_r.x1 + ink_r.y1)) {
+                    t.ink_user = ink_r;
+                }
+            }
+        }
         return t;
     }
 

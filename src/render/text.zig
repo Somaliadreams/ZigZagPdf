@@ -349,6 +349,10 @@ pub const Font = struct {
             f.tt = systemFont(base_name, flags);
             f.substitute = f.tt != null;
         }
+        const std14_courier = f.substitute and (std.mem.eql(u8, base_name, "Courier") or
+            std.mem.eql(u8, base_name, "Courier-Bold") or
+            std.mem.eql(u8, base_name, "Courier-Oblique") or
+            std.mem.eql(u8, base_name, "Courier-BoldOblique"));
         const tt = if (f.tt) |*t| t else return;
         for (0..256) |code| {
             var gid: u32 = 0;
@@ -386,11 +390,13 @@ pub const Font = struct {
                 if (gid == 0 and symbolic) gid = tt.lookup(tt.cmap_31, 0xF000 + cc);
             }
             if (!f.has_width[code] and gid != 0) {
-                f.widths[code] = tt.advance(gid);
+                // ISO 32000-1: las 4 fuentes estándar Courier tienen ancho exacto 600 (las
+                // sustitutas TrueType como Courier New / Liberation Mono tienen 1229/2048 = 600.098).
+                f.widths[code] = if (std14_courier) 600.0 else tt.advance(gid);
                 f.has_width[code] = true;
             } else if (!f.has_width[code] and f.substitute and name != null and std.mem.eql(u8, name.?, ".notdef")) {
                 // en las 14 estándar .notdef avanza lo que el espacio
-                f.widths[code] = tt.advance(tt.glyphForUnicode(' '));
+                f.widths[code] = if (std14_courier) 600.0 else tt.advance(tt.glyphForUnicode(' '));
                 f.has_width[code] = true;
             }
             f.code_gid[code] = if (f.substitute) narrowed(tt, gid, f.widths[code]) else gid;
@@ -1402,6 +1408,10 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
     const fmat = Matrix{ .a = gs.fsize * gs.th, .d = gs.fsize, .f = gs.rise };
     const fill_rgb: ?[3]f32 = if (gs.fill.cs.* != .pattern) gs.fill.cs.toRGB(gs.fill.c[0..]) else null;
     const stroke_rgb: ?[3]f32 = if (gs.stroke.cs.* != .pattern and (gs.tr == 1 or gs.tr == 2 or gs.tr == 5 or gs.tr == 6)) gs.stroke.cs.toRGB(gs.stroke.c[0..]) else null;
+    const dedup_opaque = f.kind != .type3 and gs.tr == 0 and gs.ca >= 1.0 and gs.blend == .normal and !c.hasSmask() and c.ko == null and fill_rgb != null;
+    var zero_code: u32 = 0;
+    var zero_len: usize = 0;
+    var zero_rep: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
         const cl = f.nextCode(s, i);
@@ -1439,6 +1449,52 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
             const tx = (w / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0)) * gs.th;
             c.t.tm.e += tx * c.t.tm.a;
             c.t.tm.f += tx * c.t.tm.b;
+        }
+        // Si el glifo opaco prácticamente no avanza en píxeles de dispositivo (p. ej. -30 Tc
+        // anulando 600/1000*50 con residuo ~3.5e-15 en f64), tras saturar los bordes suavizados
+        // (32 pasadas) repetir el mismo código en el mismo punto es un no-op: saltamos la racha.
+        if (dedup_opaque) {
+            const step_e = c.t.tm.e - tm0.e;
+            const step_f = c.t.tm.f - tm0.f;
+            const dv = gs.ctm.applyVec(step_e, step_f);
+            const step_px = @max(@abs(dv[0]), @abs(dv[1]));
+            if (step_px < 1e-6) {
+                if (zero_rep > 0 and zero_code == code and zero_len == cl[1]) {
+                    zero_rep += 1;
+                } else {
+                    zero_code = code;
+                    zero_len = cl[1];
+                    zero_rep = 1;
+                }
+                if (zero_rep >= 32) {
+                    const max_skip: usize = if (step_px == 0.0)
+                        s.len
+                    else
+                        @intFromFloat(@min(@as(f64, @floatFromInt(s.len)), @floor(1e-3 / step_px)));
+                    var skipped: usize = 0;
+                    if (cl[1] == 1) {
+                        const b: u8 = @intCast(code);
+                        const lim = @min(s.len, i + max_skip);
+                        const start_i = i;
+                        while (i < lim and s[i] == b) i += 1;
+                        skipped = i - start_i;
+                    } else if (cl[1] == 2) {
+                        const b0: u8 = @intCast((code >> 8) & 0xFF);
+                        const b1: u8 = @intCast(code & 0xFF);
+                        while (skipped < max_skip and i + 1 < s.len and s[i] == b0 and s[i + 1] == b1) {
+                            i += 2;
+                            skipped += 1;
+                        }
+                    }
+                    if (skipped > 0) {
+                        const sf: f64 = @floatFromInt(skipped);
+                        c.t.tm.e += step_e * sf;
+                        c.t.tm.f += step_f * sf;
+                    }
+                }
+            } else {
+                zero_rep = 0;
+            }
         }
     }
 }

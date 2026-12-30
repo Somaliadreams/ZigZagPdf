@@ -368,20 +368,26 @@ fn findCut(data: []const u8) ?usize {
 
 /// Intérprete en modo bruto (lee él mismo), con el resto pendiente entre ventanas.
 const RawState = struct {
-    big: std.ArrayList(u8) = .empty,
     carry: std.ArrayList(u8) = .empty,
+    /// Si la ventana anterior no pudo consumir nada (`used == 0`, p. ej. una cadena gigante
+    /// aún sin cerrar), se retrasa el siguiente re-escaneo exponencialmente para evitar O(N^2).
+    next_try: usize = 0,
+    const MAX_RAW_BUF: usize = 256 << 20;
 
     fn feed(st: *RawState, c: *interp.Ctx, gpa: Allocator, data: []const u8) !void {
-        // ventana = resto + datos (se copia: es el camino poco frecuente)
-        try st.big.appendSlice(gpa, st.carry.items);
-        st.carry.clearRetainingCapacity();
-        try st.big.appendSlice(gpa, data);
-        const used = try c.runWindow(st.big.items, false);
-        const rest = st.big.items.len - used;
-        std.mem.copyForwards(u8, st.big.items[0..rest], st.big.items[used..]);
-        st.big.items.len = rest;
-        try st.carry.appendSlice(gpa, st.big.items);
-        st.big.clearRetainingCapacity();
+        if (st.carry.items.len >= MAX_RAW_BUF) return;
+        const take = @min(data.len, MAX_RAW_BUF - st.carry.items.len);
+        try st.carry.appendSlice(gpa, data[0..take]);
+        if (st.next_try > 0 and st.carry.items.len < st.next_try) return;
+        const used = try c.runWindow(st.carry.items, false);
+        if (used == 0) {
+            st.next_try = @max(st.carry.items.len + BLOCK, st.carry.items.len * 2);
+            return;
+        }
+        st.next_try = 0;
+        const rest = st.carry.items.len - used;
+        std.mem.copyForwards(u8, st.carry.items[0..rest], st.carry.items[used..]);
+        st.carry.items.len = rest;
     }
     fn finish(st: *RawState, c: *interp.Ctx, gpa: Allocator) !void {
         if (st.carry.items.len == 0) return;
@@ -389,7 +395,6 @@ const RawState = struct {
         _ = try c.runWindow(st.carry.items, true);
     }
     fn deinit(st: *RawState, gpa: Allocator) void {
-        st.big.deinit(gpa);
         st.carry.deinit(gpa);
     }
 };
@@ -460,6 +465,7 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
             if (raw.carry.items.len <= PREFIX and c.nargs == 0 and std.mem.indexOf(u8, raw.carry.items, "BI") == null) {
                 try carry.appendSlice(hgpa, raw.carry.items);
                 raw.carry.clearRetainingCapacity();
+                raw.next_try = 0;
                 raw_mode = false;
                 sh.pred.publish(c, &par, b.seq, true);
             }
@@ -548,6 +554,7 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
             if (raw.carry.items.len <= PREFIX and c.nargs == 0 and std.mem.indexOf(u8, raw.carry.items, "BI") == null) {
                 try carry.appendSlice(hgpa, raw.carry.items);
                 raw.carry.clearRetainingCapacity();
+                raw.next_try = 0;
                 sh.pred.publish(c, &par, b.seq, true);
             } else {
                 raw_mode = true;
