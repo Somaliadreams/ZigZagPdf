@@ -8619,7 +8619,7 @@ pub const Ctx = struct {
                         for (cv.p[0..cv.n]) |q| {
                             var all = true;
                             for (cs) |pt| {
-                                if (q[0] * pt[0] + q[1] * pt[1] + q[2] > -1e-3) {
+                                if (q[0] * pt[0] + q[1] * pt[1] + q[2] > 1e-6) {
                                     all = false;
                                     break;
                                 }
@@ -9074,7 +9074,7 @@ pub const Ctx = struct {
                     limit = @min(passes, std.math.clamp(TILE_PASS_WORK / @max(work, 1), 1, 16));
                 }
             }
-            if (std.time.nanoTimestamp() - t0 > 20 * std.time.ns_per_s) break;
+            if (r.tile_evals_left == 0 or std.time.nanoTimestamp() - t0 > 20 * std.time.ns_per_s) break;
         }
         const n: u32 = @intCast(done);
         for (small.data[0 .. w * h * 4], acc) |*v, a| v.* = @intCast((@as(u32, a) + n / 2) / n);

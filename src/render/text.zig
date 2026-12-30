@@ -342,7 +342,8 @@ pub const Font = struct {
         if (f.cf) |*t| return f.mapByNames(r, d, t);
         if (f.tt == null and std.mem.indexOf(u8, base_name, "Dingbats") != null) return f.mapDingbats(r, d);
         const is_tt = std.mem.eql(u8, subtype, "TrueType");
-        const default_names: *const [256]?[]const u8 = if (is_tt and !symbolic) &enc.standard else if (std.mem.indexOf(u8, base_name, "Symbol") != null) &enc.standard else &enc.standard;
+        const is_std_symbol = f.tt == null and std.mem.indexOf(u8, base_name, "Symbol") != null;
+        const default_names: *const [256]?[]const u8 = if (is_std_symbol) &enc.symbol else if (is_tt and !symbolic) &enc.standard else &enc.standard;
         const names = encodingNames(r, d, default_names);
         const has_enc = d.get("Encoding") != null;
         if (f.tt == null) {
@@ -366,12 +367,34 @@ pub const Font = struct {
                 if (gid == 0) gid = tt.lookup(tt.cmap_10, cc);
                 if (gid == 0 and tt.cmap_30 == null and tt.cmap_10 == null and tt.cmap_31 == null) gid = cc;
             }
-            // sustitutas con cmap de símbolos (Symbol, Wingdings): su codificación propia
-            if (f.substitute and tt.cmap_30 != null and tt.cmap_31 == null) gid = tt.lookup(tt.cmap_30, 0xF000 + @as(u32, @intCast(code)));
+            // Symbol estándar sin incrustar: funciona igual en Windows (cmap 3,0 PUA),
+            // macOS (Symbol.ttf con cmap 0,x / 3,1 Unicode o 1,0 MacSymbol) y Linux (Serif Unicode).
+            if (f.substitute and is_std_symbol) {
+                const sym_code: ?u32 = if (name) |n| (if (enc.symbolCode(n)) |sc| @as(u32, sc) else null) else if (!has_enc) @as(u32, @intCast(code)) else null;
+                if (sym_code) |sc| {
+                    if (tt.cmap_30 != null and tt.cmap_31 == null) gid = tt.lookup(tt.cmap_30, 0xF000 + sc);
+                }
+                if (gid == 0) {
+                    if (name) |n| {
+                        const u = enc.nameToUnicode(n);
+                        if (u != 0) gid = glyphForUnicodeAlias(tt, u);
+                        if (gid == 0) gid = tt.glyphByName(n);
+                    }
+                }
+                if (gid == 0) {
+                    if (sym_code) |sc| {
+                        gid = tt.lookup(tt.cmap_30, 0xF000 + sc);
+                        if (gid == 0) gid = tt.lookup(tt.cmap_10, sc);
+                    }
+                }
+            } else if (f.substitute and tt.cmap_30 != null and tt.cmap_31 == null) {
+                // otras sustitutas con cmap de símbolos (p. ej. Wingdings): su codificación propia
+                gid = tt.lookup(tt.cmap_30, 0xF000 + @as(u32, @intCast(code)));
+            }
             if (gid == 0) {
                 if (name) |n| {
                     const u = enc.nameToUnicode(n);
-                    if (u != 0) gid = tt.glyphForUnicode(u);
+                    if (u != 0) gid = glyphForUnicodeAlias(tt, u);
                     if (gid == 0 and !f.substitute) gid = tt.glyphByName(n);
                     if (gid == 0 and !f.substitute) {
                         if (enc.macCode(n)) |mc| gid = tt.lookup(tt.cmap_10, mc);
@@ -389,7 +412,11 @@ pub const Font = struct {
                 if (gid == 0 and symbolic) gid = tt.lookup(tt.cmap_31, cc);
                 if (gid == 0 and symbolic) gid = tt.lookup(tt.cmap_31, 0xF000 + cc);
             }
-            if (!f.has_width[code] and gid != 0) {
+            if (!f.has_width[code] and is_std_symbol) {
+                // ISO 32000-1 / AFM estándar de Symbol: avances exactos independientemente de la fuente del sistema.
+                f.widths[code] = @floatFromInt(enc.symbolWidth(name, code));
+                f.has_width[code] = true;
+            } else if (!f.has_width[code] and gid != 0) {
                 // ISO 32000-1: las 4 fuentes estándar Courier tienen ancho exacto 600 (las
                 // sustitutas TrueType como Courier New / Liberation Mono tienen 1229/2048 = 600.098).
                 f.widths[code] = if (std14_courier) 600.0 else tt.advance(gid);
@@ -401,6 +428,28 @@ pub const Font = struct {
             }
             f.code_gid[code] = if (f.substitute) narrowed(tt, gid, f.widths[code]) else gid;
         }
+    }
+
+    /// Busca `u` en `cmap` Unicode con alias canónicos AGL/Symbol (mu, Delta, Omega, variantes griegas).
+    fn glyphForUnicodeAlias(tt: *const ttf.Font, u: u32) u32 {
+        const g = tt.glyphForUnicode(u);
+        if (g != 0) return g;
+        const alt: u32 = switch (u) {
+            0x00B5 => 0x03BC, // mu (MICRO SIGN -> GREEK SMALL LETTER MU)
+            0x03BC => 0x00B5,
+            0x0394 => 0x2206, // Delta (GREEK -> INCREMENT)
+            0x2206 => 0x0394,
+            0x03A9 => 0x2126, // Omega (GREEK -> OHM SIGN)
+            0x2126 => 0x03A9,
+            0x03C6 => 0x03D5, // phi <-> phi1
+            0x03D5 => 0x03C6,
+            0x03D1 => 0x03B8, // theta1 -> theta
+            0x03D6 => 0x03C9, // omega1 -> omega
+            0x03D2 => 0x03A5, // Upsilon1 -> Upsilon
+            0x2212 => 0x002D, // minus -> hyphen-minus
+            else => 0,
+        };
+        return if (alt != 0) tt.glyphForUnicode(alt) else 0;
     }
 
     /// Fuente de sustitución más ancha que lo que dice la PDF: el glifo se estrecha para que las
@@ -1198,6 +1247,7 @@ fn systemFont(base: []const u8, flags: i64) ?ttf.Font {
         const style = @as(u2, @intFromBool(bold)) | @as(u2, @intFromBool(italic)) << 1;
         if (loadSys(name, style)) |t| return t;
     };
+    if (symbol) return loadSys(file, 0) orelse loadSys("times.ttf", 0) orelse loadSys("arial.ttf", 0);
     return loadSys(file, 0) orelse loadSys("arial.ttf", 0);
 }
 
@@ -1253,7 +1303,7 @@ fn sysAltNames(file: []const u8) [2][]const u8 {
         .{ "courbd.ttf", "Courier New Bold.ttf", "LiberationMono-Bold.ttf" },
         .{ "couri.ttf", "Courier New Italic.ttf", "LiberationMono-Italic.ttf" },
         .{ "courbi.ttf", "Courier New Bold Italic.ttf", "LiberationMono-BoldItalic.ttf" },
-        .{ "symbol.ttf", "Symbol.ttf", "" },
+        .{ "symbol.ttf", "Symbol.ttf", "LiberationSerif-Regular.ttf" },
         .{ "arialn.ttf", "Arial Narrow.ttf", "LiberationSansNarrow-Regular.ttf" },
         .{ "arialnb.ttf", "Arial Narrow Bold.ttf", "LiberationSansNarrow-Bold.ttf" },
         .{ "arialni.ttf", "Arial Narrow Italic.ttf", "LiberationSansNarrow-Italic.ttf" },

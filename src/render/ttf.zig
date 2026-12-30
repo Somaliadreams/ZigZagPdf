@@ -439,20 +439,27 @@ pub const Font = struct {
             }
             return;
         }
+        const comp_base: usize = pts.items.len;
         var pos: usize = 10;
         while (pos + 4 <= g.len) {
             const fl = rd16(g, pos);
             const sub = rd16(g, pos + 2);
             pos += 4;
+            var arg1_u: u16 = 0;
+            var arg2_u: u16 = 0;
             var dx: f64 = 0;
             var dy: f64 = 0;
             if (fl & 1 != 0) {
                 if (pos + 4 > g.len) return;
-                dx = @floatFromInt(@as(i16, @bitCast(rd16(g, pos))));
-                dy = @floatFromInt(@as(i16, @bitCast(rd16(g, pos + 2))));
+                arg1_u = rd16(g, pos);
+                arg2_u = rd16(g, pos + 2);
+                dx = @floatFromInt(@as(i16, @bitCast(arg1_u)));
+                dy = @floatFromInt(@as(i16, @bitCast(arg2_u)));
                 pos += 4;
             } else {
                 if (pos + 2 > g.len) return;
+                arg1_u = g[pos];
+                arg2_u = g[pos + 1];
                 dx = @floatFromInt(@as(i8, @bitCast(g[pos])));
                 dy = @floatFromInt(@as(i8, @bitCast(g[pos + 1])));
                 pos += 2;
@@ -479,12 +486,31 @@ pub const Font = struct {
                 d = f2dot14(rd16(g, pos + 6));
                 pos += 8;
             }
-            if (fl & 2 == 0) {
-                dx = 0;
-                dy = 0;
+            if (fl & 2 != 0) {
+                if ((fl & 0x0800 != 0) and (fl & 0x1000 == 0)) {
+                    const tdx = a * dx + c * dy;
+                    const tdy = b * dx + d * dy;
+                    dx = tdx;
+                    dy = tdy;
+                }
+                const mm = mulM(.{ a, b, c, d, dx, dy }, cm_in);
+                try f.collectRawPoints(gpa, sub, mm, depth + 1, left, pts, on_c, ends);
+            } else {
+                // ARGS_ARE_XY_VALUES == 0: anclaje por índice de punto (padre, hijo)
+                const sub_base: usize = pts.items.len;
+                const mm = mulM(.{ a, b, c, d, 0, 0 }, cm_in);
+                try f.collectRawPoints(gpa, sub, mm, depth + 1, left, pts, on_c, ends);
+                const p_idx: usize = comp_base + @as(usize, arg1_u);
+                const c_idx: usize = sub_base + @as(usize, arg2_u);
+                if (p_idx < sub_base and c_idx < pts.items.len) {
+                    const sx = pts.items[p_idx][0] -| pts.items[c_idx][0];
+                    const sy = pts.items[p_idx][1] -| pts.items[c_idx][1];
+                    for (pts.items[sub_base..]) |*pt| {
+                        pt[0] = std.math.clamp(pt[0] +| sx, -1_000_000, 1_000_000);
+                        pt[1] = std.math.clamp(pt[1] +| sy, -1_000_000, 1_000_000);
+                    }
+                }
             }
-            const mm = mulM(.{ a, b, c, d, dx, dy }, cm_in);
-            try f.collectRawPoints(gpa, sub, mm, depth + 1, left, pts, on_c, ends);
             if (fl & 0x20 == 0) break;
         }
     }
@@ -576,7 +602,40 @@ pub const Font = struct {
             }
             return;
         }
-        // compuesto
+        // compuesto: si algún componente usa anclaje por puntos (flag 2 == 0), resolvemos en FUnits
+        if (compositeHasPointMatch(g)) {
+            var pts = std.ArrayList([2]i32).empty;
+            defer pts.deinit(gpa);
+            var on_c = std.ArrayList(bool).empty;
+            defer on_c.deinit(gpa);
+            var ends = std.ArrayList(u16).empty;
+            defer ends.deinit(gpa);
+            left.* += 1;
+            try f.collectRawPoints(gpa, gid, .{ 1, 0, 0, 1, 0, 0 }, depth, left, &pts, &on_c, &ends);
+            if (pts.items.len == 0 or ends.items.len == 0) return;
+            const xs = try gpa.alloc(f64, pts.items.len);
+            defer gpa.free(xs);
+            const ys = try gpa.alloc(f64, pts.items.len);
+            defer gpa.free(ys);
+            const fls = try gpa.alloc(u8, pts.items.len);
+            defer gpa.free(fls);
+            for (pts.items, on_c.items, 0..) |pt, oc, idx| {
+                xs[idx] = @floatFromInt(pt[0]);
+                ys[idx] = @floatFromInt(pt[1]);
+                fls[idx] = if (oc) 1 else 0;
+            }
+            var start: usize = 0;
+            for (ends.items) |ep| {
+                const end: usize = @as(usize, ep) + 1;
+                if (end > pts.items.len or end <= start) {
+                    start = end;
+                    continue;
+                }
+                try emitContour(gpa, p, fls[start..end], xs[start..end], ys[start..end], m, s);
+                start = end;
+            }
+            return;
+        }
         var pos: usize = 10;
         while (pos + 4 <= g.len) {
             const fl = rd16(g, pos);
@@ -617,10 +676,11 @@ pub const Font = struct {
                 d = f2dot14(rd16(g, pos + 6));
                 pos += 8;
             }
-            // (los argumentos como índices de puntos, flag 2 = 0, no se admiten: se ignora el desplazamiento)
-            if (fl & 2 == 0) {
-                dx = 0;
-                dy = 0;
+            if ((fl & 0x0800 != 0) and (fl & 0x1000 == 0)) {
+                const tdx = a * dx + c * dy;
+                const tdy = b * dx + d * dy;
+                dx = tdx;
+                dy = tdy;
             }
             const sc = s;
             // componente en unidades de la fuente -> 1/1000 em, luego m
@@ -792,6 +852,25 @@ pub const mac_names = [258][]const u8{
     "Idotaccent",     "Scedilla",       "scedilla",         "Cacute",         "cacute",        "Ccaron",         "ccaron",        "dcroat",
 };
 
+fn compositeHasPointMatch(g: []const u8) bool {
+    var pos: usize = 10;
+    while (pos + 4 <= g.len) {
+        const fl = rd16(g, pos);
+        pos += 4;
+        if (fl & 2 == 0) return true;
+        pos += if (fl & 1 != 0) @as(usize, 4) else 2;
+        if (fl & 8 != 0) {
+            pos += 2;
+        } else if (fl & 0x40 != 0) {
+            pos += 4;
+        } else if (fl & 0x80 != 0) {
+            pos += 8;
+        }
+        if (fl & 0x20 == 0) break;
+    }
+    return false;
+}
+
 test "loca que retrocede, sin entrada final, y cabecera sin unidades" {
     const t = std.testing;
     // un triángulo: 1 contorno, 3 puntos en línea recta (on), coordenadas de 16 bits
@@ -821,4 +900,46 @@ test "loca que retrocede, sin entrada final, y cabecera sin unidades" {
     const dir = "\x00\x01\x00\x00\x00\x01" ++ "\x00" ** 6 ++ "head" ++ "\x00" ** 7 ++ "\x1c\x00\x00\x00\x36";
     try t.expectError(error.Bad, Font.parse(dir ++ "\x00" ** 54));
     _ = try Font.parse(dir ++ "\x00" ** 18 ++ "\x08\x00" ++ "\x00" ** 34);
+}
+
+test "compuesto con anclaje por puntos y desplazamiento escalado" {
+    const t = std.testing;
+    // Glifo 0: triángulo (0,0), (100,0), (100,100)
+    const tri = "\x00\x01" ++ "\x00" ** 8 ++ "\x00\x02" ++ "\x00\x00" ++ "\x01\x01\x01" ++
+        "\x00\x00\x00\x64\x00\x00" ++ "\x00\x00\x00\x00\x00\x64" ++ "\x00";
+    // Glifo 1: compuesto de glifo 0 en (0,0) + glifo 0 anclado punto padre 2 (100,100) con punto hijo 0 (0,0)
+    // comp1: flags=0x0022 (MORE_COMPONENTS | ARGS_ARE_XY_VALUES), gid=0, dx=0, dy=0
+    // comp2: flags=0x0000 (ARGS_ARE_XY_VALUES=0, byte args), gid=0, parent_pt=2, child_pt=0
+    const comp_pm = "\xff\xff" ++ "\x00" ** 8 ++ "\x00\x22\x00\x00\x00\x00" ++ "\x00\x00\x00\x00\x02\x00";
+    // Glifo 2: compuesto de glifo 0 con SCALED_COMPONENT_OFFSET (0x0800 | 0x0008 | 0x0002 = 0x080A), dx=50, dy=0, scale=0.5 (0x2000)
+    const comp_sc = "\xff\xff" ++ "\x00" ** 8 ++ "\x08\x0a\x00\x00\x32\x00\x20\x00";
+    const glyf = tri ++ comp_pm ++ comp_sc;
+    const off1: u32 = tri.len;
+    const off2: u32 = off1 + comp_pm.len;
+    const off3: u32 = off2 + comp_sc.len;
+    var loca: [16]u8 = undefined;
+    std.mem.writeInt(u32, loca[0..4], 0, .big);
+    std.mem.writeInt(u32, loca[4..8], off1, .big);
+    std.mem.writeInt(u32, loca[8..12], off2, .big);
+    std.mem.writeInt(u32, loca[12..16], off3, .big);
+    const f = Font{ .data = "", .units = 1000, .num_glyphs = 3, .loca_long = true, .loca = &loca, .glyf = glyf };
+
+    var p1 = Path{};
+    defer p1.deinit(t.allocator);
+    try f.outline(t.allocator, 1, &p1, .{ 1, 0, 0, 1, 0, 0 }, 0);
+    // Cada triángulo cerrado emite 4 puntos (move + 3 lines); el segundo empieza en (100, 100) y alcanza (200, 200)
+    try t.expectEqual(@as(usize, 8), p1.pts.items.len);
+    try t.expectApproxEqAbs(@as(f64, 100.0), p1.pts.items[4][0], 0.01);
+    try t.expectApproxEqAbs(@as(f64, 100.0), p1.pts.items[4][1], 0.01);
+    try t.expectApproxEqAbs(@as(f64, 200.0), p1.pts.items[6][0], 0.01);
+    try t.expectApproxEqAbs(@as(f64, 200.0), p1.pts.items[6][1], 0.01);
+
+    var p2 = Path{};
+    defer p2.deinit(t.allocator);
+    try f.outline(t.allocator, 2, &p2, .{ 1, 0, 0, 1, 0, 0 }, 0);
+    // dx=50 escalado por 0.5 -> traslación 25; vértice (0,0) -> (25,0), (100,100) -> (75,50)
+    try t.expectEqual(@as(usize, 4), p2.pts.items.len);
+    try t.expectApproxEqAbs(@as(f64, 25.0), p2.pts.items[0][0], 0.01);
+    try t.expectApproxEqAbs(@as(f64, 75.0), p2.pts.items[2][0], 0.01);
+    try t.expectApproxEqAbs(@as(f64, 50.0), p2.pts.items[2][1], 0.01);
 }

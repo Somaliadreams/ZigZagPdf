@@ -13,6 +13,8 @@ pub const Function = struct {
     n: usize, // salidas
     domain: [2 * MAX_IO]f64 = undefined,
     range: ?[2 * MAX_IO]f64 = null,
+    /// Coste precalculado en `loadN` para evitar recorridos exponenciales sobre DAGs de stitching.
+    cached_cost: usize = 0,
     kind: union(enum) {
         sampled: struct {
             size: [MAX_IO]usize,
@@ -28,6 +30,7 @@ pub const Function = struct {
 
     /// Coste estimado en operaciones de una evaluación escalar de `f` (para acotar tint transforms y supersampling).
     pub fn cost(f: *const Function) usize {
+        if (f.cached_cost != 0) return f.cached_cost;
         return switch (f.kind) {
             .exponential => 1,
             .sampled => (@as(usize, 1) << @intCast(@min(f.m, 14))) *| @max(f.n, 1),
@@ -383,6 +386,17 @@ fn loadN(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, depth: u32, left: *usiz
         else => return error.Bad,
     }
     if (f.n == 0) f.n = 1;
+    // Precalcula `cached_cost` en O(len(fns)) aprovechando la memoización del DAG en `loadN`
+    f.cached_cost = switch (f.kind) {
+        .exponential => 1,
+        .sampled => (@as(usize, 1) << @intCast(@min(f.m, 14))) *| @max(f.n, 1),
+        .stitching => |s| blk: {
+            var mx: usize = 1;
+            for (s.fns) |sub| mx = @max(mx, sub.cost());
+            break :blk 1 +| mx;
+        },
+        .postscript => |p| @max(1, p.prog.code.len),
+    };
     const res = MemoEntry{ .f = f, .height = height };
     if (o_in == .ref) memo.put(doc.gpa, o_in.ref.num, res) catch {};
     return res;
