@@ -6027,6 +6027,8 @@ pub const Ctx = struct {
     tf_len: usize = std.math.maxInt(usize),
     tf_res: usize = 0,
     tf_font: ?*text.Font = null,
+    /// Repeticiones contiguas idénticas de un mismo pintado sólido `.normal` colapsadas en `execTokens`.
+    paint_repeat: u32 = 1,
     mc_depth: u32 = 0,
     oc_hide_at: u32 = 0,
     /// caché de /DefaultGray, /DefaultRGB y /DefaultCMYK de `c.res` (ISO 32000-1 §8.6.5.6)
@@ -6418,7 +6420,148 @@ pub const Ctx = struct {
     }
 
     pub fn run(c: *Ctx, data: []const u8) anyerror!void {
+        const r = c.r;
+        // Flujos medianos/grandes sin knockout (p. ej. Forms vectoriales de 1-2 MB o páginas densas):
+        // tokenizar en paralelo por trozos de líneas y ejecutar vía `execTokens` (`fastOp` + `pathRun`).
+        if (data.len >= (32 << 10) and data.len <= (16 << 20) and c.ko == null and !r.lex_only) {
+            if (data.len >= (256 << 10) and parallel.threadCount() > 1) {
+                if (try c.runParallelLex(data)) return;
+            }
+            var list: std.ArrayList(Tok) = .empty;
+            defer list.deinit(r.gpa);
+            var arena = std.heap.ArenaAllocator.init(r.gpa);
+            defer arena.deinit();
+            if (lexWindow(r.gpa, data, true, &list, arena.allocator())) |res| {
+                if (!res.stop) {
+                    try c.execTokens(data, list.items);
+                    return;
+                }
+            } else |_| {}
+        }
         _ = try c.runWindow(data, true);
+    }
+
+    /// Divide `data` en trozos en saltos de línea, los tokeniza en paralelo con `lexFrom` y los
+    /// ejecuta en orden con `execTokens` (resincronizando si algún token cruzó el corte).
+    fn runParallelLex(c: *Ctx, data: []const u8) anyerror!bool {
+        const MAX_CHUNKS = 8;
+        const nchunks: usize = @min(MAX_CHUNKS, @min(parallel.threadCount(), data.len / (128 << 10)));
+        if (nchunks < 2) return false;
+        var cuts: [MAX_CHUNKS + 1]usize = undefined;
+        cuts[0] = 0;
+        var nc: usize = 1;
+        for (1..nchunks) |k| {
+            const target = (data.len * k) / nchunks;
+            const nl = std.mem.indexOfAnyPos(u8, data, target, "\n\r") orelse break;
+            if (nl + 1 >= data.len) break;
+            if (nl + 1 <= cuts[nc - 1]) continue;
+            cuts[nc] = nl + 1;
+            nc += 1;
+        }
+        cuts[nc] = data.len;
+        if (nc < 2) return false;
+
+        const hgpa = @import("../heap.zig").gpa;
+        const Chunk = struct {
+            toks: std.ArrayList(Tok) = .empty,
+            arena: std.heap.ArenaAllocator = undefined,
+            res: LexRes = undefined,
+            err: bool = false,
+            inited: bool = false,
+        };
+        var chunks: [MAX_CHUNKS]Chunk = [_]Chunk{.{}} ** MAX_CHUNKS;
+        for (0..nc) |k| {
+            chunks[k].arena = std.heap.ArenaAllocator.init(hgpa);
+            chunks[k].inited = true;
+        }
+        defer for (0..nc) |k| {
+            if (chunks[k].inited) {
+                chunks[k].toks.deinit(hgpa);
+                chunks[k].arena.deinit();
+            }
+        };
+
+        const LexJob = struct {
+            data: []const u8,
+            cuts: *const [MAX_CHUNKS + 1]usize,
+            nc: usize,
+            chunks: *[MAX_CHUNKS]Chunk,
+            fn run(j: *const @This(), k: usize) void {
+                const win = j.data[0..j.cuts[k + 1]];
+                const ch = &j.chunks[k];
+                const g = @import("../heap.zig").gpa;
+                ch.res = lexFrom(g, win, j.cuts[k], null, k + 1 == j.nc, &ch.toks, ch.arena.allocator(), null) catch {
+                    ch.err = true;
+                    return;
+                };
+            }
+        };
+        const job = LexJob{ .data = data, .cuts = &cuts, .nc = nc, .chunks = &chunks };
+        parallel.forEach(nc, &job, LexJob.run);
+
+        // Si el primer trozo falló o tiene imagen inline (BI), caer al camino secuencial limpio
+        if (chunks[0].err or chunks[0].res.stop) return false;
+        var head: std.ArrayList(Tok) = .empty;
+        defer head.deinit(hgpa);
+        var harena = std.heap.ArenaAllocator.init(hgpa);
+        defer harena.deinit();
+
+        var cur_pos: usize = 0;
+        for (0..nc) |k| {
+            const ch = &chunks[k];
+            const end_k = cuts[k + 1];
+            const win = data[0..end_k];
+            const is_last = (k + 1 == nc);
+            if (cur_pos == cuts[k]) {
+                if (ch.err or ch.res.stop) {
+                    _ = try c.runWindow(data[cur_pos..], true);
+                    return true;
+                }
+                if (is_last or ch.res.has_op) {
+                    try c.execTokens(data, ch.toks.items);
+                    cur_pos = if (is_last) end_k else ch.res.safe;
+                }
+                continue;
+            }
+            head.clearRetainingCapacity();
+            _ = harena.reset(.retain_capacity);
+            const soft: ?usize = if (!ch.err) cuts[k] else null;
+            const h = try lexFrom(hgpa, win, cur_pos, soft, is_last, &head, harena.allocator(), null);
+            if (h.stop) {
+                _ = try c.runWindow(data[cur_pos..], true);
+                return true;
+            }
+            if (soft != null and h.next != null and h.next.? == ch.res.first and !ch.res.stop) {
+                if (is_last or ch.res.has_op) {
+                    try c.execTokens(data, head.items);
+                    try c.execTokens(data, ch.toks.items);
+                    cur_pos = if (is_last) end_k else ch.res.safe;
+                } else if (h.has_op) {
+                    try c.execTokens(data, head.items[0..h.safe_n]);
+                    cur_pos = h.safe;
+                }
+            } else if (h.next) |q| {
+                const r2 = try lexFrom(hgpa, win, q, null, is_last, &head, harena.allocator(), null);
+                if (r2.stop) {
+                    _ = try c.runWindow(data[cur_pos..], true);
+                    return true;
+                }
+                if (is_last or r2.has_op) {
+                    try c.execTokens(data, head.items);
+                    cur_pos = if (is_last) end_k else r2.safe;
+                } else if (h.has_op) {
+                    try c.execTokens(data, head.items[0..h.safe_n]);
+                    cur_pos = h.safe;
+                }
+            } else if (is_last or h.has_op) {
+                try c.execTokens(data, head.items);
+                cur_pos = if (is_last) end_k else h.safe;
+            }
+        }
+        if (cur_pos < data.len) {
+            _ = try c.runWindow(data[cur_pos..], true);
+        }
+        return true;
     }
 
     inline fn checkCancel(c: *Ctx) !void {
@@ -6552,11 +6695,45 @@ pub const Ctx = struct {
     }
 
     /// Ejecuta lo que preparó `lexWindow` sobre `data` (la misma ventana).
+    fn isPathOpKey(k: u32) bool {
+        return k == K("m") or k == K("l") or k == K("c") or k == K("v") or k == K("y") or k == K("h") or k == K("re");
+    }
+
+    fn toksPathPaintEql(a: []const Tok, b: []const Tok) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (x.kind != y.kind) return false;
+            switch (x.kind) {
+                .num => if (x.val != y.val) return false,
+                .op => if (x.len != y.len) return false,
+                else => return false,
+            }
+        }
+        return true;
+    }
+
+    /// Comprueba si el pintado actual (`S`, `s`, `f`, `F`, `f*`) admite colapso analítico exacto
+    /// de `rep` repeticiones idénticas: `α_total(cov) = 1 - (1 - α * cov)^rep`.
+    fn canCollapseRepeatPaint(c: *const Ctx, k: u32) bool {
+        if (c.ko != null or c.pending_clip != null or c.gs.blend != .normal or c.hasSmask()) return false;
+        if (c.gs.cvx != null or c.r.rec != null or c.r.ss != 1 or c.r.avg_all) return false;
+        if (c.dst.dither or c.dst.fdata != null or c.r.defer_dst != null or c.center_mode) return false;
+        if (c.onion != null or c.r.alpha_only or c.r.shape_only) return false;
+        const is_stroke = k == K("S") or k == K("s");
+        if (is_stroke) {
+            if (c.gs.stroke.cs.* == .pattern or c.gs.dash.len != 0) return false;
+            return c.gs.CA > 0.0 and c.gs.CA <= 1.0;
+        }
+        if (c.gs.fill.cs.* == .pattern) return false;
+        return c.gs.ca > 0.0 and c.gs.ca <= 1.0;
+    }
+
     pub fn execTokens(c: *Ctx, data: []const u8, toks: []const Tok) anyerror!void {
         const lex_only = c.r.lex_only;
         // Los operandos se quedan en `toks` hasta su operador: los operadores más frecuentes con
         // operandos numéricos se ejecutan desde ahí (fastOp); los demás pasan por c.args.
         var a0: usize = 0;
+        var path_start: ?usize = null;
         var i: usize = 0;
         while (i < toks.len) : (i += 1) {
             const t = toks[i];
@@ -6564,15 +6741,23 @@ pub const Ctx = struct {
             if (@intFromEnum(t.kind) < @intFromEnum(Tok.Kind.op)) continue;
             if (t.kind == .path) {
                 @branchHint(.unlikely);
+                path_start = null;
                 if (!lex_only) try c.execRun(data, toks[a0..i], t);
                 a0 = i + 1;
                 continue;
             }
             const ops = toks[a0..i];
+            const op_a0 = a0;
             a0 = i + 1;
             if (lex_only) {
                 c.nargs = 0;
+                path_start = null;
                 continue;
+            }
+            if (c.nargs == 0 and isPathOpKey(t.len)) {
+                if (path_start == null and c.r.path.isEmpty() and c.r.big == null) path_start = op_a0;
+            } else if (!(c.nargs == 0 and ops.len == 0 and (t.len == K("S") or t.len == K("s") or t.len == K("f") or t.len == K("F") or t.len == K("f*")))) {
+                path_start = null;
             }
             if (c.nargs == 0 and try c.fastOp(t.len, ops)) {
                 try c.checkCancel();
@@ -6583,8 +6768,33 @@ pub const Ctx = struct {
                 }
                 continue;
             }
+            // Colapso analítico exacto de rachas contiguas de trazado+pintado idénticos
+            // (p. ej. 40.000 trazos translúcidos idénticos `0 0 m 500 500 l S`).
+            var rep_count: u32 = 1;
+            if (path_start) |p0| {
+                if (c.nargs == 0 and ops.len == 0 and (t.len == K("S") or t.len == K("s") or t.len == K("f") or t.len == K("F") or t.len == K("f*"))) {
+                    const pat = toks[p0 .. i + 1];
+                    if (pat.len >= 3 and pat.len <= 32 and i + 1 + pat.len <= toks.len and
+                        toksPathPaintEql(toks[i + 1 .. i + 1 + pat.len], pat) and c.canCollapseRepeatPaint(t.len))
+                    {
+                        var next_pos = i + 1 + pat.len;
+                        rep_count = 2;
+                        while (rep_count < 1_000_000 and next_pos + pat.len <= toks.len and
+                            toksPathPaintEql(toks[next_pos .. next_pos + pat.len], pat))
+                        {
+                            next_pos += pat.len;
+                            rep_count += 1;
+                        }
+                        i = next_pos - 1;
+                        a0 = next_pos;
+                    }
+                }
+            }
+            path_start = null;
             if (c.nargs == 0 and ops.len == 0 and t.len == K("f")) {
                 // relleno sin operandos (miles de polígonos diminutos): directo, como en opK
+                c.paint_repeat = rep_count;
+                defer c.paint_repeat = 1;
                 c.paint(.nonzero, false, false) catch |e| switch (e) {
                     error.OutOfMemory => return e,
                     else => dbg("op f: {s}", .{@errorName(e)}),
@@ -6610,6 +6820,8 @@ pub const Ctx = struct {
                 }
             }
             for (ops) |o| c.pushTok(data, o);
+            c.paint_repeat = rep_count;
+            defer c.paint_repeat = 1;
             c.opK(t.len) catch |e| switch (e) {
                 error.OutOfMemory => return e,
                 else => dbg("op {s}: {s}", .{ data[@intCast(t.val)..][0..@min(t.len & 0xFF, 3)], @errorName(e) }),
@@ -7488,11 +7700,11 @@ pub const Ctx = struct {
                     r.first_clip.filled = true;
                     r.first_clip.fill_rgb = rec_fc_rgb;
                 };
-                if (c.fillTiny()) {
+                if (c.paint_repeat == 1 and c.fillTiny()) {
                     same_clip_fill = false;
                     break :fill_blk;
                 }
-                if (!stroke and c.queueSmallFill(rule)) {
+                if (c.paint_repeat == 1 and !stroke and c.queueSmallFill(rule)) {
                     same_clip_fill = false;
                     break :fill_blk;
                 }
@@ -7525,7 +7737,7 @@ pub const Ctx = struct {
                             r.nested_px_budget -|= @max(pb.area() / ss_div, 1);
                         }
                     }
-                    if (try c.fillSolidRect(ur, c.gs.ca)) break :fill_blk;
+                    if (c.paint_repeat == 1 and try c.fillSolidRect(ur, c.gs.ca)) break :fill_blk;
                     const reg = c.gs.clip_box.intersect(c.dst.r);
                     switch (rectCoverage(ur, c.gs.ctm, reg)) {
                         .none => {
@@ -7584,7 +7796,7 @@ pub const Ctx = struct {
             }
             if (stroke) stroke_blk: {
                 if (c.gs.stroke.cs.* == .sep and c.gs.stroke.cs.sep.none) break :stroke_blk;
-                if (c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.gs.blend == .normal and
+                if (c.paint_repeat == 1 and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.gs.blend == .normal and
                     c.gs.cvx == null and c.gs.clip_pend == null and !c.hasSmask() and c.r.ss == 1 and c.r.rec == null and c.r.splat_dst == c.dst)
                 {
                     const box = c.gs.clip_box.intersect(c.dst.r);
@@ -7656,7 +7868,7 @@ pub const Ctx = struct {
                         },
                     }
                 }
-                if (try c.strokeTiny()) break :stroke_blk;
+                if (c.paint_repeat == 1 and try c.strokeTiny()) break :stroke_blk;
                 c.flushSplats();
                 const lw = c.strokeWidth();
                 // trazo muy fino con color liso: tinta directa, sin polígonos.
@@ -7664,7 +7876,7 @@ pub const Ctx = struct {
                 // varias orientaciones (p. ej. cuadrículas de 500×500 líneas de 0,2 px), sumar
                 // tinta linealmente satura a negro: se rasterizan con strokePath + solape (unión exacta).
                 const wdev = lw * c.gs.ctm.scale();
-                const use_thin = lw > 0 and wdev < c.thinLimit() and !c.center_mode and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.r.ss == 1 and blk: {
+                const use_thin = c.paint_repeat == 1 and lw > 0 and wdev < c.thinLimit() and !c.center_mode and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.r.ss == 1 and blk: {
                     const nv = r.path.verbs.items.len;
                     if (nv < 64 or nv >= raster.THIN_PAR_MIN) break :blk true;
                     var ds = raster.DirStats{};
@@ -10178,6 +10390,37 @@ pub const Ctx = struct {
             .blend = c.gs.blend,
         };
         const t0 = tnow();
+        if (c.paint_repeat > 1 and p == .solid and c.gs.blend == .normal and !c.hasSmask()) {
+            // Composición analítica exacta de `rep` pasadas idénticas sobre la misma cobertura:
+            // α_total(cov) = 1 - (1 - alpha * cov)^rep.
+            const rep_f: f64 = @floatFromInt(c.paint_repeat);
+            const a_full: f32 = @floatCast(1.0 - std.math.pow(f64, 1.0 - alpha, rep_f));
+            var inner = sink;
+            inner.alpha = 1.0;
+            const RepeatSink = struct {
+                inner: canvas.FillSink,
+                a: f64,
+                a_full: f32,
+                rep: f64,
+                pub fn span(s: *const @This(), y: i32, x0: i32, cov: []const f32) void {
+                    var buf: [512]f32 = undefined;
+                    var off: usize = 0;
+                    while (off < cov.len) {
+                        const n = @min(buf.len, cov.len - off);
+                        for (0..n) |j| {
+                            const cv = cov[off + j];
+                            buf[j] = if (cv <= 0) 0 else if (cv >= 1) s.a_full else @floatCast(1.0 - std.math.pow(f64, 1.0 - s.a * @as(f64, cv), s.rep));
+                        }
+                        s.inner.span(y, x0 + @as(i32, @intCast(off)), buf[0..n]);
+                        off += n;
+                    }
+                }
+            };
+            const rsink = RepeatSink{ .inner = inner, .a = alpha, .a_full = a_full, .rep = rep_f };
+            try raster.fill(c.r.gpa, edges, rule, mode, region, &rsink);
+            profAdd(4, tnow() - t0);
+            return;
+        }
         // zona que de verdad toca el relleno (las bandas fuera de ella no pintan nada)
         const ereg = region.intersect(IRect.fromRect(.{ .x0 = edges.minx, .y0 = edges.miny, .x1 = edges.maxx, .y1 = edges.maxy }).outset(1));
         const par_big = edges.lines.items.len <= 256 and

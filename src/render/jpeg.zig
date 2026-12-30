@@ -435,6 +435,117 @@ const Dec = struct {
             const bs: usize = @as(usize, 8) >> d.scale_shift;
             var sc_idx: [4]usize = undefined;
             for (0..ns) |i| sc_idx[i] = (@intFromPtr(sc[i]) - @intFromPtr(&d.comps[0])) / @sizeOf(Comp);
+            // Decodificación Huffman + IDCT en paralelo por intervalos de reinicio (DRI / RST0..RST7):
+            // cada segmento reinicia predictores DC y frontera de bits, así que es 100% independiente.
+            const total_mcus: usize = if (ns == 1)
+                ((sc[0].cw + 7) / 8) *| ((sc[0].ch + 7) / 8)
+            else
+                d.mcux *| d.mcuy;
+            if (d.restart > 0 and parallel.threadCount() > 1 and total_mcus > d.restart *| 3 and data.len - start >= 32768) dri_par: {
+                const nseg = (total_mcus + d.restart - 1) / d.restart;
+                if (nseg < 4 or nseg > 65536) break :dri_par;
+                var seg_starts = d.gpa.alloc(usize, nseg) catch break :dri_par;
+                defer d.gpa.free(seg_starts);
+                var seg_ends = d.gpa.alloc(usize, nseg) catch break :dri_par;
+                defer d.gpa.free(seg_ends);
+                var si: usize = 0;
+                seg_starts[0] = start;
+                var pos: usize = start;
+                var exp_rst: u8 = 0;
+                var scan_end: usize = data.len;
+                var ok_dri = true;
+                while (pos < data.len) {
+                    const ff = std.mem.indexOfScalarPos(u8, data, pos, 0xFF) orelse break;
+                    if (ff + 1 >= data.len) break;
+                    const mk = data[ff + 1];
+                    if (mk == 0x00) {
+                        pos = ff + 2;
+                        continue;
+                    }
+                    if (mk == 0xFF) {
+                        pos = ff + 1;
+                        continue;
+                    }
+                    if (mk >= 0xD0 and mk <= 0xD7) {
+                        if ((mk & 7) != (exp_rst & 7) or si + 1 >= nseg) {
+                            ok_dri = false;
+                            break;
+                        }
+                        seg_ends[si] = ff;
+                        si += 1;
+                        seg_starts[si] = ff + 2;
+                        exp_rst +%= 1;
+                        pos = ff + 2;
+                        continue;
+                    }
+                    scan_end = ff;
+                    break;
+                }
+                if (!ok_dri or si + 1 != nseg) break :dri_par;
+                seg_ends[si] = scan_end;
+                for (0..ns) |i| @memset(d.planes[sc_idx[i]], 128);
+                const DriJob = struct {
+                    d: *const Dec,
+                    data: []const u8,
+                    sc: [4]Comp,
+                    sc_idx: [4]usize,
+                    ns: usize,
+                    bs: usize,
+                    total_mcus: usize,
+                    nbx1: usize,
+                    starts: []const usize,
+                    ends: []const usize,
+                    fn run(j: *const @This(), idx: usize) void {
+                        var lcomps = j.sc;
+                        for (0..j.ns) |i| lcomps[i].pred = 0;
+                        var lb = Bits{ .d = j.data[0..j.ends[idx]], .pos = j.starts[idx] };
+                        const mcu0 = idx * j.d.restart;
+                        const mcu1 = @min(j.total_mcus, mcu0 + j.d.restart);
+                        if (j.ns == 1) {
+                            const c = &lcomps[0];
+                            const stride = c.bw * j.bs;
+                            const plane = j.d.planes[j.sc_idx[0]];
+                            for (mcu0..mcu1) |mcu| {
+                                const by = mcu / j.nbx1;
+                                const bx = mcu % j.nbx1;
+                                j.d.decodeDirectBlock(&lb, c, plane[by * j.bs * stride + bx * j.bs ..], stride) catch break;
+                            }
+                        } else {
+                            for (mcu0..mcu1) |mcu| {
+                                const my = mcu / j.d.mcux;
+                                const mx = mcu % j.d.mcux;
+                                for (0..j.ns) |i| {
+                                    const c = &lcomps[i];
+                                    const stride = c.bw * j.bs;
+                                    const plane = j.d.planes[j.sc_idx[i]];
+                                    for (0..c.v) |v| for (0..c.h) |h| {
+                                        const bx = mx * c.h + h;
+                                        const by = my * c.v + v;
+                                        j.d.decodeDirectBlock(&lb, c, plane[by * j.bs * stride + bx * j.bs ..], stride) catch return;
+                                    };
+                                }
+                            }
+                        }
+                    }
+                };
+                var sc_copy: [4]Comp = undefined;
+                for (0..ns) |i| sc_copy[i] = sc[i].*;
+                const job = DriJob{
+                    .d = d,
+                    .data = data,
+                    .sc = sc_copy,
+                    .sc_idx = sc_idx,
+                    .ns = ns,
+                    .bs = bs,
+                    .total_mcus = total_mcus,
+                    .nbx1 = if (ns == 1) (sc[0].cw + 7) / 8 else 1,
+                    .starts = seg_starts,
+                    .ends = seg_ends,
+                };
+                parallel.forEach(nseg, &job, DriJob.run);
+                d.direct_done = true;
+                return scan_end;
+            }
             var count: usize = 0;
             if (ns == 1) {
                 const c = sc[0];
@@ -661,7 +772,7 @@ const Dec = struct {
         return d.acRefine(b, c, blk, s);
     }
 
-    inline fn decodeDirectBlock(d: *Dec, b: *Bits, c: *Comp, out: []u8, stride: usize) !void {
+    inline fn decodeDirectBlock(d: *const Dec, b: *Bits, c: *Comp, out: []u8, stride: usize) !void {
         const dct = &d.dc[c.td];
         const act = &d.ac[c.ta];
         const t = try b.huffFast(dct);
@@ -846,7 +957,7 @@ const Dec = struct {
 
     /// Decodifica AC de un bloque 8x8 dado su DC, usando la tabla combinada `ac_fast`.
     /// Si el bloque solo tiene DC (primer símbolo AC = EOB), evita poner a cero `blk[1..64]`.
-    inline fn decodeAcFast(d: *Dec, b: *Bits, c: *Comp, dc_val: i16, blk: *[64]i16) !bool {
+    inline fn decodeAcFast(d: *const Dec, b: *Bits, c: *Comp, dc_val: i16, blk: *[64]i16) !bool {
         const act = &d.ac[c.ta];
         blk[0] = dc_val;
         // Atajo DC-only: comprobar si el primer símbolo AC es EOB antes de limpiar blk[1..64]

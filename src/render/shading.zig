@@ -414,17 +414,26 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
         },
         6, 7 => {
             const npts: usize = if (sh.kind == 6) 12 else 16;
+            const RawPatch = struct {
+                g: [4][4][2]f64,
+                cl: [4][4]f32,
+                off: usize,
+                n: u8,
+            };
+            var patches: std.ArrayList(RawPatch) = .empty;
+            defer patches.deinit(tmp_gpa);
             var p: [16][2]f64 = undefined;
             var cl: [4][4]f32 = undefined;
             var have = false;
-            patches: while (true) {
-                if (tris.items.len + 6 > MAX_PATCH_VERTS) break :patches;
-                const flag = br.read(bpflag) orelse break :patches;
+            var total_verts: usize = 0;
+            patches_loop: while (true) {
+                if (total_verts + 6 > MAX_PATCH_VERTS) break :patches_loop;
+                const flag = br.read(bpflag) orelse break :patches_loop;
                 var np: [16][2]f64 = undefined;
                 var nc: [4][4]f32 = undefined;
                 if (flag == 0 or !have) {
-                    for (0..npts) |i| np[i] = rd.point() orelse break :patches;
-                    for (0..4) |i| nc[i] = rd.color() orelse break :patches;
+                    for (0..npts) |i| np[i] = rd.point() orelse break :patches_loop;
+                    for (0..4) |i| nc[i] = rd.color() orelse break :patches_loop;
                 } else {
                     // aristas compartidas con el parche anterior (orden de contorno de 12 puntos)
                     const e: [4]usize = switch (flag) {
@@ -439,21 +448,44 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                     };
                     const pc = contour(sh.kind, p);
                     for (0..4) |i| np[i] = pc[e[i]];
-                    for (4..npts) |i| np[i] = rd.point() orelse break :patches;
+                    for (4..npts) |i| np[i] = rd.point() orelse break :patches_loop;
                     nc[0] = cl[ce[0]];
                     nc[1] = cl[ce[1]];
-                    nc[2] = rd.color() orelse break :patches;
-                    nc[3] = rd.color() orelse break :patches;
-                    if (sh.kind == 7) {
-                        // los 4 puntos interiores vienen al final y el resto sigue el contorno
-                    }
+                    nc[2] = rd.color() orelse break :patches_loop;
+                    nc[3] = rd.color() orelse break :patches_loop;
                 }
                 br.alignByte();
                 p = np;
                 cl = nc;
                 have = true;
-                try tessellatePatch(tmp_gpa, &tris, sh.kind, sh.mesh_func, p, cl, MAX_PATCH_VERTS);
+                if (preparePatch(sh.kind, sh.mesh_func, p, cl, total_verts, MAX_PATCH_VERTS)) |prep| {
+                    try patches.append(tmp_gpa, .{ .g = prep.g, .cl = cl, .off = total_verts, .n = prep.n });
+                    total_verts += @as(usize, 6) * @as(usize, prep.n) * @as(usize, prep.n);
+                }
             }
+            if (total_verts == 0) return &.{};
+            const out = try alloc.alloc(Vertex, total_verts);
+            if (patches.items.len >= 64 and parallel.threadCount() > 1) {
+                const PatchJob = struct {
+                    patches: []const RawPatch,
+                    out: []Vertex,
+                    const STEP = 64;
+                    fn run(j: *const @This(), ci: usize) void {
+                        const a = ci * STEP;
+                        const b = @min(a + STEP, j.patches.len);
+                        for (j.patches[a..b]) |*rp| {
+                            tessellateInto(j.out[rp.off..], &rp.g, rp.cl, rp.n);
+                        }
+                    }
+                };
+                const job = PatchJob{ .patches = patches.items, .out = out };
+                parallel.forEach((patches.items.len + PatchJob.STEP - 1) / PatchJob.STEP, &job, PatchJob.run);
+            } else {
+                for (patches.items) |*rp| {
+                    tessellateInto(out[rp.off..], &rp.g, rp.cl, rp.n);
+                }
+            }
+            return out;
         },
         else => {},
     }
@@ -469,7 +501,12 @@ fn contour(kind: u8, p: [16][2]f64) [12][2]f64 {
     return o;
 }
 
-fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, mesh_func: bool, p: [16][2]f64, cl: [4][4]f32, max_verts: usize) !void {
+const PreparedPatch = struct {
+    g: [4][4][2]f64,
+    n: u8,
+};
+
+fn preparePatch(kind: u8, mesh_func: bool, p: [16][2]f64, cl: [4][4]f32, used: usize, max_verts: usize) ?PreparedPatch {
     // Puntos de control en rejilla 4x4: g[i][j], i = u (0..3), j = v (0..3).
     // Orden del contorno (tipo 6): p0..p3 lado u=0 (v crece), p3..p6 lado v=1, p6..p9 lado u=1
     // (v decrece), p9..p11,p0 lado v=0.
@@ -505,8 +542,6 @@ fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, mes
         g[2][1] = f.inner(g[3][0], g[3][1], g[2][0], g[3][3], g[0][0], g[0][1], g[2][3], g[0][3]);
         g[2][2] = f.inner(g[3][3], g[3][2], g[2][3], g[3][0], g[0][3], g[0][2], g[2][0], g[0][0]);
     }
-    // Planitud respecto al cuadrilátero bilineal de las 4 esquinas: los parches planos o en
-    // mallas masivas (>4k/16k parches) usan subdivisión adaptativa para no explotar en RAM.
     var minx = g[0][0][0];
     var maxx = minx;
     var miny = g[0][0][1];
@@ -528,20 +563,15 @@ fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, mes
         }
     }
     const span = @max(maxx - minx, maxy - miny);
-    if (!(span > 0) or !std.math.isFinite(span)) return;
-    // Torsión bilineal de color: si las 4 esquinas no son afines en color (o hay función),
-    // subdividir con más resolución para evitar artefactos en diagonal.
+    if (!(span > 0) or !std.math.isFinite(span)) return null;
     var max_ctwist: f32 = 0;
     for (0..3) |k| {
         const tw = @abs(cl[0][k] - cl[1][k] + cl[2][k] - cl[3][k]);
         if (tw > max_ctwist) max_ctwist = tw;
     }
     const is_flat = max_dev <= 1e-3 * span and !mesh_func and max_ctwist <= 0.04;
-    // Subdivisión por curvatura y presupuesto real de vértices emitidos (no por índice de parche):
-    // así parches vacíos previos no degradan un parche grande posterior y se mantiene la RAM acotada.
-    const used = tris.items.len;
     var N: usize = if (is_flat)
-        (if (used < 1_000_000) @as(usize, 2) else 1)
+        (if (used < 1_000_000 and span > 2.0) @as(usize, 2) else 1)
     else if (used < 1_500_000)
         8
     else if (used < 3_000_000)
@@ -551,33 +581,88 @@ fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, mes
     else
         1;
     while (N > 1 and used + 6 * N * N > max_verts) N /= 2;
-    if (used + 6 * N * N > max_verts) return;
-    var grid: [9][9]Vertex = undefined;
+    if (used + 6 * N * N > max_verts) return null;
+    return .{ .g = g, .n = @intCast(N) };
+}
+
+fn bernTable(comptime N: usize) [N + 1][4]f64 {
+    var tab: [N + 1][4]f64 = undefined;
     const nf: f64 = @floatFromInt(N);
+    for (0..N + 1) |i| tab[i] = bern(@as(f64, @floatFromInt(i)) / nf);
+    return tab;
+}
+
+const BERN_1 = bernTable(1);
+const BERN_2 = bernTable(2);
+const BERN_4 = bernTable(4);
+const BERN_8 = bernTable(8);
+
+/// Evaluación separable de la superficie bicúbica de Bézier (4 curvas en u, luego v) con escritura
+/// directa en `out` sin realojamientos.
+fn tessellateInto(out: []Vertex, g: *const [4][4][2]f64, cl: [4][4]f32, n_u8: u8) void {
+    const N: usize = n_u8;
+    const bt: []const [4]f64 = switch (n_u8) {
+        1 => &BERN_1,
+        2 => &BERN_2,
+        4 => &BERN_4,
+        else => &BERN_8,
+    };
+    const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(N));
+    var grid: [9][9]Vertex = undefined;
     for (0..N + 1) |iu| {
-        const u = @as(f64, @floatFromInt(iu)) / nf;
+        const bu = bt[iu];
+        // Contraer eje u -> 4 puntos de control para la curva en v
+        var rx: [4]f64 = undefined;
+        var ry: [4]f64 = undefined;
+        inline for (0..4) |j| {
+            rx[j] = bu[0] * g[0][j][0] + bu[1] * g[1][j][0] + bu[2] * g[2][j][0] + bu[3] * g[3][j][0];
+            ry[j] = bu[0] * g[0][j][1] + bu[1] * g[1][j][1] + bu[2] * g[2][j][1] + bu[3] * g[3][j][1];
+        }
+        const uf = @as(f32, @floatFromInt(iu)) * inv_n;
+        const c0u = [3]f32{
+            (1 - uf) * cl[0][0] + uf * cl[3][0],
+            (1 - uf) * cl[0][1] + uf * cl[3][1],
+            (1 - uf) * cl[0][2] + uf * cl[3][2],
+        };
+        const c1u = [3]f32{
+            (1 - uf) * cl[1][0] + uf * cl[2][0],
+            (1 - uf) * cl[1][1] + uf * cl[2][1],
+            (1 - uf) * cl[1][2] + uf * cl[2][2],
+        };
         for (0..N + 1) |iv| {
-            const v = @as(f64, @floatFromInt(iv)) / nf;
-            const bu = bern(u);
-            const bv = bern(v);
-            var x: f64 = 0;
-            var y: f64 = 0;
-            for (0..4) |i| for (0..4) |j| {
-                x += bu[i] * bv[j] * g[i][j][0];
-                y += bu[i] * bv[j] * g[i][j][1];
+            const bv = bt[iv];
+            const x = bv[0] * rx[0] + bv[1] * rx[1] + bv[2] * rx[2] + bv[3] * rx[3];
+            const y = bv[0] * ry[0] + bv[1] * ry[1] + bv[2] * ry[2] + bv[3] * ry[3];
+            const vf = @as(f32, @floatFromInt(iv)) * inv_n;
+            grid[iu][iv] = .{
+                .x = @floatCast(x),
+                .y = @floatCast(y),
+                .c = .{
+                    (1 - vf) * c0u[0] + vf * c1u[0],
+                    (1 - vf) * c0u[1] + vf * c1u[1],
+                    (1 - vf) * c0u[2] + vf * c1u[2],
+                },
             };
-            // colores: c0 (u0,v0), c1 (u0,v1), c2 (u1,v1), c3 (u1,v0)
-            var c: [4]f32 = undefined;
-            const uf: f32 = @floatCast(u);
-            const vf: f32 = @floatCast(v);
-            for (0..4) |k| c[k] = (1 - uf) * ((1 - vf) * cl[0][k] + vf * cl[1][k]) + uf * ((1 - vf) * cl[3][k] + vf * cl[2][k]);
-            grid[iu][iv] = .{ .x = @floatCast(x), .y = @floatCast(y), .c = .{ c[0], c[1], c[2] } };
         }
     }
+    var w: usize = 0;
     for (0..N) |iu| for (0..N) |iv| {
-        try tris.appendSlice(alloc, &.{ grid[iu][iv], grid[iu + 1][iv], grid[iu][iv + 1] });
-        try tris.appendSlice(alloc, &.{ grid[iu + 1][iv], grid[iu + 1][iv + 1], grid[iu][iv + 1] });
+        out[w] = grid[iu][iv];
+        out[w + 1] = grid[iu + 1][iv];
+        out[w + 2] = grid[iu][iv + 1];
+        out[w + 3] = grid[iu + 1][iv];
+        out[w + 4] = grid[iu + 1][iv + 1];
+        out[w + 5] = grid[iu][iv + 1];
+        w += 6;
     };
+}
+
+fn tessellatePatch(alloc: Allocator, tris: *std.ArrayList(Vertex), kind: u8, mesh_func: bool, p: [16][2]f64, cl: [4][4]f32, max_verts: usize) !void {
+    const prep = preparePatch(kind, mesh_func, p, cl, tris.items.len, max_verts) orelse return;
+    const add = @as(usize, 6) * @as(usize, prep.n) * @as(usize, prep.n);
+    const old = tris.items.len;
+    try tris.resize(alloc, old + add);
+    tessellateInto(tris.items[old..], &prep.g, cl, prep.n);
 }
 
 fn bern(t: f64) [4]f64 {
