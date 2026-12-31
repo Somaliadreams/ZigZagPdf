@@ -65,9 +65,11 @@ const What = union(enum) {
     op: u32,
     inline_image: struct { data: []const u8, lex: *syn.Lexer },
     glyph: Glyph,
+    t3: T3Glyph,
 };
 
 const Glyph = struct { f: *text.Font, gid: u32, trm: geom.Matrix };
+const T3Glyph = struct { f: *text.Font, code: u32, trm: geom.Matrix };
 
 const K = Ctx.K;
 
@@ -198,10 +200,17 @@ pub fn inlineImage(c: *Ctx, data: []const u8, lex: *syn.Lexer) !void {
     return element(c, .{ .inline_image = .{ .data = data, .lex = lex } }, c.gs.ca, false, box(c));
 }
 
+/// Un glifo Type 3 individual dentro de un grupo de knockout (p. ej. /K true o /TK true).
+pub fn type3Glyph(c: *Ctx, f: *text.Font, code: u32, trm: geom.Matrix) anyerror!void {
+    return element(c, .{ .t3 = .{ .f = f, .code = code, .trm = trm } }, c.gs.ca, true, box(c));
+}
+
 fn textOp(c: *Ctx, k: u32) !void {
     const f = c.gs.font orelse return c.opPlain(k);
     const w = What{ .op = k };
-    if (f.kind == .type3) return element(c, w, c.gs.ca, true, box(c));
+    // Cada glifo Type 3 es un elemento independiente en knockout (ISO 32000-1 §9.3.8 / §11.4.6):
+    // text.show despacha cada código a través de `type3Glyph` mientras `c.ko != null`.
+    if (f.kind == .type3) return c.opPlain(k);
     const tf = isTiling(c, &c.gs.fill);
     const ts = isTiling(c, &c.gs.stroke);
     switch (c.gs.tr) {
@@ -273,6 +282,7 @@ fn exec(c: *Ctx, w: What) anyerror!void {
         .op => |k| try c.opPlain(k),
         .inline_image => |i| try c.inlineImage(i.data, i.lex),
         .glyph => |g| try text.drawGlyph(c, g.f, g.gid, g.trm),
+        .t3 => |g| try text.drawType3(c, g.f, g.code, g.trm),
     }
 }
 

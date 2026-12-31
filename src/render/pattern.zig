@@ -64,10 +64,10 @@ pub const Tiling = struct {
 
 /// Clave de la caché de texturas de celda: el contenido de la textura solo depende del patrón,
 /// de su tamaño en píxeles y del modo de dibujo.
-pub const TexKey = struct { tl: usize, tw: u32, th: u32, ss: u32, avg: bool };
+pub const TexKey = struct { tl: usize, tw: u32, th: u32, ss: u32, avg: bool, alpha_only: bool };
 
-/// Copias que como mucho se dibujan en un periodo.
-const MAX_REACH: f64 = 2048;
+/// Copias que como mucho se dibujan en un periodo sin plegado de celda única.
+const MAX_REACH: f64 = 16_384;
 
 pub const Inst = struct {
     pix: *const Pixmap,
@@ -79,7 +79,7 @@ pub const Inst = struct {
 
     pub fn init(c: *interp.Ctx, tl: *const Tiling, m: Matrix, under: ?[3]f32) !Inst {
         const r = c.r;
-        if (r.depth > 128) return error.TooDeep;
+        if (r.depth > 256) return error.TooDeep;
         const ax = @abs(tl.xstep);
         const ay = @abs(tl.ystep);
         // escala del dispositivo a lo largo de cada eje del patrón
@@ -98,32 +98,115 @@ pub const Inst = struct {
         const inv = m.invert() orelse return error.Bad;
         const map = inv.mul(to_tex);
         const und: ?[3]f32 = if (tl.colored) null else (under orelse .{ 0, 0, 0 });
-        const key = TexKey{ .tl = @intFromPtr(tl), .tw = @intFromFloat(tw), .th = @intFromFloat(th), .ss = @intFromFloat(@min(r.ss, 64)), .avg = r.avg_all };
+        const key = TexKey{ .tl = @intFromPtr(tl), .tw = @intFromFloat(tw), .th = @intFromFloat(th), .ss = @intFromFloat(@min(r.ss, 64)), .avg = r.avg_all, .alpha_only = r.alpha_only };
         if (r.tile_tex.get(key)) |p| return .{ .pix = p, .map = map, .tw = tw, .th = th, .under = und };
         if (r.patterns_left == 0) return error.TooDeep;
         r.patterns_left -= 1;
+        const tw_i: i64 = @intFromFloat(tw);
+        const th_i: i64 = @intFromFloat(th);
         const pix = try r.gpa.create(Pixmap);
         errdefer r.gpa.destroy(pix);
-        pix.* = try Pixmap.init(r.gpa, .{ .x1 = @intFromFloat(tw), .y1 = @intFromFloat(th) });
+        pix.* = try Pixmap.init(r.gpa, .{ .x1 = @intCast(tw_i), .y1 = @intCast(th_i) });
         errdefer pix.deinit(r.gpa);
-        // copias vecinas que caen en el periodo
-        const nx, const ny = tl.reach();
         r.depth += 1;
         defer r.depth -= 1;
-        var j: i64 = -ny;
-        while (j <= ny) : (j += 1) {
-            var i: i64 = -nx;
-            while (i <= nx) : (i += 1) {
-                const off = Matrix.translate(@as(f64, @floatFromInt(i)) * tl.xstep, @as(f64, @floatFromInt(j)) * tl.ystep);
-                const ctm = off.mul(to_tex);
-                // ¿la copia toca el periodo?
-                const br = ctm.transformRect(tl.bbox);
-                if (br.x1 <= 0 or br.y1 <= 0 or br.x0 >= tw or br.y0 >= th) continue;
-                var sub = interp.Ctx.init(r, pix, tl.res, ctm);
-                defer sub.finish();
-                sub.gs.clip_box = pix.r;
-                try sub.clipRect(tl.bbox);
-                try sub.runCached(tl.content);
+        const bw_u = tl.bbox.x1 - tl.bbox.x0;
+        const bh_u = tl.bbox.y1 - tl.bbox.y0;
+        const cell_wf = @ceil(@max(0.0, bw_u) * sx);
+        const cell_hf = @ceil(@max(0.0, bh_u) * sy);
+        const span_x: i64 = if (std.math.isFinite(bw_u) and bw_u > 0) @intFromFloat(@min(@ceil(bw_u / ax), 1e7)) else 1;
+        const span_y: i64 = if (std.math.isFinite(bh_u) and bh_u > 0) @intFromFloat(@min(@ceil(bh_u / ay), 1e7)) else 1;
+        const ix0: i64 = if (tl.xstep > 0) -(span_x - 1) else 0;
+        const ix1: i64 = if (tl.xstep > 0) 0 else (span_x - 1);
+        const jy0: i64 = if (tl.ystep > 0) -(span_y - 1) else 0;
+        const jy1: i64 = if (tl.ystep > 0) 0 else (span_y - 1);
+        const n_ex = @as(u128, @intCast(@max(0, ix1 - ix0 + 1))) * @as(u128, @intCast(@max(0, jy1 - jy0 + 1)));
+        // Si hay muchas copias solapadas (> 16) de la misma celda y la celda cabe en memoria sin
+        // modos de mezcla internos, renderizar la copia (0, 0) una sola vez y plegar todos los
+        // bloques (tw × th) en orden ascendente (j, i) es exacto y O(área_celda).
+        if (n_ex > 16 and std.math.isFinite(cell_wf) and std.math.isFinite(cell_hf) and
+            cell_wf >= 1 and cell_hf >= 1 and cell_wf <= 4096 and cell_hf <= 4096 and
+            cell_wf * cell_hf <= @as(f64, 4 << 20) and !interp.Ctx.resMayHaveBlend(r, tl.res))
+        {
+            const cw: i32 = @intFromFloat(cell_wf);
+            const ch: i32 = @intFromFloat(cell_hf);
+            var cell_pix = try Pixmap.init(r.gpa, .{ .x1 = cw, .y1 = ch });
+            defer cell_pix.deinit(r.gpa);
+            const sub = try r.gpa.create(interp.Ctx);
+            defer r.gpa.destroy(sub);
+            sub.* = interp.Ctx.init(r, &cell_pix, tl.res, to_tex);
+            defer sub.finish();
+            sub.gs.clip_box = cell_pix.r;
+            try sub.clipRect(tl.bbox);
+            try sub.runCached(tl.content);
+            try sub.onionEnd();
+            sub.flushSplats();
+            const sx_sign: i64 = if (tl.xstep > 0) 1 else -1;
+            const sy_sign: i64 = if (tl.ystep > 0) 1 else -1;
+            const tw_u: usize = @intCast(tw_i);
+            const cw_u: usize = @intCast(cw);
+            var j: i64 = jy0;
+            while (j <= jy1) : (j += 1) {
+                const off_y = -j * sy_sign * th_i;
+                if (off_y >= ch or off_y + th_i <= 0) continue;
+                const dy0: usize = @intCast(@max(@as(i64, 0), -off_y));
+                const dy1: usize = @intCast(@min(th_i, ch - off_y));
+                var i: i64 = ix0;
+                while (i <= ix1) : (i += 1) {
+                    const off_x = -i * sx_sign * tw_i;
+                    if (off_x >= cw or off_x + tw_i <= 0) continue;
+                    const dx0: usize = @intCast(@max(@as(i64, 0), -off_x));
+                    const dx1: usize = @intCast(@min(tw_i, cw - off_x));
+                    var dy = dy0;
+                    while (dy < dy1) : (dy += 1) {
+                        const sy_u: usize = @intCast(@as(i64, @intCast(dy)) + off_y);
+                        const srow = cell_pix.data[sy_u * cw_u * 4 ..];
+                        const drow = pix.data[dy * tw_u * 4 ..];
+                        var dx = dx0;
+                        while (dx < dx1) : (dx += 1) {
+                            const sx_u: usize = @intCast(@as(i64, @intCast(dx)) + off_x);
+                            const sp = srow[sx_u * 4 ..][0..4];
+                            const sa: u32 = sp[3];
+                            if (sa == 0) continue;
+                            const dp = drow[dx * 4 ..][0..4];
+                            if (sa == 255) {
+                                dp.* = sp.*;
+                            } else {
+                                const inv_a = 255 - sa;
+                                inline for (0..4) |q| {
+                                    dp[q] = @intCast(@min(255, @as(u32, sp[q]) + (@as(u32, dp[q]) * inv_a + 127) / 255));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // copias vecinas que caen en el periodo (rango exacto de un lado acotado por reach)
+            const nx, const ny = tl.reach();
+            const ii0 = @max(ix0, -nx);
+            const ii1 = @min(ix1, nx);
+            const jj0 = @max(jy0, -ny);
+            const jj1 = @min(jy1, ny);
+            var j: i64 = jj0;
+            while (j <= jj1) : (j += 1) {
+                var i: i64 = ii0;
+                while (i <= ii1) : (i += 1) {
+                    const off = Matrix.translate(@as(f64, @floatFromInt(i)) * tl.xstep, @as(f64, @floatFromInt(j)) * tl.ystep);
+                    const ctm = off.mul(to_tex);
+                    // ¿la copia toca el periodo?
+                    const br = ctm.transformRect(tl.bbox);
+                    if (br.x1 <= 0 or br.y1 <= 0 or br.x0 >= tw or br.y0 >= th) continue;
+                    const sub = try r.gpa.create(interp.Ctx);
+                    defer r.gpa.destroy(sub);
+                    sub.* = interp.Ctx.init(r, pix, tl.res, ctm);
+                    defer sub.finish();
+                    sub.gs.clip_box = pix.r;
+                    try sub.clipRect(tl.bbox);
+                    try sub.runCached(tl.content);
+                    try sub.onionEnd();
+                    sub.flushSplats();
+                }
             }
         }
         // a la caché, si no es enorme

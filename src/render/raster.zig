@@ -119,8 +119,7 @@ pub const Edges = struct {
     }
     /// ¿Conviene el modo solape? Sumar áreas solo se equivoca donde dos bordes que se pisan caen en el
     /// mismo píxel, así que lo que cuenta es cuántos hay: muchas piezas de menos de medio píxel de
-    /// grosor, o bordes de sobra para que haya uno en casi cada píxel de su caja. No importa qué
-    /// figuras sean ni en cuántos subpaths estén escritas. (Donde no hay solapes da lo mismo.)
+    /// grosor, o bordes de sobra para que haya uno en casi cada píxel de su caja.
     pub fn isThinCloud(e: *const Edges) bool {
         if (e.perim <= 0) return false;
         const mean_w = 2.0 * e.abs_area / e.perim;
@@ -135,6 +134,72 @@ pub const Edges = struct {
         }
         // Tramas o cruces densos más finos que medio píxel con menos de 1000 piezas.
         return e.subpaths >= 64 and mean_w < 0.5 and box > 0 and e.abs_area > 0.4 * box;
+    }
+
+    /// Detecta en O(min(N, 256)) si un trazado repasa el mismo segmento (ida y vuelta o repetido,
+    /// en cualquier ángulo): en ese caso el trazo fino debe evaluarse como unión exacta, no sumando.
+    pub fn pathHasRetrace(path: *const Path, m: Matrix) bool {
+        const Seg = struct { x0: i32, y0: i32, x1: i32, y1: i32 };
+        var seen: [256]Seg = undefined;
+        var nseen: usize = 0;
+        const pts = path.pts.items;
+        var pi: usize = 0;
+        var cur: [2]f64 = .{ 0, 0 };
+        var start: [2]f64 = .{ 0, 0 };
+        var has_sub = false;
+        const quant = struct {
+            fn q(v: f64) i32 {
+                if (!std.math.isFinite(v)) return 0;
+                return @intFromFloat(std.math.clamp(@round(v * 4.0), -1e8, 1e8));
+            }
+            fn make(a: [2]f64, b: [2]f64) ?Seg {
+                const ax = q(a[0]);
+                const ay = q(a[1]);
+                const bx = q(b[0]);
+                const by = q(b[1]);
+                if (ax == bx and ay == by) return null;
+                return if (ax < bx or (ax == bx and ay < by))
+                    .{ .x0 = ax, .y0 = ay, .x1 = bx, .y1 = by }
+                else
+                    .{ .x0 = bx, .y0 = by, .x1 = ax, .y1 = ay };
+            }
+        };
+        for (path.verbs.items) |v| {
+            var next_seg: ?Seg = null;
+            switch (v) {
+                .move => {
+                    cur = m.apply(pts[pi][0], pts[pi][1]);
+                    start = cur;
+                    has_sub = true;
+                    pi += 1;
+                },
+                .line => {
+                    const p = m.apply(pts[pi][0], pts[pi][1]);
+                    pi += 1;
+                    if (has_sub) next_seg = quant.make(cur, p);
+                    cur = p;
+                },
+                .curve => {
+                    const p3 = m.apply(pts[pi + 2][0], pts[pi + 2][1]);
+                    pi += 3;
+                    if (has_sub) next_seg = quant.make(cur, p3);
+                    cur = p3;
+                },
+                .close => {
+                    if (has_sub) next_seg = quant.make(cur, start);
+                    cur = start;
+                },
+            }
+            if (next_seg) |s| {
+                for (seen[0..nseen]) |prev| {
+                    if (prev.x0 == s.x0 and prev.y0 == s.y0 and prev.x1 == s.x1 and prev.y1 == s.y1) return true;
+                }
+                if (nseen >= seen.len) break;
+                seen[nseen] = s;
+                nseen += 1;
+            }
+        }
+        return false;
     }
 };
 
@@ -3200,4 +3265,22 @@ test "raster: solape denso en f64 no deja franjas fantasma y Stroker deduplica i
     _ = try strokePath(gpa, &sp, .{}, .{ .width = 4, .cap = .round, .join = .round }, &se);
     // Sin deduplicación serían > 20.000 aristas; deduplicado son < 200
     try std.testing.expect(se.lines.items.len > 0 and se.lines.items.len < 200);
+}
+
+test "Edges.pathHasRetrace detecta segmentos repasados en cualquier ángulo" {
+    const gpa = std.testing.allocator;
+    var p_ok = Path{};
+    defer p_ok.deinit(gpa);
+    try p_ok.moveTo(gpa, 0, 0);
+    try p_ok.lineTo(gpa, 100, 0);
+    try p_ok.lineTo(gpa, 100, 100);
+    try std.testing.expect(!Edges.pathHasRetrace(&p_ok, .{}));
+
+    var p_diag = Path{};
+    defer p_diag.deinit(gpa);
+    try p_diag.moveTo(gpa, 10, 10);
+    try p_diag.lineTo(gpa, 90, 90);
+    try p_diag.moveTo(gpa, 90, 90);
+    try p_diag.lineTo(gpa, 10, 10);
+    try std.testing.expect(Edges.pathHasRetrace(&p_diag, .{}));
 }

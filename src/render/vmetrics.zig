@@ -109,8 +109,31 @@ pub fn explicitWMode(doc: *Doc, dict: syn.Dict, data: []const u8) ?bool {
 }
 
 /// Modo de escritura de un CMap incrustado: el de su diccionario o, si no lo da, el de
-/// `/WMode n def` en el propio programa (`data`, ya descomprimido) o el del CMap base.
+/// `/WMode n def` en el propio programa (`data`, ya descomprimido) o el del CMap base
+/// (siguiendo la cadena `/UseCMap` si es otro stream).
 pub fn wmodeOf(doc: *Doc, dict: syn.Dict, data: []const u8) bool {
     if (explicitWMode(doc, dict, data)) |v| return v;
-    return if (doc.getDictKey(dict, "UseCMap").getName()) |n| verticalName(n) else false;
+    var cur = dict;
+    var seen: [64]u32 = undefined;
+    var nseen: usize = 0;
+    var depth: usize = 0;
+    while (depth < 64) : (depth += 1) {
+        const uo = doc.getDictKey(cur, "UseCMap");
+        if (uo.getName()) |n| return verticalName(n);
+        if (uo == .stream) {
+            const st = uo.stream;
+            if (st.ref.num != 0) {
+                for (seen[0..nseen]) |prev| if (prev == st.ref.num) return false;
+                if (nseen < seen.len) {
+                    seen[nseen] = st.ref.num;
+                    nseen += 1;
+                }
+            }
+            if (doc.getDictKey(st.dict, "WMode").asInt()) |v| return v == 1;
+            cur = st.dict;
+            continue;
+        }
+        break;
+    }
+    return false;
 }

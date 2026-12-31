@@ -685,10 +685,19 @@ fn utf16ToCps(b: []const u8, out: []u21) usize {
 }
 
 pub fn parseToUnicode(m: *UniMap, alloc: Allocator, scratch: Allocator, doc: *Doc, s: *const syn.Stream, depth: u32) !void {
-    if (depth > 4) return;
+    var seen: [64]*const syn.Stream = undefined;
+    return parseToUnicodeChain(m, alloc, scratch, doc, s, depth, &seen, 0);
+}
+
+fn parseToUnicodeChain(m: *UniMap, alloc: Allocator, scratch: Allocator, doc: *Doc, s: *const syn.Stream, depth: u32, seen: *[64]*const syn.Stream, nseen: usize) !void {
+    if (depth >= 64 or nseen >= seen.len) return;
+    for (seen[0..nseen]) |prev| {
+        if (prev == s or (prev.ref.num != 0 and prev.ref.num == s.ref.num)) return;
+    }
+    seen[nseen] = s;
     // /UseCMap como stream: primero el padre
     const use = doc.getDictKey(s.dict, "UseCMap");
-    if (use == .stream) parseToUnicode(m, alloc, scratch, doc, use.stream, depth + 1) catch {};
+    if (use == .stream) parseToUnicodeChain(m, alloc, scratch, doc, use.stream, depth + 1, seen, nseen + 1) catch {};
     const data = try doc.decodeStreamRaw(s, scratch, 16 << 20);
     var ranges: std.ArrayList(URange) = .empty;
     for (m.ranges) |r| try ranges.append(alloc, r);
@@ -803,13 +812,25 @@ pub fn parseToUnicode(m: *UniMap, alloc: Allocator, scratch: Allocator, doc: *Do
 }
 
 fn parseEncodingCMap(f: *Font, alloc: Allocator, scratch: Allocator, doc: *Doc, s: *const syn.Stream, depth: u32) !void {
-    if (depth > 4) return;
+    var seen: [64]*const syn.Stream = undefined;
+    return parseEncodingCMapChain(f, alloc, scratch, doc, s, depth, &seen, 0);
+}
+
+fn parseEncodingCMapChain(f: *Font, alloc: Allocator, scratch: Allocator, doc: *Doc, s: *const syn.Stream, depth: u32, seen: *[64]*const syn.Stream, nseen: usize) !void {
+    if (depth >= 64 or nseen >= seen.len) return;
+    for (seen[0..nseen]) |prev| {
+        if (prev == s or (prev.ref.num != 0 and prev.ref.num == s.ref.num)) return;
+    }
+    seen[nseen] = s;
     const use = doc.getDictKey(s.dict, "UseCMap");
     if (use == .stream) {
-        parseEncodingCMap(f, alloc, scratch, doc, use.stream, depth + 1) catch {};
-    } else if (use.getName()) |n| predefinedCMap(f, n);
+        parseEncodingCMapChain(f, alloc, scratch, doc, use.stream, depth + 1, seen, nseen + 1) catch {};
+    } else if (use.getName()) |n| {
+        predefinedCMap(f, n);
+        if (vmetrics.verticalName(n)) f.vertical = true;
+    }
     const data = doc.decodeStreamRaw(s, scratch, 16 << 20) catch return;
-    if (vmetrics.wmodeOf(doc, s.dict, data)) f.vertical = true;
+    if (vmetrics.explicitWMode(doc, s.dict, data)) |wm| f.vertical = wm;
     var codes: std.ArrayList(CodeRange) = .empty;
     var cids: std.ArrayList(CidRange) = .empty;
     for (f.code_ranges) |c| try codes.append(alloc, c);

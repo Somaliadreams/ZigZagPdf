@@ -141,6 +141,7 @@ const T3Info = struct {
     content: []const u8,
     is_d1: bool = false,
     cache_ok: bool = false,
+    multi_paint: bool = false,
     d0_clip_ss: bool = false,
     d1_box: ?Rect = null,
     has_d: bool = false,
@@ -733,7 +734,7 @@ pub const Font = struct {
         const alloc = r.arena();
 
         // Recoger cadena de herencia /UseCMap (padre -> hijo) para que el hijo prevalezca sobre el padre.
-        var chain: [8]*const syn.Stream = undefined;
+        var chain: [64]*const syn.Stream = undefined;
         var nchain: usize = 0;
         var cur_s: ?*const syn.Stream = s;
         while (cur_s) |cs| {
@@ -1599,7 +1600,11 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
             if (!c.ocHidden() and gs.tr != 3) {
                 const trm = fmat.mul(c.t.tm).mul(gs.ctm);
                 c.flushSplats();
-                try drawType3(c, f, code, trm);
+                if (c.ko != null) {
+                    try knockout.type3Glyph(c, f, code, trm);
+                } else {
+                    try drawType3(c, f, code, trm);
+                }
             }
         } else if (gs.tr != 3) {
             const trm = fmat.mul(c.t.tm).mul(gs.ctm);
@@ -1856,7 +1861,10 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
     const fill_mode = (c.gs.tr == 0 or c.gs.tr == 2 or c.gs.tr == 4 or c.gs.tr == 6) and !fill_none;
     const stroke_mode = (c.gs.tr == 1 or c.gs.tr == 2 or c.gs.tr == 5 or c.gs.tr == 6) and !stroke_none;
     if (!fill_mode and !stroke_mode) return;
-    if (em < 3.0 and fill_mode and !stroke_mode and c.gs.fill.cs.* != .pattern) {
+    const max_axis = @max(std.math.hypot(trm.a, trm.b), std.math.hypot(trm.c, trm.d));
+    const splat_ok = em < 3.0 and max_axis < 3.0 and
+        (em < 0.75 or (c.gs.blend == .normal and c.ko == null and c.gs.ca >= 1.0 and !c.hasSmask()));
+    if (splat_ok and fill_mode and !stroke_mode and c.gs.fill.cs.* != .pattern) {
         ensureMeasured(g);
         const p = m.apply(g.cx, g.cy);
         const area = g.ink * det;
@@ -2419,6 +2427,7 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
     var op_start: usize = 0; // fin del operador anterior
     var d1 = false;
     var cache_ok = true;
+    var paint_ops: u32 = 0;
     var d1_box: ?Rect = null;
     var has_d = false;
     var d_wx: f64 = 0;
@@ -2489,6 +2498,7 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
                     } else if (!eq(u8, kw, "q")) return .{ .content = data };
                     nnums = 0;
                 } else if (eq(u8, kw, "BI")) {
+                    paint_ops +|= 1;
                     // Solo permitir caché con BI si es una imagen máscara (/IM true o /ImageMask true)
                     // y nada más que Q/espacios aparece tras el último EI (fuentes bitmap Type 3).
                     const hdr_end = @min(data.len, lex.pos + 256);
@@ -2519,6 +2529,9 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
                     } else cache_ok = false;
                     break; // datos binarios: lo que queda, tal cual
                 } else {
+                    if (eq(u8, kw, "f") or eq(u8, kw, "F") or eq(u8, kw, "f*") or eq(u8, kw, "S") or eq(u8, kw, "s") or eq(u8, kw, "B") or eq(u8, kw, "B*") or eq(u8, kw, "b") or eq(u8, kw, "b*") or eq(u8, kw, "Do") or eq(u8, kw, "sh")) {
+                        paint_ops +|= 1;
+                    }
                     if (eq(u8, kw, "S") or eq(u8, kw, "s") or eq(u8, kw, "B") or eq(u8, kw, "B*") or eq(u8, kw, "b") or eq(u8, kw, "b*") or eq(u8, kw, "Do") or eq(u8, kw, "sh") or eq(u8, kw, "gs") or eq(u8, kw, "Tf") or eq(u8, kw, "Tj") or eq(u8, kw, "TJ") or eq(u8, kw, "'") or eq(u8, kw, "\"") or eq(u8, kw, "Tr")) {
                         cache_ok = false;
                     }
@@ -2535,9 +2548,9 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
             else => {},
         }
     }
-    if (done == 0) return .{ .content = data, .is_d1 = d1, .cache_ok = d1 and cache_ok, .d1_box = d1_box, .has_d = has_d, .wx = d_wx, .wy = d_wy };
+    if (done == 0) return .{ .content = data, .is_d1 = d1, .cache_ok = d1 and cache_ok, .multi_paint = paint_ops > 1, .d1_box = d1_box, .has_d = has_d, .wx = d_wx, .wy = d_wy };
     try out.appendSlice(a, data[done..]);
-    return .{ .content = out.items, .is_d1 = d1, .cache_ok = d1 and cache_ok, .d1_box = d1_box, .has_d = has_d, .wx = d_wx, .wy = d_wy };
+    return .{ .content = out.items, .is_d1 = d1, .cache_ok = d1 and cache_ok, .multi_paint = paint_ops > 1, .d1_box = d1_box, .has_d = has_d, .wx = d_wx, .wy = d_wy };
 }
 
 test "cjkSystemFont: no confunde fuentes latinas con Gothic o Kai" {
@@ -2566,7 +2579,7 @@ test "Type 3: tras d1 no cuentan los colores" {
     try std.testing.expectEqual(@as(f64, 50), info1.wy);
 }
 
-fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
+pub fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) anyerror!void {
     if (code >= 256 or c.t3_depth > 4 or c.r.depth > 48) return;
     const name = f.t3_names[code] orelse return;
     const r = c.r;
@@ -2581,8 +2594,10 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
     const m = f.t3_matrix.mul(trm);
     // Glifo Type 3 sin color propio (d1): cachear su máscara alpha (u8) por fuente/código/escala/fase
     // para evitar re-interpretar el CharProc (y sus BI..EI) en cada aparición.
+    // Si tiene múltiples pintados con transparencia/mezcla externa, no aplanar en máscara única.
     const t3_box = info.d1_box orelse f.t3_bbox;
-    if (info.cache_ok and t3_box != null and c.t3_depth == 0 and c.gs.tr == 0 and !r.shape_only and c.gs.fill.cs.* != .pattern and c.gs.stroke.cs.* != .pattern and
+    const t3_cache_transp_ok = !info.multi_paint or (c.gs.ca >= 1.0 and c.gs.blend == .normal and !c.hasSmask());
+    if (info.cache_ok and t3_cache_transp_ok and t3_box != null and c.t3_depth == 0 and c.gs.tr == 0 and !r.shape_only and c.gs.fill.cs.* != .pattern and c.gs.stroke.cs.* != .pattern and
         r.ss == 1 and !r.avg_all and !c.center_mode and r.rec == null and r.defer_dst != c.dst and
         !c.dst.dither and c.dst.fdata == null and c.gs.cvx == null)
     {
