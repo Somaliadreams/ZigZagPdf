@@ -1608,15 +1608,15 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
         if (f.kind == .type3) {
             // ISO 32000-1 §9.6.5: en Type 3 el desplazamiento viene de /Widths (o de d0/d1 si no hay /Widths)
             // en espacio de glifo y se transforma por la FontMatrix completa (a, b, c, d).
-            const t3_inf = type3Info(f, c.r, code);
             var gx: f64 = f.missing_width;
             var gy: f64 = 0;
             if (code < 256 and f.has_width[code]) {
                 gx = f.widths[code];
-                if (t3_inf) |inf| if (inf.has_d) {
+                // drawType3 ya pobló `t3_cache` si el glifo es visible; evitar descomprimir CharProcs ocultos.
+                if (f.t3_cache.get(code)) |inf| if (inf.has_d) {
                     gy = inf.wy;
                 };
-            } else if (t3_inf) |inf| {
+            } else if (type3Info(f, c.r, code)) |inf| {
                 if (inf.has_d) {
                     gx = inf.wx;
                     gy = inf.wy;
@@ -1625,8 +1625,10 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
             const adv = f.t3_matrix.applyVec(gx, gy);
             const tx = (adv[0] * gs.fsize + gs.tc + (if (single_space) gs.tw else 0)) * gs.th;
             const ty = adv[1] * gs.fsize;
-            c.t.tm.e += tx * c.t.tm.a + ty * c.t.tm.c;
-            c.t.tm.f += tx * c.t.tm.b + ty * c.t.tm.d;
+            if (std.math.isFinite(tx) and std.math.isFinite(ty)) {
+                c.t.tm.e += tx * c.t.tm.a + ty * c.t.tm.c;
+                c.t.tm.f += tx * c.t.tm.b + ty * c.t.tm.d;
+            }
         } else if (vg) |g| {
             c.t.tm = tm0;
             const ty = g.w1 / 1000 * gs.fsize + gs.tc + (if (single_space) gs.tw else 0);
@@ -2383,11 +2385,21 @@ fn type3Content(f: *Font, a: Allocator, code: u32, data: []const u8) T3Info {
 fn type3Info(f: *Font, r: *interp.Renderer, code: u32) ?T3Info {
     if (code >= 256) return null;
     if (f.t3_cache.get(code)) |s| return s;
-    const name = f.t3_names[code] orelse return null;
-    const po = r.doc.resolve(f.t3_procs.get(name) orelse return null);
+    const empty = T3Info{ .content = &.{} };
+    const name = f.t3_names[code] orelse {
+        f.t3_cache.put(f.gpa, code, empty) catch {};
+        return empty;
+    };
+    const po = r.doc.resolve(f.t3_procs.get(name) orelse {
+        f.t3_cache.put(f.gpa, code, empty) catch {};
+        return empty;
+    });
     const s = switch (po) {
         .stream => |st| st,
-        else => return null,
+        else => {
+            f.t3_cache.put(f.gpa, code, empty) catch {};
+            return empty;
+        },
     };
     return type3Content(f, r.arena(), code, r.getContent(s));
 }

@@ -11746,7 +11746,7 @@ pub const Ctx = struct {
         const w_out = dev.w();
         const h_out = dev.h();
         const row_tex = @max(@as(usize, 1), w_out * su * su);
-        const bh_out: i32 = @intCast(@min(h_out, @max(@as(usize, 1), (4 << 20) / row_tex)));
+        const bh_out: i32 = @intCast(@min(h_out, @max(@as(usize, 1), (2 << 20) / row_tex)));
         const bh_u: usize = @intCast(bh_out);
         const max_band_px = w_out * su * bh_u * su;
         const band_u8 = try r.gpa.alloc(u8, max_band_px * 4);
@@ -13336,11 +13336,15 @@ pub const Ctx = struct {
                     const p0 = j.map.apply(@as(f64, @floatFromInt(x)) + 0.5, py);
                     var ux = p0[0];
                     var vy = p0[1];
-                    const n_m1: f64 = @floatFromInt(n - 1);
+                    const n_m1: f64 = @floatFromInt(n -| 1);
                     const ux_end = ux + ma * n_m1;
                     const vy_end = vy + mb * n_m1;
-                    const all_in = ux >= 0 and ux < tw_f and vy >= 0 and vy < th_f and
-                        ux_end >= 0 and ux_end < tw_f and vy_end >= 0 and vy_end < th_f;
+                    // Margen 1e-6: absorbe la deriva de hasta 255 sumas `ux += ma` en f64 y garantiza
+                    // matemáticamente que `@intFromFloat` jamás recibe negativo ni alcanza `tw_u`/`th_u`.
+                    const eps: f64 = 1e-6;
+                    const all_in = n > 0 and tw_f > 2 * eps and th_f > 2 * eps and
+                        ux >= eps and ux <= tw_f - eps and vy >= eps and vy <= th_f - eps and
+                        ux_end >= eps and ux_end <= tw_f - eps and vy_end >= eps and vy_end <= th_f - eps;
                     var any = false;
                     if (all_in) {
                         if (use_f) {
@@ -13599,12 +13603,12 @@ pub const Ctx = struct {
                 if (doc.getDictKey(d, "Group").getDict()) |g| {
                     if (g.get("CS")) |cso| cs = r.loadColorSpace(cso, res);
                 }
-                const nc = cs.ncomps();
-                if (nn >= nc) {
+                const nc = @min(cs.ncomps(), color.MAX_COMPS);
+                if (nc > 0 and nn >= nc) {
                     bc = cs.toRGB(v[0..nn]);
                 } else if (nn == 1) {
                     bc = color.gray_cs.toRGB(v[0..1]);
-                } else if (nn > 0) {
+                } else if (nc > 0 and nn > 0) {
                     bc = cs.toRGB(v[0..nc]);
                 }
             }
@@ -13814,8 +13818,13 @@ pub const Ctx = struct {
         // (`Mask.init` ya ha rellenado `mask.data` con `outside == maskVal(bc, tr)`)
         // caja de la forma en dispositivo: cobertura exacta por píxel (o puntual en center_mode)
         const db = m.transformRect(bbox);
+        if (!std.math.isFinite(db.x0 + db.y0 + db.x1 + db.y1)) return false;
         var reg = mask.r.intersect(IRect.fromRect(db));
-        if (sh.bbox) |bb| reg = reg.intersect(IRect.fromRect(m.transformRect(bb)));
+        if (sh.bbox) |bb| {
+            const sb = m.transformRect(bb);
+            if (!std.math.isFinite(sb.x0 + sb.y0 + sb.x1 + sb.y1)) return false;
+            reg = reg.intersect(IRect.fromRect(sb));
+        }
         if (reg.isEmpty()) return true;
         var inst = try shading.Inst.init(r, sh, m, reg, false);
         defer inst.deinit(r.gpa);

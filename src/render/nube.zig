@@ -340,6 +340,7 @@ pub const Builder = struct {
                 g[k] = (v[0] - u[0]) / (v[1] - u[1]);
                 x[k] = u[0] + g[k] * (y0 - u[1]);
                 xm[k] = u[0] + g[k] * (ym - u[1]);
+                if (!std.math.isFinite(g[k]) or !std.math.isFinite(x[k]) or !std.math.isFinite(xm[k])) return;
                 k += 1;
             }
             if (k != 2) continue;
@@ -385,11 +386,11 @@ pub fn add(comptime W: type, buf: []W, w: usize, base: usize, s: Span, r0: usize
     const bits_f64: f64 = @floatFromInt(BITS);
     const g: F = @splat(@floatCast(s.g * bits_f64));
     const gw: F = @splat(@floatCast(s.gw * bits_f64));
-    const full_len_i: i32 = s.t1 - s.t0;
+    const full_len_i: i64 = @as(i64, s.t1) - @as(i64, s.t0);
     const len: F = @splat(@floatFromInt(full_len_i));
     const max_bit: i32 = @intCast(w * BITS);
     const zero: F = @splat(0);
-    var k_base_i: i32 = @as(i32, @intCast(ra * SUB)) - s.t0;
+    var k_base_i: i64 = @as(i64, @intCast(ra * SUB)) - @as(i64, s.t0);
     for (ra..rb) |r| {
         defer k_base_i += SUB;
         const row = buf[(r - base) * w * SUB ..][0 .. w * SUB];
@@ -399,6 +400,7 @@ pub fn add(comptime W: type, buf: []W, w: usize, base: usize, s: Span, r0: usize
         const kb64: f64 = @floatFromInt(k_base_i);
         const x_row = s.x + s.g * kb64;
         const w_row = s.w + s.gw * kb64;
+        if (!std.math.isFinite(x_row) or !std.math.isFinite(w_row)) continue;
         const px_base_f = @floor(std.math.clamp(x_row, -1e6, 1e6));
         const px_base: i32 = @intFromFloat(px_base_f);
         const bit_base: i32 = px_base * @as(i32, BITS);
@@ -846,4 +848,30 @@ test "rest con exceso de aristas altas aborta la ruta de nube" {
     var list: std.ArrayList(Span) = .empty;
     defer list.deinit(gpa);
     try std.testing.expect(!(try b.feed(gpa, &p, &list)));
+}
+
+test "nube: ignora agujas con pendiente infinita o span no finito sin pánico" {
+    const gpa = std.testing.allocator;
+    var b = Builder{ .m = .{}, .region = .{ .x0 = 0, .y0 = 0, .x1 = 64, .y1 = 64 } };
+    defer b.deinit(gpa);
+    var list: std.ArrayList(Span) = .empty;
+    defer list.deinit(gpa);
+    var p = Path{};
+    defer p.deinit(gpa);
+    // Triángulo con arista subnormal (dy = 1e-315, dx = 50) que produce g = +Inf si no se filtra
+    try p.moveTo(gpa, 1.0, 10.0);
+    try p.lineTo(gpa, 51.0, 10.0 + 1e-315);
+    try p.lineTo(gpa, 1.0, 30.0);
+    try p.close(gpa);
+    _ = try b.feed(gpa, &p, &list);
+    _ = try b.finish(gpa, &list);
+    for (list.items) |sp| {
+        try std.testing.expect(std.math.isFinite(sp.x));
+        try std.testing.expect(std.math.isFinite(sp.g));
+        try std.testing.expect(std.math.isFinite(sp.w));
+        try std.testing.expect(std.math.isFinite(sp.gw));
+    }
+    var buf = [_]Word{0} ** (64 * SUB);
+    add(Word, &buf, 64, 0, .{ .t0 = 0, .t1 = SUB, .x = std.math.nan(f64), .g = 0, .w = 1, .gw = 0 }, 0, 1);
+    for (buf) |w| try std.testing.expectEqual(@as(Word, 0), w);
 }
