@@ -1700,8 +1700,8 @@ pub const Renderer = struct {
     point_in_tex: bool = false,
     point_ss: u8 = 1,
     point_root_depth: u32 = 0,
-    point_blend_budget: usize = 320 << 20,
-    point_blend_work: usize = 2_000_000_000,
+    point_blend_budget: usize = 1200 << 20,
+    point_blend_work: usize = 8_000_000_000,
     no_defer: bool = false,
     group_cache: bool = true,
     /// dibujando solo la forma de un elemento (knockout.zig): se ignoran ca, CA y las máscaras
@@ -5685,8 +5685,8 @@ pub const Renderer = struct {
         r.point_in_tex = false;
         r.point_ss = 1;
         r.point_root_depth = 0;
-        r.point_blend_budget = 320 << 20;
-        r.point_blend_work = 2_000_000_000;
+        r.point_blend_budget = 1200 << 20;
+        r.point_blend_work = 8_000_000_000;
         r.patterns_left = MAX_PATTERNS;
         r.tile_evals_left = MAX_TILE_EVALS;
         r.flat_tile_evals_left = MAX_FLAT_TILE_EVALS;
@@ -11805,8 +11805,26 @@ pub const Ctx = struct {
             const by1 = @min(dev.y1, by + bh_out);
             const bh: usize = @intCast(by1 - by);
             const ntex = bw_tex * bh * su * 4;
-            @memset(band_u8[0..ntex], 0);
-            @memset(band_f32[0..ntex], 0);
+            if (ntex >= (1 << 19) and parallel.threadCount() > 1) {
+                const ZJob = struct {
+                    u: []u8,
+                    f: []f32,
+                    chunks: usize,
+                    fn run(j: *const @This(), ci: usize) void {
+                        const n = j.u.len;
+                        const a = n * ci / j.chunks;
+                        const b = n * (ci + 1) / j.chunks;
+                        @memset(j.u[a..b], 0);
+                        @memset(j.f[a..b], 0);
+                    }
+                };
+                const nc = parallel.threadCount();
+                const zj = ZJob{ .u = band_u8[0..ntex], .f = band_f32[0..ntex], .chunks = nc };
+                parallel.forEach(nc, &zj, ZJob.run);
+            } else {
+                @memset(band_u8[0..ntex], 0);
+                @memset(band_f32[0..ntex], 0);
+            }
             var band_pix = Pixmap{
                 .r = .{ .x0 = dev.x0 * S, .y0 = by * S, .x1 = dev.x1 * S, .y1 = by1 * S },
                 .data = band_u8[0..ntex],
@@ -11839,9 +11857,14 @@ pub const Ctx = struct {
                 bw_tex: usize,
                 su: usize,
                 inv_s2: f32,
-                fn run(j: *const @This(), ry: usize) void {
+                ntiles: usize,
+                fn run(j: *const @This(), ti: usize) void {
+                    const ry = ti / j.ntiles;
+                    const tx = ti % j.ntiles;
+                    const rx0 = j.w_out * tx / j.ntiles;
+                    const rx1 = j.w_out * (tx + 1) / j.ntiles;
                     const y_base = ry * j.su;
-                    for (0..j.w_out) |rx| {
+                    for (rx0..rx1) |rx| {
                         const x_base = rx * j.su;
                         var acc: @Vector(4, f32) = @splat(0);
                         for (0..j.su) |sy| {
@@ -11867,6 +11890,8 @@ pub const Ctx = struct {
                     }
                 }
             };
+            const nt_r = parallel.threadCount();
+            const ntiles: usize = if (nt_r > 1 and bh < nt_r and w_out >= 128) @min(@as(usize, 8), (nt_r + bh - 1) / bh) else 1;
             const rjob = ResolveJob{
                 .src = band_f32[0..ntex],
                 .src_u = band_u8[0..ntex],
@@ -11877,11 +11902,13 @@ pub const Ctx = struct {
                 .bw_tex = bw_tex,
                 .su = su,
                 .inv_s2 = inv_s2,
+                .ntiles = ntiles,
             };
-            if (bh >= 2 and w_out * bh >= 1024 and parallel.threadCount() > 1) {
-                parallel.forEach(bh, &rjob, ResolveJob.run);
+            const ntasks = bh * ntiles;
+            if (ntasks >= 2 and w_out * bh * su * su >= (1 << 16) and nt_r > 1) {
+                parallel.forEach(ntasks, &rjob, ResolveJob.run);
             } else {
-                for (0..bh) |ry| rjob.run(ry);
+                for (0..ntasks) |ti| rjob.run(ti);
             }
             const band_dev = IRect{ .x0 = dev.x0, .y0 = by, .x1 = dev.x1, .y1 = by1 };
             var out_pix = Pixmap{ .r = band_dev, .data = out_u8[0..nout], .fdata = out_f32[0..nout] };
@@ -11904,7 +11931,11 @@ pub const Ctx = struct {
             dev.x0 >= -(1 << 24) and dev.x1 <= (1 << 24) and dev.y0 >= -(1 << 24) and dev.y1 <= (1 << 24) and
             hasChildForm(r, res))
         {
-            const want_s: i32 = if (dev.area() *| 64 <= r.point_blend_budget)
+            const want_s: i32 = if (dev.area() <= 1_150_000 and dev.area() *| 1024 <= r.point_blend_budget)
+                32
+            else if (dev.area() <= 1_150_000 and dev.area() *| 256 <= r.point_blend_budget)
+                16
+            else if (dev.area() *| 64 <= r.point_blend_budget)
                 8
             else
                 0;
@@ -11939,8 +11970,9 @@ pub const Ctx = struct {
                     -400;
                 const big_pt = big_user * sc;
                 const q_final: i32 = if (r.point_blend) blk: {
-                    const target_px: f64 = std.math.clamp(big_pt, 1024.0, 2200.0);
-                    break :blk @intFromFloat(std.math.clamp(@ceil(4.0 * @log2(target_px / big_user) - 1e-6), -400.0, 400.0));
+                    const max_pb_tex: f64 = if (r.point_ss >= 24) 4096.0 else 2200.0;
+                    const target_px: f64 = std.math.clamp(big_pt, 1024.0, max_pb_tex);
+                    break :blk @min(q_lim, @as(i32, @intFromFloat(std.math.clamp(@ceil(4.0 * @log2(target_px / big_user) - 1e-6), -400.0, 400.0))));
                 } else if (is_blend_nest and big_dev < max_os_dev) blk: {
                     if (r.os <= 1.0) {
                         const q_want: i32 = @intFromFloat(std.math.clamp(@ceil(@log2(sc * 4.0) - 1e-6) * 4.0, -400.0, 400.0));
@@ -11972,8 +12004,9 @@ pub const Ctx = struct {
                 // Si el grupo sin recortar es mucho mayor que el área visible (`dev`) y solo se ha
                 // pedido 2-3 veces, construir la textura entera cuesta más que dibujarlo recortado.
                 const est_tex_area = (bbox.x1 - bbox.x0) * (bbox.y1 - bbox.y0) * (sc / r.os) * (sc / r.os);
+                const pb_cut: f64 = if (r.point_ss >= 24) 4096.0 else 2200.0;
                 const oversized_few = if (r.point_blend)
-                    (big_pt > 2200.0 and r.depth <= r.point_root_depth + 3)
+                    (big_pt > pb_cut and r.depth <= r.point_root_depth + 3)
                 else if (is_blend_nest)
                     (est_tex_area > (4 << 20) and est_tex_area > 4.0 * @as(f64, @floatFromInt(dev.area())))
                 else
@@ -12132,9 +12165,10 @@ pub const Ctx = struct {
         if (r.group_pix_left == 0 or r.group_px_budget == 0) return;
         if (r.point_blend and !r.point_in_tex) {
             if (r.point_blend_work == 0) return;
+            const pb_div: usize = @max(@as(usize, 16), (@as(usize, r.point_ss) * @as(usize, r.point_ss)) / 16);
             r.point_blend_work -|= dev.area();
             r.group_pix_left -= 1;
-            r.group_px_budget -|= @max(dev.area() / 16, 1024);
+            r.group_px_budget -|= @max(dev.area() / pb_div, 1024);
         } else {
             r.group_pix_left -= 1;
             r.group_px_budget -|= @max(dev.area(), 1024);
@@ -12803,7 +12837,7 @@ pub const Ctx = struct {
         // redondeo de 8 bits al anidar varios niveles de grupos/mezclas.
         const px_cnt: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
         const f32_budget = if (r.point_blend) tex_bytes *| 4 else tex_bytes *| 6;
-        if (want_f32 and !is_ko and px_cnt <= (17 << 20) and r.group_f32_bytes +| f32_budget <= (448 << 20)) {
+        if (want_f32 and !is_ko and px_cnt <= (17 << 20) and r.group_f32_bytes +| f32_budget <= (512 << 20)) {
             t.pix.attachFloat(r.gpa);
         }
         const f32_used = if (t.pix.fdata != null) f32_budget else 0;
@@ -13649,8 +13683,9 @@ pub const Ctx = struct {
         r.smasks_left -= 1;
         if (!region.isEmpty()) {
             if (pb_band) {
+                const pb_div: usize = @max(@as(usize, 16), (@as(usize, r.point_ss) * @as(usize, r.point_ss)) / 16);
                 r.point_blend_work -|= region.area();
-                r.smask_px_budget -|= @max(region.area() / 16, 1024);
+                r.smask_px_budget -|= @max(region.area() / pb_div, 1024);
             } else {
                 r.smask_px_budget -|= @max(region.area(), 1024);
             }

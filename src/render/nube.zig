@@ -19,10 +19,10 @@ const Matrix = geom.Matrix;
 const IRect = geom.IRect;
 const Allocator = std.mem.Allocator;
 
-/// Líneas de muestras por fila. (128 líneas × 64 muestras = 8192 muestras/px con van der Corput,
-/// ~32× más fino que 8 bits y en caché L2/L3 con palabras nativas `u64`.)
-pub const SUB = 128;
-pub const Word = u64;
+/// Líneas de muestras por fila. (512 líneas × 128 muestras = 65536 muestras/px con van der Corput,
+/// máxima precisión en nubes densas de agujas con memoria estrictamente acotada por bandas.)
+pub const SUB = 512;
+pub const Word = u128;
 /// Vértices como mucho de una pieza.
 const MAXV = 16;
 /// Área de la región a partir de la cual no compensa.
@@ -60,7 +60,7 @@ pub fn fitsSpans(spans: []const Span, region: IRect) bool {
     const h = region.h();
     if (w == 0 or h == 0) return true;
     if (h > std.math.maxInt(i32) / SUB) return false;
-    const BH: usize = if (w <= 1536) 4 else if (w <= 3072) 2 else 1;
+    const BH: usize = if (w <= 1536) 2 else 1;
     const band_bytes: usize = BH *| w *| SUB *| @sizeOf(Word);
     if (band_bytes == 0 or band_bytes > MAX_BAND_BYTES) return false;
     var total: usize = 0;
@@ -360,7 +360,7 @@ pub const Builder = struct {
 /// Muestras con el giro al revés que se toleran en toda la región (redondeos en los bordes).
 pub const MAX_BACK_BITS: usize = 64;
 
-const VEC = 8;
+const VEC = 32;
 const F = @Vector(VEC, f32);
 /// Sitio de la primera muestra de cada línea dentro de su casilla (van der Corput: que las líneas
 /// de una fila no miren todas en las mismas columnas).
@@ -485,13 +485,13 @@ pub fn emitRows(comptime W: type, buf: []const W, w: usize, region: IRect, y0: u
 }
 
 /// Rellena las filas de `region` con `spans` y `b.rest` por bandas paralelas en `Word`
-/// (`SUB × 64 = 8192` muestras/px con van der Corput, 1-4 filas por banda en caché L2/L3).
+/// (`SUB × 128 = 65536` muestras/px con van der Corput, 1-2 filas por banda en caché L3).
 pub fn fillSpans(gpa: Allocator, spans: []const Span, b: *const Builder, region: IRect, sink: anytype) !void {
     const w = region.w();
     const h = region.h();
     if (w == 0 or h == 0) return;
     if (h > std.math.maxInt(i32) / SUB) return error.OutOfMemory;
-    const BH: usize = if (w <= 1536) 4 else if (w <= 3072) 2 else 1;
+    const BH: usize = if (w <= 1536) 2 else 1;
     const nb = (h + BH - 1) / BH;
     const band_len: usize = BH *| w *| SUB;
     const band_bytes: usize = band_len *| @sizeOf(Word);
