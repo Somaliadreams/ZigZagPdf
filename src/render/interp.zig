@@ -4594,9 +4594,11 @@ pub const Renderer = struct {
         const cy: f32 = @as(f32, @floatFromInt(e.y)) + e.a[1];
         const rad = e.a[2];
         const is_sq = e.a[3] != 0;
-        // Por debajo de 1/16 px (cuadrado de lado < 1/8 px) o 0.089 px (disco), una figura puede
-        // caer entre centros de la rejilla 8×8 (paso 0.125 px) y desaparecer: cae a `dotToAlphas`.
-        if (if (is_sq) !(rad >= 0.0625) else !(rad >= 0.089)) return false;
+        // Por debajo de 1/32 px (cuadrado < 1/16 px) o 0.089 px (disco), cae a `dotToAlphas`.
+        // Para cuadrados entre 1/16 y 1/8 px (0.03125 <= rad < 0.0625), una teselación cubre el
+        // 100 % de los centros 8×8; si un cuadrado concreto cae entre centros (`!any_hit`),
+        // devuelve `false` para hacer fallback a `dotToAlphas` y no desaparecer nunca.
+        if (if (is_sq) !(rad >= 0.03125) else !(rad >= 0.089)) return false;
         const r2 = rad * rad;
         const c_x0 = @max(cell.x0, dst.r.x0);
         const c_y0 = @max(cell.y0, dst.r.y0);
@@ -4609,6 +4611,7 @@ pub const Renderer = struct {
         const sy1 = @min(c_y1 * 8 - 1, @as(i32, @intFromFloat(@floor((cy + rad) * 8.0))));
         if (sx0 > sx1 or sy0 > sy1) return true;
         const w = dst.r.w();
+        var any_hit = false;
         var sy = sy0;
         while (sy <= sy1) : (sy += 1) {
             const dy = (@as(f32, @floatFromInt(sy)) + 0.5) * 0.125 - cy;
@@ -4630,8 +4633,27 @@ pub const Renderer = struct {
                     const pi = row_base + @as(usize, @intCast(px - dst.r.x0));
                     sub[pi * 64 + sub_y + @as(usize, @intCast(sx & 7))] = pidx;
                     touched[pi] = 1;
+                    any_hit = true;
                 }
             }
+        }
+        if (is_sq and rad < 0.0625 and !any_hit) {
+            // Si algún píxel cubierto ya acumula subpíxeles (p. ej. teselación densa de micro-motas),
+            // evitar vaciar `sub` antes de tiempo (lo que filtraría fondo por composición parcial);
+            // solo caer a `dotToAlphas` si ningún píxel tocado tiene subpíxeles pendientes.
+            const px0 = @max(c_x0, @as(i32, @intFromFloat(@floor(cx - rad))));
+            const px1 = @min(c_x1 - 1, @as(i32, @intFromFloat(@floor(cx + rad))));
+            const py0 = @max(c_y0, @as(i32, @intFromFloat(@floor(cy - rad))));
+            const py1 = @min(c_y1 - 1, @as(i32, @intFromFloat(@floor(cy + rad))));
+            var py = py0;
+            while (py <= py1) : (py += 1) {
+                const rb = @as(usize, @intCast(py - dst.r.y0)) * w;
+                var px = px0;
+                while (px <= px1) : (px += 1) {
+                    if (touched[rb + @as(usize, @intCast(px - dst.r.x0))] != 0) return true;
+                }
+            }
+            return false;
         }
         return true;
     }
@@ -14800,9 +14822,9 @@ pub const PolySub = struct { x: i32, y: i32, a: [4]f32 };
 pub fn tinyPolySub(x: f64, y: f64, area: f64, alpha: f64, box: IRect, clip_rect: ?Rect, clip_mask: ?*const canvas.Mask) ?PolySub {
     if (!(alpha >= 1.0 and area > 0 and area < 1.0 and std.math.isFinite(x) and std.math.isFinite(y))) return null;
     const half = @sqrt(area) * 0.5;
-    // Con semilado < 1/16 px (lado < 0.125 px), un cuadrado puede caer entre centros de la
-    // rejilla 8×8 (paso 0.125 px) y desaparecer; devolver null usa el splat exacto en 16 bits.
-    if (!(half >= 0.0625)) return null;
+    // Admitir cuadrados hasta lado >= 1/16 px (semilado >= 0.03125): las teselaciones cubren el
+    // 100 % de la rejilla 8×8, y cualquier cuadrado aislado entre centros hace fallback en `compositeDotSub`.
+    if (!(half >= 0.03125)) return null;
     const x_min = x - half;
     const x_max = x + half;
     const y_min = y - half;

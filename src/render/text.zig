@@ -141,6 +141,7 @@ const T3Info = struct {
     content: []const u8,
     is_d1: bool = false,
     cache_ok: bool = false,
+    d0_clip_ss: bool = false,
     d1_box: ?Rect = null,
     has_d: bool = false,
     wx: f64 = 0,
@@ -2460,10 +2461,28 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
                             }
                         }
                     } else if (eq(u8, kw, "d0")) {
-                        if (nnums >= 2) {
-                            return .{ .content = data, .has_d = true, .wx = nums[nnums - 2], .wy = nums[nnums - 1] };
+                        // Detectar si el CharProc d0 usa recortes (W/W*) sin estados externos (gs/Do/sh)
+                        // para sobremuestrearlo 4×4 y eliminar costuras entre recortes adyacentes.
+                        var has_clip = false;
+                        var safe_ss = true;
+                        while (true) {
+                            switch (lex.next()) {
+                                .eof => break,
+                                .keyword => |k2| {
+                                    if (eq(u8, k2, "W") or eq(u8, k2, "W*")) {
+                                        has_clip = true;
+                                    } else if (eq(u8, k2, "gs") or eq(u8, k2, "Do") or eq(u8, k2, "sh") or eq(u8, k2, "BI")) {
+                                        safe_ss = false;
+                                        break;
+                                    }
+                                },
+                                else => {},
+                            }
                         }
-                        return .{ .content = data };
+                        if (nnums >= 2) {
+                            return .{ .content = data, .d0_clip_ss = has_clip and safe_ss, .has_d = true, .wx = nums[nnums - 2], .wy = nums[nnums - 1] };
+                        }
+                        return .{ .content = data, .d0_clip_ss = has_clip and safe_ss };
                     } else if (!eq(u8, kw, "q")) return .{ .content = data };
                     nnums = 0;
                 } else if (eq(u8, kw, "BI")) {
@@ -2622,6 +2641,84 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
     }
     if (r.t3_left == 0) return;
     r.t3_left -= 1;
+    // Glifo Type 3 d0 con recortes (W/W*) sin estados externos: rasterizar 4×4 puntual y promediar
+    // elimina las costuras de fondo entre recortes adyacentes de distinto color (p. ej. glifos partidos).
+    if (info.d0_clip_ss and f.t3_bbox != null and c.t3_depth == 0 and c.gs.ca >= 1.0 and c.gs.blend == .normal and
+        !c.hasSmask() and c.ko == null and c.gs.fill.cs.* != .pattern and c.gs.stroke.cs.* != .pattern and
+        r.ss == 1 and !r.avg_all and !c.center_mode and !r.alpha_only and
+        !r.shape_only and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and c.dst.fdata == null)
+    {
+        const tb = m.transformRect(f.t3_bbox.?);
+        const bb = if (std.math.isFinite(tb.x0 + tb.y0 + tb.x1 + tb.y1))
+            geom.IRect.fromRect(tb).outset(2).intersect(c.gs.clip_box).intersect(c.dst.r)
+        else
+            geom.IRect{};
+        if (!bb.isEmpty() and bb.w() <= 256 and bb.h() <= 256 and bb.area() * 16 <= r.group_px_budget and
+            bb.x0 >= -(1 << 24) and bb.x1 <= (1 << 24) and bb.y0 >= -(1 << 24) and bb.y1 <= (1 << 24))
+        {
+            const S: i32 = 4;
+            const hi_r = geom.IRect{ .x0 = bb.x0 * S, .y0 = bb.y0 * S, .x1 = bb.x1 * S, .y1 = bb.y1 * S };
+            r.group_px_budget -|= bb.area() * 16;
+            var hi = try canvas.Pixmap.init(r.gpa, hi_r);
+            defer hi.deinit(r.gpa);
+            {
+                const ms = m.mul(Matrix.scaling(@floatFromInt(S), @floatFromInt(S)));
+                var sub = interp.Ctx.init(r, &hi, f.t3_res orelse c.res, ms);
+                defer sub.finish();
+                sub.gs = .{
+                    .ctm = ms,
+                    .clip_box = hi_r,
+                    .fill = c.gs.fill,
+                    .stroke = c.gs.stroke,
+                    .ca = 1,
+                    .CA = 1,
+                    .lw = c.gs.lw,
+                    .cap = c.gs.cap,
+                    .join = c.gs.join,
+                    .miter = c.gs.miter,
+                    .dash = c.gs.dash,
+                    .dash_phase = c.gs.dash_phase,
+                };
+                sub.t3_depth = 1;
+                sub.center_mode = true;
+                sub.clip_center = true;
+                try sub.runCached(info.content);
+                try sub.onionEnd();
+                sub.flushSplats();
+            }
+            var lo = try canvas.Pixmap.init(r.gpa, bb);
+            defer lo.deinit(r.gpa);
+            const bw = bb.w();
+            const bh = bb.h();
+            const hw = hi_r.w();
+            for (0..bh) |py| {
+                for (0..bw) |px| {
+                    var sr: u32 = 0;
+                    var sg: u32 = 0;
+                    var sb: u32 = 0;
+                    var sa: u32 = 0;
+                    for (0..4) |sy| {
+                        const row_off = ((py * 4 + sy) * hw + px * 4) * 4;
+                        for (0..4) |sx| {
+                            const off = row_off + sx * 4;
+                            sr += hi.data[off];
+                            sg += hi.data[off + 1];
+                            sb += hi.data[off + 2];
+                            sa += hi.data[off + 3];
+                        }
+                    }
+                    const dst_off = (py * bw + px) * 4;
+                    lo.data[dst_off] = @intCast((sr + 8) >> 4);
+                    lo.data[dst_off + 1] = @intCast((sg + 8) >> 4);
+                    lo.data[dst_off + 2] = @intCast((sb + 8) >> 4);
+                    lo.data[dst_off + 3] = @intCast((sa + 8) >> 4);
+                }
+            }
+            c.flushSplats();
+            c.compositeTexture(&lo, Matrix{}, bb, 1.0);
+            return;
+        }
+    }
     var sub = interp.Ctx.init(r, c.dst, f.t3_res orelse c.res, m);
     defer sub.finish();
     sub.gs = c.childState();
