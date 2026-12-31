@@ -314,8 +314,10 @@ const Info = struct {
 /// de ejecutar su contenido. Toda la resolución de objetos del PDF sucede en el hilo principal;
 /// los hilos de trabajo solo decodifican flujos puros con tope estricto de memoria (16 MiB).
 pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: IRect, data: []const u8) void {
+    const t_pf = interp.tnow();
+    defer interp.profAdd(13, interp.tnow() - t_pf);
     const doc = r.doc;
-    if (doc.crypt != null or parallel.threadCount() < 2 or data.len == 0 or data.len > (2 << 20)) return;
+    if (doc.crypt != null or parallel.threadCount() < 2 or data.len == 0 or data.len > (512 << 10)) return;
     if (page_box.isEmpty()) return;
     if (doc.getDictKey(res, "XObject").getDict() == null and doc.getDictKey(res, "Pattern").getDict() == null) return;
     if (doc.getDictKey(res, "ColorSpace").getDict()) |rcs| {
@@ -452,9 +454,9 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
             const est_w = (info.w + f[0] - 1) / f[0];
             const est_h = (info.h + f[1] - 1) / f[1];
             const est_bytes = est_w *| est_h *| 4;
-            // Imágenes CMYK muy grandes (> 12 MiB) rinden mejor en `decodeReduced` usando todos los
-            // hilos para IDCT + conversión CMYK en paralelo en vez de serializarse en un hilo del prefetch.
-            const max_img_bytes: usize = if (info.cs != null and info.cs.?.* == .cmyk) (12 << 20) else (26 << 20);
+            // Imágenes CMYK grandes (> 2 MiB) rinden mejor en `decodeReduced` usando todos los
+            // hilos para DRI/IDCT + conversión CMYK en paralelo en vez de serializarse en un hilo del prefetch.
+            const max_img_bytes: usize = if (info.cs != null and info.cs.?.* == .cmyk) (2 << 20) else (26 << 20);
             if (est_bytes == 0 or est_bytes > max_img_bytes) return;
             const doc_ = col.r.doc;
             const fo = doc_.resolve(d.get("Filter") orelse .null);
@@ -542,6 +544,9 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
             var work_bytes: usize = @max(est_bytes, row_bytes *| info.h);
             if (fk == .dct) {
                 if (indexed and reduce > 0) return;
+                // JPEG grande con marcadores DRI: decodificar en `decodeReduced` usa todos los núcleos.
+                if (s.raw.len >= (128 << 10) and est_bytes >= (1 << 20) and
+                    std.mem.indexOf(u8, s.raw[0..@min(s.raw.len, 4096)], &.{ 0xFF, 0xDD }) != null) return;
                 const dim = peekJpegDim(s.raw) orelse return;
                 if (dim[0] > 65536 or dim[0] *| dim[1] > 16_000_000 or dim[2] > 4) return;
                 const sh: u6 = @intCast(@min(reduce, 3));
@@ -593,73 +598,153 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
             var stack: [64]Matrix = undefined;
             var sp: usize = 0;
             var ctm = base;
-            var nums: [6]f64 = undefined;
+            // Guardar los últimos 6 tokens numéricos sin parsear: solo se convierten a f64 al ver `cm`,
+            // evitando cientos de miles de parseFloat sobre coordenadas de m/l/c/re en flujos grandes.
+            var num_toks: [6][]const u8 = undefined;
             var nnum: usize = 0;
             var last_name: ?[]const u8 = null;
-            var lx = syn.Lexer.init(content);
             var nbuf: [128]u8 = undefined;
+            var pos: usize = 0;
             var toks: usize = 0;
-            while (toks < 262144 and col.jobs.items.len < 128) : (toks += 1) {
-                switch (lx.next()) {
-                    .eof => break,
-                    .int => |iv| {
-                        if (nnum < 6) {
-                            nums[nnum] = @floatFromInt(iv);
-                            nnum += 1;
-                        } else {
-                            std.mem.copyForwards(f64, nums[0..5], nums[1..6]);
-                            nums[5] = @floatFromInt(iv);
+            while (pos < content.len and toks < 524288 and col.jobs.items.len < 128) {
+                while (pos < content.len) {
+                    const ch = content[pos];
+                    if (syn.isWs(ch)) {
+                        pos += 1;
+                    } else if (ch == '%') {
+                        pos = std.mem.indexOfAnyPos(u8, content, pos + 1, "\r\n") orelse content.len;
+                    } else break;
+                }
+                if (pos >= content.len) break;
+                toks += 1;
+                const b = content[pos];
+                if ((b >= '0' and b <= '9') or b == '-' or b == '+' or b == '.') {
+                    const s0 = pos;
+                    pos += 1;
+                    while (pos < content.len and !syn.isWs(content[pos]) and !syn.isDelim(content[pos])) pos += 1;
+                    const sl = content[s0..pos];
+                    if (nnum < 6) {
+                        num_toks[nnum] = sl;
+                        nnum += 1;
+                    } else {
+                        std.mem.copyForwards([]const u8, num_toks[0..5], num_toks[1..6]);
+                        num_toks[5] = sl;
+                    }
+                    last_name = null;
+                    continue;
+                }
+                if (b == '/') {
+                    pos += 1;
+                    const s0 = pos;
+                    while (pos < content.len and !syn.isWs(content[pos]) and !syn.isDelim(content[pos])) pos += 1;
+                    last_name = content[s0..pos];
+                    nnum = 0;
+                    continue;
+                }
+                if (b == '(') {
+                    var par: usize = 1;
+                    pos += 1;
+                    while (pos < content.len and par > 0) : (pos += 1) {
+                        if (content[pos] == '\\' and pos + 1 < content.len) {
+                            pos += 1;
+                        } else if (content[pos] == '(') {
+                            par += 1;
+                        } else if (content[pos] == ')') {
+                            par -= 1;
                         }
-                        last_name = null;
-                    },
-                    .real => |rv| {
-                        if (nnum < 6) {
-                            nums[nnum] = rv;
-                            nnum += 1;
-                        } else {
-                            std.mem.copyForwards(f64, nums[0..5], nums[1..6]);
-                            nums[5] = rv;
+                    }
+                    nnum = 0;
+                    last_name = null;
+                    continue;
+                }
+                if (b == '<') {
+                    if (pos + 1 < content.len and content[pos + 1] == '<') {
+                        pos += 2;
+                    } else {
+                        pos = (std.mem.indexOfScalarPos(u8, content, pos + 1, '>') orelse content.len - 1) + 1;
+                    }
+                    nnum = 0;
+                    last_name = null;
+                    continue;
+                }
+                if (b == '>' or b == '[' or b == ']' or b == '{' or b == '}' or b == ')') {
+                    pos += 1;
+                    nnum = 0;
+                    last_name = null;
+                    continue;
+                }
+                const k0 = pos;
+                pos += 1;
+                while (pos < content.len and !syn.isWs(content[pos]) and !syn.isDelim(content[pos])) pos += 1;
+                const kw = content[k0..pos];
+                defer {
+                    nnum = 0;
+                    last_name = null;
+                }
+                if (kw.len == 1) {
+                    if (kw[0] == 'q') {
+                        if (sp < stack.len) {
+                            stack[sp] = ctm;
+                            sp += 1;
                         }
-                        last_name = null;
-                    },
-                    .name => |nm| {
-                        last_name = nm;
-                        nnum = 0;
-                    },
-                    .keyword => |kw| {
-                        defer {
-                            nnum = 0;
-                            last_name = null;
+                    } else if (kw[0] == 'Q') {
+                        if (sp > 0) {
+                            sp -= 1;
+                            ctm = stack[sp];
                         }
-                        if (std.mem.eql(u8, kw, "q")) {
-                            if (sp < stack.len) {
-                                stack[sp] = ctm;
-                                sp += 1;
-                            }
-                        } else if (std.mem.eql(u8, kw, "Q")) {
-                            if (sp > 0) {
-                                sp -= 1;
-                                ctm = stack[sp];
-                            }
-                        } else if (std.mem.eql(u8, kw, "cm") and nnum == 6) {
+                    }
+                } else if (kw.len == 2) {
+                    if (kw[0] == 'c' and kw[1] == 'm' and nnum == 6) {
+                        var nums: [6]f64 = undefined;
+                        var ok = true;
+                        for (0..6) |ni| {
+                            nums[ni] = std.fmt.parseFloat(f64, num_toks[ni]) catch {
+                                ok = false;
+                                break;
+                            };
+                        }
+                        if (ok) {
                             const m = Matrix{ .a = nums[0], .b = nums[1], .c = nums[2], .d = nums[3], .e = nums[4], .f = nums[5] };
                             ctm = m.mul(ctm);
-                        } else if (std.mem.eql(u8, kw, "ID")) {
-                            var i = lx.pos;
-                            lx.pos = while (std.mem.indexOfPos(u8, content, i, "EI")) |k| : (i = k + 1) {
-                                if (k > 0 and syn.isWs(content[k - 1]) and (k + 2 >= content.len or syn.isWs(content[k + 2]))) break k + 2;
-                            } else content.len;
-                        } else if ((std.mem.eql(u8, kw, "scn") or std.mem.eql(u8, kw, "SCN")) and depth < 2 and col.forms_scanned < 24) {
-                            const pdict = pats orelse continue;
-                            const raw_nm = last_name orelse continue;
-                            var fba = std.heap.FixedBufferAllocator.init(&nbuf);
-                            const nm = if (std.mem.indexOfScalar(u8, raw_nm, '#') == null) raw_nm else syn.decodeName(fba.allocator(), raw_nm) catch raw_nm;
-                            const po = doc_.resolve(pdict.get(nm) orelse continue);
-                            if (po != .stream) continue;
-                            const pst = po.stream;
-                            if (doc_.getInt(pst.dict, "PatternType", 0) != 1 or pst.raw.len >= (256 << 10)) continue;
+                        }
+                    } else if (kw[0] == 'I' and kw[1] == 'D') {
+                        var i = pos;
+                        pos = while (std.mem.indexOfPos(u8, content, i, "EI")) |k| : (i = k + 1) {
+                            if (k > 0 and syn.isWs(content[k - 1]) and (k + 2 >= content.len or syn.isWs(content[k + 2]))) break k + 2;
+                        } else content.len;
+                    } else if (kw[0] == 'D' and kw[1] == 'o') {
+                        const xod = xo orelse continue;
+                        const raw_nm = last_name orelse continue;
+                        var fba = std.heap.FixedBufferAllocator.init(&nbuf);
+                        const nm = if (std.mem.indexOfScalar(u8, raw_nm, '#') == null) raw_nm else syn.decodeName(fba.allocator(), raw_nm) catch raw_nm;
+                        const so = doc_.resolve(xod.get(nm) orelse continue);
+                        if (so != .stream) continue;
+                        const st = so.stream;
+                        const sub_nm = doc_.getDictKey(st.dict, "Subtype").getName() orelse continue;
+                        if (std.mem.eql(u8, sub_nm, "Image")) {
+                            if (!ctm.isFinite()) continue;
+                            const unit = geom.Rect{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 };
+                            if (!in_pattern and IRect.fromRect(ctm.transformRect(unit)).intersect(col.page_box).isEmpty()) continue;
+                            const ilx = vlen(ctm.applyVec(1, 0));
+                            const ily = vlen(ctm.applyVec(0, 1));
+                            const is_mask = doc_.getDictKey(st.dict, "ImageMask").getBool() orelse false;
+                            col.queueOne(res_, st, if (is_mask) .stencil else .color, ilx, ily);
+                            if (!is_mask) {
+                                if (st.dict.get("SMask")) |smo| {
+                                    const sm = doc_.resolve(smo);
+                                    if (sm == .stream) col.queueOne(res_, sm.stream, .alpha, ilx, ily);
+                                } else if (st.dict.get("Mask")) |mo| {
+                                    const mm = doc_.resolve(mo);
+                                    if (mm == .stream) {
+                                        const md = mm.stream.dict;
+                                        const gray = !(doc_.getDictKey(md, "ImageMask").getBool() orelse false) and md.get("ColorSpace") != null;
+                                        col.queueOne(res_, mm.stream, if (gray) .alpha else .stencil, ilx, ily);
+                                    }
+                                }
+                            }
+                        } else if (std.mem.eql(u8, sub_nm, "Form") and depth < 2 and col.forms_scanned < 24 and st.raw.len < (256 << 10)) {
                             col.forms_scanned += 1;
-                            const pm = if (doc_.getDictKey(pst.dict, "Matrix").getArray()) |ma| blk: {
+                            const fm = if (doc_.getDictKey(st.dict, "Matrix").getArray()) |ma| blk: {
                                 if (ma.len < 6) break :blk Matrix{};
                                 break :blk Matrix{
                                     .a = doc_.resolve(ma[0]).asNum() orelse 1,
@@ -670,62 +755,35 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                                     .f = doc_.resolve(ma[5]).asNum() orelse 0,
                                 };
                             } else Matrix{};
-                            const pres = if (pst.dict.get("Resources")) |ro| (doc_.resolve(ro).getDict() orelse res_) else res_;
-                            const pdata = col.r.getContent(pst);
-                            col.scan(pres, pm.mul(base), pdata, depth + 1, true);
-                        } else if (std.mem.eql(u8, kw, "Do")) {
-                            const xod = xo orelse continue;
-                            const raw_nm = last_name orelse continue;
-                            var fba = std.heap.FixedBufferAllocator.init(&nbuf);
-                            const nm = if (std.mem.indexOfScalar(u8, raw_nm, '#') == null) raw_nm else syn.decodeName(fba.allocator(), raw_nm) catch raw_nm;
-                            const so = doc_.resolve(xod.get(nm) orelse continue);
-                            if (so != .stream) continue;
-                            const st = so.stream;
-                            const sub_nm = doc_.getDictKey(st.dict, "Subtype").getName() orelse continue;
-                            if (std.mem.eql(u8, sub_nm, "Image")) {
-                                if (!ctm.isFinite()) continue;
-                                const unit = geom.Rect{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 };
-                                if (!in_pattern and IRect.fromRect(ctm.transformRect(unit)).intersect(col.page_box).isEmpty()) continue;
-                                const ilx = vlen(ctm.applyVec(1, 0));
-                                const ily = vlen(ctm.applyVec(0, 1));
-                                const is_mask = doc_.getDictKey(st.dict, "ImageMask").getBool() orelse false;
-                                col.queueOne(res_, st, if (is_mask) .stencil else .color, ilx, ily);
-                                if (!is_mask) {
-                                    if (st.dict.get("SMask")) |smo| {
-                                        const sm = doc_.resolve(smo);
-                                        if (sm == .stream) col.queueOne(res_, sm.stream, .alpha, ilx, ily);
-                                    } else if (st.dict.get("Mask")) |mo| {
-                                        const mm = doc_.resolve(mo);
-                                        if (mm == .stream) {
-                                            const md = mm.stream.dict;
-                                            const gray = !(doc_.getDictKey(md, "ImageMask").getBool() orelse false) and md.get("ColorSpace") != null;
-                                            col.queueOne(res_, mm.stream, if (gray) .alpha else .stencil, ilx, ily);
-                                        }
-                                    }
-                                }
-                            } else if (std.mem.eql(u8, sub_nm, "Form") and depth < 2 and col.forms_scanned < 24 and st.raw.len < (256 << 10)) {
-                                col.forms_scanned += 1;
-                                const fm = if (doc_.getDictKey(st.dict, "Matrix").getArray()) |ma| blk: {
-                                    if (ma.len < 6) break :blk Matrix{};
-                                    break :blk Matrix{
-                                        .a = doc_.resolve(ma[0]).asNum() orelse 1,
-                                        .b = doc_.resolve(ma[1]).asNum() orelse 0,
-                                        .c = doc_.resolve(ma[2]).asNum() orelse 0,
-                                        .d = doc_.resolve(ma[3]).asNum() orelse 1,
-                                        .e = doc_.resolve(ma[4]).asNum() orelse 0,
-                                        .f = doc_.resolve(ma[5]).asNum() orelse 0,
-                                    };
-                                } else Matrix{};
-                                const fres = if (st.dict.get("Resources")) |ro| (doc_.resolve(ro).getDict() orelse res_) else res_;
-                                const fdata = col.r.getContent(st);
-                                col.scan(fres, fm.mul(ctm), fdata, depth + 1, in_pattern);
-                            }
+                            const fres = if (st.dict.get("Resources")) |ro| (doc_.resolve(ro).getDict() orelse res_) else res_;
+                            const fdata = col.r.getContent(st);
+                            col.scan(fres, fm.mul(ctm), fdata, depth + 1, in_pattern);
                         }
-                    },
-                    else => {
-                        nnum = 0;
-                        last_name = null;
-                    },
+                    }
+                } else if (kw.len == 3 and (std.mem.eql(u8, kw, "scn") or std.mem.eql(u8, kw, "SCN")) and depth < 2 and col.forms_scanned < 24) {
+                    const pdict = pats orelse continue;
+                    const raw_nm = last_name orelse continue;
+                    var fba = std.heap.FixedBufferAllocator.init(&nbuf);
+                    const nm = if (std.mem.indexOfScalar(u8, raw_nm, '#') == null) raw_nm else syn.decodeName(fba.allocator(), raw_nm) catch raw_nm;
+                    const po = doc_.resolve(pdict.get(nm) orelse continue);
+                    if (po != .stream) continue;
+                    const pst = po.stream;
+                    if (doc_.getInt(pst.dict, "PatternType", 0) != 1 or pst.raw.len >= (256 << 10)) continue;
+                    col.forms_scanned += 1;
+                    const pm = if (doc_.getDictKey(pst.dict, "Matrix").getArray()) |ma| blk: {
+                        if (ma.len < 6) break :blk Matrix{};
+                        break :blk Matrix{
+                            .a = doc_.resolve(ma[0]).asNum() orelse 1,
+                            .b = doc_.resolve(ma[1]).asNum() orelse 0,
+                            .c = doc_.resolve(ma[2]).asNum() orelse 0,
+                            .d = doc_.resolve(ma[3]).asNum() orelse 1,
+                            .e = doc_.resolve(ma[4]).asNum() orelse 0,
+                            .f = doc_.resolve(ma[5]).asNum() orelse 0,
+                        };
+                    } else Matrix{};
+                    const pres = if (pst.dict.get("Resources")) |ro| (doc_.resolve(ro).getDict() orelse res_) else res_;
+                    const pdata = col.r.getContent(pst);
+                    col.scan(pres, pm.mul(base), pdata, depth + 1, true);
                 }
             }
         }
@@ -1006,6 +1064,8 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
 
 /// Dibuja una imagen (XObject o en línea) con la CTM actual.
 pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !void {
+    const t_im = interp.tnow();
+    defer interp.profAdd(12, interp.tnow() - t_im);
     const r = c.r;
     const doc = r.doc;
     const ctm = c.gs.ctm;
@@ -1625,9 +1685,10 @@ fn tryBlitAxisFast(c: *interp.Ctx, img: *const Reduced, sh: *const ImgShader, de
         @memset(drt[y0i .. y0i + dh], 1);
     }
 
-    const BH: usize = 32;
+    const BH: usize = 16;
     const nb = (dh + BH - 1) / BH;
-    const use_par = dw * dh >= (1 << 16) and nb > 1 and parallel.threadCount() > 1;
+    const area_work: usize = if (sh.area) |b| @intFromFloat(@max(1.0, b[0]) * @max(1.0, b[1])) else 1;
+    const use_par = dw *| dh *| area_work >= (1 << 16) and nb > 1 and parallel.threadCount() > 1;
 
     if (sh.area) |b| {
         // Caja de media entera (hasta 9 muestras por eje, cubre factores hasta 8×) precalculada en X
@@ -4698,10 +4759,21 @@ fn flushRow(acc: []const u32, out: []u8, w: usize, fx: usize, rows: usize) void 
 }
 
 /// CalRGB con muestras de 8 bits: la gamma de cada componente y la codificación de sRGB, en tablas.
+const SRGB_ENC_N = 4096;
+var srgb_enc_once = std.once(initSrgbEnc);
+var srgb_enc_tab: [SRGB_ENC_N]u8 = undefined;
+fn initSrgbEnc() void {
+    for (&srgb_enc_tab, 0..) |*o, v| o.* = @intFromFloat(color.gamma(@as(f64, @floatFromInt(v)) / (SRGB_ENC_N - 1)) * 255 + 0.5);
+}
+inline fn srgbEnc() *const [SRGB_ENC_N]u8 {
+    srgb_enc_once.call();
+    return &srgb_enc_tab;
+}
+
 const CalTab = struct {
-    const N = 4096;
+    const N = SRGB_ENC_N;
     col: [3][256]@Vector(4, f32), // lo que aporta cada componente a R, G y B lineales, en 0..N-1
-    enc: [N]u8,
+    enc: *const [N]u8,
 
     fn create(gpa: Allocator, k: *const color.CalRGB) !*CalTab {
         const t = try gpa.create(CalTab);
@@ -4709,7 +4781,7 @@ const CalTab = struct {
             const p = std.math.pow(f64, @as(f64, @floatFromInt(v)) / 255, k.g[i]) * (N - 1);
             o.* = .{ @floatCast(k.m[i] * p), @floatCast(k.m[3 + i] * p), @floatCast(k.m[6 + i] * p), 0 };
         };
-        for (&t.enc, 0..) |*o, v| o.* = @intFromFloat(color.gamma(@as(f64, @floatFromInt(v)) / (N - 1)) * 255 + 0.5);
+        t.enc = srgbEnc();
         return t;
     }
 
@@ -4729,7 +4801,7 @@ const LabTab = struct {
     l_fy: [256]f32,
     a_off: [256]f32,
     b_off: [256]f32,
-    enc: [N]u8,
+    enc: *const [N]u8,
 
     fn create(gpa: Allocator, wp: [3]f64, m: [9]f64, range: [4]f64, decode: *const [2 * color.MAX_COMPS]f64) !*LabTab {
         const t = try gpa.create(LabTab);
@@ -4754,7 +4826,7 @@ const LabTab = struct {
             t.a_off[v] = @floatCast(a / 500.0);
             t.b_off[v] = @floatCast(b / 200.0);
         }
-        for (&t.enc, 0..) |*o, v| o.* = @intFromFloat(color.gamma(@as(f64, @floatFromInt(v)) / (N - 1)) * 255.0 + 0.5);
+        t.enc = srgbEnc();
         return t;
     }
 

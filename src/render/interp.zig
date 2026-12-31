@@ -45,6 +45,11 @@ pub const Clip = struct {
     rc: u32 = 1,
     /// Profundidad de recortes sucesivos en esta máscara (para decidir cuándo abrir Onion en lienzos 4k).
     depth: u16 = 1,
+    /// Recorte candidato a composición única de bordes al salir del ámbito `q/Q` (sin conflación).
+    scope_ctx: ?*Ctx = null,
+    scope_dst: ?*Pixmap = null,
+    scope_q: usize = 0,
+    scope_active: bool = false,
 };
 
 /// Recorte no rectangular pendiente de rasterizar: se materializa solo si se pinta dentro
@@ -61,6 +66,9 @@ pub const ClipPend = struct {
     /// Máscara completa compartida cuando un recorte exterior diferido se materializa dentro de q…Q.
     full_clip: ?*Clip = null,
     mat_count: u32 = 0,
+    scope_ctx: ?*Ctx = null,
+    scope_dst: ?*Pixmap = null,
+    scope_q: usize = 0,
 };
 
 pub const PaintState = struct {
@@ -986,7 +994,7 @@ fn readEnv() void {
     env_noppar = std.process.hasEnvVarConstant("ZPDF_NOPPAR");
 }
 pub var copies_drawn = std.atomic.Value(usize).init(0);
-pub var prof_ns = [_]std.atomic.Value(i64){.init(0)} ** 12;
+pub var prof_ns = [_]std.atomic.Value(i64){.init(0)} ** 16;
 pub inline fn profAdd(i: usize, ns: i128) void {
     // (sin perfiles, tnow da siempre 0)
     if (ns != 0) _ = prof_ns[i].fetchAdd(@intCast(ns), .monotonic);
@@ -995,7 +1003,7 @@ pub inline fn profAdd(i: usize, ns: i128) void {
 pub var prof_on: bool = false;
 /// Reloj para los perfiles: solo se lee con ZPDF_PROF o ZPDF_DEBUG (en los caminos de cada
 /// relleno no es gratis).
-fn tnow() i128 {
+pub inline fn tnow() i128 {
     return if (prof_on or dbg_on) std.time.nanoTimestamp() else 0;
 }
 /// Forms dibujados como mucho por página. Con cada uno llamando dos veces al siguiente, unos pocos
@@ -1014,7 +1022,7 @@ pub const MAX_SMASKS: usize = 131_072;
 pub const MAX_GROUP_PIX: usize = 262_144;
 const CONTENT_MEM_CAP: usize = 256 << 20;
 
-pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron" };
+pub const PROF_NAMES = [_][]const u8{ "media", "ss", "estampar", "texto", "relleno", "mascara", "trazo", "decodificar", "cvx/grupo-init", "aplazar/componer", "textura-grupo", "patron", "imagen", "prefetch", "sombreado", "lex/exec" };
 pub fn dbg(comptime fmt: []const u8, args: anytype) void {
     env_once.call();
     if (dbg_on) std.debug.print("zpdf: " ++ fmt ++ "\n", args);
@@ -6061,11 +6069,33 @@ pub const Ctx = struct {
         repeat: u32 = 1,
     };
 
+    const ClipEdgePx = struct {
+        x: i32,
+        y: i32,
+        m: u8,
+        bg: [4]u8,
+    };
+
+    const ClipEdgeScope = struct {
+        q_depth: usize,
+        dst: *Pixmap,
+        clip_mask: *Mask,
+        edges: []ClipEdgePx,
+    };
+
+    const MAX_CLIP_SCOPE_EDGES: usize = 65_536;
+    const MAX_CLIP_SCOPE_TOTAL: usize = 262_144;
+
     r: *Renderer,
     dst: *Pixmap,
     res: Dict,
     gs: GState,
     stack: std.ArrayList(StackEntry) = .empty,
+    /// Profundidad lógica de `q/Q` (contando repeticiones RLE de `StackEntry.repeat`).
+    q_depth: usize = 0,
+    /// Ámbitos de borde de recorte activo para evitar conflación de antialiasing entre múltiples pintados.
+    clip_scopes: std.ArrayList(ClipEdgeScope) = .empty,
+    clip_edge_total: usize = 0,
     /// `q` que superaron MAX_Q_DEPTH (para emparejar los `Q` correspondientes sin perder el equilibrio)
     q_overflow: u32 = 0,
     base: Matrix,
@@ -6203,9 +6233,11 @@ pub const Ctx = struct {
         c.dropTextKo();
         c.onionEnd() catch {};
         c.dropTextClip();
+        c.resolveAllClipScopes();
         c.q_overflow = 0;
         while (c.stack.items.len > 0) c.popState();
         c.releaseState(&c.gs);
+        c.clip_scopes.deinit(c.r.gpa);
         c.stack.deinit(c.r.gpa);
         c.scratch.deinit();
     }
@@ -6561,10 +6593,13 @@ pub const Ctx = struct {
         var g = c.gs;
         retainState(&g);
         try c.stack.append(c.r.gpa, .{ .gs = g, .repeat = 1 });
+        c.q_depth += 1;
     }
 
     fn popState(c: *Ctx) void {
         const entry = c.stack.pop() orelse return;
+        c.q_depth -|= 1;
+        if (c.clip_scopes.items.len > 0) c.resolveClipScopes(c.q_depth);
         c.releaseState(&c.gs);
         c.gs = entry.gs;
     }
@@ -6574,6 +6609,7 @@ pub const Ctx = struct {
             const top = &c.stack.items[c.stack.items.len - 1];
             if (top.repeat < std.math.maxInt(u32) and gstateBitEql(&top.gs, &c.gs)) {
                 top.repeat += 1;
+                c.q_depth += 1;
                 return;
             }
         }
@@ -6593,6 +6629,8 @@ pub const Ctx = struct {
             const top = &c.stack.items[c.stack.items.len - 1];
             if (top.repeat > 1) {
                 top.repeat -= 1;
+                c.q_depth -|= 1;
+                if (c.clip_scopes.items.len > 0) c.resolveClipScopes(c.q_depth);
                 var g = top.gs;
                 retainState(&g);
                 c.releaseState(&c.gs);
@@ -6601,6 +6639,170 @@ pub const Ctx = struct {
             }
         }
         c.popState();
+    }
+
+    noinline fn activateClipEdgeScope(c: *Ctx, k: *Clip) !bool {
+        if (k.scope_ctx != c) return false;
+        k.scope_ctx = null;
+        const r = c.r;
+        if (k.scope_dst != c.dst or k.scope_active) return false;
+        if (c.onion != null or c.text_ko != null or c.ko != null) return false;
+        if (r.alpha_only or r.shape_only or r.ss != 1 or r.avg_all) return false;
+        if (c.center_mode or c.clip_center or r.rec != null or c.dst.fdata != null or c.dst.dither) return false;
+        const m = k.mask;
+        const ov = m.r.intersect(c.dst.r);
+        if (ov.isEmpty()) return false;
+        const mw = m.r.w();
+        const ovw = ov.w();
+        var cnt: usize = 0;
+        var y = ov.y0;
+        while (y < ov.y1) : (y += 1) {
+            const my: usize = @intCast(y - m.r.y0);
+            const mx0: usize = @intCast(ov.x0 - m.r.x0);
+            const row = m.data[my * mw + mx0 ..][0..ovw];
+            for (row) |v| {
+                if (v > 0 and v < 255) cnt += 1;
+            }
+            if (cnt > MAX_CLIP_SCOPE_EDGES) return false;
+        }
+        if (cnt == 0 or c.clip_edge_total + cnt > MAX_CLIP_SCOPE_TOTAL) return false;
+        r.canvasReady(c.dst);
+        c.flushSplats();
+        if (r.defer_dst) |dd| {
+            if (dd == c.dst) try r.flushDeferred();
+        }
+        const edges = try r.gpa.alloc(ClipEdgePx, cnt);
+        errdefer r.gpa.free(edges);
+        var idx: usize = 0;
+        y = ov.y0;
+        while (y < ov.y1) : (y += 1) {
+            const my: usize = @intCast(y - m.r.y0);
+            const mx0: usize = @intCast(ov.x0 - m.r.x0);
+            const mrow = m.data[my * mw + mx0 ..][0..ovw];
+            const drow = c.dst.row(y);
+            const dx0: usize = @intCast((ov.x0 - c.dst.r.x0) * 4);
+            for (mrow, 0..) |*vp, i| {
+                const v = vp.*;
+                if (v > 0 and v < 255) {
+                    const doff = dx0 + i * 4;
+                    edges[idx] = .{
+                        .x = ov.x0 + @as(i32, @intCast(i)),
+                        .y = y,
+                        .m = v,
+                        .bg = drow[doff..][0..4].*,
+                    };
+                    idx += 1;
+                    vp.* = 255;
+                }
+            }
+        }
+        try c.clip_scopes.append(r.gpa, .{
+            .q_depth = k.scope_q,
+            .dst = c.dst,
+            .clip_mask = m,
+            .edges = edges,
+        });
+        c.clip_edge_total += cnt;
+        k.scope_active = true;
+        return true;
+    }
+
+    fn resolveOneClipScope(c: *Ctx, sc: ClipEdgeScope) void {
+        defer {
+            c.clip_edge_total -|= sc.edges.len;
+            c.r.gpa.free(sc.edges);
+        }
+        c.r.canvasReady(sc.dst);
+        c.flushSplats();
+        if (c.r.defer_dst) |dd| {
+            if (dd == sc.dst) c.r.flushDeferred() catch {};
+        }
+        for (sc.edges) |e| {
+            const drow = sc.dst.row(e.y);
+            const doff: usize = @intCast((e.x - sc.dst.r.x0) * 4);
+            const m: u32 = e.m;
+            const im: u32 = 255 - m;
+            inline for (0..4) |ch| {
+                const fg: u32 = drow[doff + ch];
+                const bg: u32 = e.bg[ch];
+                drow[doff + ch] = @intCast((fg * m + bg * im + 127) / 255);
+            }
+        }
+    }
+
+    noinline fn resolveClipScopes(c: *Ctx, target_q: usize) void {
+        while (c.clip_scopes.items.len > 0) {
+            const last = c.clip_scopes.items[c.clip_scopes.items.len - 1];
+            if (last.q_depth <= target_q) break;
+            _ = c.clip_scopes.pop();
+            c.resolveOneClipScope(last);
+        }
+    }
+
+    noinline fn resolveAllClipScopes(c: *Ctx) void {
+        while (c.clip_scopes.pop()) |sc| {
+            c.resolveOneClipScope(sc);
+        }
+    }
+
+    noinline fn rollbackClipEdgeScope(c: *Ctx, mask: *Mask) void {
+        if (c.clip_scopes.items.len == 0) return;
+        const last = c.clip_scopes.items[c.clip_scopes.items.len - 1];
+        if (last.clip_mask != mask) return;
+        _ = c.clip_scopes.pop();
+        const mw = mask.r.w();
+        for (last.edges) |e| {
+            const my: usize = @intCast(e.y - mask.r.y0);
+            const mx: usize = @intCast(e.x - mask.r.x0);
+            mask.data[my * mw + mx] = e.m;
+        }
+        c.resolveOneClipScope(last);
+    }
+
+    fn fillClipMaskSolid(dst: *Pixmap, mask: ?*const Mask, reg: IRect, rgb: [3]f32) void {
+        const px = [4]u8{
+            if (std.math.isFinite(rgb[0])) @intFromFloat(std.math.clamp(rgb[0] * 255 + 0.5, 0, 255)) else 0,
+            if (std.math.isFinite(rgb[1])) @intFromFloat(std.math.clamp(rgb[1] * 255 + 0.5, 0, 255)) else 0,
+            if (std.math.isFinite(rgb[2])) @intFromFloat(std.math.clamp(rgb[2] * 255 + 0.5, 0, 255)) else 0,
+            255,
+        };
+        const u32_val: u32 = @bitCast(px);
+        const ov = if (mask) |m| reg.intersect(m.r) else reg;
+        if (ov.isEmpty()) return;
+        const ovw = ov.w();
+        var y = ov.y0;
+        if (mask) |m| {
+            const mw = m.r.w();
+            while (y < ov.y1) : (y += 1) {
+                const my: usize = @intCast(y - m.r.y0);
+                const mx0: usize = @intCast(ov.x0 - m.r.x0);
+                const mrow = m.data[my * mw + mx0 ..][0..ovw];
+                const drow = dst.row(y);
+                const dx0: usize = @intCast((ov.x0 - dst.r.x0) * 4);
+                var i: usize = 0;
+                while (i < ovw) : (i += 1) {
+                    const mv = mrow[i];
+                    if (mv == 0) continue;
+                    const doff = dx0 + i * 4;
+                    if (mv == 255) {
+                        drow[doff..][0..4].* = px;
+                    } else {
+                        const mu: u32 = mv;
+                        const im: u32 = 255 - mu;
+                        inline for (0..4) |ch| {
+                            drow[doff + ch] = @intCast((@as(u32, px[ch]) * mu + @as(u32, drow[doff + ch]) * im + 127) / 255);
+                        }
+                    }
+                }
+            }
+        } else {
+            while (y < ov.y1) : (y += 1) {
+                const drow = dst.row(y);
+                const dx0: usize = @intCast((ov.x0 - dst.r.x0) * 4);
+                const words: []align(1) u32 = std.mem.bytesAsSlice(u32, drow[dx0 .. dx0 + ovw * 4]);
+                @memset(words, u32_val);
+            }
+        }
     }
 
     /// Estado heredado por un contexto hijo (formularios): copia con referencias propias.
@@ -6697,9 +6899,13 @@ pub const Ctx = struct {
         const r = c.r;
         // Flujos medianos/grandes sin knockout (p. ej. Forms vectoriales de 1-2 MB o páginas densas):
         // tokenizar en paralelo por trozos de líneas y ejecutar vía `execTokens` (`fastOp` + `pathRun`).
+        const t_lex = tnow();
         if (data.len >= (32 << 10) and data.len <= (16 << 20) and c.ko == null and !r.lex_only) {
             if (data.len >= (256 << 10) and parallel.threadCount() > 1) {
-                if (try c.runParallelLex(data)) return;
+                if (try c.runParallelLex(data)) {
+                    profAdd(15, tnow() - t_lex);
+                    return;
+                }
             }
             var list: std.ArrayList(Tok) = .empty;
             defer list.deinit(r.gpa);
@@ -6708,11 +6914,13 @@ pub const Ctx = struct {
             if (lexWindow(r.gpa, data, true, &list, arena.allocator())) |res| {
                 if (!res.stop) {
                     try c.execTokens(data, list.items);
+                    profAdd(15, tnow() - t_lex);
                     return;
                 }
             } else |_| {}
         }
         _ = try c.runWindow(data, true);
+        profAdd(15, tnow() - t_lex);
     }
 
     /// Divide `data` en trozos en saltos de línea, los tokeniza en paralelo con `lexFrom` y los
@@ -6764,6 +6972,8 @@ pub const Ctx = struct {
                 const win = j.data[0..j.cuts[k + 1]];
                 const ch = &j.chunks[k];
                 const g = @import("../heap.zig").gpa;
+                const span = j.cuts[k + 1] - j.cuts[k];
+                ch.toks.ensureTotalCapacity(g, span / 6) catch {};
                 ch.res = lexFrom(g, win, j.cuts[k], null, k + 1 == j.nc, &ch.toks, ch.arena.allocator(), null) catch {
                     ch.err = true;
                     return;
@@ -7044,7 +7254,7 @@ pub const Ctx = struct {
             }
             if (c.nargs == 0 and try c.fastOp(t.len, ops)) {
                 try c.checkCancel();
-                if (t.len == K("l") or t.len == K("m") or t.len == K("h")) {
+                if (t.len == K("l") or t.len == K("m") or t.len == K("h") or t.len == K("c")) {
                     // racha de trazado: sigue aquí mismo
                     a0 = try c.pathRun(toks, a0);
                     i = a0 - 1;
@@ -7336,7 +7546,23 @@ pub const Ctx = struct {
         const p = &r.path;
         var j = start;
         while (true) {
-            if (j + 2 < toks.len and toks[j].kind == .num and toks[j + 1].kind == .num and toks[j + 2].kind == .op) {
+            if (j + 6 < toks.len and toks[j + 6].kind == .op and toks[j + 6].len == K("c") and
+                toks[j].kind == .num and toks[j + 1].kind == .num and toks[j + 2].kind == .num and
+                toks[j + 3].kind == .num and toks[j + 4].kind == .num and toks[j + 5].kind == .num)
+            {
+                try p.cubicOrLine(
+                    gpa,
+                    @bitCast(toks[j].val),
+                    @bitCast(toks[j + 1].val),
+                    @bitCast(toks[j + 2].val),
+                    @bitCast(toks[j + 3].val),
+                    @bitCast(toks[j + 4].val),
+                    @bitCast(toks[j + 5].val),
+                );
+                if (p.pts.items.len >= bigpath.SPILL_PTS) try c.spillPath();
+                try c.checkCancel();
+                j += 7;
+            } else if (j + 2 < toks.len and toks[j].kind == .num and toks[j + 1].kind == .num and toks[j + 2].kind == .op) {
                 const k = toks[j + 2].len;
                 const x: f64 = @bitCast(toks[j].val);
                 const y: f64 = @bitCast(toks[j + 1].val);
@@ -7970,10 +8196,35 @@ pub const Ctx = struct {
             @as(f32, @floatCast(c.gs.ca)) == 1 and c.gs.blend == .normal and !c.hasSmask() and
             !r.alpha_only and !r.shape_only and c.ko == null and r.ss == 1 and !r.avg_all and
             !c.clip_center and !c.center_mode and c.gs.cvx == null and r.rec == null and
-            r.defer_dst == null and !c.dst.dither)
+            !c.dst.dither and c.text_ko == null)
         {
             same_clip_fill = true;
             same_clip_rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
+            // `W f` / `W* f*` no rectangular sobre el mismo trazado: recortar primero y
+            // activar `ClipEdgeScope` para que el relleno y lo que se pinte dentro compongan
+            // el borde antialiasado del recorte una sola vez al salir de `q/Q` (sin conflación).
+            if (c.onion == null and r.path.asRect() == null) {
+                const rule = c.pending_clip.?;
+                c.pending_clip = null;
+                r.first_clip.valid = false;
+                try c.clipPath(&r.path, rule);
+                if (c.gs.clip_pend != null) try c.materializeClipPend();
+                if (c.gs.clip) |k| _ = try c.activateClipEdgeScope(k);
+                const reg = c.gs.clip_box.intersect(c.dst.r);
+                if (!reg.isEmpty()) {
+                    r.canvasReady(c.dst);
+                    c.flushSplats();
+                    if (r.defer_dst) |dd| {
+                        if (dd == c.dst) try r.flushDeferred();
+                    }
+                    fillClipMaskSolid(c.dst, if (c.gs.clip) |k| k.mask else null, reg, same_clip_rgb);
+                }
+                if (r.first_clip.valid) {
+                    r.first_clip.filled = true;
+                    r.first_clip.fill_rgb = same_clip_rgb;
+                }
+                return;
+            }
         }
         if (!r.path.isEmpty()) {
             if (fill) |rule| fill_blk: {
@@ -8103,6 +8354,9 @@ pub const Ctx = struct {
                 if (c.paint_repeat == 1 and c.gs.stroke.cs.* != .pattern and c.gs.dash.len == 0 and c.gs.blend == .normal and
                     c.gs.cvx == null and c.gs.clip_pend == null and !c.hasSmask() and c.r.ss == 1 and c.r.rec == null and c.r.splat_dst == c.dst)
                 {
+                    if (c.gs.clip) |k| if (k.scope_ctx == c) {
+                        _ = c.activateClipEdgeScope(k) catch false;
+                    };
                     const box = c.gs.clip_box.intersect(c.dst.r);
                     const mk = if (c.gs.clip) |k| k.mask else null;
                     switch (dotSplat(&r.path, c.gs.ctm, c.gs.lw, c.gs.cap, c.gs.CA, box, mk)) {
@@ -8634,6 +8888,9 @@ pub const Ctx = struct {
         }
         const rgb = c.gs.fill.cs.toRGB(c.gs.fill.c[0..]);
         if (c.r.splat_dst == c.dst and !c.hasSmask() and c.gs.blend == .normal and c.r.rec == null and c.r.defer_dst != c.dst and c.gs.clip_pend == null and !c.gs.clip_rect_center) {
+            if (c.gs.clip) |k| if (k.scope_ctx == c) {
+                _ = c.activateClipEdgeScope(k) catch false;
+            };
             const box = c.gs.clip_box.intersect(c.dst.r);
             const mk = if (c.gs.clip) |k| k.mask else null;
             if (tinyPolySub(t.x, t.y, t.area, c.gs.ca, box, c.gs.clip_rect, mk)) |ps| {
@@ -10480,12 +10737,13 @@ pub const Ctx = struct {
         if (r.patterns_left == 0) return null;
         r.patterns_left -= 1;
         // (con áreas exactas por trapecios y la copia en coma flotante la media no depende del
-        // tamaño del lienzo: basta uno pequeño)
-        const S = 16;
+        // tamaño del lienzo, pero 32×32 reduce el error de cuantización de bordes finos en mosaicos)
+        const S: i32 = if (r.depth <= 32) 32 else 16;
+        const Su: usize = @intCast(S);
         var pix = Pixmap.init(r.gpa, .{ .x1 = S, .y1 = S }) catch return null;
         // copia en coma flotante: la media sin redondeos a 8 bits en cada relleno (se acumulan
         // nivel a nivel en los mosaicos anidados)
-        const fbuf = r.gpa.alloc(f32, S * S * 4) catch null;
+        const fbuf = r.gpa.alloc(f32, Su * Su * 4) catch null;
         defer if (fbuf) |fb| r.gpa.free(fb);
         if (fbuf) |fb| {
             @memset(fb, 0);
@@ -10503,7 +10761,8 @@ pub const Ctx = struct {
         defer pix.deinit(r.gpa);
         const ax = @abs(tl.xstep);
         const ay = @abs(tl.ystep);
-        const to_tex = Matrix.translate(-tl.bbox.x0, -tl.bbox.y0).mul(Matrix.scaling(S / ax, S / ay));
+        const Sf: f64 = @floatFromInt(S);
+        const to_tex = Matrix.translate(-tl.bbox.x0, -tl.bbox.y0).mul(Matrix.scaling(Sf / ax, Sf / ay));
         r.depth += 1;
         // copias vecinas que caen en el periodo (contenido que se sale de la BBox de una copia)
         const nx, const ny = tl.reach();
@@ -10515,7 +10774,7 @@ pub const Ctx = struct {
                 const br = ctm.transformRect(tl.bbox);
                 // (también las que solo rozan el lienzo por redondeo: no aportan nada a la media)
                 const eps = 1e-9;
-                if (br.x1 <= eps or br.y1 <= eps or br.x0 >= S - eps or br.y0 >= S - eps) continue;
+                if (br.x1 <= eps or br.y1 <= eps or br.x0 >= Sf - eps or br.y0 >= Sf - eps) continue;
                 if (!r.takeTileEval(r.depth >= 2, tl.content.len)) break;
                 var sub = Ctx.init(r, &pix, tl.res, ctm);
                 defer sub.finish();
@@ -10525,24 +10784,24 @@ pub const Ctx = struct {
         }
         r.depth -= 1;
         var acc = [4]f64{ 0, 0, 0, 0 };
-        for (0..S * S) |k| {
+        for (0..Su * Su) |k| {
             inline for (0..4) |q| acc[q] += @floatFromInt(pix.data[k * 4 + q]);
         }
         if (pix.fdata) |fd| if (!pix.fbad) {
             // se usa la copia exacta si cuadra con la de 8 bits (si no, algo pintó sin pasar por
             // FillSink y solo la de 8 bits lo tiene)
             var facc = [4]f64{ 0, 0, 0, 0 };
-            for (0..S * S) |k| {
+            for (0..Su * Su) |k| {
                 inline for (0..4) |q| facc[q] += fd[k * 4 + q];
             }
             var ok = true;
             inline for (0..4) |q| {
-                if (!(@abs(facc[q] - acc[q]) <= S * S)) ok = false;
+                if (!(@abs(facc[q] - acc[q]) <= Sf * Sf)) ok = false;
             }
             if (ok) acc = facc;
         };
         var a: [4]f32 = undefined;
-        inline for (0..4) |q| a[q] = @floatCast(acc[q] / (255.0 * S * S));
+        inline for (0..4) |q| a[q] = @floatCast(acc[q] / (255.0 * Sf * Sf));
         r.tile_avg.put(r.gpa, pnum, a) catch {};
         return a;
     }
@@ -10849,6 +11108,11 @@ pub const Ctx = struct {
         c.onion = null;
         const tb = try o.destroy();
         c.gs.clip_box = c.gs.clip_box.intersect(tb);
+        if (c.gs.clip) |k| if (k.rc == 1 and !k.scope_active) {
+            k.scope_ctx = c;
+            k.scope_dst = c.dst;
+            k.scope_q = c.q_depth;
+        };
     }
 
     /// Termina el recorte incremental: escribe lo pendiente; la máscara queda como recorte normal.
@@ -10879,6 +11143,11 @@ pub const Ctx = struct {
             // (lee el lienzo aquí y lo reescribe al terminar: el blanco de la página y splats pendientes tienen que estar)
             c.r.canvasReady(c.dst);
             c.flushSplats();
+            if (k.scope_active) {
+                c.rollbackClipEdgeScope(k.mask);
+                k.scope_active = false;
+            }
+            k.scope_ctx = null;
             const orig_mask = try c.ensureOnionMask();
             c.onion = try recorte.Onion.create(c.r.gpa, c.gs.clip.?.mask, c.dst, c.gs.clip_box, c.takeInitClip(orig_mask));
             c.r.onion_px_budget -|= c.gs.clip.?.mask.r.area();
@@ -11087,6 +11356,13 @@ pub const Ctx = struct {
                             // (como en onionClip)
                             r.canvasReady(c.dst);
                             c.flushSplats();
+                            if (c.gs.clip) |ck| {
+                                if (ck.scope_active) {
+                                    c.rollbackClipEdgeScope(ck.mask);
+                                    ck.scope_active = false;
+                                }
+                                ck.scope_ctx = null;
+                            }
                             const orig_mask = try c.ensureOnionMask();
                             c.onion = try recorte.Onion.create(r.gpa, c.gs.clip.?.mask, c.dst, c.gs.clip_box, c.takeInitClip(orig_mask));
                             r.onion_px_budget -|= c.gs.clip.?.mask.r.area();
@@ -11234,7 +11510,15 @@ pub const Ctx = struct {
             ce.pos_area = edges.pos_area;
             ce.neg_area = edges.neg_area;
             ce.perim = edges.perim;
-            cp.* = .{ .edges = ce, .rule = rule, .mode = mode, .region = region };
+            cp.* = .{
+                .edges = ce,
+                .rule = rule,
+                .mode = mode,
+                .region = region,
+                .scope_ctx = if (mode == .normal) c else null,
+                .scope_dst = if (mode == .normal) c.dst else null,
+                .scope_q = c.q_depth,
+            };
             c.gs.clip_pend = cp;
             c.gs.clip_box = region;
             return;
@@ -11253,7 +11537,13 @@ pub const Ctx = struct {
             }
         }
         const k = try r.gpa.create(Clip);
-        k.* = .{ .mask = m, .depth = if (c.gs.clip) |old| old.depth +| 1 else 1 };
+        k.* = .{
+            .mask = m,
+            .depth = if (c.gs.clip) |old| old.depth +| 1 else 1,
+            .scope_ctx = if (mode == .normal) c else null,
+            .scope_dst = if (mode == .normal) c.dst else null,
+            .scope_q = c.q_depth,
+        };
         c.releaseClip(c.gs.clip);
         c.gs.clip = k;
         c.gs.clip_box = region;
@@ -11347,11 +11637,21 @@ pub const Ctx = struct {
     /// comprueba primero si cubre entera o deja fuera `need_in` sin reservar memoria; si no, lo
     /// rasteriza solo en `need_in` la primera vez y en toda su región la segunda (como smaskFor).
     pub fn clipMaskFor(c: *Ctx, need_in: IRect) !ClipRes {
-        if (c.gs.clip) |k| return .{ .mask = k.mask };
+        if (c.gs.clip) |k| {
+            if (k.scope_ctx == c and !(c.r.first_clip.valid and c.r.first_clip.mask == k.mask)) {
+                _ = try c.activateClipEdgeScope(k);
+            }
+            return .{ .mask = k.mask };
+        }
         const cp = c.gs.clip_pend orelse return .full;
         const need = need_in.intersect(cp.region);
         if (need.isEmpty()) return .none;
-        if (cp.full_clip) |fc| return .{ .mask = fc.mask };
+        if (cp.full_clip) |fc| {
+            if (fc.scope_ctx == c and !(c.r.first_clip.valid and c.r.first_clip.mask == fc.mask)) {
+                _ = try c.activateClipEdgeScope(fc);
+            }
+            return .{ .mask = fc.mask };
+        }
         if (cp.mask) |m| {
             if (m.r.containsRect(need)) return .{ .mask = m };
         }
@@ -11361,6 +11661,17 @@ pub const Ctx = struct {
                 .none => return .none,
                 .partial => {},
             }
+        }
+        if (cp.scope_ctx == c and cp.scope_dst == c.dst and cp.mode == .normal and
+            !(c.r.first_clip.valid and c.r.first_clip.pend == cp) and
+            cp.region.area() <= (4 << 20) and (cp.mask != null or cp.region.area() <= 65_536 or need.area() *| 4 >= cp.region.area()))
+        {
+            try c.materializeClipPend();
+            if (c.gs.clip) |k| {
+                if (k.scope_ctx == c) _ = try c.activateClipEdgeScope(k);
+                return .{ .mask = k.mask };
+            }
+            return if (c.gs.clip_box.isEmpty()) .none else .full;
         }
         const tp = tnow();
         defer profAdd(5, tnow() - tp);
@@ -11420,7 +11731,15 @@ pub const Ctx = struct {
             if (c.gs.clip) |old| intersectMask(m, old.mask);
         }
         const k = try r.gpa.create(Clip);
-        k.* = .{ .mask = m, .depth = if (c.gs.clip) |old| old.depth +| 1 else 1 };
+        const inherit_scope = cp.mode == .normal and cp.scope_ctx == c and cp.scope_dst == c.dst;
+        k.* = .{
+            .mask = m,
+            .depth = if (c.gs.clip) |old| old.depth +| 1 else 1,
+            .scope_ctx = if (inherit_scope) c else null,
+            .scope_dst = if (inherit_scope) c.dst else null,
+            .scope_q = if (inherit_scope) cp.scope_q else c.q_depth,
+        };
+        if (inherit_scope) cp.scope_ctx = null;
         if (cache_full and cp.full_clip == null) {
             k.rc += 1;
             cp.full_clip = k;
@@ -11604,6 +11923,8 @@ pub const Ctx = struct {
 
     noinline fn paintShading(c: *Ctx, o: Obj) !void {
         if (c.ocHidden()) return;
+        const tsh = tnow();
+        defer profAdd(14, tnow() - tsh);
         const sh = c.r.getShading(o) orelse return;
         if (sh.cs.* == .sep and sh.cs.sep.none) return;
         var region = c.gs.clip_box.intersect(c.dst.r);
@@ -12432,8 +12753,9 @@ pub const Ctx = struct {
         }
         {
             const prev_splat = r.splat_dst;
-            if (content_opt == null and !is_ko) r.setSplatDst(&gp.pix);
-            defer if (content_opt == null and !is_ko) r.setSplatDst(prev_splat);
+            const use_splat = !is_ko and gp.pix.fdata == null and (content_opt == null or content_opt.?.len >= (32 << 10));
+            if (use_splat) r.setSplatDst(&gp.pix);
+            defer if (use_splat) r.setSplatDst(prev_splat);
             var ko = knockout.Ko{};
             defer ko.deinit(r.gpa);
             const sub = try r.gpa.create(Ctx);

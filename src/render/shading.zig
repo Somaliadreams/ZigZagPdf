@@ -626,8 +626,14 @@ fn preparePatch(kind: u8, mesh_func: bool, p: [16][2]f64, cl: [4][4]f32, used: u
         if (tw > max_ctwist) max_ctwist = tw;
     }
     const is_flat = max_dev <= 1e-3 * span and !mesh_func and max_ctwist <= 0.04;
+    const is_mild = max_dev <= 0.025 * span and !mesh_func and max_ctwist <= 0.10;
+    const is_med = max_dev <= 0.08 * span and !mesh_func;
     var N: usize = if (is_flat)
-        (if (used < 1_000_000) @as(usize, 2) else 1)
+        1
+    else if (is_mild)
+        (if (used < 2_500_000) @as(usize, 2) else 1)
+    else if (is_med)
+        (if (used < 1_500_000) @as(usize, 4) else if (used < 3_500_000) 2 else 1)
     else if (used < 1_500_000)
         8
     else if (used < 3_000_000)
