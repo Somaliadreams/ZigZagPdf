@@ -40,6 +40,9 @@ pub const Shading = struct {
     verts: []const Vertex = &.{},
     lattice_w: usize = 0,
     mesh_func: bool = false,
+    /// Malla en espacio CIE (Lab / CalRGB / CalGray) sin función: se interpolan sus componentes
+    /// originales por píxel y se convierten a sRGB después (ISO 32000-1 §8.7.4.4).
+    mesh_cie: bool = false,
     // retícula grande sin descodificar (tipo 5): se lee del flujo al rasterizar (ver rasterLattice)
     lat: ?*const LatticeSrc = null,
 
@@ -192,6 +195,7 @@ pub fn load(r: *interp.Renderer, o_in: Obj) !*Shading {
             // ISO 32000-1 §8.7.4.5.5: en mallas con /Function o con espacio Separation (1 tinte),
             // se interpola el parámetro escalar por píxel y se evalúa el color después mediante LUT.
             sh.mesh_func = sh.funcs.len > 0 or (sh.cs.* == .sep and sh.cs.sep.n == 1);
+            sh.mesh_cie = !sh.mesh_func and (sh.cs.* == .lab or sh.cs.* == .calrgb or sh.cs.* == .calgray);
             if (sh.mesh_func) {
                 sh.domain = .{ 0, 1, 0, 1 };
                 // el dominio de t lo da Decode[4..6]
@@ -328,6 +332,14 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                 comps[k] = s.dec[4 + 2 * k] + @as(f64, @floatFromInt(cv)) * (s.dec[5 + 2 * k] - s.dec[4 + 2 * k]) / s.kmax;
             }
             if (s.sh.mesh_func) return .{ @floatCast(comps[0]), 0, 0, 0 };
+            if (s.sh.mesh_cie) {
+                return .{
+                    @floatCast(comps[0]),
+                    if (s.ncomp > 1) @floatCast(comps[1]) else 0,
+                    if (s.ncomp > 2) @floatCast(comps[2]) else 0,
+                    0,
+                };
+            }
             const rgb = s.sh.cs.toRGB(comps[0..s.ncomp]);
             return .{ rgb[0], rgb[1], rgb[2], 0 };
         }
@@ -353,7 +365,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
             var have: usize = 0;
             while (true) {
                 if (tris.items.len + 3 > MAX_MESH_VERTS) break;
-                const flag = br.read(bpflag) orelse break;
+                const flag = (br.read(bpflag) orelse break) & 3;
                 const v = rd.vertex() orelse break;
                 br.alignByte();
                 if (flag == 0 or have < 3) {
@@ -462,7 +474,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
             var batch_verts: usize = 0;
             patches_loop: while (true) {
                 if (total_verts + 6 > MAX_PATCH_VERTS) break :patches_loop;
-                const flag = br.read(bpflag) orelse break :patches_loop;
+                const flag = (br.read(bpflag) orelse break :patches_loop) & 3;
                 var np: [16][2]f64 = undefined;
                 var nc: [4][4]f32 = undefined;
                 if (flag == 0 or !have) {
@@ -492,7 +504,7 @@ fn parseMesh(r: *interp.Renderer, sh: *Shading, d: Dict, data: []const u8) ![]co
                 p = np;
                 cl = nc;
                 have = true;
-                if (preparePatch(sh.kind, sh.mesh_func, p, cl, total_verts, MAX_PATCH_VERTS)) |prep| {
+                if (preparePatch(sh.kind, sh.mesh_func or sh.mesh_cie, p, cl, total_verts, MAX_PATCH_VERTS)) |prep| {
                     const add = @as(usize, 6) * @as(usize, prep.n) * @as(usize, prep.n);
                     try patches.append(tmp_gpa, .{ .g = prep.g, .cl = cl, .off = batch_verts, .n = prep.n });
                     batch_verts += add;
@@ -1781,6 +1793,13 @@ fn rasterMesh(gpa: Allocator, sh: *const Shading, ctm: Matrix, region: IRect) ![
                                 var rgb: [3]f32 = undefined;
                                 if (j.sh.mesh_func) {
                                     rgb = j.sh.lutAt(l1 * va[0] + l2 * vb[0] + l3 * vc[0]);
+                                } else if (j.sh.mesh_cie) {
+                                    const raw = [3]f64{
+                                        @as(f64, l1 * va[0] + l2 * vb[0] + l3 * vc[0]),
+                                        @as(f64, l1 * va[1] + l2 * vb[1] + l3 * vc[1]),
+                                        @as(f64, l1 * va[2] + l2 * vb[2] + l3 * vc[2]),
+                                    };
+                                    rgb = j.sh.cs.toRGB(raw[0..j.sh.cs.ncomps()]);
                                 } else {
                                     for (0..3) |k| rgb[k] = l1 * va[k] + l2 * vb[k] + l3 * vc[k];
                                 }
@@ -1817,6 +1836,13 @@ fn rasterMesh(gpa: Allocator, sh: *const Shading, ctm: Matrix, region: IRect) ![
                                 var rgb: [3]f32 = undefined;
                                 if (j.sh.mesh_func) {
                                     rgb = j.sh.lutAt(l1 * va[0] + l2 * vb[0] + l3 * vc[0]);
+                                } else if (j.sh.mesh_cie) {
+                                    const raw = [3]f64{
+                                        @as(f64, l1 * va[0] + l2 * vb[0] + l3 * vc[0]),
+                                        @as(f64, l1 * va[1] + l2 * vb[1] + l3 * vc[1]),
+                                        @as(f64, l1 * va[2] + l2 * vb[2] + l3 * vc[2]),
+                                    };
+                                    rgb = j.sh.cs.toRGB(raw[0..j.sh.cs.ncomps()]);
                                 } else {
                                     for (0..3) |k| rgb[k] = l1 * va[k] + l2 * vb[k] + l3 * vc[k];
                                 }
@@ -1888,6 +1914,11 @@ pub const LatticeSrc = struct {
             comps[k] = ls.dec[4 + 2 * k] + @as(f64, @floatFromInt(cv)) * (ls.dec[5 + 2 * k] - ls.dec[4 + 2 * k]) / ls.kmax;
         }
         if (sh.mesh_func) return .{ @floatCast(comps[0]), 0, 0 };
+        if (sh.mesh_cie) return .{
+            @floatCast(comps[0]),
+            if (ls.ncomp > 1) @floatCast(comps[1]) else 0,
+            if (ls.ncomp > 2) @floatCast(comps[2]) else 0,
+        };
         return sh.cs.toRGB(comps[0..ls.ncomp]);
     }
 
@@ -2294,7 +2325,7 @@ const LatRaster = struct {
             const w = lr.ls.vpr;
             const X = lr.dx.items;
             const Y = lr.dy.items;
-            const func = lr.sh.mesh_func;
+            const func = lr.sh.mesh_func or lr.sh.mesh_cie;
             for (lr.list.items[lr.zstart.items[bi]..lr.zstart.items[bi + 1]]) |id| {
                 const row = id / j.nseg;
                 const si = id % j.nseg;
@@ -2550,6 +2581,7 @@ const LatRaster = struct {
             const eps: V = @splat(-1e-6);
             const half: V = @splat(0.5);
             const func = lr.sh.mesh_func;
+            const cie = lr.sh.mesh_cie;
             var by = ys;
             while (by <= ye) : (by += 2) {
                 var bx = xs;
@@ -2567,14 +2599,23 @@ const LatRaster = struct {
                     const out = (l1 < eps) | (l2 < eps) | (l3 < eps);
                     var bits: u8 = @bitCast(valid & !out);
                     if (bits == 0) continue;
-                    if (func) {
-                        // con función: color por tabla, uno a uno
+                    if (func or cie) {
+                        // con función o espacio CIE: evaluar color por píxel
                         const l1a: [8]f32 = l1;
                         const l2a: [8]f32 = l2;
                         const l3a: [8]f32 = l3;
                         while (bits != 0) : (bits &= bits - 1) {
                             const k = @ctz(bits);
-                            const rgb = lr.sh.lutAt(l1a[k] * va[0] + l2a[k] * vb[0] + l3a[k] * vc[0]);
+                            const rgb = if (func)
+                                lr.sh.lutAt(l1a[k] * va[0] + l2a[k] * vb[0] + l3a[k] * vc[0])
+                            else blk: {
+                                const raw = [3]f64{
+                                    @as(f64, l1a[k] * va[0] + l2a[k] * vb[0] + l3a[k] * vc[0]),
+                                    @as(f64, l1a[k] * va[1] + l2a[k] * vb[1] + l3a[k] * vc[1]),
+                                    @as(f64, l1a[k] * va[2] + l2a[k] * vb[2] + l3a[k] * vc[2]),
+                                };
+                                break :blk lr.sh.cs.toRGB(raw[0..lr.sh.cs.ncomps()]);
+                            };
                             const o = (@as(usize, @intCast(by + (k >> 2) - reg.y0)) * rw + @as(usize, @intCast(bx + (k & 3) - reg.x0))) * 4;
                             lr.buf[o..][0..4].* = .{ to8(rgb[0]), to8(rgb[1]), to8(rgb[2]), 255 };
                         }

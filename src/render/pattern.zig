@@ -79,7 +79,7 @@ pub const Inst = struct {
 
     pub fn init(c: *interp.Ctx, tl: *const Tiling, m: Matrix, under: ?[3]f32) !Inst {
         const r = c.r;
-        if (r.depth > 40) return error.TooDeep;
+        if (r.depth > 128) return error.TooDeep;
         const ax = @abs(tl.xstep);
         const ay = @abs(tl.ystep);
         // escala del dispositivo a lo largo de cada eje del patrón

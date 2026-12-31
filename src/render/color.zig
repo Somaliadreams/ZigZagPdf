@@ -406,32 +406,75 @@ pub const rgb_cs = CS{ .rgb = {} };
 pub const cmyk_cs = CS{ .cmyk = {} };
 pub const pattern_cs = CS{ .pattern = null };
 
+/// Sustituye un espacio de dispositivo por /DefaultGray, /DefaultRGB o /DefaultCMYK si está
+/// definido en `res_cs` (ISO 32000-1 §8.6.5.6): aplica a colores directos, base de /Indexed,
+/// alternativo de /Separation y /DeviceN, y espacio subyacente de /Pattern.
+fn substituteDefault(doc: *Doc, alloc: std.mem.Allocator, res_cs: syn.Dict, def_name: []const u8, fallback: *const CS, depth: u32) *const CS {
+    const def_obj = res_cs.get(def_name) orelse return fallback;
+    const loaded = loadEx(doc, alloc, def_obj, res_cs, depth + 1, false) catch return fallback;
+    if (loaded.* == .pattern or loaded.* == .indexed or loaded.ncomps() != fallback.ncomps()) return fallback;
+    return loaded;
+}
+
 /// Analiza un espacio de color. `res_cs` es el diccionario /ColorSpace de los recursos (para
 /// nombres). `alloc` es la memoria de vida larga (caché del renderizador).
 pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, depth: u32) error{ Bad, OutOfMemory }!*const CS {
+    return loadEx(doc, alloc, o_in, res_cs, depth, true);
+}
+
+pub fn loadEx(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, depth: u32, allow_default: bool) error{ Bad, OutOfMemory }!*const CS {
     if (depth > 8) return error.Bad;
     const o = doc.resolve(o_in);
     switch (o) {
         .name => |n| {
-            if (std.mem.eql(u8, n, "DeviceGray")) return &gray_cs;
-            if (std.mem.eql(u8, n, "DeviceRGB")) return &rgb_cs;
-            if (std.mem.eql(u8, n, "DeviceCMYK")) return &cmyk_cs;
+            if (std.mem.eql(u8, n, "DeviceGray")) {
+                if (allow_default) if (res_cs) |rd| return substituteDefault(doc, alloc, rd, "DefaultGray", &gray_cs, depth);
+                return &gray_cs;
+            }
+            if (std.mem.eql(u8, n, "DeviceRGB")) {
+                if (allow_default) if (res_cs) |rd| return substituteDefault(doc, alloc, rd, "DefaultRGB", &rgb_cs, depth);
+                return &rgb_cs;
+            }
+            if (std.mem.eql(u8, n, "DeviceCMYK")) {
+                if (allow_default) if (res_cs) |rd| return substituteDefault(doc, alloc, rd, "DefaultCMYK", &cmyk_cs, depth);
+                return &cmyk_cs;
+            }
             if (std.mem.eql(u8, n, "Pattern")) return &pattern_cs;
             // cualquier otro nombre puede ser de los recursos, también el de una familia (/Indexed)
             if (res_cs) |rd| {
-                if (rd.get(n)) |v| return load(doc, alloc, v, null, depth + 1);
+                if (rd.get(n)) |v| {
+                    const is_def_name = std.mem.eql(u8, n, "DefaultGray") or std.mem.eql(u8, n, "DefaultRGB") or std.mem.eql(u8, n, "DefaultCMYK");
+                    return loadEx(doc, alloc, v, res_cs, depth + 1, allow_default and !is_def_name);
+                }
             }
-            if (eqlAny(n, &.{ "G", "CalGray" })) return &gray_cs;
-            if (eqlAny(n, &.{ "RGB", "CalRGB" })) return &rgb_cs;
-            if (std.mem.eql(u8, n, "CMYK")) return &cmyk_cs;
+            if (std.mem.eql(u8, n, "G")) {
+                if (allow_default) if (res_cs) |rd| return substituteDefault(doc, alloc, rd, "DefaultGray", &gray_cs, depth);
+                return &gray_cs;
+            }
+            if (std.mem.eql(u8, n, "RGB")) {
+                if (allow_default) if (res_cs) |rd| return substituteDefault(doc, alloc, rd, "DefaultRGB", &rgb_cs, depth);
+                return &rgb_cs;
+            }
+            if (std.mem.eql(u8, n, "CMYK")) {
+                if (allow_default) if (res_cs) |rd| return substituteDefault(doc, alloc, rd, "DefaultCMYK", &cmyk_cs, depth);
+                return &cmyk_cs;
+            }
+            if (std.mem.eql(u8, n, "CalGray")) return &gray_cs;
+            if (std.mem.eql(u8, n, "CalRGB")) return &rgb_cs;
             return error.Bad;
         },
         .array => |a| {
             if (a.len == 0) return error.Bad;
             const fam = doc.resolve(a[0]).getName() orelse return error.Bad;
-            if (a.len == 1) return load(doc, alloc, a[0], res_cs, depth + 1);
-            if (eqlAny(fam, &.{ "DeviceGray", "G" })) return &gray_cs;
-            if (eqlAny(fam, &.{ "DeviceRGB", "RGB" })) return &rgb_cs;
+            if (a.len == 1) return loadEx(doc, alloc, a[0], res_cs, depth + 1, allow_default);
+            if (eqlAny(fam, &.{ "DeviceGray", "G" })) {
+                if (allow_default) if (res_cs) |rd| return substituteDefault(doc, alloc, rd, "DefaultGray", &gray_cs, depth);
+                return &gray_cs;
+            }
+            if (eqlAny(fam, &.{ "DeviceRGB", "RGB" })) {
+                if (allow_default) if (res_cs) |rd| return substituteDefault(doc, alloc, rd, "DefaultRGB", &rgb_cs, depth);
+                return &rgb_cs;
+            }
             if (std.mem.eql(u8, fam, "CalGray")) {
                 const d = doc.resolve(a[1]).getDict() orelse return &gray_cs;
                 const cs = try alloc.create(CS);
@@ -457,7 +500,11 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, d
                 cs.* = .{ .calrgb = .{ .g = g, .m = mulMat(&xyzToRGB(whitePoint(doc, d)), &m) } };
                 return cs;
             }
-            if (eqlAny(fam, &.{ "CalCMYK", "DeviceCMYK", "CMYK" })) return &cmyk_cs;
+            if (eqlAny(fam, &.{ "DeviceCMYK", "CMYK" })) {
+                if (allow_default) if (res_cs) |rd| return substituteDefault(doc, alloc, rd, "DefaultCMYK", &cmyk_cs, depth);
+                return &cmyk_cs;
+            }
+            if (std.mem.eql(u8, fam, "CalCMYK")) return &cmyk_cs;
             if (std.mem.eql(u8, fam, "Lab")) {
                 var wp = [3]f64{ 0.9505, 1, 1.089 };
                 var range = [4]f64{ -100, 100, -100, 100 };
@@ -484,7 +531,7 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, d
                     if (loadIccRgb(doc, alloc, s.stream)) |cs| return cs;
                 }
                 if (d.get("Alternate")) |alt| {
-                    if (load(doc, alloc, alt, res_cs, depth + 1)) |cs| return cs else |_| {}
+                    if (loadEx(doc, alloc, alt, res_cs, depth + 1, false)) |cs| return cs else |_| {}
                 }
                 return switch (n) {
                     1 => &gray_cs,
@@ -494,7 +541,7 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, d
             }
             if (eqlAny(fam, &.{ "Indexed", "I" })) {
                 if (a.len < 4) return error.Bad;
-                const base = try load(doc, alloc, a[1], res_cs, depth + 1);
+                const base = try loadEx(doc, alloc, a[1], res_cs, depth + 1, allow_default);
                 const hival: u32 = @intCast(std.math.clamp(doc.resolve(a[2]).asInt() orelse 0, 0, 255));
                 const need: usize = (@as(usize, hival) + 1) *| @max(base.ncomps(), 1);
                 const lo = doc.resolve(a[3]);
@@ -528,14 +575,14 @@ pub fn load(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict, d
                     }
                 }
                 if (n == 0) n = 1;
-                const alt = load(doc, alloc, a[2], res_cs, depth + 1) catch &gray_cs;
+                const alt = loadEx(doc, alloc, a[2], res_cs, depth + 1, allow_default) catch &gray_cs;
                 const func = function.load(doc, alloc, a[3]) catch null;
                 const cs = try alloc.create(CS);
                 cs.* = .{ .sep = .{ .n = n, .alt = alt, .func = func, .none = none } };
                 return cs;
             }
             if (std.mem.eql(u8, fam, "Pattern")) {
-                const under = load(doc, alloc, a[1], res_cs, depth + 1) catch null;
+                const under = loadEx(doc, alloc, a[1], res_cs, depth + 1, allow_default) catch null;
                 const cs = try alloc.create(CS);
                 cs.* = .{ .pattern = under };
                 return cs;

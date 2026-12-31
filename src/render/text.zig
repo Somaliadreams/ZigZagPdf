@@ -364,7 +364,8 @@ pub const Font = struct {
         for (0..256) |code| {
             var gid: u32 = 0;
             const name = names[code];
-            if (!f.substitute and (symbolic or (tt.cmap_31 == null and tt.cmap_310 == null)) and !(has_enc and !symbolic)) {
+            const explicit_notdef = name != null and std.mem.eql(u8, name.?, ".notdef");
+            if (!explicit_notdef and !f.substitute and (symbolic or (tt.cmap_31 == null and tt.cmap_310 == null)) and !(has_enc and !symbolic)) {
                 const cc: u32 = @intCast(code);
                 gid = tt.lookup(tt.cmap_30, cc);
                 if (gid == 0) gid = tt.lookup(tt.cmap_30, 0xF000 + cc);
@@ -397,7 +398,7 @@ pub const Font = struct {
                 // otras sustitutas con cmap de símbolos (p. ej. Wingdings): su codificación propia
                 gid = tt.lookup(tt.cmap_30, 0xF000 + @as(u32, @intCast(code)));
             }
-            if (gid == 0) {
+            if (gid == 0 and !explicit_notdef) {
                 if (name) |n| {
                     const u = enc.nameToUnicode(n);
                     if (u != 0) gid = glyphForUnicodeAlias(tt, u);
@@ -410,7 +411,7 @@ pub const Font = struct {
                     gid = tt.glyphForUnicode(@intCast(code));
                 }
             }
-            if (gid == 0 and !f.substitute) {
+            if (gid == 0 and !explicit_notdef and !f.substitute) {
                 const cc: u32 = @intCast(code);
                 gid = tt.lookup(tt.cmap_30, 0xF000 + cc);
                 if (gid == 0) gid = tt.lookup(tt.cmap_10, cc);
@@ -531,10 +532,13 @@ pub const Font = struct {
         const named = encodingNames(r, d, &none);
         for (0..256) |code| {
             var gid: u32 = 0;
-            if (named[code]) |n| gid = t.glyphByName(n);
-            if (gid == 0) gid = t.encodingGid(@intCast(code));
-            if (gid == 0) {
-                if (enc.standard[code]) |n| gid = t.glyphByName(n);
+            const explicit_notdef = named[code] != null and std.mem.eql(u8, named[code].?, ".notdef");
+            if (!explicit_notdef) {
+                if (named[code]) |n| gid = t.glyphByName(n);
+                if (gid == 0) gid = t.encodingGid(@intCast(code));
+                if (gid == 0) {
+                    if (enc.standard[code]) |n| gid = t.glyphByName(n);
+                }
             }
             f.code_gid[code] = gid;
             if (!f.has_width[code] and gid != 0) {
@@ -1591,9 +1595,8 @@ pub fn show(c: *interp.Ctx, f: *Font, s: []const u8) !void {
         errdefer c.t.tm = tm0;
         if (vg) |g| c.t.tm = Matrix.translate(-g.vx / 1000 * gs.fsize * gs.th, -g.vy / 1000 * gs.fsize).mul(tm0);
         if (f.kind == .type3) {
-            // ISO 32000-1 §9.3.6: el modo de renderizado de texto (`Tr`, incluido `3 Tr`)
-            // no afecta a fuentes Type 3; solo se suprimen si están en una capa `/OC` oculta.
-            if (!c.ocHidden()) {
+            // ISO 32000-1 §9.3.6: solo el modo invisible (`3 Tr`) afecta a fuentes Type 3.
+            if (!c.ocHidden() and gs.tr != 3) {
                 const trm = fmat.mul(c.t.tm).mul(gs.ctm);
                 c.flushSplats();
                 try drawType3(c, f, code, trm);
@@ -1864,7 +1867,7 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
     if (fill_mode and stroke_mode and knockout.oneObject(c)) return knockout.glyph(c, f, gid, &g.path, m, trm);
     if (c.r.splatPending()) c.flushSplats();
     const r = c.r;
-    if (r.depth >= 2) {
+    if (r.inNestedFanout()) {
         if (r.nested_px_budget == 0) return;
         const est_px: usize = @intFromFloat(@min(@as(f64, 1e9), @max(1.0, em * em)));
         r.nested_px_budget -|= est_px;
@@ -1906,7 +1909,7 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
             var up = Path{};
             defer up.deinit(r.gpa);
             try transformPath(r.gpa, &g.path, to_user, &up);
-            const style = raster.StrokeStyle{ .width = c.gs.lw, .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = c.gs.dash, .dash_phase = c.gs.dash_phase, .flat_tol = 0.03 };
+            const style = raster.StrokeStyle{ .width = c.strokeWidth(), .cap = c.gs.cap, .join = c.gs.join, .miter_limit = c.gs.miter, .dash = c.gs.dash, .dash_phase = c.gs.dash_phase, .flat_tol = 0.03 };
             const ink = try raster.strokePath(r.gpa, &up, c.gs.ctm, style, &e);
             try c.fillEdges(&e, .nonzero, &c.gs.stroke, c.gs.CA * ink);
         }
@@ -2643,26 +2646,27 @@ fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) !void {
     r.t3_left -= 1;
     // Glifo Type 3 d0 con recortes (W/W*) sin estados externos: rasterizar 4×4 puntual y promediar
     // elimina las costuras de fondo entre recortes adyacentes de distinto color (p. ej. glifos partidos).
-    if (info.d0_clip_ss and f.t3_bbox != null and c.t3_depth == 0 and c.gs.ca >= 1.0 and c.gs.blend == .normal and
+    if (info.d0_clip_ss and f.t3_bbox != null and c.t3_depth == 0 and c.gs.ca >= 1.0 and c.gs.CA >= 1.0 and c.gs.blend == .normal and
         !c.hasSmask() and c.ko == null and c.gs.fill.cs.* != .pattern and c.gs.stroke.cs.* != .pattern and
         r.ss == 1 and !r.avg_all and !c.center_mode and !r.alpha_only and
-        !r.shape_only and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and c.dst.fdata == null)
+        !r.shape_only and r.rec == null and r.defer_dst != c.dst and !c.dst.dither and c.dst.fdata == null and
+        !(info.has_d and @abs(info.wx) > 0 and (f.t3_bbox.?.x1 - f.t3_bbox.?.x0) < 0.5 * @abs(info.wx)))
     {
+        const S: i32 = 4;
+        const ms = m.mul(Matrix.scaling(@floatFromInt(S), @floatFromInt(S)));
         const tb = m.transformRect(f.t3_bbox.?);
-        const bb = if (std.math.isFinite(tb.x0 + tb.y0 + tb.x1 + tb.y1))
+        const bb = if (ms.isFinite() and std.math.isFinite(tb.x0 + tb.y0 + tb.x1 + tb.y1))
             geom.IRect.fromRect(tb).outset(2).intersect(c.gs.clip_box).intersect(c.dst.r)
         else
             geom.IRect{};
         if (!bb.isEmpty() and bb.w() <= 256 and bb.h() <= 256 and bb.area() * 16 <= r.group_px_budget and
             bb.x0 >= -(1 << 24) and bb.x1 <= (1 << 24) and bb.y0 >= -(1 << 24) and bb.y1 <= (1 << 24))
         {
-            const S: i32 = 4;
             const hi_r = geom.IRect{ .x0 = bb.x0 * S, .y0 = bb.y0 * S, .x1 = bb.x1 * S, .y1 = bb.y1 * S };
             r.group_px_budget -|= bb.area() * 16;
             var hi = try canvas.Pixmap.init(r.gpa, hi_r);
             defer hi.deinit(r.gpa);
             {
-                const ms = m.mul(Matrix.scaling(@floatFromInt(S), @floatFromInt(S)));
                 var sub = interp.Ctx.init(r, &hi, f.t3_res orelse c.res, ms);
                 defer sub.finish();
                 sub.gs = .{

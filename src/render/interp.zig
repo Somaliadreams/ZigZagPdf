@@ -67,6 +67,9 @@ pub const PaintState = struct {
     cs: *const CS = &color.gray_cs,
     c: [color.MAX_COMPS]f64 = [_]f64{0} ** color.MAX_COMPS,
     pat: Obj = .null,
+    /// Espacio de coordenadas en el que se fijó `pat` (ISO 32000-1 §8.7.3.1): un patrón heredado
+    /// por un Form con /Matrix sigue anclado al espacio de quien lo seleccionó.
+    pat_base: Matrix = .{},
 };
 
 /// Rellenos de una copia de mosaico, para repetirlos desplazados en las demás (véase
@@ -1653,7 +1656,9 @@ pub const Renderer = struct {
     onion_px_budget: usize = 32 << 20,
     nube_px_budget: usize = 4 << 20,
     /// Presupuesto acumulado de escaneo EOD en imágenes en línea por página
-    inline_eod_budget: usize = 32 << 20,
+    inline_eod_budget: usize = 128 << 20,
+    /// Presupuesto acumulado de copias de fondo para knockout de texto con opacidad mixta (/TK)
+    text_ko_px_budget: usize = 128 << 20,
     /// Patrones (texturas / medias nuevas) que se pueden construir aún en esta página
     patterns_left: usize = MAX_PATTERNS,
     /// Evaluaciones directas de contenido de mosaico anidado restantes en esta página (corta DAGs exponenciales)
@@ -1760,20 +1765,25 @@ pub const Renderer = struct {
         return .{ .gpa = gpa, .arena_state = std.heap.ArenaAllocator.init(gpa), .doc = doc, .group_cache = !std.process.hasEnvVarConstant("ZPDF_NOCACHE"), .lex_only = std.process.hasEnvVarConstant("ZPDF_LEXONLY"), .tex_small = std.process.hasEnvVarConstant("ZPDF_TEX"), .no_ss = std.process.hasEnvVarConstant("ZPDF_NOSS"), .no_defer = std.process.hasEnvVarConstant("ZPDF_NODEFER"), .no_rec = std.process.hasEnvVarConstant("ZPDF_NOREC"), .avg_k = if (std.process.getEnvVarOwned(@import("../heap.zig").page, "ZPDF_AVGK")) |v| (std.fmt.parseFloat(f64, v) catch 1) else |_| 1 };
     }
 
-    /// ¿Estamos dentro de una expansión anidada real de Forms (DAG / rejilla, no un simple
-    /// envoltorio `grupo -> form` de 2 niveles)? Solo entonces se aplica `nested_px_budget`.
-    inline fn inNestedFanout(r: *const Renderer) bool {
-        return r.depth >= 3 or (r.depth >= 2 and MAX_FORMS -| r.forms_left >= 64);
+    /// ¿Estamos dentro de una expansión anidada real de Forms (DAG / rejilla, no una cadena
+    /// lineal corta de envoltorios)? Solo entonces se aplica `nested_px_budget`.
+    pub inline fn inNestedFanout(r: *const Renderer) bool {
+        return r.depth >= 2 and (MAX_FORMS -| r.forms_left) >= 64;
     }
 
     inline fn hasTileEval(r: *const Renderer, nested: bool) bool {
         return if (nested) r.tile_evals_left > 0 else r.flat_tile_evals_left > 0;
     }
 
-    inline fn takeTileEval(r: *Renderer, nested: bool) bool {
-        const p = if (nested) &r.tile_evals_left else &r.flat_tile_evals_left;
-        if (p.* == 0) return false;
-        p.* -= 1;
+    inline fn takeTileEval(r: *Renderer, nested: bool, content_len: usize) bool {
+        if (nested) {
+            if (r.tile_evals_left == 0) return false;
+            r.tile_evals_left -= 1;
+            return true;
+        }
+        if (r.flat_tile_evals_left == 0) return false;
+        const cost: usize = @max(@as(usize, 1), content_len / 64);
+        r.flat_tile_evals_left -|= cost;
         return true;
     }
 
@@ -4594,6 +4604,7 @@ pub const Renderer = struct {
         const cy: f32 = @as(f32, @floatFromInt(e.y)) + e.a[1];
         const rad = e.a[2];
         const is_sq = e.a[3] != 0;
+        if (!std.math.isFinite(cx) or !std.math.isFinite(cy) or !std.math.isFinite(rad)) return false;
         // Por debajo de 1/32 px (cuadrado < 1/16 px) o 0.089 px (disco), cae a `dotToAlphas`.
         // Para cuadrados entre 1/16 y 1/8 px (0.03125 <= rad < 0.0625), una teselación cubre el
         // 100 % de los centros 8×8; si un cuadrado concreto cae entre centros (`!any_hit`),
@@ -5323,13 +5334,19 @@ pub const Renderer = struct {
 
     /// Carga un espacio de color con caché por objeto indirecto, stream ICCBased o array directo de recursos.
     pub fn loadColorSpace(r: *Renderer, cso: Obj, res_cs: ?Dict) *const color.CS {
+        const has_def = if (res_cs) |d|
+            (d.get("DefaultGray") != null or d.get("DefaultRGB") != null or d.get("DefaultCMYK") != null)
+        else
+            false;
         var target = cso;
         var from_res = false;
         if (target == .name) {
             const nm = target.name;
-            if (std.mem.eql(u8, nm, "DeviceRGB")) return &color.rgb_cs;
-            if (std.mem.eql(u8, nm, "DeviceGray")) return &color.gray_cs;
-            if (std.mem.eql(u8, nm, "DeviceCMYK")) return &color.cmyk_cs;
+            if (!has_def) {
+                if (std.mem.eql(u8, nm, "DeviceRGB")) return &color.rgb_cs;
+                if (std.mem.eql(u8, nm, "DeviceGray")) return &color.gray_cs;
+                if (std.mem.eql(u8, nm, "DeviceCMYK")) return &color.cmyk_cs;
+            }
             if (res_cs) |d| {
                 if (d.get(nm)) |entry| {
                     target = entry;
@@ -5338,12 +5355,14 @@ pub const Renderer = struct {
             }
         }
         var cache_key: u32 = 0;
-        if (target == .ref and target.ref.num != 0 and target.ref.num < 0x8000_0000) {
-            cache_key = target.ref.num;
-        } else if (target == .array and target.array.len >= 2 and target.array[0].isName("ICCBased") and
-            target.array[1] == .ref and target.array[1].ref.num != 0 and target.array[1].ref.num < 0x8000_0000)
-        {
-            cache_key = target.array[1].ref.num | 0x8000_0000;
+        if (!has_def) {
+            if (target == .ref and target.ref.num != 0 and target.ref.num < 0x8000_0000) {
+                cache_key = target.ref.num;
+            } else if (target == .array and target.array.len >= 2 and target.array[0].isName("ICCBased") and
+                target.array[1] == .ref and target.array[1].ref.num != 0 and target.array[1].ref.num < 0x8000_0000)
+            {
+                cache_key = target.array[1].ref.num | 0x8000_0000;
+            }
         }
         if (cache_key != 0) {
             if (r.cspaces.get(cache_key)) |cached| return cached;
@@ -5679,7 +5698,8 @@ pub const Renderer = struct {
         r.group_px_budget = @min(@as(usize, 256 << 20), @max(@as(usize, 128 << 20), rect.area() *| 128));
         r.onion_px_budget = 32 << 20;
         r.nube_px_budget = 4 << 20;
-        r.inline_eod_budget = 32 << 20;
+        r.inline_eod_budget = 128 << 20;
+        r.text_ko_px_budget = 128 << 20;
         r.smask_nactive = 0;
         r.point_blend = false;
         r.point_in_tex = false;
@@ -6077,6 +6097,8 @@ pub const Ctx = struct {
     oc_hide_at: u32 = 0,
     /// caché de /DefaultGray, /DefaultRGB y /DefaultCMYK de `c.res` (ISO 32000-1 §8.6.5.6)
     has_default_cs: bool = false,
+    /// ¿define `c.res /ExtGState` algún estado con transparencia, mezcla o SMask?
+    has_transp_gs: bool = false,
     def_gray: ?*const CS = null,
     def_rgb: ?*const CS = null,
     def_cmyk: ?*const CS = null,
@@ -6086,6 +6108,14 @@ pub const Ctx = struct {
     in_text: bool = false,
     /// grupo de knockout implícito de objeto de texto (/TK true con transparencia o mezcla, §9.3.8)
     text_ko: ?TextKo = null,
+    /// knockout completo de objeto de texto (/TK true con cambios de opacidad/mezcla dentro de BT..ET)
+    text_ko_full: ?TextKoFull = null,
+
+    const TextKoFull = struct {
+        back: Pixmap,
+        slot: Renderer.GroupBuf,
+        ko: knockout.Ko,
+    };
 
     const TextKo = struct {
         dst: *Pixmap,
@@ -6124,10 +6154,35 @@ pub const Ctx = struct {
 
     pub fn init(r: *Renderer, dst: *Pixmap, res: Dict, ctm: Matrix) Ctx {
         var has_def = false;
+        var has_tr_gs = false;
         if (res.entries.len > 0) {
             if (res.get("ColorSpace")) |o| {
                 if (r.doc.resolve(o).getDict()) |rcs| {
                     has_def = rcs.get("DefaultGray") != null or rcs.get("DefaultRGB") != null or rcs.get("DefaultCMYK") != null;
+                }
+            }
+            if (res.get("ExtGState")) |o| {
+                if (r.doc.resolve(o).getDict()) |egs| {
+                    const doc = r.doc;
+                    for (egs.entries) |e| {
+                        const gd = doc.resolve(e.val).getDict() orelse continue;
+                        if (doc.getDictKey(gd, "ca").asNum()) |v| if (v < 1.0) {
+                            has_tr_gs = true;
+                            break;
+                        };
+                        if (doc.getDictKey(gd, "CA").asNum()) |v| if (v < 1.0) {
+                            has_tr_gs = true;
+                            break;
+                        };
+                        if (setsBlend(doc, gd)) {
+                            has_tr_gs = true;
+                            break;
+                        }
+                        if (doc.getDictKey(gd, "SMask").getDict() != null) {
+                            has_tr_gs = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -6139,6 +6194,7 @@ pub const Ctx = struct {
             .base = ctm,
             .scratch = std.heap.ArenaAllocator.init(r.gpa),
             .has_default_cs = has_def,
+            .has_transp_gs = has_tr_gs,
         };
     }
 
@@ -6155,6 +6211,7 @@ pub const Ctx = struct {
     }
 
     fn dropTextKo(c: *Ctx) void {
+        c.endTextKoFull();
         if (c.text_ko) |*tk| {
             c.flushSplats();
             c.dst = tk.dst;
@@ -6170,6 +6227,63 @@ pub const Ctx = struct {
             c.r.returnGroupPix(&tk.pix, tk.slot);
             c.text_ko = null;
         }
+    }
+
+    noinline fn beginTextKoFull(c: *Ctx, dev: IRect) !void {
+        const r = c.r;
+        if (r.text_ko_px_budget < dev.area()) return;
+        try c.onionEnd();
+        try c.preDirect();
+        c.flushSplats();
+        c.recBad();
+        c.dst.fbad = true;
+        r.canvasReady(c.dst);
+        var bp = try r.borrowBackdropPix(dev);
+        errdefer r.returnBackdropPix(&bp.pix, bp.slot);
+        r.text_ko_px_budget -|= dev.area();
+        const x0: usize = @intCast((dev.x0 - c.dst.r.x0) * 4);
+        const wb = dev.w() * 4;
+        var y = dev.y0;
+        while (y < dev.y1) : (y += 1) @memcpy(bp.pix.row(y), c.dst.row(y)[x0..][0..wb]);
+        c.text_ko_full = .{ .back = bp.pix, .slot = bp.slot, .ko = .{} };
+        c.text_ko_full.?.ko.back = &c.text_ko_full.?.back;
+        c.ko = &c.text_ko_full.?.ko;
+    }
+
+    noinline fn endTextKoFull(c: *Ctx) void {
+        if (c.text_ko_full) |*tkf| {
+            c.flushSplats();
+            if (c.ko == &tkf.ko) c.ko = null;
+            tkf.ko.deinit(c.r.gpa);
+            c.r.returnBackdropPix(&tkf.back, tkf.slot);
+            c.text_ko_full = null;
+        }
+    }
+
+    noinline fn upgradeTextKoToFull(c: *Ctx) void {
+        if (c.text_ko == null) return;
+        const r = c.r;
+        const dev = c.text_ko.?.dev;
+        if (c.text_ko_full != null or r.text_ko_px_budget < dev.area()) {
+            c.flushTextKo();
+            return;
+        }
+        // `tk.dst` aún guarda el fondo previo al BT; copiarlo antes de volcar `tk.pix`.
+        const orig_dst = c.text_ko.?.dst;
+        r.canvasReady(orig_dst);
+        var bp = r.borrowBackdropPix(dev) catch {
+            c.flushTextKo();
+            return;
+        };
+        r.text_ko_px_budget -|= dev.area();
+        const x0: usize = @intCast((dev.x0 - orig_dst.r.x0) * 4);
+        const wb = dev.w() * 4;
+        var y = dev.y0;
+        while (y < dev.y1) : (y += 1) @memcpy(bp.pix.row(y), orig_dst.row(y)[x0..][0..wb]);
+        c.flushTextKo();
+        c.text_ko_full = .{ .back = bp.pix, .slot = bp.slot, .ko = .{} };
+        c.text_ko_full.?.ko.back = &c.text_ko_full.?.back;
+        c.ko = &c.text_ko_full.?.ko;
     }
 
     noinline fn beginTextKo(c: *Ctx, dev: IRect) !void {
@@ -6240,6 +6354,10 @@ pub const Ctx = struct {
             @branchHint(.unlikely);
             c.flushTextKo();
         }
+        if (c.text_ko_full != null) {
+            @branchHint(.unlikely);
+            c.endTextKoFull();
+        }
         c.in_text = true;
         c.t = .{};
         if (c.text_clip != null) {
@@ -6253,6 +6371,10 @@ pub const Ctx = struct {
         if (c.text_ko != null) {
             @branchHint(.unlikely);
             c.flushTextKo();
+        }
+        if (c.text_ko_full != null) {
+            @branchHint(.unlikely);
+            c.endTextKoFull();
         }
         if (c.text_clip != null) {
             @branchHint(.unlikely);
@@ -6767,7 +6889,14 @@ pub const Ctx = struct {
         while (true) {
             if (c.nargs == 0) {
                 var ws = lex.pos;
-                while (ws < data.len and syn.isWs(data[ws])) ws += 1;
+                while (ws < data.len) {
+                    if (syn.isWs(data[ws])) {
+                        ws += 1;
+                    } else if (data[ws] == '%') {
+                        const nl = std.mem.indexOfAnyPos(u8, data, ws + 1, "\r\n") orelse break;
+                        ws = nl + 1;
+                    } else break;
+                }
                 lex.pos = ws;
                 if (!final) safe = @min(ws, lim);
             }
@@ -6957,7 +7086,9 @@ pub const Ctx = struct {
                 c.resetScratch();
                 continue;
             }
-            if (c.nargs == 0 and ops.len == 1 and (t.len == K("Tj") or t.len == K("TJ"))) {
+            if (c.nargs == 0 and ops.len == 1 and (t.len == K("Tj") or t.len == K("TJ")) and
+                !(c.has_transp_gs and c.in_text and c.gs.tk and c.text_ko == null and c.text_ko_full == null))
+            {
                 c.r.first_clip.valid = false;
                 try c.onionEnd();
                 const done = c.textFast(data, t.len, ops[0]) catch |e| switch (e) {
@@ -7229,7 +7360,7 @@ pub const Ctx = struct {
     /// Tj y TJ con su único operando tal cual en el flujo: las cadenas se decodifican en la pila
     /// y el arreglo se recorre sin construir objetos (la memoria de paso cuesta luego vaciarla).
     /// Hace lo mismo que opK; false: no aplica y no se ha hecho nada.
-    fn textFast(c: *Ctx, data: []const u8, k: u32, o: Tok) !bool {
+    noinline fn textFast(c: *Ctx, data: []const u8, k: u32, o: Tok) !bool {
         c.r.canvasReady(c.dst);
         var buf: [1024]u8 = undefined;
         if (k == K("Tj")) {
@@ -7346,6 +7477,16 @@ pub const Ctx = struct {
     }
 
     fn opK(c: *Ctx, k: u32) anyerror!void {
+        if (c.ko == null and c.in_text and c.gs.tk and c.has_transp_gs and c.text_ko == null and c.text_ko_full == null and
+            (k == K("Tj") or k == K("TJ") or k == K("'") or k == K("\"")) and
+            c.gs.ca >= 1.0 and c.gs.CA >= 1.0 and c.gs.blend == .normal and !c.hasSmask() and
+            !c.r.shape_only and !c.r.alpha_only and c.r.ss == 1 and !c.r.avg_all)
+        {
+            if (c.gs.font) |f| if (f.kind != .type3) {
+                const dev = c.gs.clip_box.intersect(c.dst.r);
+                if (!dev.isEmpty() and dev.area() <= (2 << 20)) try c.beginTextKoFull(dev);
+            };
+        }
         if (c.ko != null) return knockout.op(c, k);
         return c.opPlain(k);
     }
@@ -7394,6 +7535,7 @@ pub const Ctx = struct {
         };
         if (c.text_ko != null) switch (k) {
             K("Tc"), K("Tw"), K("Tz"), K("TL"), K("Ts"), K("Tf"), K("Td"), K("TD"), K("Tm"), K("T*"), K("Tj"), K("TJ"), K("'"), K("\""), K("CS"), K("cs"), K("SC"), K("SCN"), K("sc"), K("scn"), K("G"), K("g"), K("RG"), K("rg"), K("K"), K("k"), K("BMC"), K("BDC"), K("EMC"), K("MP"), K("DP"), K("BX"), K("EX") => {},
+            K("gs"), K("Tr") => c.upgradeTextKoToFull(),
             else => c.flushTextKo(),
         };
         if (r.defer_dst != null) switch (k) {
@@ -7684,7 +7826,7 @@ pub const Ctx = struct {
             slot.* = fallback;
             return fallback;
         };
-        const loaded = c.r.loadColorSpace(def_obj, rcs);
+        const loaded = color.loadEx(c.r.doc, c.r.arena(), def_obj, rcs, 0, false) catch fallback;
         // ISO 32000-1 §8.6.5.6: /Default* no puede ser Pattern ni Indexed, y debe tener el mismo
         // número de componentes que el espacio de dispositivo al que sustituye.
         const valid = loaded.* != .pattern and loaded.* != .indexed and loaded.ncomps() == fallback.ncomps();
@@ -7741,7 +7883,10 @@ pub const Ctx = struct {
                     k += 1;
                 },
                 .name => |nm| {
-                    if (ps.cs.* == .pattern) ps.pat = c.resource("Pattern", c.decodeName(nm)) orelse .null;
+                    if (ps.cs.* == .pattern) {
+                        ps.pat = c.resource("Pattern", c.decodeName(nm)) orelse .null;
+                        ps.pat_base = c.base;
+                    }
                 },
                 else => {},
             }
@@ -7775,7 +7920,7 @@ pub const Ctx = struct {
                 pm = Matrix.fromArray(v);
             }
         }
-        const m = pm.mul(c.base);
+        const m = pm.mul(ps.pat_base);
         if (ptype == 2) {
             const sho = pd.get("Shading") orelse return null;
             const sh = c.r.getShading(sho) orelse return null;
@@ -7794,7 +7939,7 @@ pub const Ctx = struct {
 
     // ------------------------------------------------------------ pintado de paths
 
-    fn paint(c: *Ctx, fill: ?raster.FillRule, stroke: bool, close: bool) !void {
+    noinline fn paint(c: *Ctx, fill: ?raster.FillRule, stroke: bool, close: bool) !void {
         const r = c.r;
         if (c.ocHidden()) {
             if (r.big) |b| {
@@ -8107,9 +8252,14 @@ pub const Ctx = struct {
         }
     }
 
-    /// Grosor del trazo, sin mínimo: uno más fino que el píxel deja la tinta de su área. Engordarlo
-    /// (aunque sea a 1/25 de píxel) oscurece el contenido muy reducido, donde se suman muchos.
+    /// Grosor del trazo: `0 w` es el trazo más fino del dispositivo (1 px de dispositivo, ISO
+    /// 32000-1 §8.4.3.2), escalado por `r.os * r.ss` dentro de texturas/muestras sobremuestreadas;
+    /// cualquier `lw > 0` va sin mínimo para no engordar trazos finos acumulados.
     pub fn strokeWidth(c: *const Ctx) f64 {
+        if (c.gs.lw <= 0) {
+            const sc = c.gs.ctm.scale();
+            if (sc > 0 and std.math.isFinite(sc)) return (c.r.os * c.r.ss) / sc;
+        }
         return c.gs.lw;
     }
 
@@ -8545,7 +8695,7 @@ pub const Ctx = struct {
     /// Copias como máximo para dibujar un mosaico directamente (sin textura).
     const TILE_DIRECT_MAX = 4096;
 
-    fn patternMatrix(c: *Ctx, pd: Dict) Matrix {
+    fn patternMatrix(c: *Ctx, pd: Dict, base: Matrix) Matrix {
         var pm = Matrix{};
         if (c.r.doc.getDictKey(pd, "Matrix").getArray()) |a| {
             if (a.len == 6) {
@@ -8554,7 +8704,7 @@ pub const Ctx = struct {
                 pm = Matrix.fromArray(v);
             }
         }
-        return pm.mul(c.base);
+        return pm.mul(base);
     }
 
     /// ¿Tiene `res /Pattern` algún patrón de mosaico (PatternType 1)? Los sombreados (tipo 2)
@@ -8592,7 +8742,7 @@ pub const Ctx = struct {
             r.depth += 1;
             defer r.depth -= 1;
             try sub.clipRect(tl.bbox);
-            if (!sub.gs.clip_box.isEmpty() and r.takeTileEval(r.depth >= 2)) {
+            if (!sub.gs.clip_box.isEmpty() and r.takeTileEval(r.depth >= 2, tl.content.len)) {
                 _ = copies_drawn.fetchAdd(1, .monotonic);
                 r.tile_copies += 1;
                 try sub.runCached(tl.content);
@@ -8607,7 +8757,7 @@ pub const Ctx = struct {
 
     /// Mosaicos: celdas diminutas con su color medio; pocas copias grandes, dibujadas
     /// directamente con el recorte del relleno. false: que se encargue la textura.
-    fn fillTiling(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule, ps: *const PaintState, alpha: f64, region: IRect) !bool {
+    noinline fn fillTiling(c: *Ctx, edges: *raster.Edges, rule: raster.FillRule, ps: *const PaintState, alpha: f64, region: IRect) !bool {
         const r = c.r;
         const tft = tnow();
         const depth0 = r.depth;
@@ -8620,7 +8770,7 @@ pub const Ctx = struct {
         if (r.doc.getInt(pd, "PatternType", 1) != 1) return false;
         const tl = r.getTiling(po) orelse return false;
         if (r.depth > 0) r.nested_tile_used = true;
-        const m = c.patternMatrix(pd);
+        const m = c.patternMatrix(pd, ps.pat_base);
         if (!m.isFinite()) return false;
         const vx = m.applyVec(tl.xstep, 0);
         const vy = m.applyVec(0, tl.ystep);
@@ -8658,7 +8808,7 @@ pub const Ctx = struct {
         if (r.ss == 1 and !r.avg_all and n.count() >= 16 and lx <= 1024 and ly <= 1024 and
             tl.res.get("Shading") != null and !hasNestedTiling(r.doc, tl.res)) return false;
         if (r.ss > 1 and tex_small and @max(lx, ly) <= 64 and n.count() > 8) return false;
-        if (r.depth > 40 or !r.hasTileEval(r.depth >= 1)) return true;
+        if (r.depth > 128 or !r.hasTileEval(r.depth >= 1)) return true;
         if (!r.avg_all and r.ss == 1 and !r.no_ss and n.count() == 1 and !hasNestedTiling(r.doc, tl.res)) {
             if (try c.fillTilingSingle(edges, rule, tl, m, region, alpha)) return true;
         }
@@ -8842,7 +8992,7 @@ pub const Ctx = struct {
                 var cst = Cvx{};
                 try sub.pushCvxRect(&cst, tl.bbox, ctm);
                 if (sub.gs.clip_box.isEmpty()) continue;
-                if (!r.takeTileEval(r.depth >= 2)) return;
+                if (!r.takeTileEval(r.depth >= 2, tl.content.len)) return;
                 _ = copies_drawn.fetchAdd(1, .monotonic);
                 r.tile_copies += 1;
                 if (interior and rec_state == .none) {
@@ -10366,7 +10516,7 @@ pub const Ctx = struct {
                 // (también las que solo rozan el lienzo por redondeo: no aportan nada a la media)
                 const eps = 1e-9;
                 if (br.x1 <= eps or br.y1 <= eps or br.x0 >= S - eps or br.y0 >= S - eps) continue;
-                if (!r.takeTileEval(r.depth >= 2)) break;
+                if (!r.takeTileEval(r.depth >= 2, tl.content.len)) break;
                 var sub = Ctx.init(r, &pix, tl.res, ctm);
                 defer sub.finish();
                 sub.clipRect(tl.bbox) catch continue;
@@ -10406,7 +10556,7 @@ pub const Ctx = struct {
         return @min(area, @as(f64, @floatFromInt(region.area()))) >= (1 << 17);
     }
 
-    pub fn fillWith(c: *Ctx, edges_in: *raster.Edges, rule_in: raster.FillRule, p: canvas.Paint, alpha: f64) !void {
+    pub noinline fn fillWith(c: *Ctx, edges_in: *raster.Edges, rule_in: raster.FillRule, p: canvas.Paint, alpha: f64) !void {
         var region = c.gs.clip_box.intersect(c.dst.r);
         if (region.isEmpty()) return;
         if ((c.r.point_blend and !c.r.point_in_tex) or c.r.inNestedFanout()) {
@@ -11452,7 +11602,7 @@ pub const Ctx = struct {
 
     // ------------------------------------------------------------ sombreados
 
-    fn paintShading(c: *Ctx, o: Obj) !void {
+    noinline fn paintShading(c: *Ctx, o: Obj) !void {
         if (c.ocHidden()) return;
         const sh = c.r.getShading(o) orelse return;
         if (sh.cs.* == .sep and sh.cs.sep.none) return;
@@ -11531,61 +11681,139 @@ pub const Ctx = struct {
         return .{ .x0 = @min(v[0], v[2]), .y0 = @min(v[1], v[3]), .x1 = @max(v[0], v[2]), .y1 = @max(v[1], v[3]) };
     }
 
-    fn drawForm(c: *Ctx, s: *const Stream) !void {
-        const r = c.r;
-        if (r.depth >= 512) return;
-        if (r.forms_left == 0) return;
-        if (r.depth >= 1 and r.nested_px_budget == 0) return;
-        if (r.depth >= 2) {
-            if (r.nested_forms_left == 0) return;
-            r.nested_forms_left -= 1;
+    /// Si `content` es exactamente un único `/Nombre Do` (rodeado de espacios, sin `#`), devuelve
+    /// el nombre del XObject para poder iterar cadenas profundas de envoltorios sin crecer la pila.
+    fn singleDoName(content: []const u8) ?[]const u8 {
+        var i: usize = 0;
+        while (i < content.len and syn.isWs(content[i])) i += 1;
+        if (i >= content.len or content[i] != '/') return null;
+        i += 1;
+        const n0 = i;
+        while (i < content.len and !syn.isWs(content[i]) and !syn.isDelim(content[i])) : (i += 1) {
+            if (content[i] == '#') return null;
         }
-        r.forms_left -= 1;
-        // (ISO 32000-1, 8.10.1: un formulario no puede contenerse, ni a través de otros)
-        const onum = s.ref.num;
-        if (onum != 0 and !r.enter(onum)) return;
-        defer if (onum != 0) r.leave();
-        r.depth += 1;
-        defer r.depth -= 1;
-        const d = s.dict;
-        const m = c.formMatrix(d).mul(c.gs.ctm);
-        if (!m.isFinite()) return;
-        const bbox = readRect(r.doc, d.get("BBox") orelse .null) orelse return;
-        const res = if (d.get("Resources")) |ro| (r.doc.resolve(ro).getDict() orelse c.res) else c.res;
-        const content_opt = r.getContentOrStream(s);
-        const stream_big = content_opt == null;
-        const grp = r.doc.getDictKey(d, "Group").getDict();
-        if (grp) |g| {
-            if (r.doc.getDictKey(g, "S").isName("Transparency")) {
+        if (i == n0 or i - n0 > 64) return null;
+        const nm = content[n0..i];
+        while (i < content.len and syn.isWs(content[i])) i += 1;
+        if (i + 2 > content.len or content[i] != 'D' or content[i + 1] != 'o') return null;
+        i += 2;
+        while (i < content.len and syn.isWs(content[i])) i += 1;
+        if (i != content.len) return null;
+        return nm;
+    }
+
+    fn drawForm(c: *Ctx, s_in: *const Stream) !void {
+        const r = c.r;
+        var s = s_in;
+        var cur_ctm = c.gs.ctm;
+        var cur_res = c.res;
+        var cur_clip_box = c.gs.clip_box;
+        var entered: usize = 0;
+        var depth_added: u32 = 0;
+        var unwrapped_group = false;
+        defer {
+            var k: usize = 0;
+            while (k < entered) : (k += 1) r.leave();
+            r.depth -= depth_added;
+        }
+        const no_partial_clip = c.gs.clip == null and c.gs.clip_pend == null and c.gs.cvx == null and
+            (c.gs.clip_rect == null or c.clipRectCovers(c.gs.clip_box.intersect(c.dst.r)));
+        const can_elide_base = c.gs.ca >= 1.0 and c.gs.blend == .normal and !c.hasSmask() and c.ko == null and
+            no_partial_clip and !r.alpha_only and !r.shape_only and c.dst.fdata == null and
+            r.rec == null and r.defer_dst == null and r.ss == 1;
+
+        while (true) {
+            if (r.depth >= 512) return;
+            if (r.forms_left == 0) return;
+            if (r.inNestedFanout() and r.nested_px_budget == 0) return;
+            if (r.depth >= 2) {
+                if (r.nested_forms_left == 0) return;
+                r.nested_forms_left -= 1;
+            }
+            r.forms_left -= 1;
+            // (ISO 32000-1, 8.10.1: un formulario no puede contenerse, ni a través de otros)
+            const onum = s.ref.num;
+            if (onum != 0) {
+                if (!r.enter(onum)) return;
+                entered += 1;
+            }
+            r.depth += 1;
+            depth_added += 1;
+            const d = s.dict;
+            const m = c.formMatrix(d).mul(cur_ctm);
+            if (!m.isFinite()) return;
+            const bbox = readRect(r.doc, d.get("BBox") orelse .null) orelse return;
+            const res = if (d.get("Resources")) |ro| (r.doc.resolve(ro).getDict() orelse cur_res) else cur_res;
+            const content_opt = r.getContentOrStream(s);
+            const stream_big = content_opt == null;
+            const grp = r.doc.getDictKey(d, "Group").getDict();
+            const is_transp_grp = if (grp) |g| r.doc.getDictKey(g, "S").isName("Transparency") else false;
+            const is_ko = is_transp_grp and knockout.isKnockout(r.doc, d);
+
+            // Trampolín iterativo para cadenas de envoltorios `/F Do` (Forms simples o Grupos
+            // elidibles cuyo BBox cubre el recorte): evita desbordar la pila con 500+ niveles.
+            if (content_opt) |content| {
+                const elidable_step = !is_transp_grp or (can_elide_base and !is_ko and blk: {
+                    const iso = isolatedGroup(r.doc, grp.?);
+                    break :blk !iso or !needsBackdrop(r, s, res, 0);
+                });
+                if (elidable_step and rectCoverage(bbox, m, cur_clip_box.intersect(c.dst.r)) == .full) {
+                    if (singleDoName(content)) |child_nm| {
+                        if (r.doc.getDictKey(res, "XObject").getDict()) |xo| {
+                            if (xo.get(child_nm)) |co| {
+                                const child_obj = r.doc.resolve(co);
+                                if (child_obj == .stream and r.doc.getDictKey(child_obj.stream.dict, "Subtype").isName("Form")) {
+                                    const child_s = child_obj.stream;
+                                    const oc_ok = if (child_s.dict.get("OC")) |oc| r.ocVisible(oc) else true;
+                                    if (!oc_ok) return;
+                                    if (is_transp_grp) unwrapped_group = true;
+                                    s = child_s;
+                                    cur_ctm = m;
+                                    cur_res = res;
+                                    cur_clip_box = IRect.fromRect(m.transformRect(bbox)).intersect(cur_clip_box).intersect(c.dst.r);
+                                    if (cur_clip_box.isEmpty()) return;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (is_transp_grp) {
+                const g = grp.?;
                 const iso = isolatedGroup(r.doc, g);
                 // no aislado y con mezclas dentro: hace falta el fondo (y no vale la caché)
                 const need_bd = if (stream_big) resMayHaveBlend(r, res) else needsBackdrop(r, s, res, 0);
                 if (!iso and need_bd) {
-                    try c.drawGroupBackdrop(s, m, bbox, res, content_opt, knockout.isKnockout(r.doc, d));
+                    try c.drawGroupBackdrop(s, m, bbox, res, content_opt, is_ko);
                     return;
                 }
                 try c.drawGroup(s, m, bbox, res, content_opt, iso);
                 return;
             }
+            // Reservar `sub` en el montón evita desbordar la pila (1 MiB en Windows) con cientos de Forms anidados.
+            const sub = try r.gpa.create(Ctx);
+            defer r.gpa.destroy(sub);
+            sub.* = Ctx.init(r, c.dst, res, m);
+            defer sub.finish();
+            sub.gs = c.childState();
+            if (unwrapped_group) c.resetGroupState(sub);
+            sub.gs.ctm = m;
+            sub.gs.clip_box = cur_clip_box;
+            sub.t3_depth = c.t3_depth;
+            sub.ko = c.ko;
+            sub.center_mode = c.center_mode;
+            sub.clip_center = c.clip_center;
+            try sub.clipRect(bbox);
+            if (content_opt) |content| {
+                try sub.runCached(content);
+            } else {
+                _ = try r.runStreamedMin(sub, .{ .stream = s }, 0);
+            }
+            try sub.onionEnd();
+            return;
         }
-        // Reservar `sub` en el montón evita desbordar la pila (1 MiB en Windows) con cientos de Forms anidados.
-        const sub = try r.gpa.create(Ctx);
-        defer r.gpa.destroy(sub);
-        sub.* = Ctx.init(r, c.dst, res, m);
-        defer sub.finish();
-        sub.gs = c.childState();
-        sub.gs.ctm = m;
-        sub.t3_depth = c.t3_depth;
-        sub.ko = c.ko;
-        sub.center_mode = c.center_mode;
-        sub.clip_center = c.clip_center;
-        try sub.clipRect(bbox);
-        if (content_opt) |content| {
-            try sub.runCached(content);
-        } else {
-            _ = try r.runStreamedMin(sub, .{ .stream = s }, 0);
-        }
-        try sub.onionEnd();
     }
 
     /// Comprobación conservadora sin descomprimir flujos grandes: ¿puede haber un modo de mezcla
@@ -11644,7 +11872,7 @@ pub const Ctx = struct {
         return std.mem.indexOfPos(u8, content, p + 2, "Do") != null;
     }
 
-    fn hasChildForm(r: *Renderer, res: Dict) bool {
+    fn hasChildGroupForm(r: *Renderer, res: Dict) bool {
         const doc = r.doc;
         const xo = doc.getDictKey(res, "XObject").getDict() orelse return false;
         for (xo.entries) |e| {
@@ -11652,7 +11880,10 @@ pub const Ctx = struct {
                 .stream => |x| x,
                 else => continue,
             };
-            if (doc.getDictKey(fs.dict, "Subtype").isName("Form")) return true;
+            if (!doc.getDictKey(fs.dict, "Subtype").isName("Form")) continue;
+            if (doc.getDictKey(fs.dict, "Group").getDict()) |g| {
+                if (doc.getDictKey(g, "S").isName("Transparency")) return true;
+            }
         }
         return false;
     }
@@ -11758,7 +11989,7 @@ pub const Ctx = struct {
     /// Resuelve un grupo aislado con mezclas internas y sub-formularios componiendo por bandas
     /// en rejilla puntual S×S (sin pre-filtrar entre niveles de mezcla, ISO 32000-1 §11.3) y
     /// promediando las S×S muestras solo al escribir sobre `c.dst`.
-    fn drawPointBlendGroup(c: *Ctx, m: Matrix, bbox: Rect, res: Dict, content: []const u8, dev: IRect, S: i32) !void {
+    noinline fn drawPointBlendGroup(c: *Ctx, m: Matrix, bbox: Rect, res: Dict, content: []const u8, dev: IRect, S: i32) !void {
         const r = c.r;
         if (r.group_pix_left == 0 or r.group_px_budget == 0) return;
         r.group_pix_left -= 1;
@@ -11929,9 +12160,9 @@ pub const Ctx = struct {
             !r.alpha_only and !r.shape_only and c.ko == null and !knockout.isKnockout(r.doc, s.dict) and
             dev.area() <= (2 << 20) and dev.w() <= 4096 and dev.h() <= 4096 and
             dev.x0 >= -(1 << 24) and dev.x1 <= (1 << 24) and dev.y0 >= -(1 << 24) and dev.y1 <= (1 << 24) and
-            hasChildForm(r, res))
+            hasChildGroupForm(r, res))
         {
-            const want_s: i32 = if (dev.area() <= 1_150_000 and dev.area() *| 1024 <= r.point_blend_budget)
+            const want_s: i32 = if (dev.w() <= 2048 and dev.h() <= 2048 and dev.area() <= 1_150_000 and dev.area() *| 1024 <= r.point_blend_budget)
                 32
             else if (dev.area() <= 1_150_000 and dev.area() *| 256 <= r.point_blend_budget)
                 16
@@ -11940,7 +12171,8 @@ pub const Ctx = struct {
             else
                 0;
             if (want_s > 0 and m.mul(Matrix.scaling(@floatFromInt(want_s), @floatFromInt(want_s))).isFinite()) {
-                r.point_blend_budget -|= dev.area() *| @as(usize, @intCast(want_s * want_s));
+                const pb_cost = dev.area() *| @as(usize, @intCast(want_s * want_s));
+                r.point_blend_budget -|= if (want_s == 32) @max(pb_cost, 900 << 20) else pb_cost;
                 try c.drawPointBlendGroup(m, bbox, res, content_opt.?, dev, want_s);
                 return;
             }
@@ -12138,9 +12370,13 @@ pub const Ctx = struct {
         const no_partial_clip = c.gs.clip == null and c.gs.clip_pend == null and c.gs.cvx == null and
             (c.gs.clip_rect == null or c.clipRectCovers(dev));
         const has_iso_blend = if (isolated) (if (content_opt == null) resMayHaveBlend(r, res) else needsBackdrop(r, s, res, 0)) else false;
-        if (c.gs.ca >= 1.0 and c.gs.blend == .normal and !c.hasSmask() and !is_ko and c.ko == null and
+        // En `shape_only` (cálculo de forma de knockout.zig), la forma de un grupo es la unión de
+        // las formas de sus hijos recortada a `bbox`: dibujar directo evita O(N²) lienzos intermedios.
+        const shape_elide = r.shape_only and c.gs.blend == .normal and !c.hasSmask() and
+            no_partial_clip and c.dst.fdata == null and r.rec == null and r.defer_dst == null and r.ss == 1;
+        if (shape_elide or (c.gs.ca >= 1.0 and c.gs.blend == .normal and !c.hasSmask() and !is_ko and c.ko == null and
             no_partial_clip and !r.alpha_only and !r.shape_only and c.dst.fdata == null and
-            r.rec == null and r.defer_dst == null and r.ss == 1 and !has_iso_blend)
+            r.rec == null and r.defer_dst == null and r.ss == 1 and !has_iso_blend))
         {
             const sub = try r.gpa.create(Ctx);
             defer r.gpa.destroy(sub);
@@ -12550,7 +12786,7 @@ pub const Ctx = struct {
     /// con P0 el fondo y Pn el lienzo del grupo; en los demás modos hacen falta el color sin
     /// fondo y el alfa propio del grupo, que se saca dibujándolo otra vez aislado (el alfa no
     /// depende de los modos de mezcla).
-    fn drawGroupBackdrop(c: *Ctx, s: *const Stream, m: Matrix, bbox: Rect, res: Dict, content_opt: ?[]const u8, is_ko: bool) !void {
+    noinline fn drawGroupBackdrop(c: *Ctx, s: *const Stream, m: Matrix, bbox: Rect, res: Dict, content_opt: ?[]const u8, is_ko: bool) !void {
         const r = c.r;
         // (solo alfa: sin fondo, que no cambia el alfa propio del grupo)
         var ko = knockout.Ko{};
@@ -12812,7 +13048,7 @@ pub const Ctx = struct {
         sub.gs.blend = .normal;
     }
 
-    fn buildTexture(c: *Ctx, q: i32, up: i32, bbox: Rect, res: Dict, content: []const u8, is_ko: bool, want_f32: bool) !*Texture {
+    noinline fn buildTexture(c: *Ctx, q: i32, up: i32, bbox: Rect, res: Dict, content: []const u8, is_ko: bool, want_f32: bool) !*Texture {
         const r = c.r;
         var sq = std.math.pow(f64, 2, @as(f64, @floatFromInt(q)) / 4);
         // resolución mínima: el contenido diminuto se dibuja con detalle y luego se reduce
@@ -14059,7 +14295,7 @@ pub const Ctx = struct {
 
     // ------------------------------------------------------------ imágenes en línea
 
-    pub fn inlineImage(c: *Ctx, data: []const u8, lex: *syn.Lexer) !void {
+    pub noinline fn inlineImage(c: *Ctx, data: []const u8, lex: *syn.Lexer) !void {
         const alloc = c.scratch.allocator();
         var entries: std.ArrayList(syn.Entry) = .empty;
         var p = syn.Parser.init(data, alloc);
@@ -14870,7 +15106,8 @@ pub fn tinyPolySub(x: f64, y: f64, area: f64, alpha: f64, box: IRect, clip_rect:
     if (!(x_min >= @as(f64, @floatFromInt(box.x0)) and x_max <= @as(f64, @floatFromInt(box.x1)) and
         y_min >= @as(f64, @floatFromInt(box.y0)) and y_max <= @as(f64, @floatFromInt(box.y1)))) return null;
     if (clip_rect) |cr| {
-        if (!(x_min >= cr.x0 and x_max <= cr.x1 and y_min >= cr.y0 and y_max <= cr.y1)) return null;
+        const eps = 1e-5;
+        if (!(x_min >= cr.x0 - eps and x_max <= cr.x1 + eps and y_min >= cr.y0 - eps and y_max <= cr.y1 + eps)) return null;
     }
     const x0: i32 = @intFromFloat(x0_f);
     const y0: i32 = @intFromFloat(y0_f);
@@ -14933,7 +15170,7 @@ pub fn tinySegSplat(path: *const Path, m: Matrix, lw: f64, cap: raster.Cap, alph
                 const x0_f = @floor(x_min);
                 const y0_f = @floor(y_min);
                 const ok_cr = if (clip_rect) |cr|
-                    (x_min >= cr.x0 and x_max <= cr.x1 and y_min >= cr.y0 and y_max <= cr.y1)
+                    (x_min >= cr.x0 - 1e-5 and x_max <= cr.x1 + 1e-5 and y_min >= cr.y0 - 1e-5 and y_max <= cr.y1 + 1e-5)
                 else
                     true;
                 if (ok_cr and std.math.isFinite(x0_f) and std.math.isFinite(y0_f) and

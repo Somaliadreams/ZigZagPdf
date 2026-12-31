@@ -115,6 +115,7 @@ pub const Mask = struct {
 
     pub fn init(gpa: std.mem.Allocator, r: IRect, outside: u8) !*Mask {
         const m = try gpa.create(Mask);
+        errdefer gpa.destroy(m);
         const d = try gpa.alloc(u8, r.area());
         if (outside != 0 or !heap.freshZero(gpa, d.len)) {
             if (d.len >= (1 << 18) and parallel.threadCount() > 1) {
@@ -1171,4 +1172,9 @@ test "Mask.init rellena data con outside cuando outside != 0" {
     for (m.data) |v| try std.testing.expectEqual(@as(u8, 192), v);
     try std.testing.expectEqual(@as(u8, 192), m.at(3, 3));
     try std.testing.expectEqual(@as(u8, 192), m.at(-1, -1));
+}
+
+test "Mask.init no fuga memoria si falla la reserva del búfer de datos" {
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    try std.testing.expectError(error.OutOfMemory, Mask.init(fa.allocator(), .{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 8 }, 0));
 }

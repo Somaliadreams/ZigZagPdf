@@ -1013,7 +1013,7 @@ pub fn draw(c: *interp.Ctx, d: Dict, s: *const Stream, _: ?*const anyopaque) !vo
     const unit = geom.Rect{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 };
     const dev = IRect.fromRect(ctm.transformRect(unit)).intersect(c.gs.clip_box).intersect(c.dst.r);
     if (dev.isEmpty()) return;
-    if (r.depth >= 2) {
+    if (r.inNestedFanout()) {
         if (r.nested_px_budget == 0) return;
         r.nested_px_budget -|= dev.area();
     }

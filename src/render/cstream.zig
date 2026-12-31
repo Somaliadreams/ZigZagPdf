@@ -186,7 +186,7 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                         k.out_bytes += n;
                         k.total_out.* +|= n;
                         // (como abajo: contra lo leído hasta aquí, no contra todo el flujo)
-                        if (k.total_out.* > MAX_STREAM_OUT or (k.out_bytes > (64 << 20) and k.out_bytes > (z_pos + 1) * 200)) {
+                        if (k.total_out.* > MAX_STREAM_OUT or (k.out_bytes > (1 << 30) and k.out_bytes > (z_pos + 1) * 200)) {
                             k.bomb = true;
                             return error.Stopped;
                         }
@@ -244,7 +244,7 @@ fn produce(sh: *Shared, gpa: Allocator) void {
                     b.len += delta;
                     out_bytes += delta;
                     total_out +|= delta;
-                    if (total_out > MAX_STREAM_OUT or (out_bytes > (32 << 20) and out_bytes > (inf.pos + 1) * 200)) break;
+                    if (total_out > MAX_STREAM_OUT or (out_bytes > (1 << 30) and out_bytes > (inf.pos + 1) * 200)) break;
                     hl = r.o;
                     // a menudo: con 16 MB, en un flujo de 100 MB, hasta 17 MB del fichero contaban
                     if (inf.pos > released + (1 << 20)) {
@@ -540,14 +540,16 @@ pub fn run(c: *interp.Ctx, pieces: []const Piece) !void {
         }
         sh.pred.publish(c, &par, b.seq, forced);
         if (!to_raw and !ahead and head.items.len == 0 and body.len == 0 and safe == start) {
-            var all_ws = true;
-            for (win[start..]) |ch| {
-                if (!syn.isWs(ch)) {
-                    all_ws = false;
-                    break;
-                }
+            var p = start;
+            while (p < win.len) {
+                if (syn.isWs(win[p])) {
+                    p += 1;
+                } else if (win[p] == '%') {
+                    const nl = std.mem.indexOfAnyPos(u8, win, p + 1, "\r\n") orelse break;
+                    p = nl + 1;
+                } else break;
             }
-            if (all_ws) safe = win.len;
+            if (p > start) safe = p;
         }
         if (to_raw) {
             try raw.feed(c, gpa, win[safe..]);
