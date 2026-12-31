@@ -6673,6 +6673,7 @@ pub const Ctx = struct {
         }
         const edges = try r.gpa.alloc(ClipEdgePx, cnt);
         errdefer r.gpa.free(edges);
+        try c.clip_scopes.ensureUnusedCapacity(r.gpa, 1);
         var idx: usize = 0;
         y = ov.y0;
         while (y < ov.y1) : (y += 1) {
@@ -6696,7 +6697,7 @@ pub const Ctx = struct {
                 }
             }
         }
-        try c.clip_scopes.append(r.gpa, .{
+        c.clip_scopes.appendAssumeCapacity(.{
             .q_depth = k.scope_q,
             .dst = c.dst,
             .clip_mask = m,
@@ -6718,6 +6719,7 @@ pub const Ctx = struct {
             if (dd == sc.dst) c.r.flushDeferred() catch {};
         }
         for (sc.edges) |e| {
+            if (sc.dst.dirty) |drt| drt[@intCast(e.y - sc.dst.r.y0)] = 1;
             const drow = sc.dst.row(e.y);
             const doff: usize = @intCast((e.x - sc.dst.r.x0) * 4);
             const m: u32 = e.m;
@@ -6769,6 +6771,10 @@ pub const Ctx = struct {
         const u32_val: u32 = @bitCast(px);
         const ov = if (mask) |m| reg.intersect(m.r) else reg;
         if (ov.isEmpty()) return;
+        if (dst.dirty) |drt| {
+            const y0i: usize = @intCast(ov.y0 - dst.r.y0);
+            @memset(drt[y0i .. y0i + ov.h()], 1);
+        }
         const ovw = ov.w();
         var y = ov.y0;
         if (mask) |m| {
@@ -11731,7 +11737,7 @@ pub const Ctx = struct {
             if (c.gs.clip) |old| intersectMask(m, old.mask);
         }
         const k = try r.gpa.create(Clip);
-        const inherit_scope = cp.mode == .normal and cp.scope_ctx == c and cp.scope_dst == c.dst;
+        const inherit_scope = cp.mode == .normal and cp.scope_ctx == c and cp.scope_dst == c.dst and (cp.rc == 1 or (cache_full and cp.full_clip == null));
         k.* = .{
             .mask = m,
             .depth = if (c.gs.clip) |old| old.depth +| 1 else 1,
@@ -15825,4 +15831,46 @@ test "interp: 350 grupos de transparencia aislados anidados sin desbordar pila" 
     try std.testing.expectEqual(@as(u8, 0), pix.data[off]);
     try std.testing.expectEqual(@as(u8, 255), pix.data[off + 1]);
     try std.testing.expectEqual(@as(u8, 0), pix.data[off + 2]);
+}
+
+test "interp: ClipEdgeScope evita conflación en W* f* y no fuga con q sin cerrar" {
+    const gpa = std.testing.allocator;
+    // Fondo rojo (255,0,0), recorte diagonal con W* f* en blanco (255,255,255) y relleno verde (0,255,0):
+    // sin conflación, en los píxeles de la diagonal (x == y, m ≈ 0.5) el canal azul debe ser 0 (no ~64).
+    // Además deja un segundo `q` con recorte abierto al final del flujo para verificar Ctx.finish().
+    const stream =
+        "1 0 0 rg 0 0 16 16 re f\n" ++
+        "q\n" ++
+        "1 1 1 rg 0 0 m 16 0 l 16 16 l h W* f*\n" ++
+        "0 1 0 rg 0 0 16 16 re f\n" ++
+        "Q\n" ++
+        "q\n" ++
+        "0 0 m 8 0 l 8 8 l h W n\n" ++
+        "q 0 0 1 rg 0 0 4 4 re f Q\n" ++
+        "0 1 0 rg 0 0 8 8 re f\n";
+    var pdf: std.ArrayList(u8) = .empty;
+    defer pdf.deinit(gpa);
+    try pdf.writer(gpa).print(
+        "%PDF-1.4\n" ++
+            "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+            "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+            "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 16 16] /Contents 4 0 R >> endobj\n" ++
+            "4 0 obj << /Length {d} >> stream\n{s}endstream endobj\n" ++
+            "trailer << /Root 1 0 R >>\n%%EOF\n",
+        .{ stream.len, stream },
+    );
+
+    const doc = try Doc.openMemory(gpa, pdf.items);
+    defer doc.close();
+    const page = try doc.getPage(0);
+    var r = Renderer.init(gpa, doc);
+    defer r.deinit();
+    var pix = try r.renderPage(page, 16, 16);
+    defer pix.deinit(gpa);
+    // En (12, 3) (diagonal superior derecha x + y = 15 en dispositivo), m = 0.5 exacto entre rojo y verde:
+    // canal azul debe ser 0 (cero halo blanco de W* f*).
+    const off = (3 * 16 + 12) * 4;
+    try std.testing.expect(pix.data[off + 2] <= 2);
+    try std.testing.expect(pix.data[off] >= 120 and pix.data[off] <= 135);
+    try std.testing.expect(pix.data[off + 1] >= 120 and pix.data[off + 1] <= 135);
 }
