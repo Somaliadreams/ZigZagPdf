@@ -207,6 +207,9 @@ pub const Font = struct {
     t3_matrix: Matrix = .{ .a = 0.001, .d = 0.001 },
     t3_bbox: ?Rect = null,
     t3_res: ?Dict = null,
+    /// Caché: si un CharProc Type 3 contiene `gs` o `Do` (relevante cuando `t3_res == null` y
+    /// los recursos heredados de la página definen un ExtGState translúcido).
+    t3_proc_has_gs: ?bool = null,
     t3_names: [256]?[]const u8 = [_]?[]const u8{null} ** 256,
     t3_cache: std.AutoHashMapUnmanaged(u32, T3Info) = .empty,
     /// fuentes simples: por código, {avance, tinta, cx, cy} (texto diminuto)
@@ -1003,6 +1006,47 @@ pub const Font = struct {
         f.t3_res = doc.getDictKey(d, "Resources").getDict();
         const empty = [_]?[]const u8{null} ** 256;
         f.t3_names = encodingNames(r, d, &empty);
+    }
+
+    /// ¿Puede algún CharProc de esta fuente Type 3 invocar un ExtGState translúcido (`gs` o `Do`)?
+    pub fn t3MayTranspGs(f: *Font, r: *interp.Renderer, parent_has_tr: bool) bool {
+        if (f.t3_res) |tr| return interp.Ctx.resHasTranspGs(r.doc, tr);
+        if (!parent_has_tr) return false;
+        if (f.t3_proc_has_gs) |cached| return cached;
+        var has_gs = false;
+        if (f.t3_procs.entries.len > 512) {
+            has_gs = true;
+        } else {
+            for (f.t3_procs.entries) |ent| {
+                const so = r.doc.resolve(ent.val);
+                if (so != .stream) continue;
+                const st = so.stream;
+                if (st.raw.len > (64 << 10)) {
+                    has_gs = true;
+                    break;
+                }
+                const data = r.getContent(st);
+                var lex = syn.Lexer.init(data);
+                var steps: usize = 0;
+                while (steps < 16384) : (steps += 1) {
+                    const tok = lex.next();
+                    switch (tok) {
+                        .eof => break,
+                        .keyword => |kw| {
+                            if (std.mem.eql(u8, kw, "gs") or std.mem.eql(u8, kw, "Do")) {
+                                has_gs = true;
+                                break;
+                            }
+                        },
+                        else => {},
+                    }
+                }
+                if (steps >= 16384) has_gs = true;
+                if (has_gs) break;
+            }
+        }
+        f.t3_proc_has_gs = has_gs;
+        return has_gs;
     }
 
     fn matchCodeRange(ranges: []const CodeRange, len: u8, v: u32) bool {

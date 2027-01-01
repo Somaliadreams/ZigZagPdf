@@ -317,7 +317,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
     const t_pf = interp.tnow();
     defer interp.profAdd(13, interp.tnow() - t_pf);
     const doc = r.doc;
-    if (doc.crypt != null or parallel.threadCount() < 2 or data.len == 0 or data.len > (512 << 10)) return;
+    if (doc.crypt != null or parallel.threadCount() < 2 or data.len == 0 or data.len > (4 << 20)) return;
     if (page_box.isEmpty()) return;
     if (doc.getDictKey(res, "XObject").getDict() == null and doc.getDictKey(res, "Pattern").getDict() == null) return;
     if (doc.getDictKey(res, "ColorSpace").getDict()) |rcs| {
@@ -339,6 +339,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
         fy: usize,
         reduce: u8,
         dct_ct: ?i32 = null,
+        is_cmyk_big: bool = false,
         work_bytes: usize = 0,
         out: ?Reduced = null,
         out_w: usize = 0,
@@ -454,10 +455,8 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
             const est_w = (info.w + f[0] - 1) / f[0];
             const est_h = (info.h + f[1] - 1) / f[1];
             const est_bytes = est_w *| est_h *| 4;
-            // Imágenes CMYK grandes (> 2 MiB) rinden mejor en `decodeReduced` usando todos los
-            // hilos para DRI/IDCT + conversión CMYK en paralelo en vez de serializarse en un hilo del prefetch.
-            const max_img_bytes: usize = if (info.cs != null and info.cs.?.* == .cmyk) (2 << 20) else (26 << 20);
-            if (est_bytes == 0 or est_bytes > max_img_bytes) return;
+            const is_cmyk_big = info.cs != null and info.cs.?.* == .cmyk and est_bytes > (2 << 20);
+            if (est_bytes == 0 or est_bytes > (26 << 20)) return;
             const doc_ = col.r.doc;
             const fo = doc_.resolve(d.get("Filter") orelse .null);
             var fk: FilterKind = .none;
@@ -584,6 +583,7 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                 .fy = f[1],
                 .reduce = reduce,
                 .dct_ct = dct_ct,
+                .is_cmyk_big = is_cmyk_big,
                 .work_bytes = work_bytes,
             }) catch return;
             col.budget -= work_bytes;
@@ -794,13 +794,22 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
     defer col.seen.deinit(gpa);
     col.scan(res, base_ctm, data, 0, false);
     if (col.jobs.items.len < 2) return;
-    if (col.need_cmyk) color.ensureCmykLut();
     // Planificación LPT (imágenes más pesadas primero) para evitar colas largas en el último hilo.
     std.mem.sort(Job, col.jobs.items, {}, struct {
         fn gt(_: void, a: Job, b: Job) bool {
             return a.work_bytes > b.work_bytes;
         }
     }.gt);
+    var total_work: usize = 0;
+    for (col.jobs.items) |jb| total_work +|= jb.work_bytes;
+    // Si una única imagen CMYK grande domina la página, dejarla para `decodeReduced`
+    // donde convierte en paralelo con todos los núcleos en lugar de serializarse en un hilo.
+    const top = col.jobs.items[0];
+    if (top.is_cmyk_big and top.work_bytes *| 3 > total_work *| 2) {
+        _ = col.jobs.orderedRemove(0);
+    }
+    if (col.jobs.items.len < 2) return;
+    if (col.need_cmyk) color.ensureCmykLut();
 
     const PJob = struct {
         gpa: Allocator,
