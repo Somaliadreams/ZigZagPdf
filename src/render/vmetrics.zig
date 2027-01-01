@@ -15,8 +15,9 @@ pub const VMetrics = struct {
     /// /DW2: componente y del vector de posición y avance por defecto
     vy: f64 = 880,
     w1: f64 = -1000,
-    /// /W2, ordenados por `lo`
+    /// /W2, ordenados por `lo` si `!has_overlap`, o en orden de declaración si hay rangos solapados
     ranges: []const Range = &.{},
+    has_overlap: bool = false,
 
     /// Lee /DW2 y /W2 del diccionario `cd` de la CIDFont.
     pub fn load(alloc: std.mem.Allocator, doc: *Doc, cd: syn.Dict) VMetrics {
@@ -27,12 +28,26 @@ pub const VMetrics = struct {
                 m.w1 = num(doc, a[1]) orelse m.w1;
             }
         }
-        if (doc.getDictKey(cd, "W2").getArray()) |a| m.ranges = parseW2(alloc, doc, a) catch &.{};
+        if (doc.getDictKey(cd, "W2").getArray()) |a| {
+            if (parseW2(alloc, doc, a)) |res| {
+                m.ranges = res.ranges;
+                m.has_overlap = res.has_overlap;
+            } else |_| {}
+        }
         return m;
     }
 
     /// Métricas del CID, con `w0` su ancho horizontal (vector por defecto: la mitad, y DW2).
     pub fn get(m: *const VMetrics, cid: u32, w0: f64) Glyph {
+        if (m.has_overlap) {
+            var i: usize = m.ranges.len;
+            while (i > 0) {
+                i -= 1;
+                const r = m.ranges[i];
+                if (cid >= r.lo and cid <= r.hi) return r.g;
+            }
+            return .{ .w1 = m.w1, .vx = w0 / 2, .vy = m.vy };
+        }
         var a: usize = 0;
         var b = m.ranges.len;
         while (a < b) {
@@ -59,7 +74,7 @@ fn triple(doc: *Doc, a: []const Obj) ?Glyph {
 }
 
 /// `c [w1y vx vy ...]` (CIDs seguidos desde c) y `c1 c2 w1y vx vy` (todos los del rango).
-fn parseW2(alloc: std.mem.Allocator, doc: *Doc, w: []const Obj) ![]const Range {
+fn parseW2(alloc: std.mem.Allocator, doc: *Doc, w: []const Obj) !struct { ranges: []const Range, has_overlap: bool } {
     var list: std.ArrayList(Range) = .empty;
     var i: usize = 0;
     while (i + 1 < w.len) {
@@ -81,12 +96,22 @@ fn parseW2(alloc: std.mem.Allocator, doc: *Doc, w: []const Obj) ![]const Range {
             i += 5;
         }
     }
+    const orig: []const Range = if (list.items.len > 1 and list.items.len <= 256) try alloc.dupe(Range, list.items) else &.{};
     std.mem.sort(Range, list.items, {}, struct {
         fn lt(_: void, a: Range, b: Range) bool {
             return a.lo < b.lo;
         }
     }.lt);
-    return list.items;
+    var has_overlap = false;
+    if (orig.len > 0) {
+        for (1..list.items.len) |k| {
+            if (list.items[k].lo <= list.items[k - 1].hi) {
+                has_overlap = true;
+                break;
+            }
+        }
+    }
+    return .{ .ranges = if (has_overlap) orig else list.items, .has_overlap = has_overlap };
 }
 
 /// ¿Es vertical el CMap predefinido `n`? (Identity-V, UniJIS-UTF16-V..., y el llamado solo V)

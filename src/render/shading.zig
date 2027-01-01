@@ -1164,54 +1164,65 @@ fn radialRow8(inst: *const Inst, py: f64, x0: i32, out: *[RL][4]f32) bool {
     const y = @as(RF, @splat(m.b)) * px + @as(RF, @splat(m.d)) * pyv + @as(RF, @splat(m.f));
     const pdx = x - @as(RF, @splat(c[0]));
     const pdy = y - @as(RF, @splat(c[1]));
-    const b = pdx * @as(RF, @splat(cdx)) + pdy * @as(RF, @splat(cdy)) + @as(RF, @splat(r0 * dr));
-    const cc = pdx * pdx + pdy * pdy - @as(RF, @splat(r0 * r0));
     const zero: RF = @splat(0);
     const one: RF = @splat(1);
     var res: RF = zero;
     var done: RB = @splat(false);
-    if (@abs(a) < 1e-12) {
-        // Caso tangente (|c1 - c0| == |r1 - r0|): 2*b*s = cc -> s = cc / (2*b)
-        const b_ok = b != zero;
-        const sv = @select(f64, b_ok, cc / (@as(RF, @splat(2.0)) * b), zero);
-        const finite = sv == sv;
-        const back = @as(RF, @splat(r0)) + sv * @as(RF, @splat(dr)) < zero;
-        const lt = sv < zero;
-        const gt = sv > one;
-        var take = andB(notB(lt), notB(gt));
-        if (sh.extend[0]) take = orB(take, lt);
-        if (sh.extend[1]) take = orB(take, gt);
-        done = andB(andB(andB(take, notB(back)), b_ok), finite);
-        res = @select(f64, lt, zero, @select(f64, gt, one, sv));
+    if (cdx == 0 and cdy == 0 and r0 == 0 and dr > 0) {
+        // Caso concéntrico desde radio 0 (frecuente en máscaras y halos radiales): s = dist / r1.
+        const dist = @sqrt(pdx * pdx + pdy * pdy);
+        const s = dist * @as(RF, @splat(1.0 / dr));
+        const finite = s == s;
+        if (sh.extend[1]) {
+            res = @min(s, one);
+            done = finite;
+        } else {
+            const ok = notB(s > one);
+            res = @select(f64, ok, s, zero);
+            done = andB(ok, finite);
+        }
     } else {
-        const av: RF = @splat(a);
-        const disc = b * b - av * cc;
-        const real = notB(disc < zero);
-        const sq = @sqrt(@select(f64, real, disc, zero));
-        const s1 = (b + sq) / av;
-        const s2 = (b - sq) / av;
-        const cand = [2]RF{ @max(s1, s2), @min(s1, s2) };
-        inline for (cand) |sv| {
+        const b = pdx * @as(RF, @splat(cdx)) + pdy * @as(RF, @splat(cdy)) + @as(RF, @splat(r0 * dr));
+        const cc = pdx * pdx + pdy * pdy - @as(RF, @splat(r0 * r0));
+        if (@abs(a) < 1e-12) {
+            // Caso tangente (|c1 - c0| == |r1 - r0|): 2*b*s = cc -> s = cc / (2*b)
+            const b_ok = b != zero;
+            const sv = @select(f64, b_ok, cc / (@as(RF, @splat(2.0)) * b), zero);
+            const finite = sv == sv;
             const back = @as(RF, @splat(r0)) + sv * @as(RF, @splat(dr)) < zero;
             const lt = sv < zero;
             const gt = sv > one;
-            const mid = andB(notB(lt), notB(gt));
-            var take = mid;
+            var take = andB(notB(lt), notB(gt));
             if (sh.extend[0]) take = orB(take, lt);
             if (sh.extend[1]) take = orB(take, gt);
-            take = andB(andB(take, notB(back)), notB(done));
-            const val = @select(f64, lt, zero, @select(f64, gt, one, sv));
-            res = @select(f64, take, val, res);
-            done = orB(done, take);
+            done = andB(andB(andB(take, notB(back)), b_ok), finite);
+            res = @select(f64, lt, zero, @select(f64, gt, one, sv));
+        } else {
+            const av: RF = @splat(a);
+            const disc = b * b - av * cc;
+            const real = notB(disc < zero);
+            const sq = @sqrt(@select(f64, real, disc, zero));
+            const s1 = (b + sq) / av;
+            const s2 = (b - sq) / av;
+            const cand = [2]RF{ @max(s1, s2), @min(s1, s2) };
+            inline for (cand) |sv| {
+                const back = @as(RF, @splat(r0)) + sv * @as(RF, @splat(dr)) < zero;
+                const lt = sv < zero;
+                const gt = sv > one;
+                const mid = andB(notB(lt), notB(gt));
+                var take = mid;
+                if (sh.extend[0]) take = orB(take, lt);
+                if (sh.extend[1]) take = orB(take, gt);
+                take = andB(andB(take, notB(back)), notB(done));
+                const val = @select(f64, lt, zero, @select(f64, gt, one, sv));
+                res = @select(f64, take, val, res);
+                done = orB(done, take);
+            }
+            done = andB(done, real);
         }
-        done = andB(done, real);
     }
-    // lutAt con t = d0 + s*(d1-d0)
-    const t0 = sh.domain[0];
-    const t1 = sh.domain[1];
-    const t = @as(RF, @splat(t0)) + res * @as(RF, @splat(t1 - t0));
-    var u = if (t1 != t0) (t - @as(RF, @splat(t0))) / @as(RF, @splat(t1 - t0)) else zero;
-    u = @max(zero, @min(u, one));
+    // lutAt con t = d0 + s*(d1-d0) -> u = s si d1 != d0
+    const u = if (sh.domain[1] != sh.domain[0]) @max(zero, @min(res, one)) else zero;
     const fi = u * @as(RF, @splat(LUT_N - 1));
     const fl = @floor(fi);
     const fr: @Vector(RL, f32) = @floatCast(fi - fl);

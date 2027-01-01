@@ -3,6 +3,9 @@
 //! Los datos dañados no hacen fallar: lo que se haya leído hasta el error se conserva.
 const std = @import("std");
 const parallel = @import("../parallel.zig");
+const color = @import("color.zig");
+
+pub const CmykMode = enum(u8) { none, normal, invert };
 
 pub const Image = struct {
     w: usize,
@@ -1344,6 +1347,10 @@ pub fn decodeScaledRgba(gpa: std.mem.Allocator, data: []const u8, reduce: u8) !I
 /// Decodifica JPEG permitiendo especificar `want_rgba` y `/ColorTransform` del diccionario `/DecodeParms`
 /// de PDF (ISO 32000-1 §7.4.8: 0 = sin conversión YCbCr/YCCK, 1 = con conversión, null = deducir).
 pub fn decodeScaledOpt(gpa: std.mem.Allocator, data: []const u8, reduce: u8, want_rgba: bool, color_transform: ?i32) !Image {
+    return decodeScaledOptEx(gpa, data, reduce, want_rgba, color_transform, .none);
+}
+
+pub fn decodeScaledOptEx(gpa: std.mem.Allocator, data: []const u8, reduce: u8, want_rgba: bool, color_transform: ?i32, cmyk_mode: CmykMode) !Image {
     if (data.len < 4 or data[0] != 0xFF or data[1] != 0xD8) return error.BadJpeg;
     var d = Dec{ .gpa = gpa, .scale_shift = @intCast(@min(reduce, 3)) };
     defer d.deinit();
@@ -1396,10 +1403,10 @@ pub fn decodeScaledOpt(gpa: std.mem.Allocator, data: []const u8, reduce: u8, wan
         }
     }
     if (!d.frame or scans == 0) return error.BadJpeg;
-    return output(&d, want_rgba, color_transform);
+    return output(&d, want_rgba, color_transform, cmyk_mode);
 }
 
-fn output(d: *Dec, want_rgba: bool, color_transform: ?i32) !Image {
+fn output(d: *Dec, want_rgba: bool, color_transform: ?i32, cmyk_mode: CmykMode) !Image {
     const gpa = d.gpa;
     const sc: usize = @as(usize, 1) << d.scale_shift;
     const bs: usize = @as(usize, 8) >> d.scale_shift;
@@ -1432,7 +1439,9 @@ fn output(d: *Dec, want_rgba: bool, color_transform: ?i32) !Image {
         parallel.forEach(nrows, &ij, IJob.run);
     }
 
-    const emit_rgba = want_rgba and d.nc == 3;
+    const emit_cmyk: CmykMode = if (d.nc == 4) cmyk_mode else .none;
+    const emit_rgba = (want_rgba and d.nc == 3) or emit_cmyk != .none;
+    if (emit_cmyk != .none) color.ensureCmykLut();
     const out_nc: usize = if (emit_rgba) 4 else d.nc;
     if (@as(u64, out_w) *| @as(u64, out_h) *| @as(u64, out_nc) > Dec.MAX_MEM_BYTES) return error.TooBig;
     const out = try gpa.alloc(u8, out_w * out_h * out_nc);
@@ -1453,6 +1462,7 @@ fn output(d: *Dec, want_rgba: bool, color_transform: ?i32) !Image {
         bs: usize,
         ycc: bool,
         emit_rgba: bool,
+        emit_cmyk: CmykMode,
         const RB = 16;
         fn run(j: *const @This(), i: usize) void {
             const dd = j.d;
@@ -1543,11 +1553,21 @@ fn output(d: *Dec, want_rgba: bool, color_transform: ?i32) !Image {
                             const rr: [16]u8 = v255_16 - @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy + k1402i * cr + k32768) >> sh16))));
                             const gg: [16]u8 = v255_16 - @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy - k0344i * cb - k0714i * cr + k32768) >> sh16))));
                             const bb: [16]u8 = v255_16 - @as(@Vector(16, u8), @intCast(@min(m255i, @max(z0i, (yy + k1772i * cb + k32768) >> sh16))));
-                            inline for (0..16) |q| {
-                                o[(x + q) * 4] = rr[q];
-                                o[(x + q) * 4 + 1] = gg[q];
-                                o[(x + q) * 4 + 2] = bb[q];
-                                o[(x + q) * 4 + 3] = r3[x + q];
+                            if (j.emit_cmyk == .normal) {
+                                inline for (0..16) |q| {
+                                    o[(x + q) * 4 ..][0..4].* = color.cmykU8ToRGBA(rr[q], gg[q], bb[q], r3[x + q]);
+                                }
+                            } else if (j.emit_cmyk == .invert) {
+                                inline for (0..16) |q| {
+                                    o[(x + q) * 4 ..][0..4].* = color.cmykU8ToRGBA(255 - rr[q], 255 - gg[q], 255 - bb[q], 255 - r3[x + q]);
+                                }
+                            } else {
+                                inline for (0..16) |q| {
+                                    o[(x + q) * 4] = rr[q];
+                                    o[(x + q) * 4 + 1] = gg[q];
+                                    o[(x + q) * 4 + 2] = bb[q];
+                                    o[(x + q) * 4 + 3] = r3[x + q];
+                                }
                             }
                         }
                     }
@@ -1563,7 +1583,11 @@ fn output(d: *Dec, want_rgba: bool, color_transform: ?i32) !Image {
                             gg = 255 - gg;
                             bb = 255 - bb;
                         }
-                        if (j.emit_rgba) {
+                        if (j.emit_cmyk == .normal) {
+                            o[x * 4 ..][0..4].* = color.cmykU8ToRGBA(rr, gg, bb, rows[3][x]);
+                        } else if (j.emit_cmyk == .invert) {
+                            o[x * 4 ..][0..4].* = color.cmykU8ToRGBA(255 - rr, 255 - gg, 255 - bb, 255 - rows[3][x]);
+                        } else if (j.emit_rgba) {
                             o[x * 4 ..][0..4].* = .{ rr, gg, bb, 255 };
                         } else {
                             o[x * nc] = rr;
@@ -1572,6 +1596,18 @@ fn output(d: *Dec, want_rgba: bool, color_transform: ?i32) !Image {
                             if (nc == 4) o[x * nc + 3] = rows[3][x];
                         }
                     }
+                } else if (j.emit_cmyk == .normal) {
+                    const r0 = rows[0];
+                    const r1 = rows[1];
+                    const r2 = rows[2];
+                    const r3 = rows[3];
+                    for (0..w) |x| o[x * 4 ..][0..4].* = color.cmykU8ToRGBA(r0[x], r1[x], r2[x], r3[x]);
+                } else if (j.emit_cmyk == .invert) {
+                    const r0 = rows[0];
+                    const r1 = rows[1];
+                    const r2 = rows[2];
+                    const r3 = rows[3];
+                    for (0..w) |x| o[x * 4 ..][0..4].* = color.cmykU8ToRGBA(255 - r0[x], 255 - r1[x], 255 - r2[x], 255 - r3[x]);
                 } else if (j.emit_rgba) {
                     const r0 = rows[0];
                     const r1 = rows[1];
@@ -1585,7 +1621,7 @@ fn output(d: *Dec, want_rgba: bool, color_transform: ?i32) !Image {
             }
         }
     };
-    const cj = CJob{ .d = d, .out = out, .out_w = out_w, .out_h = out_h, .out_nc = out_nc, .sc = sc, .bs = bs, .ycc = ycc, .emit_rgba = emit_rgba };
+    const cj = CJob{ .d = d, .out = out, .out_w = out_w, .out_h = out_h, .out_nc = out_nc, .sc = sc, .bs = bs, .ycc = ycc, .emit_rgba = emit_rgba, .emit_cmyk = emit_cmyk };
     parallel.forEach((out_h + CJob.RB - 1) / CJob.RB, &cj, CJob.run);
     return .{ .w = out_w, .h = out_h, .nc = d.nc, .data = out, .adobe_inverted = d.adobe and d.nc == 4, .rgba = emit_rgba };
 }

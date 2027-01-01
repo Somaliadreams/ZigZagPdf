@@ -312,8 +312,65 @@ const Info = struct {
 
 /// Predecodifica en paralelo varias imágenes independientes de una página (y sus `/SMask`) antes
 /// de ejecutar su contenido. Toda la resolución de objetos del PDF sucede en el hilo principal;
+/// Cuenta imágenes XObject alcanzables en `res` sin descomprimir ningún formulario ni patrón;
+/// se detiene en cuanto alcanza `cap` o agota `budget` entradas visitadas.
+fn countReachableImages(doc: *@import("../doc.zig").Doc, res: Dict, depth: u32, cap: usize, budget: *usize) usize {
+    if (depth > 2 or cap == 0 or budget.* == 0) return 0;
+    var count: usize = 0;
+    if (doc.getDictKey(res, "XObject").getDict()) |xo| {
+        for (xo.entries) |e| {
+            if (budget.* == 0) return count;
+            budget.* -= 1;
+            const so = doc.resolve(e.val);
+            if (so != .stream) continue;
+            const st = so.stream;
+            const sub_nm = doc.getDictKey(st.dict, "Subtype").getName() orelse continue;
+            if (std.mem.eql(u8, sub_nm, "Image")) {
+                count += 1;
+                if (count >= cap) return count;
+            } else if (std.mem.eql(u8, sub_nm, "Form") and depth < 2 and st.raw.len < (256 << 10)) {
+                if (st.dict.get("Resources")) |ro| {
+                    if (doc.resolve(ro).getDict()) |fres| {
+                        count += countReachableImages(doc, fres, depth + 1, cap - count, budget);
+                        if (count >= cap) return count;
+                    }
+                }
+            }
+        }
+    }
+    if (depth < 2) {
+        if (doc.getDictKey(res, "Pattern").getDict()) |pats| {
+            for (pats.entries) |e| {
+                if (budget.* == 0) return count;
+                budget.* -= 1;
+                const po = doc.resolve(e.val);
+                if (po != .stream) continue;
+                const pst = po.stream;
+                if (doc.getInt(pst.dict, "PatternType", 0) != 1 or pst.raw.len >= (256 << 10)) continue;
+                if (pst.dict.get("Resources")) |ro| {
+                    if (doc.resolve(ro).getDict()) |pres| {
+                        count += countReachableImages(doc, pres, depth + 1, cap - count, budget);
+                        if (count >= cap) return count;
+                    }
+                }
+            }
+        }
+    }
+    return count;
+}
+
 /// los hilos de trabajo solo decodifican flujos puros con tope estricto de memoria (16 MiB).
 pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: IRect, data: []const u8) void {
+    prefetchRun(r, res, base_ctm, page_box, data, null);
+}
+
+/// Variante que consume los trozos de tokens ya producidos por `runParallelLex`, evitando
+/// re-escanear byte a byte flujos grandes antes de ejecutarlos.
+pub fn prefetchFromTokens(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: IRect, data: []const u8, chunks: []const []const interp.Tok) void {
+    prefetchRun(r, res, base_ctm, page_box, data, chunks);
+}
+
+fn prefetchRun(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: IRect, data: []const u8, tok_chunks: ?[]const []const interp.Tok) void {
     const t_pf = interp.tnow();
     defer interp.profAdd(13, interp.tnow() - t_pf);
     const doc = r.doc;
@@ -323,6 +380,8 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
     if (doc.getDictKey(res, "ColorSpace").getDict()) |rcs| {
         if (rcs.get("DefaultGray") != null or rcs.get("DefaultRGB") != null or rcs.get("DefaultCMYK") != null) return;
     }
+    var img_budget: usize = 256;
+    if (countReachableImages(doc, res, 0, 2, &img_budget) < 2) return;
     const gpa = r.gpa;
 
     const FilterKind = enum { none, flate, dct, flate_dct, jpx };
@@ -623,13 +682,8 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                     pos += 1;
                     while (pos < content.len and !syn.isWs(content[pos]) and !syn.isDelim(content[pos])) pos += 1;
                     const sl = content[s0..pos];
-                    if (nnum < 6) {
-                        num_toks[nnum] = sl;
-                        nnum += 1;
-                    } else {
-                        std.mem.copyForwards([]const u8, num_toks[0..5], num_toks[1..6]);
-                        num_toks[5] = sl;
-                    }
+                    num_toks[nnum % 6] = sl;
+                    nnum += 1;
                     last_name = null;
                     continue;
                 }
@@ -694,11 +748,12 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                         }
                     }
                 } else if (kw.len == 2) {
-                    if (kw[0] == 'c' and kw[1] == 'm' and nnum == 6) {
+                    if (kw[0] == 'c' and kw[1] == 'm' and nnum >= 6) {
                         var nums: [6]f64 = undefined;
                         var ok = true;
+                        const base_n = nnum - 6;
                         for (0..6) |ni| {
-                            nums[ni] = std.fmt.parseFloat(f64, num_toks[ni]) catch {
+                            nums[ni] = std.fmt.parseFloat(f64, num_toks[(base_n + ni) % 6]) catch {
                                 ok = false;
                                 break;
                             };
@@ -743,6 +798,9 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                                 }
                             }
                         } else if (std.mem.eql(u8, sub_nm, "Form") and depth < 2 and col.forms_scanned < 24 and st.raw.len < (256 << 10)) {
+                            const fres = if (st.dict.get("Resources")) |ro| (doc_.resolve(ro).getDict() orelse res_) else res_;
+                            var fb: usize = 128;
+                            if (countReachableImages(doc_, fres, depth + 1, 1, &fb) == 0) continue;
                             col.forms_scanned += 1;
                             const fm = if (doc_.getDictKey(st.dict, "Matrix").getArray()) |ma| blk: {
                                 if (ma.len < 6) break :blk Matrix{};
@@ -755,9 +813,8 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                                     .f = doc_.resolve(ma[5]).asNum() orelse 0,
                                 };
                             } else Matrix{};
-                            const fres = if (st.dict.get("Resources")) |ro| (doc_.resolve(ro).getDict() orelse res_) else res_;
                             const fdata = col.r.getContent(st);
-                            col.scan(fres, fm.mul(ctm), fdata, depth + 1, in_pattern);
+                            if (fdata.len <= (256 << 10)) col.scan(fres, fm.mul(ctm), fdata, depth + 1, in_pattern);
                         }
                     }
                 } else if (kw.len == 3 and (std.mem.eql(u8, kw, "scn") or std.mem.eql(u8, kw, "SCN")) and depth < 2 and col.forms_scanned < 24) {
@@ -769,6 +826,9 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                     if (po != .stream) continue;
                     const pst = po.stream;
                     if (doc_.getInt(pst.dict, "PatternType", 0) != 1 or pst.raw.len >= (256 << 10)) continue;
+                    const pres = if (pst.dict.get("Resources")) |ro| (doc_.resolve(ro).getDict() orelse res_) else res_;
+                    var pb: usize = 128;
+                    if (countReachableImages(doc_, pres, depth + 1, 1, &pb) == 0) continue;
                     col.forms_scanned += 1;
                     const pm = if (doc_.getDictKey(pst.dict, "Matrix").getArray()) |ma| blk: {
                         if (ma.len < 6) break :blk Matrix{};
@@ -781,9 +841,158 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                             .f = doc_.resolve(ma[5]).asNum() orelse 0,
                         };
                     } else Matrix{};
-                    const pres = if (pst.dict.get("Resources")) |ro| (doc_.resolve(ro).getDict() orelse res_) else res_;
                     const pdata = col.r.getContent(pst);
                     col.scan(pres, pm.mul(base), pdata, depth + 1, true);
+                }
+            }
+        }
+
+        fn scanTokens(col: *@This(), res_: Dict, base: Matrix, content: []const u8, chunks: []const []const interp.Tok) void {
+            const doc_ = col.r.doc;
+            const xo = doc_.getDictKey(res_, "XObject").getDict();
+            const pats = doc_.getDictKey(res_, "Pattern").getDict();
+            if (xo == null and pats == null) return;
+            const K = interp.Ctx.K;
+            var stack: [64]Matrix = undefined;
+            var sp: usize = 0;
+            var ctm = base;
+            var nums: [6]f64 = undefined;
+            var nnum: usize = 0;
+            var last_name: ?[]const u8 = null;
+            var nbuf: [128]u8 = undefined;
+            for (chunks) |toks| {
+                for (toks) |t| {
+                    if (col.jobs.items.len >= 128 or col.budget < 4096) return;
+                    switch (t.kind) {
+                        .num => {
+                            nums[nnum % 6] = @bitCast(t.val);
+                            nnum += 1;
+                            last_name = null;
+                        },
+                        .name => {
+                            const off: usize = @intCast(t.val);
+                            const end = off + t.len;
+                            last_name = if (end <= content.len) content[off..end] else null;
+                            nnum = 0;
+                        },
+                        .op => {
+                            defer {
+                                nnum = 0;
+                                last_name = null;
+                            }
+                            switch (t.len) {
+                                K("q") => {
+                                    if (sp < stack.len) {
+                                        stack[sp] = ctm;
+                                        sp += 1;
+                                    }
+                                },
+                                K("Q") => {
+                                    if (sp > 0) {
+                                        sp -= 1;
+                                        ctm = stack[sp];
+                                    }
+                                },
+                                K("cm") => {
+                                    if (nnum >= 6) {
+                                        const bn = nnum - 6;
+                                        const m = Matrix{
+                                            .a = nums[bn % 6],
+                                            .b = nums[(bn + 1) % 6],
+                                            .c = nums[(bn + 2) % 6],
+                                            .d = nums[(bn + 3) % 6],
+                                            .e = nums[(bn + 4) % 6],
+                                            .f = nums[(bn + 5) % 6],
+                                        };
+                                        ctm = m.mul(ctm);
+                                    }
+                                },
+                                K("Do") => {
+                                    const xod = xo orelse continue;
+                                    const raw_nm = last_name orelse continue;
+                                    var fba = std.heap.FixedBufferAllocator.init(&nbuf);
+                                    const nm = if (std.mem.indexOfScalar(u8, raw_nm, '#') == null) raw_nm else syn.decodeName(fba.allocator(), raw_nm) catch raw_nm;
+                                    const so = doc_.resolve(xod.get(nm) orelse continue);
+                                    if (so != .stream) continue;
+                                    const st = so.stream;
+                                    const sub_nm = doc_.getDictKey(st.dict, "Subtype").getName() orelse continue;
+                                    if (std.mem.eql(u8, sub_nm, "Image")) {
+                                        if (!ctm.isFinite()) continue;
+                                        const unit = geom.Rect{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 };
+                                        if (IRect.fromRect(ctm.transformRect(unit)).intersect(col.page_box).isEmpty()) continue;
+                                        const ilx = vlen(ctm.applyVec(1, 0));
+                                        const ily = vlen(ctm.applyVec(0, 1));
+                                        const is_mask = doc_.getDictKey(st.dict, "ImageMask").getBool() orelse false;
+                                        col.queueOne(res_, st, if (is_mask) .stencil else .color, ilx, ily);
+                                        if (!is_mask) {
+                                            if (st.dict.get("SMask")) |smo| {
+                                                const sm = doc_.resolve(smo);
+                                                if (sm == .stream) col.queueOne(res_, sm.stream, .alpha, ilx, ily);
+                                            } else if (st.dict.get("Mask")) |mo| {
+                                                const mm = doc_.resolve(mo);
+                                                if (mm == .stream) {
+                                                    const md = mm.stream.dict;
+                                                    const gray = !(doc_.getDictKey(md, "ImageMask").getBool() orelse false) and md.get("ColorSpace") != null;
+                                                    col.queueOne(res_, mm.stream, if (gray) .alpha else .stencil, ilx, ily);
+                                                }
+                                            }
+                                        }
+                                    } else if (std.mem.eql(u8, sub_nm, "Form") and col.forms_scanned < 24 and st.raw.len < (256 << 10)) {
+                                        const fres = if (st.dict.get("Resources")) |ro| (doc_.resolve(ro).getDict() orelse res_) else res_;
+                                        var fb: usize = 128;
+                                        if (countReachableImages(doc_, fres, 1, 1, &fb) == 0) continue;
+                                        col.forms_scanned += 1;
+                                        const fm = if (doc_.getDictKey(st.dict, "Matrix").getArray()) |ma| blk: {
+                                            if (ma.len < 6) break :blk Matrix{};
+                                            break :blk Matrix{
+                                                .a = doc_.resolve(ma[0]).asNum() orelse 1,
+                                                .b = doc_.resolve(ma[1]).asNum() orelse 0,
+                                                .c = doc_.resolve(ma[2]).asNum() orelse 0,
+                                                .d = doc_.resolve(ma[3]).asNum() orelse 1,
+                                                .e = doc_.resolve(ma[4]).asNum() orelse 0,
+                                                .f = doc_.resolve(ma[5]).asNum() orelse 0,
+                                            };
+                                        } else Matrix{};
+                                        const fdata = col.r.getContent(st);
+                                        if (fdata.len <= (256 << 10)) col.scan(fres, fm.mul(ctm), fdata, 1, false);
+                                    }
+                                },
+                                K("scn"), K("SCN") => {
+                                    if (col.forms_scanned >= 24) continue;
+                                    const pdict = pats orelse continue;
+                                    const raw_nm = last_name orelse continue;
+                                    var fba = std.heap.FixedBufferAllocator.init(&nbuf);
+                                    const nm = if (std.mem.indexOfScalar(u8, raw_nm, '#') == null) raw_nm else syn.decodeName(fba.allocator(), raw_nm) catch raw_nm;
+                                    const po = doc_.resolve(pdict.get(nm) orelse continue);
+                                    if (po != .stream) continue;
+                                    const pst = po.stream;
+                                    if (doc_.getInt(pst.dict, "PatternType", 0) != 1 or pst.raw.len >= (256 << 10)) continue;
+                                    const pres = if (pst.dict.get("Resources")) |ro| (doc_.resolve(ro).getDict() orelse res_) else res_;
+                                    var pb: usize = 128;
+                                    if (countReachableImages(doc_, pres, 1, 1, &pb) == 0) continue;
+                                    col.forms_scanned += 1;
+                                    const pm = if (doc_.getDictKey(pst.dict, "Matrix").getArray()) |ma| blk: {
+                                        if (ma.len < 6) break :blk Matrix{};
+                                        break :blk Matrix{
+                                            .a = doc_.resolve(ma[0]).asNum() orelse 1,
+                                            .b = doc_.resolve(ma[1]).asNum() orelse 0,
+                                            .c = doc_.resolve(ma[2]).asNum() orelse 0,
+                                            .d = doc_.resolve(ma[3]).asNum() orelse 1,
+                                            .e = doc_.resolve(ma[4]).asNum() orelse 0,
+                                            .f = doc_.resolve(ma[5]).asNum() orelse 0,
+                                        };
+                                    } else Matrix{};
+                                    const pdata = col.r.getContent(pst);
+                                    col.scan(pres, pm.mul(base), pdata, 1, true);
+                                },
+                                else => {},
+                            }
+                        },
+                        else => {
+                            nnum = 0;
+                            last_name = null;
+                        },
+                    }
                 }
             }
         }
@@ -792,7 +1001,11 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
     var col = Collect{ .r = r, .page_box = page_box };
     defer col.jobs.deinit(gpa);
     defer col.seen.deinit(gpa);
-    col.scan(res, base_ctm, data, 0, false);
+    if (tok_chunks) |chs| {
+        col.scanTokens(res, base_ctm, data, chs);
+    } else {
+        col.scan(res, base_ctm, data, 0, false);
+    }
     if (col.jobs.items.len < 2) return;
     // Planificación LPT (imágenes más pesadas primero) para evitar colas largas en el último hilo.
     std.mem.sort(Job, col.jobs.items, {}, struct {
@@ -857,8 +1070,13 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                     } else jb.raw;
                     const j_red: u8 = if (indexed) 0 else jb.reduce;
                     const max_f = @as(usize, 1) << @intCast(@min(j_red, 3));
-                    const ok_jdim = if (peekJpegDim(jraw)) |jd|
+                    const jd_opt = peekJpegDim(jraw);
+                    const ok_jdim = if (jd_opt) |jd|
                         (jd[0] <= w_old and jd[1] <= h_old and jd[2] == 3 and jd[0] >= 16 * max_f and jd[1] >= 16 * max_f)
+                    else
+                        false;
+                    const ok_cmyk_dim = if (jd_opt) |jd|
+                        (jd[0] <= w_old and jd[1] <= h_old and jd[2] == 4 and jd[0] >= 16 * max_f and jd[1] >= 16 * max_f)
                     else
                         false;
                     const direct_rgba = ok_jdim and info.kind == .color and info.key == null and info.cs.?.* == .rgb and
@@ -866,7 +1084,11 @@ pub fn prefetchPage(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: 
                         info.decode[0] == 0 and info.decode[1] == 1 and
                         info.decode[2] == 0 and info.decode[3] == 1 and
                         info.decode[4] == 0 and info.decode[5] == 1;
-                    const jinfo = jpeg.decodeScaledOpt(g, jraw, j_red, direct_rgba, jb.dct_ct) catch return;
+                    const cmyk_mode: jpeg.CmykMode = if (ok_cmyk_dim and info.kind == .color and info.key == null and info.cs.?.* == .cmyk and jb.fx <= max_f and jb.fy <= max_f)
+                        cmykDecodeMode(&info)
+                    else
+                        .none;
+                    const jinfo = jpeg.decodeScaledOptEx(g, jraw, j_red, direct_rgba, jb.dct_ct, cmyk_mode) catch return;
                     if (info.kind != .color and jinfo.nc != 1) {
                         g.free(jinfo.data);
                         return;
@@ -3244,16 +3466,22 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
             const indexed = info.kind == .color and info.cs.?.* == .indexed;
             const j_red: u8 = if (indexed) 0 else reduce_hint;
             const max_f = @as(usize, 1) << @intCast(@min(j_red, 3));
-            const ok_dim = if (want_rgba and !indexed) blk: {
-                const dim = peekJpegDim(dec.data) orelse break :blk false;
-                break :blk dim[0] <= info.w and dim[1] <= info.h and dim[2] == 3 and dim[0] >= 16 * max_f and dim[1] >= 16 * max_f;
-            } else false;
+            const is_cmyk = info.kind == .color and info.cs != null and info.cs.?.* == .cmyk;
+            const dim_opt = if (want_rgba and !indexed) peekJpegDim(dec.data) else null;
+            const ok_dim = if (!is_cmyk) (if (dim_opt) |dim|
+                (dim[0] <= info.w and dim[1] <= info.h and dim[2] == 3 and dim[0] >= 16 * max_f and dim[1] >= 16 * max_f)
+            else
+                false) else false;
+            const cmyk_mode: jpeg.CmykMode = if (is_cmyk) (if (dim_opt) |dim|
+                (if (dim[0] <= info.w and dim[1] <= info.h and dim[2] == 4 and dim[0] >= 16 * max_f and dim[1] >= 16 * max_f) cmykDecodeMode(info) else .none)
+            else
+                .none) else .none;
             const dct_ct: ?i32 = if (dec.image_parms) |pp| blk_ct: {
                 const cto = pp.get("ColorTransform") orelse break :blk_ct null;
                 const iv = doc.resolve(cto).asInt() orelse break :blk_ct null;
                 break :blk_ct @intCast(std.math.clamp(iv, 0, 1));
             } else null;
-            var jinfo = jpeg.decodeScaledOpt(gpa, dec.data, j_red, ok_dim, dct_ct) catch return null;
+            var jinfo = jpeg.decodeScaledOptEx(gpa, dec.data, j_red, ok_dim, dct_ct, cmyk_mode) catch return null;
             errdefer gpa.free(jinfo.data);
             // la imagen JPEG manda en tamaño y componentes
             info.w = jinfo.w;
@@ -3290,11 +3518,19 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
             // JPEG 2000: se descartan los niveles de resolución que no se verían
             // (los índices de una paleta no se pueden promediar: a resolución completa)
             const indexed = info.kind == .color and info.cs.?.* == .indexed;
-            var img = jpx.decode(gpa, dec.data, .{ .reduce = if (indexed) 0 else reduce_hint, .raw_index = indexed }) catch return null;
+            const want_jpx_rgba = want_rgba and !indexed and info.kind == .color and info.cs != null and info.cs.?.* == .rgb and info.nc == 3;
+            var img = jpx.decode(gpa, dec.data, .{ .reduce = if (indexed) 0 else reduce_hint, .raw_index = indexed, .want_rgba = want_jpx_rgba }) catch return null;
             defer gpa.free(img.data);
             info.w = img.w;
             info.h = img.h;
             info.bpc = 8;
+            if (img.rgba) {
+                rs.full_rgba = true;
+                rs.full_owned = img.data;
+                rs.full = img.data;
+                img.data = &.{};
+                return rs;
+            }
             // canales de color (el alfa propio, si lo hay, se descarta)
             var cn = if (img.has_alpha and img.nc > 1) img.nc - 1 else img.nc;
             if (info.kind == .color) {
@@ -3414,6 +3650,18 @@ fn boxRows(fx: usize, fy: usize) usize {
 }
 
 /// Decodifica la imagen y la reduce por cajas de fx×fy píxeles.
+inline fn cmykDecodeMode(info: *const Info) jpeg.CmykMode {
+    if (info.decode[0] == 0 and info.decode[1] == 1 and
+        info.decode[2] == 0 and info.decode[3] == 1 and
+        info.decode[4] == 0 and info.decode[5] == 1 and
+        info.decode[6] == 0 and info.decode[7] == 1) return .normal;
+    if (info.decode[0] == 1 and info.decode[1] == 0 and
+        info.decode[2] == 1 and info.decode[3] == 0 and
+        info.decode[4] == 1 and info.decode[5] == 0 and
+        info.decode[6] == 1 and info.decode[7] == 0) return .invert;
+    return .none;
+}
+
 fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: usize, fy_in: usize, codec_reduce: u8) !?Reduced {
     const gpa = c.r.gpa;
     if (try decodeReducedParallel(c, d, s, info, fx_in, fy_in)) |red| return red;
@@ -3423,12 +3671,15 @@ fn decodeReduced(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, fx_in: 
     const w_old = info.w;
     const h_old = info.h;
     const max_f = @as(usize, 1) << @intCast(@min(reduce, 3));
-    const want_rgba = info.kind == .color and info.key == null and info.cs.?.* == .rgb and
+    const direct_cs = info.kind == .color and info.key == null and
+        ((info.cs.?.* == .rgb and
+            info.decode[0] == 0 and info.decode[1] == 1 and
+            info.decode[2] == 0 and info.decode[3] == 1 and
+            info.decode[4] == 0 and info.decode[5] == 1) or
+            (info.cs.?.* == .cmyk and cmykDecodeMode(info) != .none));
+    const want_rgba = direct_cs and
         fx_in <= max_f and fy_in <= max_f and w_old >= 16 * max_f and h_old >= 16 * max_f and
-        w_old *| h_old <= (16 << 20) and
-        info.decode[0] == 0 and info.decode[1] == 1 and
-        info.decode[2] == 0 and info.decode[3] == 1 and
-        info.decode[4] == 0 and info.decode[5] == 1;
+        w_old *| h_old <= (16 << 20);
     var src = (try openSource(c, d, s, info, reduce, want_rgba)) orelse return null;
     defer src.deinit();
     const w = info.w;

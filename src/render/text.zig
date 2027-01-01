@@ -166,6 +166,7 @@ pub const Font = struct {
     missing_width: f64 = 0,
     // compuestas
     dw: f64 = 1000,
+    has_dw: bool = false,
     wmap: std.AutoHashMapUnmanaged(u32, f64) = .empty,
     code_ranges: []CodeRange = &.{},
     cid_ranges: []CidRange = &.{},
@@ -202,6 +203,7 @@ pub const Font = struct {
     direct_gid: bool = false,
     code_gid: [256]u32 = [_]u32{0} ** 256,
     glyphs: std.AutoHashMapUnmanaged(u32, *GlyphInfo) = .empty,
+    glyph_pts: usize = 0,
     // Type3
     t3_procs: Dict = .{},
     t3_matrix: Matrix = .{ .a = 0.001, .d = 0.001 },
@@ -580,7 +582,9 @@ pub const Font = struct {
         const cd = doc.resolve(desc[0]).getDict() orelse return;
         const ord = if (doc.getDictKey(cd, "CIDSystemInfo").getDict()) |csi| doc.getDictKey(csi, "Ordering").getString() orelse "" else "";
         f.cjk_enc = cjk_cmap.detect(enc_name, ord, (f.identity or f.predefined != null) and !f.uni_direct and enc_name.len > 0);
-        f.dw = doc.getNum(cd, "DW", 1000);
+        const dw_obj = doc.getDictKey(cd, "DW");
+        f.has_dw = dw_obj.asNum() != null;
+        f.dw = dw_obj.asNum() orelse 1000;
         if (f.vertical) f.vm = vmetrics.VMetrics.load(r.arena(), doc, cd);
         if (doc.getDictKey(cd, "W").getArray()) |w| {
             var i: usize = 0;
@@ -1202,8 +1206,9 @@ pub const Font = struct {
         if (f.kind == .type0) {
             if (f.predefined != null) {
                 if (f.wmap.get(cid)) |w| return w;
-                // ISO 32000-1 §9.7.4.3: en CIDFont incrustada con CMap predefinido el ancho es /W o /DW.
-                if (!f.substitute) return f.dw;
+                // ISO 32000-1 §9.7.4.3: en CIDFont incrustada o que declara explícitamente /W o /DW,
+                // los CIDs fuera de /W usan /DW (nunca el avance de una fuente sustituta del sistema).
+                if (!f.substitute or f.wmap.count() > 0 or f.has_dw) return f.dw;
             }
             if (f.uni_direct) {
                 const u = decodeUtf16Code(code);
@@ -1269,6 +1274,7 @@ pub const Font = struct {
         if (f.tt == null and f.t1 == null and f.cf == null and !f.ding) return null;
         // a la sustituta le falta el carácter: mejor nada que el cuadro de su .notdef
         if (f.substitute and gid == 0) return null;
+        if (f.glyph_pts >= (8 << 20)) return null;
         const g = f.gpa.create(GlyphInfo) catch return null;
         g.* = .{};
         const ident = [6]f64{ 1, 0, 0, 1, 0, 0 };
@@ -1303,6 +1309,7 @@ pub const Font = struct {
             f.gpa.destroy(g);
             return null;
         };
+        f.glyph_pts +|= g.path.pts.items.len;
         return g;
     }
 };
@@ -1871,6 +1878,7 @@ fn clipGlyph(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix) !void {
     const gpa = c.r.gpa;
     if (c.text_clip == null) c.text_clip = .{};
     const e = &c.text_clip.?;
+    if (e.lines.items.len >= 2_000_000) return;
     // fuera del lienzo no recorta nada, pero cuenta como glifo con contorno
     if (geom.IRect.fromRect(m.transformRect(g.path.bounds())).outset(1).intersect(c.dst.r).isEmpty()) return;
     const n0 = e.lines.items.len;
@@ -1906,7 +1914,7 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
     const stroke_mode = (c.gs.tr == 1 or c.gs.tr == 2 or c.gs.tr == 5 or c.gs.tr == 6) and !stroke_none;
     if (!fill_mode and !stroke_mode) return;
     const max_axis = @max(std.math.hypot(trm.a, trm.b), std.math.hypot(trm.c, trm.d));
-    const splat_ok = em < 3.0 and max_axis < 3.0 and
+    const splat_ok = em < 1.25 and max_axis < 1.25 and
         (em < 0.75 or (c.gs.blend == .normal and c.ko == null and c.gs.ca >= 1.0 and !c.hasSmask()));
     if (splat_ok and fill_mode and !stroke_mode and c.gs.fill.cs.* != .pattern) {
         ensureMeasured(g);
@@ -1956,6 +1964,11 @@ fn drawGlyphRgb(c: *interp.Ctx, f: *Font, gid: u32, trm: Matrix, fill_rgb_opt: ?
         } else {
             var e = raster.Edges{};
             defer e.deinit(r.gpa);
+            const pad_px = @max(2.0, c.gs.lw * c.gs.ctm.maxScale() * @max(1.0, c.gs.miter));
+            if (std.math.isFinite(pad_px) and pad_px < 1e7) {
+                const gb = geom.IRect.fromRect(m.transformRect(g.path.bounds())).outset(@intFromFloat(@ceil(pad_px)));
+                if (gb.intersect(c.gs.clip_box.intersect(c.dst.r)).isEmpty()) return;
+            }
             // el grosor de línea está en espacio de usuario: contorno en espacio de usuario
             const to_user = (Matrix{ .a = 0.001, .d = 0.001 }).mul((Matrix{ .a = c.gs.fsize * c.gs.th, .d = c.gs.fsize, .f = c.gs.rise }).mul(c.t.tm));
             var up = Path{};
@@ -1975,12 +1988,12 @@ fn glyphCacheKey(font_ptr: usize, gid: u32, mat2x2: [4]f64, e_x: f64, e_y: f64, 
     const d_f = @round(mat2x2[3] * 64.0);
     if (!std.math.isFinite(a_f) or !std.math.isFinite(b_f) or !std.math.isFinite(c_f) or !std.math.isFinite(d_f)) return null;
     if (@abs(a_f) > 1e8 or @abs(b_f) > 1e8 or @abs(c_f) > 1e8 or @abs(d_f) > 1e8) return null;
-    // Fases subpíxel adaptativas solo en lienzos ampliados (> 1600 px, p. ej. 4000 px):
-    // - em >= 28 px en zoom: 1×1, em >= 14 px: 2×2, resto en zoom: 4×4
-    // - lienzos normales (<= 1600 px): 8×8 (precisión subpíxel completa)
+    // Fases subpíxel adaptativas solo en lienzos muy ampliados (> 2400 px, p. ej. 4000 px):
+    // - em >= 28 px en zoom: 2×2, em >= 14 px: 4×4, resto: 8×8
+    // - lienzos normales y alta resolución (<= 2400 px): 8×8 (precisión subpíxel completa)
     const em = @sqrt(@abs(mat2x2[0] * mat2x2[3] - mat2x2[1] * mat2x2[2]));
-    const nx: i64 = if (big_canvas and em >= 28.0) 1 else if (big_canvas and em >= 14.0) 2 else if (big_canvas) 4 else 8;
-    const ny: i64 = if (big_canvas and em >= 28.0) 1 else if (big_canvas and em >= 14.0) 2 else if (big_canvas) 4 else 8;
+    const nx: i64 = if (big_canvas and em >= 28.0) 2 else if (big_canvas and em >= 14.0) 4 else 8;
+    const ny: i64 = if (big_canvas and em >= 28.0) 2 else if (big_canvas and em >= 14.0) 4 else 8;
     const nxf: f64 = @floatFromInt(nx);
     const nyf: f64 = @floatFromInt(ny);
     const rx = @floor(e_x * nxf + 0.5);
@@ -2026,7 +2039,7 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
     const mit = if (std.math.isFinite(c.gs.miter)) c.gs.miter else 10.0;
     const mit_q: u32 = @intFromFloat(std.math.clamp(@round(mit * 4.0), 0.0, 255.0));
     const skey: u32 = (lw_q << 12) | (@as(u32, @intFromEnum(c.gs.cap)) << 10) | (@as(u32, @intFromEnum(c.gs.join)) << 8) | mit_q;
-    const big_canvas = c.dst.r.w() > 1600 or c.dst.r.h() > 1600;
+    const big_canvas = c.dst.r.w() > 2400 or c.dst.r.h() > 2400;
     const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, skey, false, big_canvas) orelse return false;
     const r = c.r;
     const gc = &r.glyph_cache;
@@ -2073,14 +2086,13 @@ fn drawGlyphStrokeCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const Gly
 }
 
 fn drawGlyphCached(c: *interp.Ctx, f: *const Font, gid: u32, g: *const GlyphInfo, m: Matrix, trm: Matrix, rgb: [3]f32) !bool {
-    const big_canvas = c.dst.r.w() > 1600 or c.dst.r.h() > 1600;
+    const big_canvas = c.dst.r.w() > 2400 or c.dst.r.h() > 2400;
     const kinfo = glyphCacheKey(@intFromPtr(f), gid, .{ trm.a, trm.b, trm.c, trm.d }, m.e, m.f, 0, false, big_canvas) orelse return false;
     const r = c.r;
     const gc = &r.glyph_cache;
     const entry: GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
         const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };
-        const em = @sqrt(@abs(trm.det()));
-        const flat_tol: f64 = if (big_canvas) 0.2 else if (em < 14.0) 0.12 else 0.03;
+        const flat_tol: f64 = if (big_canvas) 0.10 else 0.03;
         gc.edges.reset();
         try raster.flattenPathTol(r.gpa, &g.path, qm, &gc.edges, flat_tol);
         const bb = gc.edges.bbox();
@@ -2645,7 +2657,7 @@ pub fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) anyerror!void
         r.ss == 1 and !r.avg_all and !c.center_mode and r.rec == null and r.defer_dst != c.dst and
         !c.dst.dither and c.dst.fdata == null and c.gs.cvx == null)
     {
-        if (glyphCacheKey(@intFromPtr(f), code, .{ m.a * 1000.0, m.b * 1000.0, m.c * 1000.0, m.d * 1000.0 }, m.e, m.f, 0, true, c.dst.r.w() > 1600 or c.dst.r.h() > 1600)) |kinfo| {
+        if (glyphCacheKey(@intFromPtr(f), code, .{ m.a * 1000.0, m.b * 1000.0, m.c * 1000.0, m.d * 1000.0 }, m.e, m.f, 0, true, c.dst.r.w() > 2400 or c.dst.r.h() > 2400)) |kinfo| {
             const gc = &r.glyph_cache;
             const entry_opt: ?GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
                 const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };

@@ -130,8 +130,9 @@ pub const Font = struct {
             if (off + 4 > c.len) continue;
             const fmt = rd16(c, off);
             if (fmt != 0 and fmt != 4 and fmt != 6 and fmt != 12) continue;
-            if (pid == 3 and eid == 10) f.cmap_310 = off;
-            if ((pid == 3 and eid == 1) or (pid == 0 and f.cmap_31 == null)) f.cmap_31 = off;
+            if ((pid == 3 and eid == 10) or (pid == 0 and (eid == 4 or eid == 6) and f.cmap_310 == null)) f.cmap_310 = off;
+            if ((pid == 3 and eid == 1) or (pid == 0 and eid != 4 and eid != 6 and f.cmap_31 == null)) f.cmap_31 = off;
+            if (pid == 0 and f.cmap_31 == null) f.cmap_31 = off;
             if (pid == 3 and eid == 0) f.cmap_30 = off;
             if (pid == 1 and eid == 0) f.cmap_10 = off;
         }
@@ -602,8 +603,9 @@ pub const Font = struct {
             }
             return;
         }
-        // compuesto: si algún componente usa anclaje por puntos (flag 2 == 0), resolvemos en FUnits
-        if (compositeHasPointMatch(g)) {
+        // compuesto: si algún componente (o subcomponente) usa anclaje por puntos (flag 2 == 0), resolvemos en FUnits
+        var pm_left: u32 = 256;
+        if (compositeHasPointMatch(f, g, 0, &pm_left)) {
             var pts = std.ArrayList([2]i32).empty;
             defer pts.deinit(gpa);
             var on_c = std.ArrayList(bool).empty;
@@ -852,10 +854,14 @@ pub const mac_names = [258][]const u8{
     "Idotaccent",     "Scedilla",       "scedilla",         "Cacute",         "cacute",        "Ccaron",         "ccaron",        "dcroat",
 };
 
-fn compositeHasPointMatch(g: []const u8) bool {
+fn compositeHasPointMatch(f: *const Font, g: []const u8, depth: u32, left: *u32) bool {
+    if (depth > 8 or left.* == 0) return false;
+    left.* -= 1;
     var pos: usize = 10;
     while (pos + 4 <= g.len) {
+        if (left.* == 0) return false;
         const fl = rd16(g, pos);
+        const sub = rd16(g, pos + 2);
         pos += 4;
         if (fl & 2 == 0) return true;
         pos += if (fl & 1 != 0) @as(usize, 4) else 2;
@@ -865,6 +871,11 @@ fn compositeHasPointMatch(g: []const u8) bool {
             pos += 4;
         } else if (fl & 0x80 != 0) {
             pos += 8;
+        }
+        if (f.glyphRange(sub)) |sg| {
+            if (sg.len >= 10 and @as(i16, @bitCast(rd16(sg, 0))) < 0) {
+                if (compositeHasPointMatch(f, sg, depth + 1, left)) return true;
+            }
         }
         if (fl & 0x20 == 0) break;
     }

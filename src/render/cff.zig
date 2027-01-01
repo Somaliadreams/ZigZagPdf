@@ -641,6 +641,24 @@ fn readFdSelect(d: []const u8, off: usize, out: []u8) void {
                 while (g < next and g < n) : (g += 1) out[g] = fdi;
             }
         },
+        4 => {
+            if (d.len < 5 or off > d.len - 5) return;
+            const nr = rd32(d, off + 1);
+            var prev_next: usize = 0;
+            var r: usize = 0;
+            while (r < nr) : (r += 1) {
+                const pos = off +| 5 +| r *| 6;
+                if (pos > d.len or d.len - pos < 10) break;
+                const first: usize = rd32(d, pos);
+                const fdi_u16 = rd16(d, pos + 4);
+                const next: usize = rd32(d, pos + 6);
+                if (first < prev_next or next <= first) break;
+                prev_next = next;
+                const fdi: u8 = if (fdi_u16 <= 255) @intCast(fdi_u16) else 0;
+                var g = first;
+                while (g < next and g < n) : (g += 1) out[g] = fdi;
+            }
+        },
         else => {},
     }
 }

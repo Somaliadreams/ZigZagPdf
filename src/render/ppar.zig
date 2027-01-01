@@ -525,7 +525,9 @@ const W = struct {
         if (f.kind != .simple or f.vertical or gs.tr != 0) return false;
         const tab = f.tiny orelse return false;
         const trm0 = (Matrix{ .a = gs.fsize * gs.th, .d = gs.fsize, .f = gs.rise }).mul(w.t.tm).mul(gs.ctm);
-        if (!(@sqrt(@abs(trm0.det())) < 3.0)) return false;
+        const em = @sqrt(@abs(trm0.det()));
+        const max_axis = @max(std.math.hypot(trm0.a, trm0.b), std.math.hypot(trm0.c, trm0.d));
+        if (!(em < 1.25 and max_axis < 1.25 and (em < 0.75 or gs.ca >= 1.0))) return false;
         const rgb = gs.fill.cs.toRGB(gs.fill.c[0..]);
         for (s) |ch| {
             const e = &tab[ch];

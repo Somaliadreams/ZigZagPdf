@@ -16,6 +16,8 @@ pub const Pixmap = struct {
     fdata_owned: bool = false,
     /// algún relleno de FillSink no pudo llevar al día `fdata`
     fbad: bool = false,
+    /// `true` cuando el consumidor solo lee `fdata` mientras `!fbad` (omite escribir `data` en `compositePremulFOnly`).
+    fonly: bool = false,
     /// Lienzo de muestras 4x4 por píxel (mosaicos por muestras): los rellenos lisos cuantizan
     /// cada muestra con un umbral ordenado según su sitio dentro del píxel, y no redondeando; así
     /// la media de las 16 no arrastra el redondeo de cada una.
@@ -575,6 +577,33 @@ pub fn compositePremulF(dst_u8: []u8, dst_f: []f32, sr: []const f32, sg: []const
     }
 }
 
+pub fn compositePremulFOnly(dst_f: []f32, sr: []const f32, sg: []const f32, sb: []const f32, sa: []const f32, cov: []const f32, mode: Blend) void {
+    switch (mode) {
+        inline else => |m| compositePremulFOnlyT(m, dst_f, sr, sg, sb, sa, cov),
+    }
+}
+
+fn compositePremulFOnlyT(comptime m: Blend, dst_f: []f32, sr: []const f32, sg: []const f32, sb: []const f32, sa: []const f32, cov: []const f32) void {
+    const n = cov.len;
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        premul8FOnly(m, dst_f[i * 4 ..][0..32], sr[i..][0..8].*, sg[i..][0..8].*, sb[i..][0..8].*, sa[i..][0..8].*, cov[i..][0..8].*);
+    }
+    if (i < n) {
+        const k = n - i;
+        var df = [_]f32{0} ** 32;
+        var a = [5][8]f32{ .{0} ** 8, .{0} ** 8, .{0} ** 8, .{0} ** 8, .{0} ** 8 };
+        @memcpy(df[0 .. k * 4], dst_f[i * 4 .. n * 4]);
+        @memcpy(a[0][0..k], sr[i..n]);
+        @memcpy(a[1][0..k], sg[i..n]);
+        @memcpy(a[2][0..k], sb[i..n]);
+        @memcpy(a[3][0..k], sa[i..n]);
+        @memcpy(a[4][0..k], cov[i..n]);
+        premul8FOnly(m, &df, a[0], a[1], a[2], a[3], a[4]);
+        @memcpy(dst_f[i * 4 .. n * 4], df[0 .. k * 4]);
+    }
+}
+
 fn compositePremulFT(comptime m: Blend, dst_u8: []u8, dst_f: []f32, sr: []const f32, sg: []const f32, sb: []const f32, sa: []const f32, cov: []const f32) void {
     const n = cov.len;
     var i: usize = 0;
@@ -656,6 +685,32 @@ inline fn premul8Core(comptime m: Blend, D: [4]V8, sr: V8, sg: V8, sb: V8, sa: V
         @select(f32, keep, D[2], co[2]),
         @select(f32, keep, D[3], ao),
     };
+}
+
+inline fn premul8FOnly(comptime m: Blend, df: *[32]f32, sr: V8, sg: V8, sb: V8, sa: V8, cv: V8) void {
+    const z: V8 = @splat(0);
+    const as = sa * cv;
+    if (!@reduce(.Or, as > z)) return;
+    const dv: @Vector(32, f32) = df.*;
+    const k = @as(V8, @splat(1.0 / 255.0));
+    const D = [4]V8{
+        @shuffle(f32, dv, undefined, @Vector(8, i32){ 0, 4, 8, 12, 16, 20, 24, 28 }) * k,
+        @shuffle(f32, dv, undefined, @Vector(8, i32){ 1, 5, 9, 13, 17, 21, 25, 29 }) * k,
+        @shuffle(f32, dv, undefined, @Vector(8, i32){ 2, 6, 10, 14, 18, 22, 26, 30 }) * k,
+        @shuffle(f32, dv, undefined, @Vector(8, i32){ 3, 7, 11, 15, 19, 23, 27, 31 }) * k,
+    };
+    const res = premul8Core(m, D, sr, sg, sb, sa, cv);
+    const k255: V8 = @splat(255);
+    var f255: [4]V8 = undefined;
+    inline for (0..4) |c| {
+        f255[c] = @max(z, @min(res[c] * k255, k255));
+    }
+    inline for (0..8) |lane| {
+        df[lane * 4 + 0] = f255[0][lane];
+        df[lane * 4 + 1] = f255[1][lane];
+        df[lane * 4 + 2] = f255[2][lane];
+        df[lane * 4 + 3] = f255[3][lane];
+    }
 }
 
 inline fn premul8F(comptime m: Blend, d: *[32]u8, df: *[32]f32, sr: V8, sg: V8, sb: V8, sa: V8, cv: V8) void {

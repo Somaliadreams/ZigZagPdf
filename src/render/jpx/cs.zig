@@ -1235,36 +1235,121 @@ pub fn decode(a: Allocator, data: []const u8, reduce_req: u8) Error!Planes {
 
     const nth = parallel.threadCount();
     const scratch = try a.alloc(t1.Scratch, nth);
+    const hgpa = @import("../../heap.zig").gpa;
     var ti: u32 = 0;
     const ntiles: u32 = @intCast(cs.tiles.len);
     while (ti < ntiles) {
-        var arena = std.heap.ArenaAllocator.init(@import("../../heap.zig").page);
+        var arena = std.heap.ArenaAllocator.init(hgpa);
         defer arena.deinit();
         const ta = arena.allocator();
         // lote de teselas (acotado tanto por coeficientes como por precintos y número de teselas)
         var tds: std.ArrayList(TileDec) = .empty;
-        var coefs: u64 = 0;
-        var batch_precs: u64 = 0;
-        while (ti < ntiles and (tds.items.len == 0 or (coefs < BATCH_COEFS and batch_precs < MAX_PRECS and tds.items.len < 256))) : (ti += 1) {
-            const tp = &cs.tiles[ti];
-            if (!tp.seen) continue;
-            var tile_precs: u64 = 0;
-            var td = (buildTile(ta, &cs, ti, reduce, &tile_precs) catch |e| switch (e) {
-                error.OutOfMemory => return e,
-                else => continue,
-            }) orelse continue;
-            batch_precs +|= tile_precs;
-            for (td.comps) |*tc| {
-                const n = @as(usize, tc.w) * tc.h;
-                coefs += n;
-                // sin poner a cero: cada bloque de código escribe su zona (los vacíos, ceros)
-                tc.buf = try ta.alloc(i32, n);
+        // Reservar arenas por hilo cuando hay varias teselas en el lote para paralelizar buildTile + tier2.
+        var batch_tis: [256]u32 = undefined;
+        var n_batch: usize = 0;
+        {
+            var est_coefs: u64 = 0;
+            while (ti < ntiles and n_batch < 256) : (ti += 1) {
+                const tp = &cs.tiles[ti];
+                if (!tp.seen) continue;
+                const rc = tileRect(s, ti);
+                const tw: u64 = if (rc[2] > rc[0]) @intCast(@max(0, ceilShr(rc[2], rs) - ceilShr(rc[0], rs))) else 0;
+                const th: u64 = if (rc[3] > rc[1]) @intCast(@max(0, ceilShr(rc[3], rs) - ceilShr(rc[1], rs))) else 0;
+                const tile_coefs = tw * th * s.nc;
+                if (n_batch > 0 and est_coefs + tile_coefs > BATCH_COEFS) break;
+                est_coefs += tile_coefs;
+                batch_tis[n_batch] = ti;
+                n_batch += 1;
             }
-            tier2(ta, s, &td, tp) catch |e| switch (e) {
-                error.OutOfMemory => return e,
-                else => {},
+        }
+        if (n_batch == 0) continue;
+        var worker_arenas: []std.heap.ArenaAllocator = &.{};
+        defer {
+            for (worker_arenas) |*wa| wa.deinit();
+            if (worker_arenas.len > 0) hgpa.free(worker_arenas);
+        }
+        if (n_batch >= 4 and nth > 1) {
+            worker_arenas = try hgpa.alloc(std.heap.ArenaAllocator, nth);
+            for (worker_arenas) |*wa| wa.* = std.heap.ArenaAllocator.init(hgpa);
+            const slots = try ta.alloc(?TileDec, n_batch);
+            @memset(slots, null);
+            var oom_flag = std.atomic.Value(bool).init(false);
+            var batch_precs = std.atomic.Value(u64).init(0);
+            const T2Ctx = struct {
+                cs: *const Cs,
+                s: *const Siz,
+                reduce: u8,
+                tis: []const u32,
+                arenas: []std.heap.ArenaAllocator,
+                slots: []?TileDec,
+                oom: *std.atomic.Value(bool),
+                precs: *std.atomic.Value(u64),
+                fn run(ctx: *const @This(), wid: usize, k: usize) void {
+                    if (ctx.oom.load(.monotonic)) return;
+                    if (ctx.precs.load(.monotonic) >= MAX_PRECS) return;
+                    const wa = ctx.arenas[wid].allocator();
+                    const idx = ctx.tis[k];
+                    const tp = &ctx.cs.tiles[idx];
+                    var tile_precs: u64 = 0;
+                    var td = (buildTile(wa, ctx.cs, idx, ctx.reduce, &tile_precs) catch |e| {
+                        if (e == error.OutOfMemory) ctx.oom.store(true, .monotonic);
+                        return;
+                    }) orelse return;
+                    _ = ctx.precs.fetchAdd(tile_precs, .monotonic);
+                    for (td.comps) |*tc| {
+                        const n = @as(usize, tc.w) * tc.h;
+                        tc.buf = wa.alloc(i32, n) catch {
+                            ctx.oom.store(true, .monotonic);
+                            return;
+                        };
+                    }
+                    tier2(wa, ctx.s, &td, tp) catch |e| {
+                        if (e == error.OutOfMemory) ctx.oom.store(true, .monotonic);
+                    };
+                    ctx.slots[k] = td;
+                }
             };
-            try tds.append(ta, td);
+            const t2ctx = T2Ctx{
+                .cs = &cs,
+                .s = s,
+                .reduce = reduce,
+                .tis = batch_tis[0..n_batch],
+                .arenas = worker_arenas,
+                .slots = slots,
+                .oom = &oom_flag,
+                .precs = &batch_precs,
+            };
+            parallel.forEachWorker(n_batch, &t2ctx, T2Ctx.run);
+            if (oom_flag.load(.monotonic)) return error.OutOfMemory;
+            for (slots) |sl| {
+                if (sl) |td| try tds.append(ta, td);
+            }
+        } else {
+            var batch_precs: u64 = 0;
+            for (batch_tis[0..n_batch]) |idx| {
+                if (tds.items.len > 0 and batch_precs >= MAX_PRECS) {
+                    // devolver las teselas restantes al siguiente lote
+                    ti = idx;
+                    break;
+                }
+                const tp = &cs.tiles[idx];
+                var tile_precs: u64 = 0;
+                var td = (buildTile(ta, &cs, idx, reduce, &tile_precs) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => continue,
+                }) orelse continue;
+                batch_precs +|= tile_precs;
+                for (td.comps) |*tc| {
+                    const n = @as(usize, tc.w) * tc.h;
+                    // sin poner a cero: cada bloque de código escribe su zona (los vacíos, ceros)
+                    tc.buf = try ta.alloc(i32, n);
+                }
+                tier2(ta, s, &td, tp) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => {},
+                };
+                try tds.append(ta, td);
+            }
         }
         if (tds.items.len == 0) continue;
         // nivel 1

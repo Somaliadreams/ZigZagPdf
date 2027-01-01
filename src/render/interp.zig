@@ -1723,8 +1723,8 @@ pub const Renderer = struct {
     point_in_tex: bool = false,
     point_ss: u8 = 1,
     point_root_depth: u32 = 0,
-    point_blend_budget: usize = 1200 << 20,
-    point_blend_work: usize = 8_000_000_000,
+    point_blend_budget: usize = 1800 << 20,
+    point_blend_work: usize = 24_000_000_000,
     no_defer: bool = false,
     group_cache: bool = true,
     /// dibujando solo la forma de un elemento (knockout.zig): se ignoran ca, CA y las máscaras
@@ -5799,8 +5799,8 @@ pub const Renderer = struct {
         r.point_in_tex = false;
         r.point_ss = 1;
         r.point_root_depth = 0;
-        r.point_blend_budget = 1200 << 20;
-        r.point_blend_work = 8_000_000_000;
+        r.point_blend_budget = 1800 << 20;
+        r.point_blend_work = 24_000_000_000;
         r.patterns_left = MAX_PATTERNS;
         r.tile_evals_left = MAX_TILE_EVALS;
         r.flat_tile_evals_left = MAX_FLAT_TILE_EVALS;
@@ -5903,7 +5903,9 @@ pub const Renderer = struct {
         if (!try r.runStreamed(&ctx, c)) switch (c) {
             .stream => |s| {
                 if (r.getContentOrStream(s)) |data| {
-                    image.prefetchPage(r, page.resources, m, pix.r, data);
+                    if (data.len < (256 << 10) or parallel.threadCount() <= 1) {
+                        image.prefetchPage(r, page.resources, m, pix.r, data);
+                    }
                     try ctx.run(data);
                 } else {
                     _ = try r.runStreamedMin(&ctx, c, 0);
@@ -5995,7 +5997,9 @@ pub const Renderer = struct {
                     }
                     _ = try r.runStreamedMin(&ctx, c, 0);
                 } else {
-                    image.prefetchPage(r, page.resources, m, pix.r, all.items);
+                    if (all.items.len < (256 << 10) or parallel.threadCount() <= 1) {
+                        image.prefetchPage(r, page.resources, m, pix.r, all.items);
+                    }
                     try ctx.run(all.items);
                 }
             },
@@ -6605,7 +6609,7 @@ pub const Ctx = struct {
         const tsm = tnow();
         defer profAdd(5, tnow() - tsm);
         const r = c.r;
-        const sm_key = if (r.os == 1.0 and r.depth == 0)
+        const sm_key = if (r.os == 1.0 and !r.point_blend and !c.center_mode and r.depth <= 4)
             smaskCacheKey(r.doc, p.smd, p.ctm, p.res, r.ss, r.avg_all, r.alpha_only, r.shape_only)
         else
             null;
@@ -7020,6 +7024,7 @@ pub const Ctx = struct {
                     profAdd(15, tnow() - t_lex);
                     return;
                 }
+                if (r.depth == 0) image.prefetchPage(r, c.res, c.gs.ctm, c.dst.r, data);
             }
             var list: std.ArrayList(Tok) = .empty;
             defer list.deinit(r.gpa);
@@ -7099,6 +7104,17 @@ pub const Ctx = struct {
 
         // Si el primer trozo falló o tiene imagen inline (BI), caer al camino secuencial limpio
         if (chunks[0].err or chunks[0].res.stop) return false;
+        if (c.r.depth == 0) {
+            var slices: [MAX_CHUNKS][]const Tok = undefined;
+            var ns: usize = 0;
+            for (0..nc) |k| {
+                if (!chunks[k].err and !chunks[k].res.stop) {
+                    slices[ns] = chunks[k].toks.items;
+                    ns += 1;
+                }
+            }
+            if (ns > 0) image.prefetchFromTokens(c.r, c.res, c.gs.ctm, c.dst.r, data, slices[0..ns]);
+        }
         var head: std.ArrayList(Tok) = .empty;
         defer head.deinit(hgpa);
         var harena = std.heap.ArenaAllocator.init(hgpa);
@@ -7207,6 +7223,7 @@ pub const Ctx = struct {
     /// último operador); los operandos pendientes se descartan y se volverán a leer.
     pub fn runWindow(c: *Ctx, data: []const u8, final: bool) anyerror!usize {
         const lex_only = c.r.lex_only;
+        const has_w = !lex_only and std.mem.indexOfScalar(u8, data, 'W') != null;
         var lex = syn.Lexer.init(data);
         var safe: usize = 0;
         const lim = if (data.len > 0) data.len - 1 else 0;
@@ -7283,6 +7300,18 @@ pub const Ctx = struct {
                             return safe;
                         }
                         (if (c.ko != null) knockout.inlineImage(c, data, &lex) else c.inlineImage(data, &lex)) catch {};
+                    } else if (has_w and c.nargs == 0 and kw.len == 1 and kw[0] == 'q' and c.canClipBlockSS()) {
+                        if (try c.tryClipBlockSSBytes(data[lex.pos..])) |consumed| {
+                            lex.pos += consumed;
+                            try c.checkCancel();
+                            safe = lex.pos;
+                            c.resetScratch();
+                            continue;
+                        }
+                        c.op(kw) catch |e| switch (e) {
+                            error.OutOfMemory => return e,
+                            else => dbg("op {s}: {s}", .{ kw, @errorName(e) }),
+                        };
                     } else {
                         c.op(kw) catch |e| switch (e) {
                             error.OutOfMemory => return e,
@@ -7319,6 +7348,288 @@ pub const Ctx = struct {
 
     /// Comprueba si el pintado actual (`S`, `s`, `f`, `F`, `f*`) admite colapso analítico exacto
     /// de `rep` repeticiones idénticas: `α_total(cov) = 1 - (1 - α * cov)^rep`.
+    inline fn canClipBlockSS(c: *const Ctx) bool {
+        const r = c.r;
+        return !c.ocHidden() and r.ss == 1 and !r.avg_all and !c.center_mode and !c.clip_center and
+            !r.alpha_only and !r.shape_only and c.ko == null and c.onion == null and c.text_ko == null and
+            r.rec == null and r.defer_dst != c.dst and !c.dst.dither and c.dst.fdata == null and
+            c.gs.cvx == null and c.gs.blend == .normal and c.gs.ca >= 1.0 and c.gs.CA >= 1.0 and
+            !c.hasSmask() and c.gs.clip == null and c.gs.clip_pend == null and c.gs.clip_rect == null and
+            c.gs.fill.cs.* != .pattern and r.path.isEmpty() and c.pending_clip == null and r.depth < 32 and
+            c.clip_scopes.items.len == 0;
+    }
+
+    const ClipBlockScan = struct {
+        body: []const u8,
+        end: usize,
+        clip_bb: Rect,
+    };
+
+    fn scanClipBlockSS(slice: []const u8, init_ctm: Matrix) ?ClipBlockScan {
+        const lim = @min(slice.len, 8192);
+        var lex = syn.Lexer.init(slice[0..lim]);
+        var ctm = init_ctm;
+        var nums: [6]f64 = undefined;
+        var nnum: usize = 0;
+        var n_clip: u32 = 0;
+        var n_fill: u32 = 0;
+        var path_bb = Rect.empty;
+        var clip_bb = Rect.empty;
+        var has_clip_bb = false;
+        var cur_pt = [2]f64{ 0, 0 };
+        var has_cur = false;
+        var last_pos: usize = 0;
+        while (true) {
+            last_pos = lex.pos;
+            const tok = lex.next();
+            switch (tok) {
+                .eof => return null,
+                .int => |iv| {
+                    if (nnum < 6) {
+                        nums[nnum] = @floatFromInt(iv);
+                        nnum += 1;
+                    } else {
+                        for (0..5) |k| nums[k] = nums[k + 1];
+                        nums[5] = @floatFromInt(iv);
+                    }
+                },
+                .real => |rv| {
+                    if (nnum < 6) {
+                        nums[nnum] = rv;
+                        nnum += 1;
+                    } else {
+                        for (0..5) |k| nums[k] = nums[k + 1];
+                        nums[5] = rv;
+                    }
+                },
+                .name => |nm| {
+                    if (!std.mem.eql(u8, nm, "DeviceRGB") and !std.mem.eql(u8, nm, "DeviceGray") and !std.mem.eql(u8, nm, "DeviceCMYK")) return null;
+                    nnum = 0;
+                },
+                .keyword => |kw| {
+                    defer nnum = 0;
+                    if (kw.len == 1) {
+                        switch (kw[0]) {
+                            'Q' => {
+                                if (!has_clip_bb) return null;
+                                if (!(n_clip >= 2 and n_fill >= 1)) return null;
+                                return .{ .body = slice[0..last_pos], .end = lex.pos, .clip_bb = clip_bb };
+                            },
+                            'm', 'l' => {
+                                if (nnum < 2) return null;
+                                const px = nums[nnum - 2];
+                                const py = nums[nnum - 1];
+                                cur_pt = .{ px, py };
+                                has_cur = true;
+                                const p = ctm.apply(px, py);
+                                path_bb.include(p[0], p[1]);
+                            },
+                            'c' => {
+                                if (nnum < 6) return null;
+                                var k: usize = 0;
+                                while (k < 6) : (k += 2) {
+                                    const p = ctm.apply(nums[k], nums[k + 1]);
+                                    path_bb.include(p[0], p[1]);
+                                }
+                                cur_pt = .{ nums[4], nums[5] };
+                                has_cur = true;
+                            },
+                            'v', 'y' => {
+                                if (nnum < 4) return null;
+                                if (has_cur) {
+                                    const p0 = ctm.apply(cur_pt[0], cur_pt[1]);
+                                    path_bb.include(p0[0], p0[1]);
+                                }
+                                const p1 = ctm.apply(nums[nnum - 4], nums[nnum - 3]);
+                                const p2 = ctm.apply(nums[nnum - 2], nums[nnum - 1]);
+                                path_bb.include(p1[0], p1[1]);
+                                path_bb.include(p2[0], p2[1]);
+                                cur_pt = .{ nums[nnum - 2], nums[nnum - 1] };
+                                has_cur = true;
+                            },
+                            'h' => {},
+                            'W' => {
+                                n_clip += 1;
+                                if (!path_bb.isEmpty()) {
+                                    if (!has_clip_bb) {
+                                        clip_bb = path_bb;
+                                        has_clip_bb = true;
+                                    } else {
+                                        clip_bb = .{
+                                            .x0 = @max(clip_bb.x0, path_bb.x0),
+                                            .y0 = @max(clip_bb.y0, path_bb.y0),
+                                            .x1 = @min(clip_bb.x1, path_bb.x1),
+                                            .y1 = @min(clip_bb.y1, path_bb.y1),
+                                        };
+                                    }
+                                }
+                            },
+                            'n' => {
+                                path_bb = Rect.empty;
+                                has_cur = false;
+                            },
+                            'f', 'F' => {
+                                if (n_clip == 0) return null;
+                                n_fill += 1;
+                                path_bb = Rect.empty;
+                                has_cur = false;
+                            },
+                            'g', 'k' => {},
+                            else => return null,
+                        }
+                    } else if (kw.len == 2) {
+                        if (kw[0] == 'c' and kw[1] == 'm') {
+                            if (nnum < 6) return null;
+                            ctm = (Matrix{ .a = nums[0], .b = nums[1], .c = nums[2], .d = nums[3], .e = nums[4], .f = nums[5] }).mul(ctm);
+                            if (!ctm.isFinite()) return null;
+                        } else if (kw[0] == 'r' and kw[1] == 'e') {
+                            if (nnum < 4) return null;
+                            const rx = nums[nnum - 4];
+                            const ry = nums[nnum - 3];
+                            const rw = nums[nnum - 2];
+                            const rh = nums[nnum - 1];
+                            for ([_][2]f64{ .{ rx, ry }, .{ rx + rw, ry }, .{ rx, ry + rh }, .{ rx + rw, ry + rh } }) |pt| {
+                                const p = ctm.apply(pt[0], pt[1]);
+                                path_bb.include(p[0], p[1]);
+                            }
+                            cur_pt = .{ rx, ry };
+                            has_cur = true;
+                        } else if (kw[0] == 'W' and kw[1] == '*') {
+                            n_clip += 1;
+                            if (!path_bb.isEmpty()) {
+                                if (!has_clip_bb) {
+                                    clip_bb = path_bb;
+                                    has_clip_bb = true;
+                                } else {
+                                    clip_bb = .{
+                                        .x0 = @max(clip_bb.x0, path_bb.x0),
+                                        .y0 = @max(clip_bb.y0, path_bb.y0),
+                                        .x1 = @min(clip_bb.x1, path_bb.x1),
+                                        .y1 = @min(clip_bb.y1, path_bb.y1),
+                                    };
+                                }
+                            }
+                        } else if (kw[0] == 'f' and kw[1] == '*') {
+                            if (n_clip == 0) return null;
+                            n_fill += 1;
+                            path_bb = Rect.empty;
+                            has_cur = false;
+                        } else if ((kw[0] == 'r' and kw[1] == 'g') or (kw[0] == 'c' and kw[1] == 's') or (kw[0] == 's' and kw[1] == 'c')) {
+                            // estado de color seguro
+                        } else return null;
+                    } else if (kw.len == 3 and std.mem.eql(u8, kw, "scn")) {
+                        // color sólido en Device*
+                    } else return null;
+                },
+                else => return null,
+            }
+        }
+    }
+
+    noinline fn runClipBlockSS(c: *Ctx, body: []const u8, clip_bb: Rect) anyerror!bool {
+        if (clip_bb.isEmpty() or !std.math.isFinite(clip_bb.x0 + clip_bb.y0 + clip_bb.x1 + clip_bb.y1)) return false;
+        const r = c.r;
+        const bb = IRect.fromRect(clip_bb).outset(2).intersect(c.gs.clip_box).intersect(c.dst.r);
+        if (bb.isEmpty()) return true;
+        if (bb.w() > 512 or bb.h() > 512 or bb.area() *| 16 > r.group_px_budget) return false;
+        if (bb.x0 < -(1 << 24) or bb.x1 > (1 << 24) or bb.y0 < -(1 << 24) or bb.y1 > (1 << 24)) return false;
+        const S: i32 = 4;
+        const ms = c.gs.ctm.mul(Matrix.scaling(@floatFromInt(S), @floatFromInt(S)));
+        if (!ms.isFinite()) return false;
+        const hi_r = IRect{ .x0 = bb.x0 * S, .y0 = bb.y0 * S, .x1 = bb.x1 * S, .y1 = bb.y1 * S };
+        r.group_px_budget -|= bb.area() * 16;
+        var hi = try Pixmap.init(r.gpa, hi_r);
+        defer hi.deinit(r.gpa);
+        {
+            const sub = try r.gpa.create(Ctx);
+            defer r.gpa.destroy(sub);
+            sub.* = Ctx.init(r, &hi, c.res, ms);
+            defer sub.finish();
+            sub.gs = c.childState();
+            sub.gs.ctm = ms;
+            sub.gs.clip_box = hi_r;
+            sub.center_mode = true;
+            sub.clip_center = true;
+            r.depth += 1;
+            defer r.depth -= 1;
+            try sub.run(body);
+            try sub.onionEnd();
+            sub.flushSplats();
+        }
+        var lo = try Pixmap.init(r.gpa, bb);
+        defer lo.deinit(r.gpa);
+        const bw = bb.w();
+        const bh = bb.h();
+        const hw = hi_r.w();
+        for (0..bh) |py| {
+            for (0..bw) |px| {
+                var sr: u32 = 0;
+                var sg: u32 = 0;
+                var sb: u32 = 0;
+                var sa: u32 = 0;
+                for (0..4) |sy| {
+                    const row_off = ((py * 4 + sy) * hw + px * 4) * 4;
+                    for (0..4) |sx| {
+                        const off = row_off + sx * 4;
+                        sr += hi.data[off];
+                        sg += hi.data[off + 1];
+                        sb += hi.data[off + 2];
+                        sa += hi.data[off + 3];
+                    }
+                }
+                const dst_off = (py * bw + px) * 4;
+                lo.data[dst_off] = @intCast((sr + 8) >> 4);
+                lo.data[dst_off + 1] = @intCast((sg + 8) >> 4);
+                lo.data[dst_off + 2] = @intCast((sb + 8) >> 4);
+                lo.data[dst_off + 3] = @intCast((sa + 8) >> 4);
+            }
+        }
+        c.flushSplats();
+        c.compositeTexture(&lo, Matrix{}, bb, 1.0);
+        return true;
+    }
+
+    fn tryClipBlockSSBytes(c: *Ctx, slice: []const u8) anyerror!?usize {
+        const sc = scanClipBlockSS(slice, c.gs.ctm) orelse return null;
+        if (try c.runClipBlockSS(sc.body, sc.clip_bb)) return sc.end;
+        return null;
+    }
+
+    fn tryClipBlockSSToks(c: *Ctx, data: []const u8, toks: []const Tok, qi: usize) anyerror!?usize {
+        const q_pos: usize = @intCast(toks[qi].val);
+        if (q_pos + 1 >= data.len) return null;
+        var j = qi + 1;
+        const j_lim = @min(toks.len, j + 384);
+        var close_q: ?usize = null;
+        var n_clip: u32 = 0;
+        var n_fill: u32 = 0;
+        while (j < j_lim) : (j += 1) {
+            const tk = toks[j];
+            if (tk.kind == .op) {
+                const k = tk.len;
+                if (k == K("Q")) {
+                    close_q = j;
+                    break;
+                }
+                if (k == K("W") or k == K("W*")) {
+                    n_clip += 1;
+                } else if (k == K("f") or k == K("F") or k == K("f*")) {
+                    if (n_clip == 0) return null;
+                    n_fill += 1;
+                } else if (k == K("q") or k == K("Do") or k == K("gs") or k == K("sh") or k == K("BT") or k == K("S") or k == K("s") or k == K("B") or k == K("B*") or k == K("b") or k == K("b*")) {
+                    return null;
+                }
+            } else if (tk.kind == .path) return null;
+        }
+        if (n_clip < 2 or n_fill == 0) return null;
+        const cq = close_q orelse return null;
+        const end_q: usize = @intCast(toks[cq].val);
+        if (end_q <= q_pos + 1 or end_q >= data.len) return null;
+        const sc = scanClipBlockSS(data[q_pos + 1 .. end_q + 1], c.gs.ctm) orelse return null;
+        if (try c.runClipBlockSS(sc.body, sc.clip_bb)) return cq;
+        return null;
+    }
+
     fn canCollapseRepeatPaint(c: *const Ctx, k: u32) bool {
         if (c.ko != null or c.pending_clip != null or c.gs.blend != .normal or c.hasSmask()) return false;
         // Con máscara de recorte suavizada, `(1 - (1 - a*cov)^k) * clip` difiere de `1 - (1 - a*cov*clip)^k`.
@@ -7337,6 +7648,7 @@ pub const Ctx = struct {
 
     pub fn execTokens(c: *Ctx, data: []const u8, toks: []const Tok) anyerror!void {
         const lex_only = c.r.lex_only;
+        const has_w = !lex_only and std.mem.indexOfScalar(u8, data, 'W') != null;
         // Los operandos se quedan en `toks` hasta su operador: los operadores más frecuentes con
         // operandos numéricos se ejecutan desde ahí (fastOp); los demás pasan por c.args.
         var a0: usize = 0;
@@ -7365,6 +7677,15 @@ pub const Ctx = struct {
                 if (path_start == null and c.r.path.isEmpty() and c.r.big == null) path_start = op_a0;
             } else if (!(c.nargs == 0 and ops.len == 0 and (t.len == K("S") or t.len == K("s") or t.len == K("f") or t.len == K("F") or t.len == K("f*")))) {
                 path_start = null;
+            }
+            if (has_w and c.nargs == 0 and ops.len == 0 and t.len == K("q") and c.canClipBlockSS()) {
+                if (try c.tryClipBlockSSToks(data, toks, i)) |close_q| {
+                    i = close_q;
+                    a0 = close_q + 1;
+                    path_start = null;
+                    try c.checkCancel();
+                    continue;
+                }
             }
             if (c.nargs == 0 and try c.fastOp(t.len, ops)) {
                 try c.checkCancel();
@@ -12357,6 +12678,55 @@ pub const Ctx = struct {
         }
         var inst = try shading.Inst.init(c.r, sh, c.gs.ctm, region, false);
         defer inst.deinit(c.r.gpa);
+        // Camino rápido directo en paralelo para sombreados axiales/radiales sin /BBox sobre
+        // regiones grandes: evita construir Path/Edges y rasterizar el rectángulo completo.
+        if ((sh.kind == 2 or sh.kind == 3) and sh.bbox == null and region.area() >= (1 << 14) and
+            parallel.threadCount() > 1 and !c.r.no_defer and c.ko == null and c.onion == null and
+            c.gs.cvx == null and c.r.rec == null and (c.r.defer_dst == null or c.r.defer_dst.? != c.dst) and
+            c.paint_repeat == 1 and !c.r.avg_all)
+        {
+            c.flushSplats();
+            c.r.canvasReady(c.dst);
+            const cl_mask: ?*const Mask = switch (try c.clipMaskFor(region)) {
+                .none => return,
+                .full => null,
+                .mask => |m| m,
+            };
+            const sink = canvas.FillSink{
+                .dst = c.dst,
+                .paint = .{ .shader = inst.shader() },
+                .alpha = @floatCast(c.gs.ca),
+                .clip = cl_mask,
+                .clip_rect = if (c.clipRectCovers(region)) null else c.gs.clip_rect,
+                .clip_rect_center = c.gs.clip_rect_center,
+                .smask = c.smaskFor(region),
+                .blend = c.gs.blend,
+            };
+            const BH: i32 = 16;
+            const nb: usize = @intCast(@divTrunc(@as(i32, @intCast(region.h())) + BH - 1, BH));
+            const ShJob = struct {
+                region: IRect,
+                bh: i32,
+                sink: *const canvas.FillSink,
+                fn run(j: *const @This(), bi: usize) void {
+                    const ones = [_]f32{1.0} ** 512;
+                    const y0 = j.region.y0 + @as(i32, @intCast(bi)) * j.bh;
+                    const y1 = @min(j.region.y1, y0 + j.bh);
+                    var y = y0;
+                    while (y < y1) : (y += 1) {
+                        var x = j.region.x0;
+                        while (x < j.region.x1) {
+                            const n: usize = @min(ones.len, @as(usize, @intCast(j.region.x1 - x)));
+                            j.sink.span(y, x, ones[0..n]);
+                            x += @intCast(n);
+                        }
+                    }
+                }
+            };
+            const shj = ShJob{ .region = region, .bh = BH, .sink = &sink };
+            parallel.forEach(nb, &shj, ShJob.run);
+            return;
+        }
         var edges = raster.Edges{};
         defer edges.deinit(c.r.gpa);
         // contorno: el dominio (tipo 1), la BBox, o la región entera
@@ -12737,11 +13107,12 @@ pub const Ctx = struct {
         const w_out = dev.w();
         const h_out = dev.h();
         const row_tex = @max(@as(usize, 1), w_out * su * su);
-        const bh_out: i32 = @intCast(@min(h_out, @max(@as(usize, 1), (2 << 20) / row_tex)));
+        const bh_out: i32 = @intCast(@min(h_out, @max(@as(usize, 1), (5 << 20) / row_tex)));
         const bh_u: usize = @intCast(bh_out);
         const max_band_px = w_out * su * bh_u * su;
         const band_u8 = try r.gpa.alloc(u8, max_band_px * 4);
         defer r.gpa.free(band_u8);
+        @memset(band_u8, 0);
         const band_f32 = try r.gpa.alloc(f32, max_band_px * 4);
         defer r.gpa.free(band_f32);
         const out_u8 = try r.gpa.alloc(u8, w_out * bh_u * 4);
@@ -12767,6 +13138,7 @@ pub const Ctx = struct {
         const bw_tex = w_out * su;
         const inv_s2: f32 = 1.0 / @as(f32, @floatFromInt(su * su));
 
+        const can_fonly = res.get("Font") == null and res.get("Pattern") == null;
         var by = dev.y0;
         while (by < dev.y1) : (by += bh_out) {
             if (r.cancel) |cc| if (cc.load(.monotonic)) return error.Cancelled;
@@ -12778,26 +13150,28 @@ pub const Ctx = struct {
                 const ZJob = struct {
                     u: []u8,
                     f: []f32,
+                    clear_u: bool,
                     chunks: usize,
                     fn run(j: *const @This(), ci: usize) void {
-                        const n = j.u.len;
+                        const n = j.f.len;
                         const a = n * ci / j.chunks;
                         const b = n * (ci + 1) / j.chunks;
-                        @memset(j.u[a..b], 0);
+                        if (j.clear_u) @memset(j.u[a..b], 0);
                         @memset(j.f[a..b], 0);
                     }
                 };
                 const nc = parallel.threadCount();
-                const zj = ZJob{ .u = band_u8[0..ntex], .f = band_f32[0..ntex], .chunks = nc };
+                const zj = ZJob{ .u = band_u8[0..ntex], .f = band_f32[0..ntex], .clear_u = !can_fonly, .chunks = nc };
                 parallel.forEach(nc, &zj, ZJob.run);
             } else {
-                @memset(band_u8[0..ntex], 0);
+                if (!can_fonly) @memset(band_u8[0..ntex], 0);
                 @memset(band_f32[0..ntex], 0);
             }
             var band_pix = Pixmap{
                 .r = .{ .x0 = dev.x0 * S, .y0 = by * S, .x1 = dev.x1 * S, .y1 = by1 * S },
                 .data = band_u8[0..ntex],
                 .fdata = band_f32[0..ntex],
+                .fonly = can_fonly,
             };
             {
                 const sub = try r.gpa.create(Ctx);
@@ -12886,6 +13260,7 @@ pub const Ctx = struct {
             c.compositeTexture(&out_pix, Matrix{}, band_dev, c.gs.ca);
             r.point_blend = true;
             r.os = @floatFromInt(S);
+            if (band_pix.fbad) @memset(band_u8[0..ntex], 0);
         }
     }
 
@@ -12900,7 +13275,9 @@ pub const Ctx = struct {
             dev.x0 >= -(1 << 24) and dev.x1 <= (1 << 24) and dev.y0 >= -(1 << 24) and dev.y1 <= (1 << 24) and
             hasChildGroupForm(r, res))
         {
-            const want_s: i32 = if (dev.w() <= 2048 and dev.h() <= 2048 and dev.area() <= 1_150_000 and dev.area() *| 1024 <= r.point_blend_budget)
+            const want_s: i32 = if (dev.w() <= 2048 and dev.h() <= 2048 and dev.area() <= 1_150_000 and dev.area() *| 1600 <= r.point_blend_budget)
+                40
+            else if (dev.w() <= 2048 and dev.h() <= 2048 and dev.area() <= 1_150_000 and dev.area() *| 1024 <= r.point_blend_budget)
                 32
             else if (dev.area() <= 1_150_000 and dev.area() *| 256 <= r.point_blend_budget)
                 16
@@ -12910,7 +13287,7 @@ pub const Ctx = struct {
                 0;
             if (want_s > 0 and m.mul(Matrix.scaling(@floatFromInt(want_s), @floatFromInt(want_s))).isFinite()) {
                 const pb_cost = dev.area() *| @as(usize, @intCast(want_s * want_s));
-                r.point_blend_budget -|= if (want_s == 32) @max(pb_cost, 900 << 20) else pb_cost;
+                r.point_blend_budget -|= if (want_s >= 32) @max(pb_cost, 1500 << 20) else pb_cost;
                 try c.drawPointBlendGroup(m, bbox, res, content_opt.?, dev, want_s);
                 return;
             }
@@ -13816,6 +14193,7 @@ pub const Ctx = struct {
         const max_f32_bytes: usize = if (r.point_blend) (768 << 20) else (512 << 20);
         if (want_f32 and !is_ko and px_cnt <= (17 << 20) and r.group_f32_bytes +| f32_budget <= max_f32_bytes) {
             t.pix.attachFloat(r.gpa);
+            if (r.point_blend and t.pix.fdata != null and res.get("Font") == null and res.get("Pattern") == null) t.pix.fonly = true;
         }
         const f32_used = if (t.pix.fdata != null) f32_budget else 0;
         // Reservar presupuesto ANTES de ejecutar hijos anidados (evita picos multi-GB en cadenas).
@@ -14162,7 +14540,11 @@ pub const Ctx = struct {
                         if (j.c.dst.fdata) |dfd| {
                             if (!j.c.dst.fbad) {
                                 const foff = @as(usize, @intCast(y - j.c.dst.r.y0)) * j.c.dst.r.w() * 4 + off;
-                                canvas.compositePremulF(drow, dfd[foff .. foff + n * 4], pl[0][0..n], pl[1][0..n], pl[2][0..n], pl[3][0..n], cov[0..n], j.c.gs.blend);
+                                if (j.c.dst.fonly) {
+                                    canvas.compositePremulFOnly(dfd[foff .. foff + n * 4], pl[0][0..n], pl[1][0..n], pl[2][0..n], pl[3][0..n], cov[0..n], j.c.gs.blend);
+                                } else {
+                                    canvas.compositePremulF(drow, dfd[foff .. foff + n * 4], pl[0][0..n], pl[1][0..n], pl[2][0..n], pl[3][0..n], cov[0..n], j.c.gs.blend);
+                                }
                             } else {
                                 canvas.compositePremul(drow, pl[0][0..n], pl[1][0..n], pl[2][0..n], pl[3][0..n], cov[0..n], j.c.gs.blend);
                             }

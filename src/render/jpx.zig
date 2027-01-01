@@ -23,6 +23,8 @@ pub const Image = struct {
     /// del asignador que se pasó a decode
     data: []u8,
     has_alpha: bool = false,
+    /// true cuando `want_rgba` emitió directamente RGBA8 (4 bytes/píxel) para una fuente RGB de 3 canales
+    rgba: bool = false,
 };
 
 pub const Options = struct {
@@ -30,6 +32,8 @@ pub const Options = struct {
     /// Las muestras son índices de la paleta de quien llama (/Indexed en el PDF): sin escalar a
     /// 8 bits y sin aplicar la paleta del propio fichero, que ese /ColorSpace sustituye.
     raw_index: bool = false,
+    /// Si true y el flujo produce 3 canales sin alfa, emite RGBA8 directamente (alpha = 255).
+    want_rgba: bool = false,
 };
 
 pub const Error = error{ BadJpx, TooLarge, OutOfMemory };
@@ -152,27 +156,29 @@ const Compose = struct {
     w: usize,
     h: usize,
     sycc: bool,
+    emit_rgba: bool = false,
     const ROWS = 16;
 
     fn run(c: *const Compose, i: usize) void {
         const nc = c.chans.len;
+        const stride: usize = if (c.emit_rgba) 4 else nc;
         const y0 = i * ROWS;
         const y1 = @min(y0 + ROWS, c.h);
         for (y0..y1) |y| {
-            const orow = c.out[y * c.w * nc ..][0 .. c.w * nc];
+            const orow = c.out[y * c.w * stride ..][0 .. c.w * stride];
             for (c.chans, 0..) |ch, k| {
                 const pl = ch.plane;
                 const prow = pl.data[@as(usize, ch.ymap[y]) * pl.w ..][0..pl.w];
                 if (pl.w == c.w and ch.xmap[0] == 0) {
-                    for (prow, 0..) |v, x| orow[x * nc + k] = ch.lut[v];
+                    for (prow, 0..) |v, x| orow[x * stride + k] = ch.lut[v];
                 } else {
-                    for (0..c.w) |x| orow[x * nc + k] = ch.lut[prow[ch.xmap[x]]];
+                    for (0..c.w) |x| orow[x * stride + k] = ch.lut[prow[ch.xmap[x]]];
                 }
             }
             if (c.sycc) {
                 var x: usize = 0;
                 while (x < c.w) : (x += 1) {
-                    const px = orow[x * nc ..][0..3];
+                    const px = orow[x * stride ..][0..3];
                     const yy: f32 = @floatFromInt(px[0]);
                     const cb: f32 = @as(f32, @floatFromInt(px[1])) - 128.0;
                     const cr: f32 = @as(f32, @floatFromInt(px[2])) - 128.0;
@@ -180,6 +186,9 @@ const Compose = struct {
                     px[1] = clamp8(yy - 0.344136 * cb - 0.714136 * cr);
                     px[2] = clamp8(yy + 1.772 * cb);
                 }
+            }
+            if (c.emit_rgba) {
+                for (0..c.w) |x| orow[x * 4 + 3] = 255;
             }
         }
     }
@@ -327,11 +336,13 @@ pub fn decode(gpa: Allocator, data: []const u8, opts: Options) Error!Image {
         ch.ymap = ym;
     }
     const ncolor = if (alpha != null) nc - 1 else nc;
-    const out = try gpa.alloc(u8, w * h * nc);
+    const emit_rgba = opts.want_rgba and alpha == null and nc == 3;
+    const out_stride: usize = if (emit_rgba) 4 else nc;
+    const out = try gpa.alloc(u8, w * h * out_stride);
     errdefer gpa.free(out);
-    const job = Compose{ .chans = chans, .out = out, .w = w, .h = h, .sycc = j.colr_enum == @as(u32, 18) and ncolor == 3 };
+    const job = Compose{ .chans = chans, .out = out, .w = w, .h = h, .sycc = j.colr_enum == @as(u32, 18) and ncolor == 3, .emit_rgba = emit_rgba };
     parallel.forEach((h + Compose.ROWS - 1) / Compose.ROWS, &job, Compose.run);
-    return .{ .w = w, .h = h, .nc = nc, .data = out, .has_alpha = alpha != null };
+    return .{ .w = w, .h = h, .nc = nc, .data = out, .has_alpha = alpha != null, .rgba = emit_rgba };
 }
 
 test {
