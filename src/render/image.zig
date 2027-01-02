@@ -842,7 +842,7 @@ fn prefetchRun(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: IRect
                         };
                     } else Matrix{};
                     const pdata = col.r.getContent(pst);
-                    col.scan(pres, pm.mul(base), pdata, depth + 1, true);
+                    if (pdata.len <= (256 << 10)) col.scan(pres, pm.mul(base), pdata, depth + 1, true);
                 }
             }
         }
@@ -983,7 +983,7 @@ fn prefetchRun(r: *interp.Renderer, res: Dict, base_ctm: Matrix, page_box: IRect
                                         };
                                     } else Matrix{};
                                     const pdata = col.r.getContent(pst);
-                                    col.scan(pres, pm.mul(base), pdata, 1, true);
+                                    if (pdata.len <= (256 << 10)) col.scan(pres, pm.mul(base), pdata, 1, true);
                                 },
                                 else => {},
                             }

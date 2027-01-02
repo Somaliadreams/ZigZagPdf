@@ -6430,7 +6430,7 @@ pub const Ctx = struct {
         try c.preDirect();
         c.flushSplats();
         c.recBad();
-        c.dst.fbad = true;
+        c.dst.markFBad();
         r.canvasReady(c.dst);
         var bp = try r.borrowBackdropPix(dev);
         errdefer r.returnBackdropPix(&bp.pix, bp.slot);
@@ -7403,7 +7403,7 @@ pub const Ctx = struct {
         const r = c.r;
         return !c.ocHidden() and r.ss == 1 and !r.avg_all and !c.center_mode and !c.clip_center and
             !r.alpha_only and !r.shape_only and c.ko == null and c.onion == null and c.text_ko == null and
-            r.rec == null and r.defer_dst != c.dst and !c.dst.dither and c.dst.fdata == null and
+            r.rec == null and r.defer_dst != c.dst and !c.dst.dither and c.dst.fdata == null and c.dst.cmyk_data == null and
             c.gs.cvx == null and c.gs.blend == .normal and c.gs.ca >= 1.0 and c.gs.CA >= 1.0 and
             !c.hasSmask() and c.gs.clip == null and c.gs.clip_pend == null and c.gs.clip_rect == null and
             c.gs.fill.cs.* != .pattern and r.path.isEmpty() and c.pending_clip == null and r.depth < 32 and
@@ -7425,8 +7425,9 @@ pub const Ctx = struct {
         var n_clip: u32 = 0;
         var n_fill: u32 = 0;
         var path_bb = Rect.empty;
-        var clip_bb = Rect.empty;
+        var cur_clip_bb = Rect.empty;
         var has_clip_bb = false;
+        var paint_bb = Rect.empty;
         var cur_pt = [2]f64{ 0, 0 };
         var has_cur = false;
         var last_pos: usize = 0;
@@ -7462,9 +7463,9 @@ pub const Ctx = struct {
                     if (kw.len == 1) {
                         switch (kw[0]) {
                             'Q' => {
-                                if (!has_clip_bb) return null;
+                                if (paint_bb.isEmpty()) return null;
                                 if (!(n_clip >= 2 and n_fill >= 1)) return null;
-                                return .{ .body = slice[0..last_pos], .end = lex.pos, .clip_bb = clip_bb };
+                                return .{ .body = slice[0..last_pos], .end = lex.pos, .clip_bb = paint_bb };
                             },
                             'm', 'l' => {
                                 if (nnum < 2) return null;
@@ -7500,19 +7501,18 @@ pub const Ctx = struct {
                             },
                             'h' => {},
                             'W' => {
+                                if (path_bb.isEmpty()) return null;
                                 n_clip += 1;
-                                if (!path_bb.isEmpty()) {
-                                    if (!has_clip_bb) {
-                                        clip_bb = path_bb;
-                                        has_clip_bb = true;
-                                    } else {
-                                        clip_bb = .{
-                                            .x0 = @max(clip_bb.x0, path_bb.x0),
-                                            .y0 = @max(clip_bb.y0, path_bb.y0),
-                                            .x1 = @min(clip_bb.x1, path_bb.x1),
-                                            .y1 = @min(clip_bb.y1, path_bb.y1),
-                                        };
-                                    }
+                                if (!has_clip_bb) {
+                                    cur_clip_bb = path_bb;
+                                    has_clip_bb = true;
+                                } else {
+                                    cur_clip_bb = .{
+                                        .x0 = @max(cur_clip_bb.x0, path_bb.x0),
+                                        .y0 = @max(cur_clip_bb.y0, path_bb.y0),
+                                        .x1 = @min(cur_clip_bb.x1, path_bb.x1),
+                                        .y1 = @min(cur_clip_bb.y1, path_bb.y1),
+                                    };
                                 }
                             },
                             'n' => {
@@ -7520,8 +7520,12 @@ pub const Ctx = struct {
                                 has_cur = false;
                             },
                             'f', 'F' => {
-                                if (n_clip == 0) return null;
+                                if (!has_clip_bb) return null;
                                 n_fill += 1;
+                                if (!cur_clip_bb.isEmpty()) {
+                                    paint_bb.include(cur_clip_bb.x0, cur_clip_bb.y0);
+                                    paint_bb.include(cur_clip_bb.x1, cur_clip_bb.y1);
+                                }
                                 path_bb = Rect.empty;
                                 has_cur = false;
                             },
@@ -7546,23 +7550,26 @@ pub const Ctx = struct {
                             cur_pt = .{ rx, ry };
                             has_cur = true;
                         } else if (kw[0] == 'W' and kw[1] == '*') {
+                            if (path_bb.isEmpty()) return null;
                             n_clip += 1;
-                            if (!path_bb.isEmpty()) {
-                                if (!has_clip_bb) {
-                                    clip_bb = path_bb;
-                                    has_clip_bb = true;
-                                } else {
-                                    clip_bb = .{
-                                        .x0 = @max(clip_bb.x0, path_bb.x0),
-                                        .y0 = @max(clip_bb.y0, path_bb.y0),
-                                        .x1 = @min(clip_bb.x1, path_bb.x1),
-                                        .y1 = @min(clip_bb.y1, path_bb.y1),
-                                    };
-                                }
+                            if (!has_clip_bb) {
+                                cur_clip_bb = path_bb;
+                                has_clip_bb = true;
+                            } else {
+                                cur_clip_bb = .{
+                                    .x0 = @max(cur_clip_bb.x0, path_bb.x0),
+                                    .y0 = @max(cur_clip_bb.y0, path_bb.y0),
+                                    .x1 = @min(cur_clip_bb.x1, path_bb.x1),
+                                    .y1 = @min(cur_clip_bb.y1, path_bb.y1),
+                                };
                             }
                         } else if (kw[0] == 'f' and kw[1] == '*') {
-                            if (n_clip == 0) return null;
+                            if (!has_clip_bb) return null;
                             n_fill += 1;
+                            if (!cur_clip_bb.isEmpty()) {
+                                paint_bb.include(cur_clip_bb.x0, cur_clip_bb.y0);
+                                paint_bb.include(cur_clip_bb.x1, cur_clip_bb.y1);
+                            }
                             path_bb = Rect.empty;
                             has_cur = false;
                         } else if ((kw[0] == 'r' and kw[1] == 'g') or (kw[0] == 'c' and kw[1] == 's') or (kw[0] == 's' and kw[1] == 'c')) {
@@ -9571,7 +9578,7 @@ pub const Ctx = struct {
         try c.preDirect();
         c.flushSplats();
         c.recBad();
-        c.dst.fbad = true;
+        c.dst.markFBad();
         r.canvasReady(c.dst);
 
         const Helper = struct {
@@ -10243,7 +10250,7 @@ pub const Ctx = struct {
             try sub.onionEnd();
         }
         try c.preDirect();
-        if (c.dst.fdata != null) c.dst.fbad = true;
+        if (c.dst.fdata != null) c.dst.markFBad();
         const clip = if (c.gs.clip) |k| k.mask else null;
         const box = c.gs.clip_box.intersect(c.dst.r);
         const tw = R0.w();
@@ -14050,7 +14057,7 @@ pub const Ctx = struct {
         {
             try c.preDirect();
             c.recBad();
-            c.dst.fbad = true;
+            c.dst.markFBad();
             const sub = try r.gpa.create(Ctx);
             defer r.gpa.destroy(sub);
             sub.* = Ctx.init(r, c.dst, res, m);
@@ -14077,7 +14084,7 @@ pub const Ctx = struct {
         // se lee el lienzo: nada puede quedar aplazado
         try c.preDirect();
         c.recBad();
-        c.dst.fbad = true;
+        c.dst.markFBad();
         const x0: usize = @intCast((dev.x0 - c.dst.r.x0) * 4);
         const wb = dev.w() * 4;
         var bp = try r.borrowBackdropPix(dev);

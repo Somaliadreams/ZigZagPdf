@@ -47,6 +47,20 @@ pub const Pixmap = struct {
         p.fdata = fb;
         p.fdata_owned = true;
     }
+    /// Marca `fdata` como desincronizado. Si `fonly` estaba activo (no se escribió `data`),
+    /// vuelca primero `fdata` a `data` para no perder los pintados previos.
+    pub fn markFBad(p: *Pixmap) void {
+        if (p.fonly and !p.fbad) {
+            if (p.fdata) |fd| {
+                const n = @min(p.data.len, fd.len);
+                for (fd[0..n], p.data[0..n]) |v, *o| {
+                    o.* = @intFromFloat(@max(@as(f32, 0), @min(v + 0.5, @as(f32, 255))));
+                }
+            }
+            p.fonly = false;
+        }
+        p.fbad = true;
+    }
     pub fn attachFloatUndef(p: *Pixmap, gpa: std.mem.Allocator) void {
         if (p.fdata != null) return;
         const fb = gpa.alloc(f32, p.r.area() * 4) catch return;

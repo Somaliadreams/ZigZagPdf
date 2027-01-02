@@ -1255,9 +1255,9 @@ pub fn decode(a: Allocator, data: []const u8, reduce_req: u8) Error!Planes {
                 const rc = tileRect(s, ti);
                 const tw: u64 = if (rc[2] > rc[0]) @intCast(@max(0, ceilShr(rc[2], rs) - ceilShr(rc[0], rs))) else 0;
                 const th: u64 = if (rc[3] > rc[1]) @intCast(@max(0, ceilShr(rc[3], rs) - ceilShr(rc[1], rs))) else 0;
-                const tile_coefs = tw * th * s.nc;
-                if (n_batch > 0 and est_coefs + tile_coefs > BATCH_COEFS) break;
-                est_coefs += tile_coefs;
+                const tile_coefs = tw *| th *| s.nc;
+                if (n_batch > 0 and est_coefs +| tile_coefs > BATCH_COEFS) break;
+                est_coefs +|= tile_coefs;
                 batch_tis[n_batch] = ti;
                 n_batch += 1;
             }

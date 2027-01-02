@@ -1901,6 +1901,7 @@ const Stroker = struct {
         // En trazos largos con idas y vueltas o subtrayectos repetidos, deduplicar tramos y uniones
         // idénticas evita multiplicar aristas y deriva numérica sin alterar la unión geométrica del trazo.
         const dedup = s.dedup_path or nseg >= 256;
+        var any_seg_drawn = false;
         var k: usize = 0;
         while (k < nseg) : (k += 1) {
             const a = pts[k];
@@ -1921,6 +1922,7 @@ const Stroker = struct {
                     continue;
                 }
             }
+            any_seg_drawn = true;
             try s.segQuad(a2, b2, a, b);
         }
         if (s.thin) return;
@@ -1943,7 +1945,7 @@ const Stroker = struct {
             }
             try s.join(prev, p, next);
         }
-        if (!closed and s.style.cap == .round) {
+        if (!closed and s.style.cap == .round and (!dedup or any_seg_drawn)) {
             try s.circle(pts[0]);
             try s.circle(pts[n - 1]);
         }
