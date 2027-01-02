@@ -3545,8 +3545,9 @@ fn openSource(c: *interp.Ctx, d: Dict, s: *const Stream, info: *Info, reduce_hin
                     if (cn > 4) cn = 3;
                     info.nc = cn;
                     info.key = null;
-                    info.cs.?.defaultDecode(8, &info.decode);
-                } else if (indexed) info.cs.?.defaultDecode(8, &info.decode);
+                }
+                // ISO 32000-1 §7.4.9: en JPXDecode, /Decode se ignora salvo si la imagen es máscara.
+                info.cs.?.defaultDecode(8, &info.decode);
             } else {
                 info.nc = 1;
                 // (una máscara no tiene espacio de color: se queda con su /Decode)
@@ -5038,7 +5039,7 @@ const CalTab = struct {
     fn create(gpa: Allocator, k: *const color.CalRGB) !*CalTab {
         const t = try gpa.create(CalTab);
         for (0..3) |i| for (&t.col[i], 0..) |*o, v| {
-            const p = std.math.pow(f64, @as(f64, @floatFromInt(v)) / 255, k.g[i]) * (N - 1);
+            const p = k.linearize(i, @as(f64, @floatFromInt(v)) / 255.0) * (N - 1);
             o.* = .{ @floatCast(k.m[i] * p), @floatCast(k.m[3 + i] * p), @floatCast(k.m[6 + i] * p), 0 };
         };
         t.enc = srgbEnc();

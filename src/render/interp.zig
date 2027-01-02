@@ -1757,6 +1757,8 @@ pub const Renderer = struct {
     splat_sub_npal: u16 = 0,
     splat_bg_sub: ?[]u8 = null,
     splat_bg_touched: ?[]u8 = null,
+    /// profundidad de recursión real en la pila C de `drawForm` (independiente del trampolín iterativo)
+    call_depth: u32 = 0,
     /// si se pone a true (desde otro hilo), el dibujo en curso acaba pronto con error.Cancelled
     cancel: ?*const std.atomic.Value(bool) = null,
     ops_count: u32 = 0,
@@ -4191,23 +4193,24 @@ pub const Renderer = struct {
     /// false: no cabe (sin memoria); entonces hay que dibujarlo directamente.
     pub fn queueSplat(r: *Renderer, x: i32, y: i32, a: [4]f32, rgb: [3]f32) bool {
         const dst = r.splat_dst orelse return false;
-        const items = r.sq.cols.items;
-        if (items.len == 0 or !std.mem.eql(f32, &items[items.len - 1], &rgb)) {
-            r.sq.cols.append(r.gpa, rgb) catch return false;
-        }
-        const col: u32 = @intCast(r.sq.cols.items.len - 1);
         // filas dentro del lienzo y con tinta (fuera de la zona las alfas ya son 0)
         const top_ok = y >= dst.r.y0 and y < dst.r.y1 and (a[0] > 0 or a[1] > 0);
         const bot_ok = y + 1 >= dst.r.y0 and y + 1 < dst.r.y1 and (a[2] > 0 or a[3] > 0);
         if (!top_ok and !bot_ok) return true;
-        var e = Splat{ .x = x, .y = y, .a = a, .col = col };
+        var e = Splat{ .x = x, .y = y, .a = a, .col = 0 };
         if (!top_ok) e.a = .{ 0, 0, a[2], a[3] };
         if (!bot_ok) e.a = .{ a[0], a[1], 0, 0 };
         // Tinta muy tenue (< 0,04, p. ej. texto diminuto acumulado): activar acumulador de 16 bits
-        // para que alfas sub-1/510 no se pierdan al redondear a u8.
-        if ((e.a[0] > 0 and e.a[0] < 0.04) or (e.a[1] > 0 and e.a[1] < 0.04) or (e.a[2] > 0 and e.a[2] < 0.04) or (e.a[3] > 0 and e.a[3] < 0.04)) {
-            r.splat_use_hi = true;
+        // para que alfas sub-1/510 no se pierdan al redondear a u8. Si había rellenos pequeños
+        // en la cola (`sq.fills`), vaciarlos antes para que `endSplatHi` no los sobrescriba.
+        const need_hi = (e.a[0] > 0 and e.a[0] < 0.04) or (e.a[1] > 0 and e.a[1] < 0.04) or (e.a[2] > 0 and e.a[2] < 0.04) or (e.a[3] > 0 and e.a[3] < 0.04);
+        if (need_hi and r.sq.fills.items.len > 0) r.flushSplats();
+        const items = r.sq.cols.items;
+        if (items.len == 0 or !std.mem.eql(f32, &items[items.len - 1], &rgb)) {
+            r.sq.cols.append(r.gpa, rgb) catch return false;
         }
+        e.col = @intCast(r.sq.cols.items.len - 1);
+        if (need_hi) r.splat_use_hi = true;
         r.sq.q.append(r.gpa, e) catch return false;
         r.splat_n += 1;
         if (r.splat_n >= SPLAT_MAX) r.kickSplats();
@@ -4242,7 +4245,7 @@ pub const Renderer = struct {
         const dst = r.splat_dst orelse return;
         r.waitSplatBg();
         r.canvasReady(dst);
-        if (r.splat_use_hi) r.beginSplatHi(dst);
+        if (r.splat_use_hi and r.sq.fills.items.len == 0) r.beginSplatHi(dst);
         r.prepareSplatSub(dst, &r.sq);
         if (parallel.threadCount() <= 2) {
             if (r.splat_n == 0) return;
@@ -4575,7 +4578,7 @@ pub const Renderer = struct {
                     }
                     if (prof_on) _ = qstat[5].fetchAdd(@intCast(tnow() - tw), .monotonic);
                 } else {
-                    if (r.splat_use_hi) r.beginSplatHi(dst);
+                    if (r.splat_use_hi and r.sq.fills.items.len == 0) r.beginSplatHi(dst);
                     r.prepareSplatSub(dst, &r.sq);
                     const tw = tnow();
                     compositeBuf(dst, &r.sq, if (r.splat_hi_on) r.splat_hi else null, if (r.splat_sub_on) r.splat_sub else null, if (r.splat_sub_on) r.splat_sub_touched else null, &r.splat_sub_pal);
@@ -5647,6 +5650,31 @@ pub const Renderer = struct {
             if (isPlainFlate(doc, s.dict)) {
                 const z = s.raw[inflate.skipZlibHeader(s.raw)..];
                 try pieces.append(gpa, .{ .flate = z });
+            } else if (flateChainDepth(doc, s.dict) >= 2) {
+                const depth = flateChainDepth(doc, s.dict);
+                var cur_data: []const u8 = s.raw;
+                var prev_owned: ?[]u8 = null;
+                var ok_chain = true;
+                var layer: usize = 0;
+                while (layer + 1 < depth) : (layer += 1) {
+                    const next_d = filters.flate(gpa, cur_data, 0, 32 << 20) catch {
+                        ok_chain = false;
+                        break;
+                    };
+                    if (prev_owned) |po| gpa.free(po);
+                    prev_owned = next_d;
+                    cur_data = next_d;
+                }
+                if (!ok_chain) {
+                    if (prev_owned) |po| gpa.free(po);
+                    continue;
+                }
+                if (prev_owned) |po| {
+                    errdefer gpa.free(po);
+                    try owned.append(gpa, po);
+                    const z = po[inflate.skipZlibHeader(po)..];
+                    try pieces.append(gpa, .{ .flate = z });
+                }
             } else if (isAscii85Flate(doc, s.dict)) {
                 if (par_a85) |pa| {
                     if (pa[idx]) |dec| {
@@ -5750,8 +5778,29 @@ pub const Renderer = struct {
         };
     }
 
+    fn flateChainDepth(doc: *Doc, d: Dict) usize {
+        const fo = doc.resolve(d.get("Filter") orelse d.get("F") orelse return 0);
+        const a = fo.getArray() orelse return 0;
+        if (a.len < 2 or a.len > 4) return 0;
+        for (a) |it| {
+            const nm = doc.resolve(it).getName() orelse return 0;
+            if (!std.mem.eql(u8, nm, "FlateDecode") and !std.mem.eql(u8, nm, "Fl")) return 0;
+        }
+        const pa = doc.resolve(d.get("DecodeParms") orelse d.get("DP") orelse return a.len);
+        if (pa.getArray()) |pp| {
+            for (pp) |pi| {
+                if (doc.resolve(pi).getDict()) |pd| {
+                    if (doc.getInt(pd, "Predictor", 1) > 1) return 0;
+                }
+            }
+        } else if (pa.getDict()) |pd| {
+            if (doc.getInt(pd, "Predictor", 1) > 1) return 0;
+        }
+        return a.len;
+    }
+
     fn isStreamableFilter(doc: *Doc, s: *const Stream) bool {
-        return doc.crypt == null and (isPlainFlate(doc, s.dict) or isAscii85Flate(doc, s.dict) or isAsciiHexFlate(doc, s.dict));
+        return doc.crypt == null and (isPlainFlate(doc, s.dict) or flateChainDepth(doc, s.dict) >= 2 or isAscii85Flate(doc, s.dict) or isAsciiHexFlate(doc, s.dict));
     }
 
     fn isStreamable(doc: *Doc, s: *const Stream) bool {
@@ -6257,6 +6306,8 @@ pub const Ctx = struct {
     in_text: bool = false,
     /// fuerza rasterización `.solape` en trazos finos repasados sobre sí mismos
     force_solape: bool = false,
+    /// color CMYK de origen para `FillSink` dentro de un grupo aislado `/CS /DeviceCMYK`
+    cmyk_fill: ?[4]f32 = null,
     /// grupo de knockout implícito de objeto de texto (/TK true con transparencia o mezcla, §9.3.8)
     text_ko: ?TextKo = null,
     /// knockout completo de objeto de texto (/TK true con cambios de opacidad/mezcla dentro de BT..ET)
@@ -9214,7 +9265,7 @@ pub const Ctx = struct {
         const r = c.r;
         const path = &r.path;
         const nv = path.verbs.items.len;
-        if (nv == 0 or nv > 256 or r.ss != 1 or c.gs.cvx != null or c.center_mode or r.avg_all) return false;
+        if (nv == 0 or nv > 256 or r.ss != 1 or c.gs.cvx != null or c.center_mode or r.avg_all or c.dst.cmyk_data != null) return false;
         if (c.gs.fill.cs.* == .pattern or !(c.gs.ca > 0)) return false;
         if (r.splat_dst != c.dst or c.gs.clip != null or c.gs.clip_pend != null or c.hasSmask() or
             c.gs.blend != .normal or r.rec != null or r.defer_dst == c.dst) return false;
@@ -9339,7 +9390,7 @@ pub const Ctx = struct {
         const r = c.r;
         const path = &r.path;
         const pts = path.pts.items;
-        if (pts.len < 3 or pts.len > 64 or r.ss != 1 or c.gs.cvx != null or c.center_mode) return false;
+        if (pts.len < 3 or pts.len > 64 or r.ss != 1 or c.gs.cvx != null or c.center_mode or c.dst.cmyk_data != null) return false;
         if (c.gs.fill.cs.* == .pattern) return false;
         const t = switch (tinyPoly(path, c.gs.ctm)) {
             .no => return false,
@@ -9430,6 +9481,9 @@ pub const Ctx = struct {
         var holder = PaintHolder{};
         defer holder.deinit(c.r.gpa);
         const p = c.resolvePaint(ps, &holder) orelse return;
+        const old_cmyk = c.cmyk_fill;
+        c.cmyk_fill = if (c.dst.cmyk_data != null and p == .solid) ps.cs.toCMYK(ps.c[0..]) else null;
+        defer c.cmyk_fill = old_cmyk;
         try c.fillWith(edges, rule, p, eff_alpha);
     }
 
@@ -11232,7 +11286,7 @@ pub const Ctx = struct {
     fn fillSolidRect(c: *Ctx, ur: Rect, alpha: f64) !bool {
         const r = c.r;
         if (c.gs.fill.cs.* == .pattern or c.gs.blend != .normal or c.hasSmask() or c.gs.cvx != null) return false;
-        if (r.ss != 1 or c.center_mode or r.rec != null or r.avg_all or c.dst.fdata != null or c.dst.dither) return false;
+        if (r.ss != 1 or c.center_mode or r.rec != null or r.avg_all or c.dst.fdata != null or c.dst.cmyk_data != null or c.dst.dither) return false;
         if (if (r.defer_dst) |dd| dd == c.dst else false) return false;
         const m = c.gs.ctm;
         if (!((m.b == 0 and m.c == 0) or (m.a == 0 and m.d == 0))) return false;
@@ -11434,8 +11488,8 @@ pub const Ctx = struct {
         const jy1: i64 = if (tl.ystep > 0) 0 else (span_y - 1);
         const n_ex = @as(u128, @intCast(@max(0, ix1 - ix0 + 1))) * @as(u128, @intCast(@max(0, jy1 - jy0 + 1)));
         if (n_ex > 16 and std.math.isFinite(cell_wf) and std.math.isFinite(cell_hf) and
-            cell_wf >= 1 and cell_hf >= 1 and cell_wf <= 2048 and cell_hf <= 2048 and
-            cell_wf * cell_hf <= @as(f64, 1 << 20) and !resMayHaveBlend(r, tl.res))
+            cell_wf >= 1 and cell_hf >= 1 and cell_wf <= 4096 and cell_hf <= 4096 and
+            cell_wf * cell_hf <= @as(f64, 16 << 20) and !resMayHaveBlend(r, tl.res))
         {
             const cw: i32 = @intFromFloat(cell_wf);
             const ch: i32 = @intFromFloat(cell_hf);
@@ -11684,6 +11738,7 @@ pub const Ctx = struct {
             .clip_rect_center = c.gs.clip_rect_center,
             .smask = c.smaskFor(sm_need),
             .blend = c.gs.blend,
+            .cmyk_src = c.cmyk_fill,
         };
         const t0 = tnow();
         if (c.paint_repeat > 1 and p == .solid and c.gs.blend == .normal and !c.hasSmask()) {
@@ -12805,6 +12860,11 @@ pub const Ctx = struct {
 
     fn drawForm(c: *Ctx, s_in: *const Stream) !void {
         const r = c.r;
+        // Tope de recursión real en pila C (5000 grupos aislados anidados no trampolinables
+        // desbordarían la pila de 8 MiB con ASan; los Forms trampolinables siguen en el bucle).
+        if (r.call_depth >= 64) return;
+        r.call_depth += 1;
+        defer r.call_depth -= 1;
         var s = s_in;
         var cur_ctm = c.gs.ctm;
         var cur_res = c.res;
@@ -12820,7 +12880,7 @@ pub const Ctx = struct {
         const no_partial_clip = c.gs.clip == null and c.gs.clip_pend == null and c.gs.cvx == null and
             (c.gs.clip_rect == null or c.clipRectCovers(c.gs.clip_box.intersect(c.dst.r)));
         const can_elide_base = c.gs.ca >= 1.0 and c.gs.blend == .normal and !c.hasSmask() and c.ko == null and
-            no_partial_clip and !r.alpha_only and !r.shape_only and c.dst.fdata == null and
+            no_partial_clip and !r.alpha_only and !r.shape_only and c.dst.fdata == null and c.dst.cmyk_data == null and
             r.rec == null and r.defer_dst == null and r.ss == 1;
 
         while (true) {
@@ -13268,7 +13328,11 @@ pub const Ctx = struct {
         const r = c.r;
         const dev = IRect.fromRect(m.transformRect(bbox)).intersect(c.gs.clip_box).intersect(c.dst.r);
         if (dev.isEmpty()) return;
-        const is_blend_nest = isolated and content_opt != null and content_opt.?.len <= 16384 and hasTwoDo(content_opt.?) and needsBackdrop(r, s, res, 0);
+        const has_iso_blend_pre = if (isolated) (if (content_opt == null) resMayHaveBlend(r, res) else needsBackdrop(r, s, res, 0)) else false;
+        const is_cmyk_iso = isolated and has_iso_blend_pre and !knockout.isKnockout(r.doc, s.dict) and
+            (if (r.doc.getDictKey(s.dict, "Group").getDict()) |gd| isCmykGroupCS(r.doc, gd, res) else false) and
+            !r.alpha_only and !r.shape_only and dev.area() <= (2 << 20);
+        const is_blend_nest = isolated and !is_cmyk_iso and content_opt != null and content_opt.?.len <= 16384 and hasTwoDo(content_opt.?) and needsBackdrop(r, s, res, 0);
         if (is_blend_nest and !r.point_blend and r.group_cache and r.os == 1.0 and r.ss == 1 and
             !r.alpha_only and !r.shape_only and c.ko == null and !knockout.isKnockout(r.doc, s.dict) and
             dev.area() <= (2 << 20) and dev.w() <= 4096 and dev.h() <= 4096 and
@@ -13296,7 +13360,7 @@ pub const Ctx = struct {
         // escala se dibuja una vez en una textura alineada con sus ejes y se reutiliza. La
         // textura va sobremuestreada (TEX_OS_Q) para que el remuestreo no emborrone: cada
         // nivel de grupos anidados lo vuelve a remuestrear.
-        if (r.group_cache and s.ref.num != 0 and content_opt != null) {
+        if (!is_cmyk_iso and r.group_cache and s.ref.num != 0 and content_opt != null) {
             const content = content_opt.?;
             const sc = m.maxScale();
             if (sc > 0 and std.math.isFinite(sc)) {
@@ -13532,7 +13596,7 @@ pub const Ctx = struct {
         // Grupos aislados anidados con mezclas internas: acumular también en f32 para no arrastrar
         // redondeos de 8 bits al componer árboles recursivos (p. ej. fractales). Grupos aislados de
         // primer nivel se quedan en u8 para habilitar el camino SIMD 1:1 en `compositeTextureOpt`.
-        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and (r.point_blend or (has_iso_blend and (is_blend_nest or r.os > 1.0))) and dev.area() <= (2 << 20))
+        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and !is_cmyk_iso and (r.point_blend or (has_iso_blend and (is_blend_nest or r.os > 1.0))) and dev.area() <= (2 << 20))
             r.gpa.alloc(f32, dev.area() * 4) catch null
         else
             null;
@@ -13546,9 +13610,21 @@ pub const Ctx = struct {
             gp.pix.fdata = fb;
             gp.pix.fbad = false;
         }
+        const gp_cmyk: ?[]f32 = if (is_cmyk_iso)
+            r.gpa.alloc(f32, dev.area() * 5) catch null
+        else
+            null;
+        defer if (gp_cmyk) |cb| {
+            gp.pix.cmyk_data = null;
+            r.gpa.free(cb);
+        };
+        if (gp_cmyk) |cb| {
+            @memset(cb, 0);
+            gp.pix.cmyk_data = cb;
+        }
         {
             const prev_splat = r.splat_dst;
-            const use_splat = !is_ko and gp.pix.fdata == null and (content_opt == null or content_opt.?.len >= (32 << 10));
+            const use_splat = !is_ko and gp.pix.fdata == null and gp.pix.cmyk_data == null and (content_opt == null or content_opt.?.len >= (32 << 10));
             if (use_splat) r.setSplatDst(&gp.pix);
             defer if (use_splat) r.setSplatDst(prev_splat);
             var ko = knockout.Ko{};
@@ -13573,6 +13649,24 @@ pub const Ctx = struct {
             }
             try sub.onionEnd();
         }
+        if (gp_cmyk) |cb| {
+            const npix = dev.area();
+            for (0..npix) |pi| {
+                const a = std.math.clamp(cb[pi * 5 + 4], @as(f32, 0), @as(f32, 1));
+                const dpx = gp.pix.data[pi * 4 ..][0..4];
+                if (!(a > 0)) {
+                    dpx.* = .{ 0, 0, 0, 0 };
+                    continue;
+                }
+                const rgb = color.cmykToRGB(cb[pi * 5], cb[pi * 5 + 1], cb[pi * 5 + 2], cb[pi * 5 + 3]);
+                dpx[0] = to8(rgb[0] * a);
+                dpx[1] = to8(rgb[1] * a);
+                dpx[2] = to8(rgb[2] * a);
+                dpx[3] = to8(a);
+            }
+            if (gp.pix.dirty) |drt| @memset(drt, 1);
+            gp.pix.cmyk_data = null;
+        }
         const tct = tnow();
         defer profAdd(9, tnow() - tct);
         c.compositeTexture(&gp.pix, Matrix{}, dev, c.gs.ca);
@@ -13582,6 +13676,30 @@ pub const Ctx = struct {
 
     fn isolatedGroup(doc: *Doc, g: Dict) bool {
         return doc.getDictKey(g, "I").getBool() orelse false;
+    }
+
+    fn isCmykGroupCS(doc: *Doc, g: Dict, res: Dict) bool {
+        const cso = doc.getDictKey(g, "CS");
+        if (cso == .null) return false;
+        if (cso.getName()) |nm| {
+            if (std.mem.eql(u8, nm, "DeviceCMYK")) return true;
+            if (doc.getDictKey(res, "ColorSpace").getDict()) |rcs| {
+                const resolved = doc.getDictKey(rcs, nm);
+                if (resolved.getName()) |rn| return std.mem.eql(u8, rn, "DeviceCMYK");
+                if (resolved.getArray()) |a| {
+                    if (a.len >= 2 and std.mem.eql(u8, doc.resolve(a[0]).getName() orelse "", "ICCBased")) {
+                        if (doc.resolve(a[1]).getDict()) |id| return doc.getInt(id, "N", 3) == 4;
+                    }
+                }
+            }
+            return false;
+        }
+        if (cso.getArray()) |a| {
+            if (a.len >= 2 and std.mem.eql(u8, doc.resolve(a[0]).getName() orelse "", "ICCBased")) {
+                if (doc.resolve(a[1]).getDict()) |id| return doc.getInt(id, "N", 3) == 4;
+            }
+        }
+        return false;
     }
 
     /// ¿El estado gráfico `gd` pone un modo de mezcla distinto de Normal?

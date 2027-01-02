@@ -202,7 +202,9 @@ pub fn inlineImage(c: *Ctx, data: []const u8, lex: *syn.Lexer) !void {
 
 /// Un glifo Type 3 individual dentro de un grupo de knockout (p. ej. /K true o /TK true).
 pub fn type3Glyph(c: *Ctx, f: *text.Font, code: u32, trm: geom.Matrix) anyerror!void {
-    return element(c, .{ .t3 = .{ .f = f, .code = code, .trm = trm } }, c.gs.ca, true, box(c));
+    // ISO 32000-1 §9.6.5: el CharProc hereda el estado gráfico (incluida su opacidad) y puede
+    // cambiarlo con `gs` (p. ej. `/ca 1` dentro de un `/ca .5` exterior).
+    return element(c, .{ .t3 = .{ .f = f, .code = code, .trm = trm } }, 1.0, true, box(c));
 }
 
 fn textOp(c: *Ctx, k: u32) !void {
@@ -321,8 +323,10 @@ fn elementEx(c: *Ctx, w: What, alpha: f64, inner: bool, non_iso_group: bool, reg
         ko.shape.?.dirty = ko.shape_dirty;
     }
     const old = .{ .ca = gs.ca, .CA = gs.CA, .smask = gs.smask, .pend = gs.smask_pend };
-    gs.ca = 1;
-    gs.CA = 1;
+    if (w != .t3 or !gs.ais) {
+        gs.ca = 1;
+        gs.CA = 1;
+    }
     gs.smask = null;
     gs.smask_pend = null;
     if (inner) {
@@ -362,6 +366,10 @@ fn elementEx(c: *Ctx, w: What, alpha: f64, inner: bool, non_iso_group: bool, reg
         c.gs.blend = blend;
     }
     c.dst = &ko.elem.?;
+    if (w == .t3) {
+        gs.ca = old.ca;
+        gs.CA = old.CA;
+    }
     const res = exec(c, w);
     c.gs.blend = .normal;
     c.dst = dst;

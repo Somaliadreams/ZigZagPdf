@@ -805,6 +805,12 @@ pub const Doc = struct {
             return obj;
         }
         var start = ps.lex.pos;
+        // Tolerar espacios/tabulaciones horizontales entre `stream` y el salto de línea (escritores permisivos).
+        {
+            var p = start;
+            while (p < d.len and (d[p] == ' ' or d[p] == '\t')) p += 1;
+            if (p < d.len and (d[p] == '\r' or d[p] == '\n')) start = p;
+        }
         if (start < d.len and d[start] == '\r') start += 1;
         if (start < d.len and d[start] == '\n') start += 1;
         var len: ?usize = null;

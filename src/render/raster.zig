@@ -1677,6 +1677,10 @@ const Stroker = struct {
     /// presupuesto global de guiones en todo el path (evita N subpaths × 2M guiones)
     dash_left: usize = 2_000_000,
     dash_budget: ?*std.atomic.Value(usize) = null,
+    /// deduplicación global de tramos/uniones en trazos grandes con subtrayectos repetidos
+    dedup_path: bool = false,
+    seen_seg: std.AutoHashMapUnmanaged([4]u64, void) = .empty,
+    seen_join: std.AutoHashMapUnmanaged([6]u64, void) = .empty,
 
     fn takeDashBudget(s: *Stroker) bool {
         if (s.dash_left > 0) return true;
@@ -1702,6 +1706,9 @@ const Stroker = struct {
         defer s.poly.deinit(s.gpa);
         defer s.buf.deinit(s.gpa);
         defer s.cur.deinit(s.gpa);
+        defer s.seen_seg.deinit(s.gpa);
+        defer s.seen_join.deinit(s.gpa);
+        s.dedup_path = (v1 - v0) >= 512;
         s.sign = if (s.m.det() < 0) -1 else 1;
         var pts: std.ArrayList([2]f64) = .empty;
         defer pts.deinit(s.gpa);
@@ -1891,13 +1898,9 @@ const Stroker = struct {
         }
         // (una línea cerrada de dos puntos vuelve por donde fue: un solo rectángulo, y en las puntas, uniones)
         const nseg = if (closed and n > 2) n else n - 1;
-        // En trazos largos con idas y vueltas repetidas, deduplicar tramos y uniones idénticas
-        // evita multiplicar aristas y deriva numérica sin alterar la unión geométrica del trazo.
-        const dedup = nseg >= 256;
-        var seen_seg: std.AutoHashMapUnmanaged([4]u64, void) = .empty;
-        defer seen_seg.deinit(s.gpa);
-        var seen_join: std.AutoHashMapUnmanaged([6]u64, void) = .empty;
-        defer seen_join.deinit(s.gpa);
+        // En trazos largos con idas y vueltas o subtrayectos repetidos, deduplicar tramos y uniones
+        // idénticas evita multiplicar aristas y deriva numérica sin alterar la unión geométrica del trazo.
+        const dedup = s.dedup_path or nseg >= 256;
         var k: usize = 0;
         while (k < nseg) : (k += 1) {
             const a = pts[k];
@@ -1911,10 +1914,10 @@ const Stroker = struct {
             }
             if (dedup) {
                 const kseg = segKey(a2, b2);
-                if (seen_seg.count() < 65536) {
-                    const gop = seen_seg.getOrPut(s.gpa, kseg) catch null;
+                if (s.seen_seg.count() < 65536) {
+                    const gop = s.seen_seg.getOrPut(s.gpa, kseg) catch null;
                     if (gop != null and gop.?.found_existing) continue;
-                } else if (seen_seg.contains(kseg)) {
+                } else if (s.seen_seg.contains(kseg)) {
                     continue;
                 }
             }
@@ -1931,10 +1934,10 @@ const Stroker = struct {
             const next = pts[(j + 1) % n];
             if (dedup) {
                 const kjoin = joinKey(prev, p, next);
-                if (seen_join.count() < 65536) {
-                    const gop = seen_join.getOrPut(s.gpa, kjoin) catch null;
+                if (s.seen_join.count() < 65536) {
+                    const gop = s.seen_join.getOrPut(s.gpa, kjoin) catch null;
                     if (gop != null and gop.?.found_existing) continue;
-                } else if (seen_join.contains(kjoin)) {
+                } else if (s.seen_join.contains(kjoin)) {
                     continue;
                 }
             }

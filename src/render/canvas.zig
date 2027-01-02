@@ -18,6 +18,9 @@ pub const Pixmap = struct {
     fbad: bool = false,
     /// `true` cuando el consumidor solo lee `fdata` mientras `!fbad` (omite escribir `data` en `compositePremulFOnly`).
     fonly: bool = false,
+    /// Grupo aislado en espacio sustractivo `/CS /DeviceCMYK` (ISO 32000-1 §11.3.5.1): 5 floats/px
+    /// `(C, M, Y, K, alpha)` no premultiplicados, convertidos a `data` al terminar el grupo.
+    cmyk_data: ?[]f32 = null,
     /// Lienzo de muestras 4x4 por píxel (mosaicos por muestras): los rellenos lisos cuantizan
     /// cada muestra con un umbral ordenado según su sitio dentro del píxel, y no redondeando; así
     /// la media de las 16 no arrastra el redondeo de cada una.
@@ -191,6 +194,13 @@ pub const Blend = enum(u8) {
     saturation,
     color,
     luminosity,
+
+    pub fn separable(m: Blend) bool {
+        return switch (m) {
+            .hue, .saturation, .color, .luminosity => false,
+            else => true,
+        };
+    }
 
     pub fn fromName(n: []const u8) Blend {
         return known(n) orelse .normal;
@@ -570,6 +580,41 @@ inline fn sepBlend8(comptime m: Blend, cb: V8, cs: V8) V8 {
     };
 }
 
+/// Composición en espacio sustractivo CMYK (ISO 32000-1 §11.3.5.1): los modos separables se
+/// evalúan sobre los complementos `(1 - c)` de cada tinta, devolviendo `1 - B(1 - cb, 1 - cs)`.
+pub fn compositeSolidCmyk(dst: []f32, src: [4]f32, cov: []const f32, mode: Blend) void {
+    switch (mode) {
+        inline else => |m| compositeSolidCmykT(m, dst, src, cov),
+    }
+}
+
+fn compositeSolidCmykT(comptime m: Blend, dst: []f32, src: [4]f32, cov: []const f32) void {
+    for (cov, 0..) |as_raw, k| {
+        const as = std.math.clamp(as_raw, @as(f32, 0), @as(f32, 1));
+        if (!(as > 0)) continue;
+        const p = dst[k * 5 ..][0..5];
+        const ab = p[4];
+        const ar = ab + as - ab * as;
+        if (!(ar > 0)) continue;
+        const inv_ar = 1.0 / ar;
+        const w_b = (1.0 - as) * ab;
+        const w_s = (1.0 - ab) * as;
+        const w_m = ab * as;
+        inline for (0..4) |ch| {
+            const cb = p[ch];
+            const cs = src[ch];
+            const b = if (m == .normal)
+                cs
+            else if (comptime m.separable())
+                1.0 - sepBlend(m, 1.0 - cb, 1.0 - cs)
+            else
+                cs;
+            p[ch] = std.math.clamp((w_b * cb + w_s * cs + w_m * b) * inv_ar, @as(f32, 0), @as(f32, 1));
+        }
+        p[4] = std.math.clamp(ar, @as(f32, 0), @as(f32, 1));
+    }
+}
+
 /// Compone una fila premultiplicada en coma flotante (0..255 en `dst_f`) y actualiza también `dst_u8`.
 pub fn compositePremulF(dst_u8: []u8, dst_f: []f32, sr: []const f32, sg: []const f32, sb: []const f32, sa: []const f32, cov: []const f32, mode: Blend) void {
     switch (mode) {
@@ -869,6 +914,8 @@ pub const FillSink = struct {
     clip_rect_center: bool = false,
     smask: ?*const Mask = null,
     blend: Blend = .normal,
+    /// Color CMYK de origen para grupos aislados `/CS /DeviceCMYK` (cuando `dst.cmyk_data != null`).
+    cmyk_src: ?[4]f32 = null,
     /// colores ya umbralizados de `paint.solid` por posición (y & 3, x & 3) en un lienzo de
     /// muestras (dither); si no está, se calculan en cada tramo
     dith: ?*const [4][4]u32 = null,
@@ -888,7 +935,7 @@ pub const FillSink = struct {
 
     /// Tramo de cobertura 1. Devuelve false si no hay camino rápido (usar span).
     pub fn canFull(self: *const FillSink) bool {
-        return self.paint == .solid and self.alpha >= 1 and self.clip == null and self.smask == null and self.blend == .normal and self.dst.fdata == null and (self.clip_rect == null or !self.dst.dither);
+        return self.paint == .solid and self.alpha >= 1 and self.clip == null and self.smask == null and self.blend == .normal and self.dst.fdata == null and self.dst.cmyk_data == null and (self.clip_rect == null or !self.dst.dither);
     }
     pub fn spanFull(self: *const FillSink, y: i32, x0_in: i32, n_in: usize) bool {
         if (!self.canFull()) return false;
@@ -1011,6 +1058,28 @@ pub const FillSink = struct {
             if (self.smask) |m| m.apply(y, xs, a[0..n]);
             const off: usize = @intCast((xs - self.dst.r.x0) * 4);
             const drow = self.dst.row(y)[off .. off + n * 4];
+            if (self.dst.cmyk_data) |cd| {
+                const coff = (@as(usize, @intCast(y - self.dst.r.y0)) * self.dst.r.w() + @as(usize, @intCast(xs - self.dst.r.x0))) * 5;
+                const crow = cd[coff .. coff + n * 5];
+                switch (self.paint) {
+                    .solid => |c| {
+                        const cs_cmyk = self.cmyk_src orelse [4]f32{ 1.0 - c[0], 1.0 - c[1], 1.0 - c[2], 0.0 };
+                        compositeSolidCmyk(crow, cs_cmyk, a[0..n], self.blend);
+                    },
+                    .shader => |sh| {
+                        var cbuf: [512][4]f32 = undefined;
+                        sh.row(y, xs, cbuf[0..n]);
+                        for (0..n) |k| {
+                            const ak = cbuf[k][3] * a[k];
+                            if (!(ak > 0)) continue;
+                            const sc = [4]f32{ 1.0 - cbuf[k][0], 1.0 - cbuf[k][1], 1.0 - cbuf[k][2], 0.0 };
+                            compositeSolidCmyk(crow[k * 5 ..][0..5], sc, &.{ak}, self.blend);
+                        }
+                    },
+                }
+                i += n;
+                continue;
+            }
             const foff = @as(usize, @intCast(y - self.dst.r.y0)) * self.dst.r.w() * 4 + off;
             const frow: ?[]f32 = if (self.dst.fdata) |fd| fd[foff .. foff + n * 4] else null;
             switch (self.paint) {

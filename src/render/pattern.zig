@@ -126,7 +126,7 @@ pub const Inst = struct {
         // bloques (tw × th) en orden ascendente (j, i) es exacto y O(área_celda).
         if (n_ex > 16 and std.math.isFinite(cell_wf) and std.math.isFinite(cell_hf) and
             cell_wf >= 1 and cell_hf >= 1 and cell_wf <= 4096 and cell_hf <= 4096 and
-            cell_wf * cell_hf <= @as(f64, 4 << 20) and !interp.Ctx.resMayHaveBlend(r, tl.res))
+            cell_wf * cell_hf <= @as(f64, 16 << 20) and !interp.Ctx.resMayHaveBlend(r, tl.res))
         {
             const cw: i32 = @intFromFloat(cell_wf);
             const ch: i32 = @intFromFloat(cell_hf);

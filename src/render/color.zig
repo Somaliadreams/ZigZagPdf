@@ -11,7 +11,8 @@ pub const MAX_COMPS = 32;
 pub const CS = union(enum) {
     gray,
     rgb,
-    cmyk,
+    /// `false` = DeviceCMYK (inicial 0 0 0 1, §8.6.4.4); `true` = ICCBased /N 4 (inicial 0 0 0 0, §8.6.5.5).
+    cmyk: bool,
     /// (`rgb`: de XYZ, relativo al blanco del espacio, a sRGB lineal)
     lab: struct { wp: [3]f64, range: [4]f64, rgb: [9]f64 },
     /// CalGray: solo cuenta la gamma, porque el blanco del espacio pasa a ser el de la pantalla.
@@ -39,7 +40,9 @@ pub const CS = union(enum) {
     pub fn initial(cs: *const CS, out: []f64) void {
         @memset(out, 0);
         switch (cs.*) {
-            .cmyk => out[3] = 1,
+            .cmyk => |zero_init| if (!zero_init) {
+                out[3] = 1;
+            },
             .sep => |s| for (out[0..s.n]) |*v| {
                 v.* = 1;
             },
@@ -49,6 +52,18 @@ pub const CS = union(enum) {
             },
             else => {},
         }
+    }
+
+    pub fn toCMYK(cs: *const CS, c: []const f64) [4]f32 {
+        return switch (cs.*) {
+            .cmyk => .{ @floatCast(clamp01(c[0])), @floatCast(clamp01(c[1])), @floatCast(clamp01(c[2])), @floatCast(clamp01(c[3])) },
+            .gray => .{ 0, 0, 0, @floatCast(1.0 - clamp01(c[0])) },
+            else => blk: {
+                const rgb = cs.toRGB(c);
+                // ISO 32000-1 §10.3.5: conversión RGB -> CMYK sin generación de negro extra (K=0)
+                break :blk .{ 1.0 - rgb[0], 1.0 - rgb[1], 1.0 - rgb[2], 0.0 };
+            },
+        };
     }
 
     pub fn toRGB(cs: *const CS, c: []const f64) [3]f32 {
@@ -318,13 +333,44 @@ pub fn cmykToRGB(c: f64, m: f64, y: f64, k: f64) [3]f32 {
 
 /// CalRGB (8.6.5.3): cada componente con su gamma y una matriz a XYZ, aquí ya compuesta con la
 /// adaptación del blanco y el paso a sRGB lineal.
+pub const IccPara = struct {
+    ft: u16 = 0,
+    p: [7]f64 = .{ 1, 1, 0, 0, 0, 0, 0 }, // g, a, b, c, d, e, f
+
+    pub fn eval(self: *const IccPara, x_in: f64) f64 {
+        const x = clamp01(x_in);
+        const g = self.p[0];
+        const a = self.p[1];
+        const b = self.p[2];
+        const c = self.p[3];
+        const d = self.p[4];
+        const e = self.p[5];
+        const f = self.p[6];
+        const y = switch (self.ft) {
+            0 => powg(x, g),
+            1 => if (x >= -b / a) powg(@max(0.0, a * x + b), g) else 0.0,
+            2 => if (x >= -b / a) powg(@max(0.0, a * x + b), g) + c else c,
+            3 => if (x >= d) powg(@max(0.0, a * x + b), g) else c * x,
+            4 => if (x >= d) powg(@max(0.0, a * x + b), g) + e else c * x + f,
+            else => x,
+        };
+        return clamp01(y);
+    }
+};
+
 pub const CalRGB = struct {
     g: [3]f64,
     m: [9]f64,
+    para: ?[3]IccPara = null,
+
+    pub fn linearize(k: *const CalRGB, ch: usize, x: f64) f64 {
+        if (k.para) |*ps| return ps[ch].eval(x);
+        return powg(clamp01(x), k.g[ch]);
+    }
 
     fn toRGB(k: *const CalRGB, c: [3]f64) [3]f32 {
         var v: [3]f64 = undefined;
-        for (&v, c, k.g) |*o, x, g| o.* = powg(clamp01(x), g);
+        for (&v, c, 0..) |*o, x, i| o.* = k.linearize(i, x);
         const l = mulVec(&k.m, v);
         return .{ gamma(l[0]), gamma(l[1]), gamma(l[2]) };
     }
@@ -403,7 +449,8 @@ pub fn gamma(v: f64) f32 {
 
 pub const gray_cs = CS{ .gray = {} };
 pub const rgb_cs = CS{ .rgb = {} };
-pub const cmyk_cs = CS{ .cmyk = {} };
+pub const cmyk_cs = CS{ .cmyk = false };
+pub const icc_cmyk_cs = CS{ .cmyk = true };
 pub const pattern_cs = CS{ .pattern = null };
 
 /// Sustituye un espacio de dispositivo por /DefaultGray, /DefaultRGB o /DefaultCMYK si está
@@ -530,12 +577,22 @@ pub fn loadEx(doc: *Doc, alloc: std.mem.Allocator, o_in: Obj, res_cs: ?syn.Dict,
                 if (n == 3 and s == .stream) {
                     if (loadIccRgb(doc, alloc, s.stream)) |cs| return cs;
                 }
+                // ISO 32000-1 §8.6.5.5: el color inicial de ICCBased es 0 en todas las componentes
+                // (en N=4 es 0 0 0 0 = papel, distinto de DeviceCMYK 0 0 0 1).
+                if (n == 4) {
+                    if (d.get("Alternate")) |alt| {
+                        if (loadEx(doc, alloc, alt, res_cs, depth + 1, false)) |cs| {
+                            if (cs.* == .cmyk) return &icc_cmyk_cs;
+                            return cs;
+                        } else |_| {}
+                    }
+                    return &icc_cmyk_cs;
+                }
                 if (d.get("Alternate")) |alt| {
                     if (loadEx(doc, alloc, alt, res_cs, depth + 1, false)) |cs| return cs else |_| {}
                 }
                 return switch (n) {
                     1 => &gray_cs,
-                    4 => &cmyk_cs,
                     else => &rgb_cs,
                 };
             }
@@ -640,16 +697,46 @@ fn loadIccRgb(doc: *Doc, alloc: std.mem.Allocator, s: *const syn.Stream) ?*const
     }
     if (xyz_off[0] == 0 or xyz_off[1] == 0 or xyz_off[2] == 0) return null;
     if (trc_off[0] == 0 or trc_off[1] == 0 or trc_off[2] == 0) return null;
-    var g: [3]f64 = undefined;
+    var g = [3]f64{ 1, 1, 1 };
+    var paras: [3]IccPara = .{ .{}, .{}, .{} };
+    var use_para = false;
     for (0..3) |c| {
         const o = trc_off[c];
-        if (!std.mem.eql(u8, icc[o .. o + 4], "curv")) return null;
-        const cnt = be32(icc, o + 8);
-        if (cnt == 0) {
-            g[c] = 1.0;
-        } else if (cnt == 1 and trc_len[c] >= 14) {
-            const u8f8: u16 = (@as(u16, icc[o + 12]) << 8) | icc[o + 13];
-            g[c] = validGamma(@as(f64, @floatFromInt(u8f8)) / 256.0);
+        if (std.mem.eql(u8, icc[o .. o + 4], "curv")) {
+            const cnt = be32(icc, o + 8);
+            if (cnt == 0) {
+                g[c] = 1.0;
+                paras[c] = .{ .ft = 0, .p = .{ 1.0, 1, 0, 0, 0, 0, 0 } };
+            } else if (cnt == 1 and trc_len[c] >= 14) {
+                const u8f8: u16 = (@as(u16, icc[o + 12]) << 8) | icc[o + 13];
+                const gv = validGamma(@as(f64, @floatFromInt(u8f8)) / 256.0);
+                g[c] = gv;
+                paras[c] = .{ .ft = 0, .p = .{ gv, 1, 0, 0, 0, 0, 0 } };
+            } else {
+                return null;
+            }
+        } else if (std.mem.eql(u8, icc[o .. o + 4], "para") and trc_len[c] >= 16) {
+            // ICC.1:2010 §10.15 parametricCurveType (Display P3, sRGB v4, etc.)
+            const ft: u16 = (@as(u16, icc[o + 8]) << 8) | icc[o + 9];
+            const nparams: usize = switch (ft) {
+                0 => 1,
+                1 => 3,
+                2 => 4,
+                3 => 5,
+                4 => 7,
+                else => return null,
+            };
+            if (trc_len[c] < 12 + nparams * 4) return null;
+            var pr = IccPara{ .ft = ft };
+            for (0..nparams) |pi| {
+                const pv = s15f16(icc, o + 12 + pi * 4);
+                if (!std.math.isFinite(pv) or @abs(pv) > 100.0) return null;
+                pr.p[pi] = pv;
+            }
+            if ((ft == 1 or ft == 2) and pr.p[1] == 0.0) return null;
+            if (!(pr.p[0] > 0.0)) return null;
+            paras[c] = pr;
+            use_para = true;
         } else {
             return null;
         }
@@ -668,7 +755,7 @@ fn loadIccRgb(doc: *Doc, alloc: std.mem.Allocator, s: *const syn.Stream) ?*const
     }
     // PCS de ICC es D50 (0.9642, 1.0, 0.8249)
     const cs = alloc.create(CS) catch return null;
-    cs.* = .{ .calrgb = .{ .g = g, .m = mulMat(&xyzToRGB(.{ 0.9642, 1.0, 0.8249 }), &m) } };
+    cs.* = .{ .calrgb = .{ .g = g, .m = mulMat(&xyzToRGB(.{ 0.9642, 1.0, 0.8249 }), &m), .para = if (use_para) paras else null } };
     return cs;
 }
 
