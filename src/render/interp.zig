@@ -2823,15 +2823,24 @@ pub const Renderer = struct {
     /// bandFill para un relleno partido en trapecios (trapezoids), desplazado (dx, dy): cada
     /// fila de cada trapecio es un tramo entre sus dos aristas, sin ordenar cortes.
     fn trapsFillX(comptime HX: comptime_int, pix: *Pixmap, gr: Groups, it: *const GFill, dx: f32, dy: f32, si: u2, planes: []const [3]f64, reg_in: IRect) void {
+        trapsFillImpl(HX, false, pix, &.{}, pix.r, gr, it, dx, dy, si, planes, reg_in);
+    }
+
+    fn trapsFillIdx(comptime HX: comptime_int, idx_buf: []u16, idx_r: IRect, gr: Groups, it: *const GFill, dx: f32, dy: f32, planes: []const [3]f64, reg_in: IRect) void {
+        trapsFillImpl(HX, true, null, idx_buf, idx_r, gr, it, dx, dy, 0, planes, reg_in);
+    }
+
+    fn trapsFillImpl(comptime HX: comptime_int, comptime idx_mode: bool, pix_opt: ?*Pixmap, idx_buf: []u16, idx_r: IRect, gr: Groups, it: *const GFill, dx: f32, dy: f32, si: u2, planes: []const [3]f64, reg_in: IRect) void {
         const bb = it.rbb;
         if (!(bb[2] >= bb[0]) or !(bb[3] >= bb[1])) return;
+        const dst_r = if (idx_mode) idx_r else pix_opt.?.r;
         const fhx: f32 = @floatFromInt(HX);
         const reg_u = IRect{ .x0 = reg_in.x0 * HX, .y0 = reg_in.y0, .x1 = reg_in.x1 * HX, .y1 = reg_in.y1 };
-        const reg = IRect.fromRect(.{ .x0 = (bb[0] + dx) * fhx, .y0 = bb[1] + dy, .x1 = (bb[2] + dx) * fhx, .y1 = bb[3] + dy }).intersect(reg_u).intersect(pix.r);
+        const reg = IRect.fromRect(.{ .x0 = (bb[0] + dx) * fhx, .y0 = bb[1] + dy, .x1 = (bb[2] + dx) * fhx, .y1 = bb[3] + dy }).intersect(reg_u).intersect(dst_r);
         if (reg.isEmpty()) return;
         const fw: f32 = @floatFromInt(reg.w());
         const rx0: f32 = @floatFromInt(reg.x0);
-        const pw: usize = @intCast(pix.r.w());
+        const pw: usize = @intCast(dst_r.w());
         // recorte de los semiplanos de cada fila de la zona, una vez (PlaneSink.rowRange)
         const MAXR = 64;
         const N = 8;
@@ -2885,9 +2894,11 @@ pub const Renderer = struct {
                 const t = &ts[gi + kt];
                 const y0 = y0a[kt];
                 const y1 = y1a[kt];
-                const use256 = comptime (HX == 4);
+                if (idx_mode and t.f >= gr.dith_rgb.len) continue;
+                const cidx: u16 = if (idx_mode) @intCast(t.f + 1) else 0;
+                const use256 = comptime (!idx_mode and HX == 4);
                 const has256 = use256 and t.f < gr.dith256.len;
-                const dt = &gr.dith[t.f];
+                const dt = if (!idx_mode) &gr.dith[t.f] else undefined;
                 // Camino escalar rápido para trapecios muy bajos (1-2 filas: caso común en celdas pequeñas)
                 if (y1 - y0 <= 2) {
                     var yr = y0;
@@ -2909,14 +2920,20 @@ pub const Renderer = struct {
                             b = @min(b, rr[1]);
                         }
                         if (b <= a) continue;
-                        const row: [*]u32 = @ptrCast(@alignCast(pix.data.ptr + @as(usize, @intCast(yr - pix.r.y0)) * pw * 4));
-                        if (has256) {
-                            const ph16: usize = @intCast(a & 15);
-                            writeDitherSpan16(row, @intCast(a - pix.r.x0), @intCast(b - a), ph16, &gr.dith256[t.f][si][@as(usize, @intCast(yr & 3))]);
+                        if (idx_mode) {
+                            const irow = idx_buf[@as(usize, @intCast(yr - dst_r.y0)) * pw ..][0..pw];
+                            @memset(irow[@intCast(a - dst_r.x0)..@intCast(b - dst_r.x0)], cidx);
                         } else {
-                            const ph: usize = @intCast(a & 3);
-                            const drow = &dt[@as(usize, @intCast(yr & 3))];
-                            writeDitherSpan(row, @intCast(a - pix.r.x0), @intCast(b - a), ph, drow);
+                            const pix = pix_opt.?;
+                            const row: [*]u32 = @ptrCast(@alignCast(pix.data.ptr + @as(usize, @intCast(yr - dst_r.y0)) * pw * 4));
+                            if (has256) {
+                                const ph16: usize = @intCast(a & 15);
+                                writeDitherSpan16(row, @intCast(a - dst_r.x0), @intCast(b - a), ph16, &gr.dith256[t.f][si][@as(usize, @intCast(yr & 3))]);
+                            } else {
+                                const ph: usize = @intCast(a & 3);
+                                const drow = &dt[@as(usize, @intCast(yr & 3))];
+                                writeDitherSpan(row, @intCast(a - dst_r.x0), @intCast(b - a), ph, drow);
+                            }
                         }
                     }
                     continue;
@@ -2982,14 +2999,20 @@ pub const Renderer = struct {
                             b = @min(b, rr[1]);
                         }
                         if (b <= a) continue;
-                        const row: [*]u32 = @ptrCast(@alignCast(pix.data.ptr + @as(usize, @intCast(yr - pix.r.y0)) * pw * 4));
-                        if (has256) {
-                            const ph16: usize = @intCast(a & 15);
-                            writeDitherSpan16(row, @intCast(a - pix.r.x0), @intCast(b - a), ph16, &gr.dith256[t.f][si][@as(usize, @intCast(yr & 3))]);
+                        if (idx_mode) {
+                            const irow = idx_buf[@as(usize, @intCast(yr - dst_r.y0)) * pw ..][0..pw];
+                            @memset(irow[@intCast(a - dst_r.x0)..@intCast(b - dst_r.x0)], cidx);
                         } else {
-                            const ph: usize = @intCast(a & 3);
-                            const drow = &dt[@as(usize, @intCast(yr & 3))];
-                            writeDitherSpan(row, @intCast(a - pix.r.x0), @intCast(b - a), ph, drow);
+                            const pix = pix_opt.?;
+                            const row: [*]u32 = @ptrCast(@alignCast(pix.data.ptr + @as(usize, @intCast(yr - dst_r.y0)) * pw * 4));
+                            if (has256) {
+                                const ph16: usize = @intCast(a & 15);
+                                writeDitherSpan16(row, @intCast(a - dst_r.x0), @intCast(b - a), ph16, &gr.dith256[t.f][si][@as(usize, @intCast(yr & 3))]);
+                            } else {
+                                const ph: usize = @intCast(a & 3);
+                                const drow = &dt[@as(usize, @intCast(yr & 3))];
+                                writeDitherSpan(row, @intCast(a - dst_r.x0), @intCast(b - a), ph, drow);
+                            }
                         }
                     }
                 }
@@ -3135,13 +3158,22 @@ pub const Renderer = struct {
     /// sin sus comprobaciones por tramo (el rango de los semiplanos se calcula una vez por fila
     /// y los colores umbralizados, una vez por relleno). false: no aplica.
     fn bandFillX(comptime HX: comptime_int, pix: *Pixmap, d: *const FillDesc, reg_in: IRect, si: u2) bool {
+        return bandFillImpl(HX, false, pix, &.{}, pix.r, 0, d, reg_in, si);
+    }
+
+    fn bandFillIdx(comptime HX: comptime_int, idx_buf: []u16, idx_r: IRect, color_idx: u16, d: *const FillDesc, reg_in: IRect) bool {
+        return bandFillImpl(HX, true, null, idx_buf, idx_r, color_idx, d, reg_in, 0);
+    }
+
+    fn bandFillImpl(comptime HX: comptime_int, comptime idx_mode: bool, pix_opt: ?*Pixmap, idx_buf: []u16, idx_r: IRect, color_idx: u16, d: *const FillDesc, reg_in: IRect, si: u2) bool {
         const MAXE = 256;
         const src = d.lines;
-        if (!(d.alpha >= 1) or src.len > MAXE or !pix.dither) return false;
+        if (!(d.alpha >= 1) or src.len > MAXE or (!idx_mode and !pix_opt.?.dither)) return false;
         if (!(d.maxx >= d.minx) or !(d.maxy >= d.miny)) return true;
+        const dst_r = if (idx_mode) idx_r else pix_opt.?.r;
         const fhx: f32 = @floatFromInt(HX);
         const reg_u = IRect{ .x0 = reg_in.x0 * HX, .y0 = reg_in.y0, .x1 = reg_in.x1 * HX, .y1 = reg_in.y1 };
-        const reg = IRect.fromRect(.{ .x0 = d.minx * fhx, .y0 = d.miny, .x1 = d.maxx * fhx, .y1 = d.maxy }).intersect(reg_u).intersect(pix.r);
+        const reg = IRect.fromRect(.{ .x0 = d.minx * fhx, .y0 = d.miny, .x1 = d.maxx * fhx, .y1 = d.maxy }).intersect(reg_u).intersect(dst_r);
         if (reg.isEmpty()) return true;
         // aristas no horizontales que cruzan algún centro de fila de la zona, por y mínima
         const Ed = struct { ymin: f32, ymax: f32, x0: f32, dxdy: f32, dir: i32 };
@@ -3168,7 +3200,9 @@ pub const Renderer = struct {
         // colores ya umbralizados (256 niveles en HX=4, 16 niveles en HX=1/2)
         var tb: [4][4]u32 = undefined;
         var tb16: [4][32]u32 = undefined;
-        if (HX == 4) ditherWords256Pass(d.rgb, si, &tb16) else ditherWords(d.rgb, &tb);
+        if (!idx_mode) {
+            if (HX == 4) ditherWords256Pass(d.rgb, si, &tb16) else ditherWords(d.rgb, &tb);
+        }
         // aristas activas, en el orden de x de la fila anterior (casi siempre sigue valiendo:
         // la ordenación por inserción de cada fila es casi lineal)
         const X = struct { x: f32, d: i32, e: u8 };
@@ -3176,7 +3210,7 @@ pub const Renderer = struct {
         var nx: usize = 0;
         const fw: f32 = @floatFromInt(reg.w());
         const rx0: f32 = @floatFromInt(reg.x0);
-        const pw: usize = @intCast(pix.r.w());
+        const pw: usize = @intCast(dst_r.w());
         var next: usize = 0;
         var y = reg.y0;
         while (y < reg.y1) : (y += 1) {
@@ -3210,15 +3244,15 @@ pub const Renderer = struct {
                 continue;
             }
             // recorte de los semiplanos en esta fila (PlaneSink.rowRange)
-            var lo: i32 = pix.r.x0;
-            var hi: i32 = pix.r.x1;
+            var lo: i32 = dst_r.x0;
+            var hi: i32 = dst_r.x1;
             if (d.planes.len > 0) {
                 const rr = planeRowRangeX(HX, d.planes, y);
                 lo = @max(lo, rr[0]);
                 hi = @min(hi, rr[1]);
                 if (hi <= lo) continue;
             }
-            const words: []align(1) u32 = std.mem.bytesAsSlice(u32, pix.data[@as(usize, @intCast(y - pix.r.y0)) * pw * 4 ..][0 .. pw * 4]);
+            const words: []align(1) u32 = if (!idx_mode) std.mem.bytesAsSlice(u32, pix_opt.?.data[@as(usize, @intCast(y - dst_r.y0)) * pw * 4 ..][0 .. pw * 4]) else &.{};
             const trow = &tb[@as(usize, @intCast(y & 3))];
             const trow16 = &tb16[@as(usize, @intCast(y & 3))];
             var wind: i32 = 0;
@@ -3232,13 +3266,16 @@ pub const Renderer = struct {
                 const a = @max(reg.x0 + ia, lo);
                 const b = @min(reg.x0 + ib, hi);
                 if (b <= a) continue;
-                if (HX == 4) {
-                    const row_ptr: [*]u32 = @ptrCast(@alignCast(pix.data.ptr + @as(usize, @intCast(y - pix.r.y0)) * pw * 4));
-                    writeDitherSpan16(row_ptr, @intCast(a - pix.r.x0), @intCast(b - a), @intCast(a & 15), trow16);
+                if (idx_mode) {
+                    const irow = idx_buf[@as(usize, @intCast(y - dst_r.y0)) * pw ..][0..pw];
+                    @memset(irow[@intCast(a - dst_r.x0)..@intCast(b - dst_r.x0)], color_idx);
+                } else if (HX == 4) {
+                    const row_ptr: [*]u32 = @ptrCast(@alignCast(pix_opt.?.data.ptr + @as(usize, @intCast(y - dst_r.y0)) * pw * 4));
+                    writeDitherSpan16(row_ptr, @intCast(a - dst_r.x0), @intCast(b - a), @intCast(a & 15), trow16);
                 } else {
                     var vs: [4]u32 = undefined;
                     inline for (0..4) |q| vs[q] = trow[@as(usize, @intCast((a + @as(i32, q)) & 3))];
-                    const dw = words[@intCast(a - pix.r.x0)..@intCast(b - pix.r.x0)];
+                    const dw = words[@intCast(a - dst_r.x0)..@intCast(b - dst_r.x0)];
                     var t: usize = 0;
                     while (t + 4 <= dw.len) : (t += 4) dw[t..][0..4].* = vs;
                     while (t < dw.len) : (t += 1) dw[t] = vs[t & 3];
@@ -3352,7 +3389,7 @@ pub const Renderer = struct {
     }
 
     /// Acumula `4` filas de muestras (con `4 * HX` muestras horizontales por píxel) sobre `acc_row`.
-    fn accumReducedX(comptime HX: comptime_int, src: []const u8, stride: usize, w: usize, acc_row: []u16) void {
+    fn accumReducedX(comptime HX: comptime_int, src: []const u8, stride: usize, w: usize, acc_row: []u32) void {
         if (HX == 4) {
             const m32a = comptime blk: {
                 var m: [32]i32 = undefined;
@@ -3394,8 +3431,8 @@ pub const Renderer = struct {
                 const v16 = @shuffle(u16, v32, undefined, m16a) + @shuffle(u16, v32, undefined, m16b);
                 const v8 = @shuffle(u16, v16, undefined, m8a) + @shuffle(u16, v16, undefined, m8b);
                 const v4 = @shuffle(u16, v8, undefined, @Vector(4, i32){ 0, 1, 2, 3 }) + @shuffle(u16, v8, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
-                const cur: @Vector(4, u16) = acc_row[k * 4 ..][0..4].*;
-                acc_row[k * 4 ..][0..4].* = cur + v4;
+                const cur: @Vector(4, u32) = acc_row[k * 4 ..][0..4].*;
+                acc_row[k * 4 ..][0..4].* = cur + @as(@Vector(4, u32), v4);
             }
         } else if (HX == 2) {
             const m16a = comptime blk: {
@@ -3427,8 +3464,8 @@ pub const Renderer = struct {
                 const v16 = @shuffle(u16, v, undefined, m16a) + @shuffle(u16, v, undefined, m16b);
                 const v8 = @shuffle(u16, v16, undefined, m8a) + @shuffle(u16, v16, undefined, m8b);
                 const v4 = @shuffle(u16, v8, undefined, @Vector(4, i32){ 0, 1, 2, 3 }) + @shuffle(u16, v8, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
-                const cur: @Vector(4, u16) = acc_row[k * 4 ..][0..4].*;
-                acc_row[k * 4 ..][0..4].* = cur + v4;
+                const cur: @Vector(4, u32) = acc_row[k * 4 ..][0..4].*;
+                acc_row[k * 4 ..][0..4].* = cur + @as(@Vector(4, u32), v4);
             }
         } else {
             for (0..w) |k| {
@@ -3439,8 +3476,8 @@ pub const Renderer = struct {
                 }
                 const v8 = @shuffle(u16, v, undefined, @Vector(8, i32){ 0, 1, 2, 3, 4, 5, 6, 7 }) + @shuffle(u16, v, undefined, @Vector(8, i32){ 8, 9, 10, 11, 12, 13, 14, 15 });
                 const v4 = @shuffle(u16, v8, undefined, @Vector(4, i32){ 0, 1, 2, 3 }) + @shuffle(u16, v8, undefined, @Vector(4, i32){ 4, 5, 6, 7 });
-                const cur: @Vector(4, u16) = acc_row[k * 4 ..][0..4].*;
-                acc_row[k * 4 ..][0..4].* = cur + v4;
+                const cur: @Vector(4, u32) = acc_row[k * 4 ..][0..4].*;
+                acc_row[k * 4 ..][0..4].* = cur + @as(@Vector(4, u32), v4);
             }
         }
     }
@@ -3540,6 +3577,35 @@ pub const Renderer = struct {
         return true;
     }
 
+    /// Acumula `4` filas de índices de paleta (`u16`, 16 muestras horizontales por píxel) sobre
+    /// `acc_row` en coma flotante exacta sin error de tramado ni cuantización intermedia.
+    fn accumReducedIdx4(src: []const u16, stride: usize, w: usize, pal: []const @Vector(4, f32), acc_row: [][4]f32) void {
+        const V16 = @Vector(16, u16);
+        const VF = @Vector(4, f32);
+        const v16f: VF = @splat(16.0);
+        for (0..w) |k| {
+            var sum: VF = acc_row[k];
+            inline for (0..4) |ry| {
+                const row_ptr = src[ry * stride + k * 16 ..][0..16];
+                const v: V16 = row_ptr.*;
+                const first = v[0];
+                if (@reduce(.And, v == @as(V16, @splat(first)))) {
+                    if (first != 0) sum += pal[first] * v16f;
+                } else {
+                    inline for (0..16) |q| sum += pal[row_ptr[q]];
+                }
+            }
+            acc_row[k] = sum;
+        }
+    }
+
+    inline fn palColorVec(rgb: [3]f32) @Vector(4, f32) {
+        const r: f32 = if (std.math.isFinite(rgb[0])) std.math.clamp(rgb[0], 0.0, 1.0) * 255.0 else 0.0;
+        const g: f32 = if (std.math.isFinite(rgb[1])) std.math.clamp(rgb[1], 0.0, 1.0) * 255.0 else 0.0;
+        const b: f32 = if (std.math.isFinite(rgb[2])) std.math.clamp(rgb[2], 0.0, 1.0) * 255.0 else 0.0;
+        return .{ r, g, b, 255.0 };
+    }
+
     /// Como drawReduce, pero evalúa todos los desplazamientos subpíxel en una sola pasada por
     /// bandas (reutilizando la escena grabada, los trapecios, el índice por banda y la lista
     /// aplanada de hojas por banda; con HX=4/2 funde las pasadas horizontales).
@@ -3550,7 +3616,7 @@ pub const Renderer = struct {
         const W: usize = @intCast(vr.w());
         const nb = (H + BH - 1) / BH;
         if (nb == 0 or W == 0 or shifts.len == 0) return;
-        std.debug.assert(HX * shifts.len <= 16);
+        std.debug.assert(HX * shifts.len <= 64);
         const Rng = struct {
             /// bandas [a, b] que puede tocar un relleno con desplazamiento |sy| < 0.5
             fn bands(f: *const DFill, vr_: IRect, nb_: usize) ?[2]usize {
@@ -3592,9 +3658,15 @@ pub const Renderer = struct {
         const bufs = try gpa.alloc([]u8, nt);
         defer gpa.free(bufs);
         @memset(bufs, &.{});
-        const accs = try gpa.alloc([]u16, nt);
+        const accs = try gpa.alloc([]u32, nt);
         defer gpa.free(accs);
         @memset(accs, &.{});
+        const ibufs = try gpa.alloc([]u16, nt);
+        defer gpa.free(ibufs);
+        @memset(ibufs, &.{});
+        const faccs = try gpa.alloc([][4]f32, nt);
+        defer gpa.free(faccs);
+        @memset(faccs, &.{});
         const stacks = try gpa.alloc(std.ArrayList([3]f64), nt);
         defer gpa.free(stacks);
         @memset(stacks, .empty);
@@ -3604,13 +3676,32 @@ pub const Renderer = struct {
         const plane_lists = try gpa.alloc(std.ArrayList([3]f64), nt);
         defer gpa.free(plane_lists);
         @memset(plane_lists, .empty);
+        const pal_bufs = try gpa.alloc(std.ArrayList(@Vector(4, f32)), nt);
+        defer gpa.free(pal_bufs);
+        @memset(pal_bufs, .empty);
+        const leaf_cidxs = try gpa.alloc(std.ArrayList(u16), nt);
+        defer gpa.free(leaf_cidxs);
+        @memset(leaf_cidxs, .empty);
         defer {
             const hgpa = @import("../heap.zig").gpa;
             for (bufs) |b| if (b.len > 0) hgpa.free(b);
             for (accs) |a| if (a.len > 0) hgpa.free(a);
+            for (ibufs) |b| if (b.len > 0) hgpa.free(b);
+            for (faccs) |a| if (a.len > 0) hgpa.free(a);
             for (stacks) |*st| st.deinit(hgpa);
             for (leaf_lists) |*ll| ll.deinit(hgpa);
             for (plane_lists) |*pl| pl.deinit(hgpa);
+            for (pal_bufs) |*pb| pb.deinit(hgpa);
+            for (leaf_cidxs) |*lc| lc.deinit(hgpa);
+        }
+        var base_pal: []@Vector(4, f32) = &.{};
+        defer if (base_pal.len > 0) gpa.free(base_pal);
+        if (HX == 4 and gr.dith_rgb.len <= 60_000) {
+            if (gpa.alloc(@Vector(4, f32), 1 + gr.dith_rgb.len)) |bp| {
+                bp[0] = .{ 0, 0, 0, 0 };
+                for (gr.dith_rgb, 0..) |rgb, di| bp[1 + di] = palColorVec(rgb);
+                base_pal = bp;
+            } else |_| {}
         }
         const Job = struct {
             vr: IRect,
@@ -3623,10 +3714,15 @@ pub const Renderer = struct {
             cnt: []const u32,
             idx: []const u32,
             bufs: [][]u8,
-            accs: [][]u16,
+            accs: [][]u32,
+            ibufs: [][]u16,
+            faccs: [][][4]f32,
+            base_pal: []const @Vector(4, f32),
             stacks: []std.ArrayList([3]f64),
             leaf_lists: []std.ArrayList(BandLeaf),
             plane_lists: []std.ArrayList([3]f64),
+            pal_bufs: []std.ArrayList(@Vector(4, f32)),
+            leaf_cidxs: []std.ArrayList(u16),
             out: RedOut,
             failed: std.atomic.Value(bool) = .init(false),
             fn run(j: *@This(), wk: usize, bi: usize) void {
@@ -3636,17 +3732,6 @@ pub const Renderer = struct {
                 const band_u = IRect{ .x0 = band.x0 * HX, .y0 = band.y0, .x1 = band.x1 * HX, .y1 = band.y1 };
                 const bw_u: usize = @intCast(band_u.w());
                 const rows: usize = @intCast(@divExact(band.h(), S));
-                if (j.bufs[wk].len == 0) j.bufs[wk] = hgpa.alloc(u8, bw_u * BH * 4) catch {
-                    j.failed.store(true, .monotonic);
-                    return;
-                };
-                if (j.accs[wk].len == 0) j.accs[wk] = hgpa.alloc(u16, (BH / S) * j.w * 4) catch {
-                    j.failed.store(true, .monotonic);
-                    return;
-                };
-                var pix = Pixmap{ .r = band_u, .data = j.bufs[wk][0 .. band_u.area() * 4], .dither = true };
-                const acc = j.accs[wk][0 .. rows * j.w * 4];
-                @memset(acc, 0);
                 // Con varios desplazamientos, aplanar las hojas de la banda una sola vez evita
                 // recorrer el árbol de instancias y recortar cajas en cada pasada.
                 var use_flat = j.shifts.len > 1;
@@ -3705,6 +3790,181 @@ pub const Renderer = struct {
                         lplanes.clearRetainingCapacity();
                     }
                 }
+                // Camino exacto sin tramado por paleta de índices u16 (HX=4, todas las hojas opacas
+                // de color sólido): mitad de ancho de banda y acumulación f32 sin ruido de cuantización.
+                if (comptime HX == 4) idx_path: {
+                    if (!use_flat or j.base_pal.len == 0) break :idx_path;
+                    const leaves = &j.leaf_lists[wk];
+                    var has_extra = false;
+                    var extra_cnt: usize = 0;
+                    for (leaves.items) |*lf| {
+                        switch (lf.kind) {
+                            .trap => {},
+                            .gfill => {
+                                const it = &j.gr.items[lf.idx];
+                                if (!(it.alpha >= 1.0) or (it.l1 - it.l0) > 256) break :idx_path;
+                                has_extra = true;
+                                extra_cnt += 1;
+                            },
+                            .dfill => {
+                                const f = &j.fills[lf.idx];
+                                if (!(f.alpha >= 1.0) or (f.l1 - f.l0) > 256) break :idx_path;
+                                has_extra = true;
+                                extra_cnt += 1;
+                            },
+                        }
+                    }
+                    if (j.base_pal.len + extra_cnt > 65535) break :idx_path;
+                    var band_pal: []const @Vector(4, f32) = j.base_pal;
+                    const lcidxs = &j.leaf_cidxs[wk];
+                    if (has_extra) {
+                        const pbuf_w = &j.pal_bufs[wk];
+                        pbuf_w.clearRetainingCapacity();
+                        lcidxs.clearRetainingCapacity();
+                        pbuf_w.appendSlice(hgpa, j.base_pal) catch {
+                            j.failed.store(true, .monotonic);
+                            return;
+                        };
+                        lcidxs.resize(hgpa, leaves.items.len) catch {
+                            j.failed.store(true, .monotonic);
+                            return;
+                        };
+                        for (leaves.items, 0..) |*lf, li| {
+                            switch (lf.kind) {
+                                .trap => lcidxs.items[li] = 0,
+                                .gfill => {
+                                    lcidxs.items[li] = @intCast(pbuf_w.items.len);
+                                    pbuf_w.append(hgpa, palColorVec(j.gr.items[lf.idx].rgb)) catch {
+                                        j.failed.store(true, .monotonic);
+                                        return;
+                                    };
+                                },
+                                .dfill => {
+                                    lcidxs.items[li] = @intCast(pbuf_w.items.len);
+                                    pbuf_w.append(hgpa, palColorVec(j.fills[lf.idx].rgb)) catch {
+                                        j.failed.store(true, .monotonic);
+                                        return;
+                                    };
+                                },
+                            }
+                        }
+                        band_pal = pbuf_w.items;
+                    }
+                    if (j.ibufs[wk].len == 0) j.ibufs[wk] = hgpa.alloc(u16, bw_u * BH) catch {
+                        j.failed.store(true, .monotonic);
+                        return;
+                    };
+                    if (j.faccs[wk].len == 0) j.faccs[wk] = hgpa.alloc([4]f32, (BH / S) * j.w) catch {
+                        j.failed.store(true, .monotonic);
+                        return;
+                    };
+                    const ibuf = j.ibufs[wk][0..band_u.area()];
+                    const facc = j.faccs[wk][0 .. rows * j.w];
+                    @memset(facc, .{ 0, 0, 0, 0 });
+                    if (leaves.items.len > 0) {
+                        const lplanes = &j.plane_lists[wk];
+                        const stack = &j.stacks[wk];
+                        var pbuf: [32][3]f64 = undefined;
+                        for (j.shifts) |sh| {
+                            @memset(ibuf, 0);
+                            const sx = sh[0];
+                            const sy = sh[1];
+                            for (leaves.items, 0..) |*lf, li| {
+                                const raw_p = lplanes.items[lf.p0..lf.p1];
+                                const pls: []const [3]f64 = if (raw_p.len == 0) &.{} else blk: {
+                                    if (raw_p.len <= pbuf.len) {
+                                        for (pbuf[0..raw_p.len], raw_p) |*o, q0| {
+                                            o.* = .{ q0[0], q0[1], q0[2] - q0[0] * @as(f64, sx) - q0[1] * @as(f64, sy) };
+                                        }
+                                        break :blk pbuf[0..raw_p.len];
+                                    }
+                                    stack.clearRetainingCapacity();
+                                    for (raw_p) |q0| {
+                                        stack.append(hgpa, .{ q0[0], q0[1], q0[2] - q0[0] * @as(f64, sx) - q0[1] * @as(f64, sy) }) catch {
+                                            j.failed.store(true, .monotonic);
+                                            return;
+                                        };
+                                    }
+                                    break :blk stack.items;
+                                };
+                                switch (lf.kind) {
+                                    .trap => trapsFillIdx(HX, ibuf, band_u, j.gr, &j.gr.items[lf.idx], lf.dx + sx, lf.dy + sy, pls, lf.reg),
+                                    .gfill => {
+                                        const it = &j.gr.items[lf.idx];
+                                        const d = FillDesc{
+                                            .lines = j.gr.lines[it.l0..it.l1],
+                                            .dx = lf.dx + sx,
+                                            .dy = lf.dy + sy,
+                                            .minx = it.bb[0] + lf.dx + sx,
+                                            .miny = it.bb[1] + lf.dy + sy,
+                                            .maxx = it.bb[2] + lf.dx + sx,
+                                            .maxy = it.bb[3] + lf.dy + sy,
+                                            .rule = it.rule,
+                                            .rgb = it.rgb,
+                                            .alpha = it.alpha,
+                                            .planes = pls,
+                                        };
+                                        _ = bandFillIdx(HX, ibuf, band_u, lcidxs.items[li], &d, lf.reg);
+                                    },
+                                    .dfill => {
+                                        const f = &j.fills[lf.idx];
+                                        const d = FillDesc{
+                                            .lines = j.lines[f.l0..f.l1],
+                                            .dx = lf.dx + sx,
+                                            .dy = lf.dy + sy,
+                                            .minx = f.minx + sx,
+                                            .miny = f.miny + sy,
+                                            .maxx = f.maxx + sx,
+                                            .maxy = f.maxy + sy,
+                                            .rule = f.rule,
+                                            .rgb = f.rgb,
+                                            .alpha = f.alpha,
+                                            .planes = pls,
+                                        };
+                                        _ = bandFillIdx(HX, ibuf, band_u, lcidxs.items[li], &d, lf.reg);
+                                    },
+                                }
+                            }
+                            for (0..rows) |ry| {
+                                accumReducedIdx4(ibuf[ry * S * bw_u ..], bw_u, j.w, band_pal, facc[ry * j.w ..][0..j.w]);
+                            }
+                        }
+                    }
+                    const total: f32 = @floatFromInt(S * S * HX * j.shifts.len);
+                    const v_inv: @Vector(4, f32) = @splat(1.0 / total);
+                    const v_half: @Vector(4, f32) = @splat(0.5);
+                    const v_zero: @Vector(4, f32) = @splat(0.0);
+                    const v_255: @Vector(4, f32) = @splat(255.0);
+                    const py0: usize = @intCast(@divExact(band.y0 - j.vr.y0, S));
+                    var rbuf: [512 * 4]u8 = undefined;
+                    for (0..rows) |ry| {
+                        const arow = facc[ry * j.w ..][0..j.w];
+                        var x0: usize = 0;
+                        while (x0 < j.w) : (x0 += 512) {
+                            const n: usize = @min(512, j.w - x0);
+                            const dst = rbuf[0 .. n * 4];
+                            for (0..n) |k| {
+                                const fv: @Vector(4, f32) = arow[x0 + k];
+                                const qv = @min(@max(fv * v_inv + v_half, v_zero), v_255);
+                                const bv: @Vector(4, u8) = @intFromFloat(qv);
+                                dst[k * 4 ..][0..4].* = bv;
+                            }
+                            j.out.putRow(py0 + ry, x0, dst);
+                        }
+                    }
+                    return;
+                }
+                if (j.bufs[wk].len == 0) j.bufs[wk] = hgpa.alloc(u8, bw_u * BH * 4) catch {
+                    j.failed.store(true, .monotonic);
+                    return;
+                };
+                if (j.accs[wk].len == 0) j.accs[wk] = hgpa.alloc(u32, (BH / S) * j.w * 4) catch {
+                    j.failed.store(true, .monotonic);
+                    return;
+                };
+                var pix = Pixmap{ .r = band_u, .data = j.bufs[wk][0 .. band_u.area() * 4], .dither = true };
+                const acc = j.accs[wk][0 .. rows * j.w * 4];
+                @memset(acc, 0);
                 if (use_flat) {
                     const leaves = &j.leaf_lists[wk];
                     const lplanes = &j.plane_lists[wk];
@@ -3807,12 +4067,14 @@ pub const Renderer = struct {
                         const n: usize = @min(512, j.w - x0);
                         const dst = rbuf[0 .. n * 4];
                         const src_a = arow[x0 * 4 ..][0 .. n * 4];
-                        if (total == 256) {
-                            for (dst, src_a) |*d, a| d.* = @intCast((@as(u32, a) + 128) >> 8);
+                        if (total == 1024) {
+                            for (dst, src_a) |*d, a| d.* = @intCast((a + 512) >> 10);
+                        } else if (total == 256) {
+                            for (dst, src_a) |*d, a| d.* = @intCast((a + 128) >> 8);
                         } else if (total == 64) {
-                            for (dst, src_a) |*d, a| d.* = @intCast((@as(u32, a) + 32) >> 6);
+                            for (dst, src_a) |*d, a| d.* = @intCast((a + 32) >> 6);
                         } else {
-                            for (dst, src_a) |*d, a| d.* = @intCast((@as(u32, a) + half) / total);
+                            for (dst, src_a) |*d, a| d.* = @intCast((a + half) / total);
                         }
                         j.out.putRow(py0 + ry, x0, dst);
                     }
@@ -3822,7 +4084,7 @@ pub const Renderer = struct {
         var gr_eff = gr;
         var d256: [][4][4][32]u32 = &.{};
         defer if (d256.len > 0) gpa.free(d256);
-        if (HX == 4 and shifts.len == 4 and gr.dith_rgb.len > 0 and gr.dith_rgb.len <= 8192) {
+        if (HX == 4 and shifts.len >= 4 and gr.dith_rgb.len > 0 and gr.dith_rgb.len <= 8192) {
             if (gpa.alloc([4][4][32]u32, gr.dith_rgb.len)) |buf| {
                 d256 = buf;
                 for (gr.dith_rgb, 0..) |rgb, di| {
@@ -3831,7 +4093,7 @@ pub const Renderer = struct {
                 gr_eff.dith256 = d256;
             } else |_| {}
         }
-        var job = Job{ .vr = vr, .w = W / S, .fills = fills, .lines = lines, .planes = planes, .gr = gr_eff, .shifts = shifts, .cnt = cnt, .idx = idx, .bufs = bufs, .accs = accs, .stacks = stacks, .leaf_lists = leaf_lists, .plane_lists = plane_lists, .out = out };
+        var job = Job{ .vr = vr, .w = W / S, .fills = fills, .lines = lines, .planes = planes, .gr = gr_eff, .shifts = shifts, .cnt = cnt, .idx = idx, .bufs = bufs, .accs = accs, .ibufs = ibufs, .faccs = faccs, .base_pal = base_pal, .stacks = stacks, .leaf_lists = leaf_lists, .plane_lists = plane_lists, .pal_bufs = pal_bufs, .leaf_cidxs = leaf_cidxs, .out = out };
         parallel.forEachWorker(nb, &job, Job.run);
         if (job.failed.load(.monotonic)) return error.OutOfMemory;
     }
@@ -7368,6 +7630,23 @@ pub const Ctx = struct {
                             error.OutOfMemory => return e,
                             else => dbg("op {s}: {s}", .{ kw, @errorName(e) }),
                         };
+                        if (kw.len == 2 and kw[0] == 'B' and kw[1] == 'T' and c.has_transp_gs and c.in_text) {
+                            var look = syn.Lexer.init(data[lex.pos..]);
+                            var steps: usize = 0;
+                            while (steps < 4096) : (steps += 1) {
+                                switch (look.next()) {
+                                    .eof => break,
+                                    .keyword => |k2| {
+                                        if (std.mem.eql(u8, k2, "ET")) {
+                                            c.bt_has_gs = false;
+                                            break;
+                                        }
+                                        if (std.mem.eql(u8, k2, "gs") or std.mem.eql(u8, k2, "Q") or std.mem.eql(u8, k2, "Do") or std.mem.eql(u8, k2, "BT") or std.mem.eql(u8, k2, "BI")) break;
+                                    },
+                                    else => {},
+                                }
+                            }
+                        }
                     }
                     try c.checkCancel();
                     c.nargs = 0;
@@ -7760,7 +8039,7 @@ pub const Ctx = struct {
                             c.bt_has_gs = false;
                             break;
                         }
-                        if (tk.len == K("gs") or tk.len == K("Q") or tk.len == K("Do") or tk.len == K("BT")) break;
+                        if (tk.len == K("gs") or tk.len == K("Q") or tk.len == K("Do") or tk.len == K("BT") or tk.len == K("BI")) break;
                     }
                 } else if (t.len == K("l") or t.len == K("m") or t.len == K("h") or t.len == K("c")) {
                     // racha de trazado: sigue aquí mismo
@@ -10418,8 +10697,8 @@ pub const Ctx = struct {
             try sub.onionEnd();
         }
         if (!r.defer_virtual or !r.multi_shift_ok) return false;
+        const work = (r.ops_count + r.tile_copies) -| work0;
         const limit: usize = if (!r.nested_tile_used) 1 else blk: {
-            const work = (r.ops_count + r.tile_copies) -| work0;
             if (prof_on) std.debug.print("mosaico: trabajo de una pasada {d}\n", .{work});
             break :blk @min(passes, std.math.clamp(TILE_PASS_WORK / @max(work, 1), 1, 16));
         };
@@ -11452,7 +11731,7 @@ pub const Ctx = struct {
         r.patterns_left -= 1;
         // (con áreas exactas por trapecios y la copia en coma flotante la media no depende del
         // tamaño del lienzo, pero 64×64 reduce el error de cuantización de bordes y curvas finas)
-        const S: i32 = if (r.depth <= 32) 64 else 16;
+        const S: i32 = if (r.depth <= 64) 64 else 16;
         const Su: usize = @intCast(S);
         var pix = Pixmap.init(r.gpa, .{ .x1 = S, .y1 = S }) catch return null;
         // copia en coma flotante: la media sin redondeos a 8 bits en cada relleno (se acumulan
@@ -13603,19 +13882,22 @@ pub const Ctx = struct {
         // Grupos aislados anidados con mezclas internas: acumular también en f32 para no arrastrar
         // redondeos de 8 bits al componer árboles recursivos (p. ej. fractales). Grupos aislados de
         // primer nivel se quedan en u8 para habilitar el camino SIMD 1:1 en `compositeTextureOpt`.
-        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and !is_cmyk_iso and (r.point_blend or (has_iso_blend and (is_blend_nest or r.os > 1.0))) and dev.area() <= (2 << 20))
+        const gp_fbuf_lim: usize = if (r.point_blend) (5 << 20) else (2 << 20);
+        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and !is_cmyk_iso and (r.point_blend or (has_iso_blend and (is_blend_nest or r.os > 1.0))) and dev.area() <= gp_fbuf_lim)
             r.gpa.alloc(f32, dev.area() * 4) catch null
         else
             null;
         defer if (gp_fbuf) |fb| {
             gp.pix.fdata = null;
             gp.pix.fbad = false;
+            gp.pix.fonly = false;
             r.gpa.free(fb);
         };
         if (gp_fbuf) |fb| {
             @memset(fb, 0);
             gp.pix.fdata = fb;
             gp.pix.fbad = false;
+            if (r.point_blend and res.get("Font") == null and res.get("Pattern") == null) gp.pix.fonly = true;
         }
         const gp_cmyk: ?[]f32 = if (is_cmyk_iso)
             r.gpa.alloc(f32, dev.area() * 5) catch null
@@ -16803,4 +17085,70 @@ test "interp: ClipEdgeScope evita conflación en W* f* y no fuga con q sin cerra
     try std.testing.expect(pix.data[off + 2] <= 2);
     try std.testing.expect(pix.data[off] >= 120 and pix.data[off] <= 135);
     try std.testing.expect(pix.data[off + 1] >= 120 and pix.data[off + 1] <= 135);
+}
+
+test "interp: accumReducedIdx4 acumula paleta u16 exacta sin tramado" {
+    const pal = [_]@Vector(4, f32){
+        .{ 0, 0, 0, 0 },
+        .{ 100.0, 200.0, 50.0, 255.0 },
+        .{ 200.0, 40.0, 150.0, 255.0 },
+    };
+    // 2 píxeles de ancho (32 muestras u16 por fila × 4 filas):
+    // píxel 0: uniforme índice 1 (64 muestras -> 64 * pal[1])
+    // píxel 1: mitad índice 1 y mitad índice 2 por fila (32 * pal[1] + 32 * pal[2])
+    var buf: [4 * 32]u16 = undefined;
+    for (0..4) |ry| {
+        const row = buf[ry * 32 ..][0..32];
+        @memset(row[0..16], 1);
+        @memset(row[16..24], 1);
+        @memset(row[24..32], 2);
+    }
+    var acc = [_][4]f32{ .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 } };
+    Renderer.accumReducedIdx4(&buf, 32, 2, &pal, &acc);
+    try std.testing.expectApproxEqAbs(@as(f32, 6400.0), acc[0][0], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 12800.0), acc[0][1], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 3200.0), acc[0][2], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 9600.0), acc[1][0], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 7680.0), acc[1][1], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 6400.0), acc[1][2], 0.01);
+}
+
+test "interp: runWindow lookahead BT..ET respeta gs translúcido y evita knockout en BT opaco" {
+    const gpa = std.testing.allocator;
+    // Página corta (< 32 KB -> usa runWindow) con /GS1 translúcido en /Resources y un Type 3 d1.
+    // Primer BT opaco (sin /GS1): debe dibujar sólido negro sin activar text_ko_full innecesario.
+    // Segundo BT con /GS1 dentro: dos rectángulos solapados en mismo BT con /TK true deben
+    // mantener alfa 0.5 uniforme (knockout activo), no 0.75 en el solape.
+    const cs =
+        "BT /F3 10 Tf 1 0 0 1 2 2 Tm (A) Tj ET\n" ++
+        "BT /GS1 gs /F3 10 Tf 1 0 0 1 20 2 Tm (A) Tj 1 0 0 1 20 2 Tm (A) Tj ET\n";
+    var pdf: std.ArrayList(u8) = .empty;
+    defer pdf.deinit(gpa);
+    try pdf.writer(gpa).print(
+        "%PDF-1.4\n" ++
+            "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+            "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+            "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Contents 4 0 R " ++
+            "/Resources << /ExtGState << /GS1 << /ca 0.5 /CA 0.5 /TK true >> >> /Font << /F3 5 0 R >> >> >> endobj\n" ++
+            "4 0 obj << /Length {d} >> stream\n{s}endstream endobj\n" ++
+            "5 0 obj << /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] " ++
+            "/FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /A 6 0 R >> " ++
+            "/Encoding << /Type /Encoding /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [1000] >> endobj\n" ++
+            "6 0 obj << /Length 36 >> stream\n1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f\nendstream endobj\n" ++
+            "trailer << /Root 1 0 R >>\n%%EOF\n",
+        .{ cs.len, cs },
+    );
+    const doc = try Doc.openMemory(gpa, pdf.items);
+    defer doc.close();
+    const page = try doc.getPage(0);
+    var r = Renderer.init(gpa, doc);
+    defer r.deinit();
+    var pix = try r.renderPage(page, 40, 20);
+    defer pix.deinit(gpa);
+    // Primer glifo opaco en (6, 12): negro sólido (0, 0, 0)
+    const p1 = (12 * 40 + 6) * 4;
+    try std.testing.expectEqual(@as(u8, 0), pix.data[p1]);
+    // Segundo glifo solapado con /GS1 (ca=0.5, TK=true) en (25, 12): gris ~128 (knockout evita doble oscurecimiento ~64)
+    const p2 = (12 * 40 + 25) * 4;
+    try std.testing.expect(pix.data[p2] >= 120 and pix.data[p2] <= 136);
 }

@@ -557,6 +557,138 @@ const Dec = struct {
                 const stride = c.bw * bs;
                 const plane = d.planes[ci];
                 @memset(plane, 128);
+                const use_par_1 = d.scale_shift <= 1 and nby >= 4 and nbx *| nby >= 2048 and parallel.threadCount() > 1 and nbx <= (1 << 16);
+                if (use_par_1) par1: {
+                    if (d.scale_shift == 0) {
+                        const batch_rows = std.math.clamp(@max(@as(usize, 1), 16384 / nbx), 4, nby);
+                        const batch_blks = batch_rows *| nbx;
+                        if (batch_blks == 0 or batch_blks *| @sizeOf([64]i16) > (8 << 20)) break :par1;
+                        const coefs_buf = d.gpa.alloc([64]i16, batch_blks) catch break :par1;
+                        defer d.gpa.free(coefs_buf);
+                        const has_ac_buf = d.gpa.alloc(u8, batch_blks) catch break :par1;
+                        defer d.gpa.free(has_ac_buf);
+                        const Job1 = struct {
+                            d: *const Dec,
+                            c: *const Comp,
+                            plane: []u8,
+                            stride: usize,
+                            nbx: usize,
+                            by0: usize,
+                            coefs: []const [64]i16,
+                            has_ac: []const u8,
+                            fn run(j: *const @This(), r_off: usize) void {
+                                const by = j.by0 + r_off;
+                                var bi = r_off * j.nbx;
+                                for (0..j.nbx) |bx| {
+                                    idct8(&j.coefs[bi], j.has_ac[bi] != 0, &j.d.q_aan[j.c.tq], j.d.qt[j.c.tq][0], j.plane[by * 8 * j.stride + bx * 8 ..], j.stride);
+                                    bi += 1;
+                                }
+                            }
+                        };
+                        var by0: usize = 0;
+                        var aborted = false;
+                        while (by0 < nby and !aborted) {
+                            const rows = @min(batch_rows, nby - by0);
+                            var bi: usize = 0;
+                            var rows_full: usize = 0;
+                            fill1: for (0..rows) |_| {
+                                for (0..nbx) |_| {
+                                    if (d.restart > 0 and count > 0 and count % d.restart == 0) {
+                                        b.restart();
+                                        c.pred = 0;
+                                        d.eobrun = 0;
+                                    }
+                                    count += 1;
+                                    const hac = d.decodeBlockFast(&b, c, &coefs_buf[bi]) catch {
+                                        aborted = true;
+                                        break :fill1;
+                                    };
+                                    has_ac_buf[bi] = @intFromBool(hac);
+                                    bi += 1;
+                                }
+                                rows_full += 1;
+                            }
+                            if (rows_full > 0) {
+                                const bj = Job1{ .d = d, .c = c, .plane = plane, .stride = stride, .nbx = nbx, .by0 = by0, .coefs = coefs_buf, .has_ac = has_ac_buf };
+                                parallel.forEach(rows_full, &bj, Job1.run);
+                            }
+                            if (aborted and bi > rows_full * nbx) {
+                                const by = by0 + rows_full;
+                                const k0 = rows_full * nbx;
+                                for (0..bi - k0) |bx| {
+                                    idct8(&coefs_buf[k0 + bx], has_ac_buf[k0 + bx] != 0, &d.q_aan[c.tq], d.qt[c.tq][0], plane[by * 8 * stride + bx * 8 ..], stride);
+                                }
+                            }
+                            by0 += rows_full;
+                        }
+                        d.direct_done = true;
+                        return b.pos;
+                    } else if (d.scale_shift == 1) {
+                        const batch_rows = std.math.clamp(@max(@as(usize, 1), 32768 / nbx), 4, nby);
+                        const batch_blks = batch_rows *| nbx;
+                        if (batch_blks == 0 or batch_blks *| @sizeOf([16]i16) > (8 << 20)) break :par1;
+                        const coefs_buf = d.gpa.alloc([16]i16, batch_blks) catch break :par1;
+                        defer d.gpa.free(coefs_buf);
+                        const has_ac_buf = d.gpa.alloc(u8, batch_blks) catch break :par1;
+                        defer d.gpa.free(has_ac_buf);
+                        const Job1s = struct {
+                            d: *const Dec,
+                            c: *const Comp,
+                            plane: []u8,
+                            stride: usize,
+                            nbx: usize,
+                            by0: usize,
+                            coefs: []const [16]i16,
+                            has_ac: []const u8,
+                            fn run(j: *const @This(), r_off: usize) void {
+                                const by = j.by0 + r_off;
+                                var bi = r_off * j.nbx;
+                                for (0..j.nbx) |bx| {
+                                    idct4(&j.coefs[bi], j.has_ac[bi] != 0, &j.d.qt[j.c.tq], j.plane[by * 4 * j.stride + bx * 4 ..], j.stride);
+                                    bi += 1;
+                                }
+                            }
+                        };
+                        var by0: usize = 0;
+                        var aborted = false;
+                        while (by0 < nby and !aborted) {
+                            const rows = @min(batch_rows, nby - by0);
+                            var bi: usize = 0;
+                            var rows_full: usize = 0;
+                            fill1s: for (0..rows) |_| {
+                                for (0..nbx) |_| {
+                                    if (d.restart > 0 and count > 0 and count % d.restart == 0) {
+                                        b.restart();
+                                        c.pred = 0;
+                                        d.eobrun = 0;
+                                    }
+                                    count += 1;
+                                    const hac = d.decodeBlockFast4(&b, c, &coefs_buf[bi]) catch {
+                                        aborted = true;
+                                        break :fill1s;
+                                    };
+                                    has_ac_buf[bi] = @intFromBool(hac);
+                                    bi += 1;
+                                }
+                                rows_full += 1;
+                            }
+                            if (rows_full > 0) {
+                                const bj = Job1s{ .d = d, .c = c, .plane = plane, .stride = stride, .nbx = nbx, .by0 = by0, .coefs = coefs_buf, .has_ac = has_ac_buf };
+                                parallel.forEach(rows_full, &bj, Job1s.run);
+                            }
+                            if (aborted and bi > rows_full * nbx) {
+                                const by = by0 + rows_full;
+                                const k0 = rows_full * nbx;
+                                for (0..bi - k0) |bx| {
+                                    idct4(&coefs_buf[k0 + bx], has_ac_buf[k0 + bx] != 0, &d.qt[c.tq], plane[by * 4 * stride + bx * 4 ..], stride);
+                                }
+                            }
+                            by0 += rows_full;
+                        }
+                        d.direct_done = true;
+                        return b.pos;
+                    }
+                }
                 outer1: for (0..nby) |by| {
                     for (0..nbx) |bx| {
                         if (d.restart > 0 and count > 0 and count % d.restart == 0) {
@@ -570,12 +702,113 @@ const Dec = struct {
                 }
             } else {
                 for (0..ns) |i| @memset(d.planes[sc_idx[i]], 128);
-                // Para imágenes grandes a escala 1:1 con varios hilos: decodificar Huffman por tiras
-                // de filas de MCU (~1-2 MiB en L3) y ejecutar la IDCT 8x8 en paralelo.
+                // Para imágenes grandes a escala 1:1 o 1/2 con varios hilos: decodificar Huffman por
+                // tiras de filas de MCU (~1-2 MiB en L3) y ejecutar la IDCT en paralelo.
                 var blks_per_mcu: usize = 0;
                 for (sc[0..ns]) |c| blks_per_mcu += c.h * c.v;
-                const use_par_idct = d.scale_shift == 0 and d.mcuy >= 4 and d.mcux *| d.mcuy >= 2048 and parallel.threadCount() > 1 and blks_per_mcu > 0;
-                if (use_par_idct) par: {
+                const use_par_idct = d.scale_shift <= 1 and d.mcuy >= 4 and d.mcux *| d.mcuy >= 2048 and parallel.threadCount() > 1 and blks_per_mcu > 0;
+                if (use_par_idct and d.scale_shift == 1) par4: {
+                    const blks_per_row = d.mcux *| blks_per_mcu;
+                    if (blks_per_row == 0 or blks_per_row > (1 << 16)) break :par4;
+                    const batch_rows = std.math.clamp(@max(@as(usize, 1), 32768 / blks_per_row), 4, d.mcuy);
+                    const batch_blks = batch_rows *| blks_per_row;
+                    if (batch_blks == 0 or batch_blks *| @sizeOf([16]i16) > (8 << 20)) break :par4;
+                    const coefs_buf = d.gpa.alloc([16]i16, batch_blks) catch break :par4;
+                    defer d.gpa.free(coefs_buf);
+                    const has_ac_buf = d.gpa.alloc(u8, batch_blks) catch break :par4;
+                    defer d.gpa.free(has_ac_buf);
+                    const BatchJob4 = struct {
+                        d: *const Dec,
+                        sc: [4]*Comp,
+                        sc_idx: [4]usize,
+                        ns: usize,
+                        blks_per_row: usize,
+                        my0: usize,
+                        coefs: []const [16]i16,
+                        has_ac: []const u8,
+                        fn run(j: *const @This(), r_off: usize) void {
+                            const my = j.my0 + r_off;
+                            var bi = r_off * j.blks_per_row;
+                            for (0..j.d.mcux) |mx| {
+                                for (0..j.ns) |i| {
+                                    const c = j.sc[i];
+                                    const ci = j.sc_idx[i];
+                                    const stride = c.bw * 4;
+                                    const plane = j.d.planes[ci];
+                                    for (0..c.v) |v| for (0..c.h) |h| {
+                                        const bx = mx * c.h + h;
+                                        const by = my * c.v + v;
+                                        idct4(&j.coefs[bi], j.has_ac[bi] != 0, &j.d.qt[c.tq], plane[by * 4 * stride + bx * 4 ..], stride);
+                                        bi += 1;
+                                    };
+                                }
+                            }
+                        }
+                    };
+                    var my0: usize = 0;
+                    var aborted = false;
+                    while (my0 < d.mcuy and !aborted) {
+                        const rows = @min(batch_rows, d.mcuy - my0);
+                        var bi: usize = 0;
+                        var rows_full: usize = 0;
+                        fill_batch4: for (0..rows) |_| {
+                            for (0..d.mcux) |_| {
+                                if (d.restart > 0 and count > 0 and count % d.restart == 0) {
+                                    b.restart();
+                                    for (sc[0..ns]) |c| c.pred = 0;
+                                    d.eobrun = 0;
+                                }
+                                count += 1;
+                                for (sc[0..ns]) |c| {
+                                    for (0..c.v * c.h) |_| {
+                                        const hac = d.decodeBlockFast4(&b, c, &coefs_buf[bi]) catch {
+                                            aborted = true;
+                                            break :fill_batch4;
+                                        };
+                                        has_ac_buf[bi] = @intFromBool(hac);
+                                        bi += 1;
+                                    }
+                                }
+                            }
+                            rows_full += 1;
+                        }
+                        if (rows_full > 0) {
+                            const bj = BatchJob4{
+                                .d = d,
+                                .sc = sc,
+                                .sc_idx = sc_idx,
+                                .ns = ns,
+                                .blks_per_row = blks_per_row,
+                                .my0 = my0,
+                                .coefs = coefs_buf,
+                                .has_ac = has_ac_buf,
+                            };
+                            parallel.forEach(rows_full, &bj, BatchJob4.run);
+                        }
+                        if (aborted and bi > rows_full * blks_per_row) {
+                            const my = my0 + rows_full;
+                            var k_idx = rows_full * blks_per_row;
+                            partial4: for (0..d.mcux) |mx| {
+                                for (0..ns) |i| {
+                                    const c = sc[i];
+                                    const ci = sc_idx[i];
+                                    const stride = c.bw * 4;
+                                    const plane = d.planes[ci];
+                                    for (0..c.v) |v| for (0..c.h) |h| {
+                                        if (k_idx >= bi) break :partial4;
+                                        const bx = mx * c.h + h;
+                                        const by = my * c.v + v;
+                                        idct4(&coefs_buf[k_idx], has_ac_buf[k_idx] != 0, &d.qt[c.tq], plane[by * 4 * stride + bx * 4 ..], stride);
+                                        k_idx += 1;
+                                    };
+                                }
+                            }
+                        }
+                        my0 += rows_full;
+                    }
+                    d.direct_done = true;
+                    return b.pos;
+                } else if (use_par_idct) par: {
                     const blks_per_row = d.mcux *| blks_per_mcu;
                     if (blks_per_row == 0 or blks_per_row > (1 << 16)) break :par;
                     const batch_rows = std.math.clamp(@max(@as(usize, 1), 16384 / blks_per_row), 4, d.mcuy);
@@ -947,6 +1180,79 @@ const Dec = struct {
                 idct8(&blk, has_ac, &d.q_aan[c.tq], d.qt[c.tq][0], out, stride);
             },
         }
+    }
+
+    /// Decodifica DC + AC 4x4 (escala 1/2) de un bloque usando la tabla combinada `ac_fast`.
+    inline fn decodeBlockFast4(d: *Dec, b: *Bits, c: *Comp, c4: *[16]i16) !bool {
+        const dct = &d.dc[c.td];
+        const act = &d.ac[c.ta];
+        const t = try b.huffFast(dct);
+        c.pred +%= b.extend(t);
+        const dc_val: i16 = @truncate(c.pred);
+        c4[0] = dc_val;
+        if (b.n < 32) b.fill();
+        const ent0 = act.ac_fast[@intCast(b.acc >> (64 - FAST))];
+        if (ent0 != 0 and ((ent0 >> 8) & 0x1F) == 31) {
+            b.consume(@intCast(ent0 & 0xFF));
+            return false;
+        }
+        @memset(c4[1..], 0);
+        var has_ac = false;
+        var k: u32 = 1;
+        while (k < 64) {
+            if (b.n < 32) b.fill();
+            const ent = act.ac_fast[@intCast(b.acc >> (64 - FAST))];
+            if (ent != 0) {
+                const bits: u32 = @intCast(ent & 0xFF);
+                const run: u32 = @intCast((ent >> 8) & 0x1F);
+                b.consume(bits);
+                if (run == 31) break;
+                if (run == 16) {
+                    k += 16;
+                    continue;
+                }
+                k += run;
+                if (k > 63) return error.BadJpeg;
+                if (k <= 27) {
+                    const z = ZZ[k];
+                    const row = z >> 3;
+                    const col = z & 7;
+                    if (row < 4 and col < 4) {
+                        const v: i16 = @intCast(ent >> 16);
+                        if (v != 0) {
+                            has_ac = true;
+                            c4[row * 4 + col] = v;
+                        }
+                    }
+                }
+                k += 1;
+                continue;
+            }
+            const rs = try b.huffFast(act);
+            const r = rs >> 4;
+            const sz = rs & 15;
+            if (sz == 0) {
+                if (r != 15) break;
+                k += 16;
+                continue;
+            }
+            k += r;
+            if (k > 63) return error.BadJpeg;
+            if (k <= 27) {
+                const z = ZZ[k];
+                const row = z >> 3;
+                const col = z & 7;
+                if (row < 4 and col < 4) {
+                    const v: i16 = @truncate(b.extend(sz));
+                    if (v != 0) {
+                        has_ac = true;
+                        c4[row * 4 + col] = v;
+                    }
+                } else b.skip(sz);
+            } else b.skip(sz);
+            k += 1;
+        }
+        return has_ac;
     }
 
     /// Decodifica DC + AC de un bloque 8x8 usando la tabla combinada `ac_fast`.

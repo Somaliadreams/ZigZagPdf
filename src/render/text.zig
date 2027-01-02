@@ -141,12 +141,15 @@ const T3Info = struct {
     content: []const u8,
     is_d1: bool = false,
     cache_ok: bool = false,
+    empty_d1: bool = false,
     multi_paint: bool = false,
     d0_clip_ss: bool = false,
     d1_box: ?Rect = null,
     has_d: bool = false,
     wx: f64 = 0,
     wy: f64 = 0,
+    path: ?Path = null,
+    path_rule: raster.FillRule = .nonzero,
 };
 
 const Kind = enum { simple, type0, type3 };
@@ -1001,7 +1004,11 @@ pub const Font = struct {
                 const y0 = doc.resolve(ba[1]).asNum() orelse 0;
                 const x1 = doc.resolve(ba[2]).asNum() orelse 0;
                 const y1 = doc.resolve(ba[3]).asNum() orelse 0;
-                if (x1 > x0 and y1 > y0) f.t3_bbox = .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1 };
+                const bx0 = @min(x0, x1);
+                const by0 = @min(y0, y1);
+                const bx1 = @max(x0, x1);
+                const by1 = @max(y0, y1);
+                if (bx1 > bx0 and by1 > by0) f.t3_bbox = .{ .x0 = bx0, .y0 = by0, .x1 = bx1, .y1 = by1 };
             }
         }
         // En Type 3 las anchuras de /Widths están en espacio de glifo; las transforma FontMatrix completa.
@@ -2484,35 +2491,38 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
     var d1 = false;
     var cache_ok = true;
     var paint_ops: u32 = 0;
+    var non_noop_ops: u32 = 0;
+    var pure_path = true;
+    var path_filled = false;
+    var path_rule: raster.FillRule = .nonzero;
+    var t3_path = Path{};
     var d1_box: ?Rect = null;
     var has_d = false;
     var d_wx: f64 = 0;
     var d_wy: f64 = 0;
     var nums: [6]f64 = .{ 0, 0, 0, 0, 0, 0 };
     var nnums: usize = 0;
+    var pre_q: u32 = 0;
     while (true) {
         switch (lex.next()) {
             .eof => break,
             .int => |iv| {
-                if (!d1) {
-                    if (nnums < 6) {
-                        nums[nnums] = @floatFromInt(iv);
-                        nnums += 1;
-                    } else {
-                        for (0..5) |k| nums[k] = nums[k + 1];
-                        nums[5] = @floatFromInt(iv);
-                    }
+                const fv: f64 = @floatFromInt(iv);
+                if (nnums < 6) {
+                    nums[nnums] = fv;
+                    nnums += 1;
+                } else {
+                    for (0..5) |k| nums[k] = nums[k + 1];
+                    nums[5] = fv;
                 }
             },
             .real => |rv| {
-                if (!d1) {
-                    if (nnums < 6) {
-                        nums[nnums] = rv;
-                        nnums += 1;
-                    } else {
-                        for (0..5) |k| nums[k] = nums[k + 1];
-                        nums[5] = rv;
-                    }
+                if (nnums < 6) {
+                    nums[nnums] = rv;
+                    nnums += 1;
+                } else {
+                    for (0..5) |k| nums[k] = nums[k + 1];
+                    nums[5] = rv;
                 }
             },
             .keyword => |kw| {
@@ -2520,12 +2530,17 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
                 if (!d1) {
                     if (eq(u8, kw, "d1")) {
                         d1 = true;
+                        if (pre_q != 0) pure_path = false;
                         if (nnums == 6) {
                             has_d = true;
                             d_wx = nums[0];
                             d_wy = nums[1];
-                            if (nums[4] > nums[2] and nums[5] > nums[3]) {
-                                d1_box = .{ .x0 = nums[2], .y0 = nums[3], .x1 = nums[4], .y1 = nums[5] };
+                            const bx0 = @min(nums[2], nums[4]);
+                            const by0 = @min(nums[3], nums[5]);
+                            const bx1 = @max(nums[2], nums[4]);
+                            const by1 = @max(nums[3], nums[5]);
+                            if (bx1 > bx0 and by1 > by0) {
+                                d1_box = .{ .x0 = bx0, .y0 = by0, .x1 = bx1, .y1 = by1 };
                             }
                         }
                     } else if (eq(u8, kw, "d0")) {
@@ -2551,10 +2566,14 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
                             return .{ .content = data, .d0_clip_ss = has_clip and safe_ss, .has_d = true, .wx = nums[nnums - 2], .wy = nums[nnums - 1] };
                         }
                         return .{ .content = data, .d0_clip_ss = has_clip and safe_ss };
-                    } else if (!eq(u8, kw, "q")) return .{ .content = data };
+                    } else if (eq(u8, kw, "q")) {
+                        pre_q +|= 1;
+                    } else return .{ .content = data };
                     nnums = 0;
                 } else if (eq(u8, kw, "BI")) {
                     paint_ops +|= 1;
+                    non_noop_ops +|= 1;
+                    pure_path = false;
                     // Solo permitir caché con BI si es una imagen máscara (/IM true o /ImageMask true)
                     // y nada más que Q/espacios aparece tras el último EI (fuentes bitmap Type 3).
                     const hdr_end = @min(data.len, lex.pos + 256);
@@ -2587,26 +2606,77 @@ fn dropColorsInfo(a: Allocator, data: []const u8) !T3Info {
                 } else {
                     if (eq(u8, kw, "f") or eq(u8, kw, "F") or eq(u8, kw, "f*") or eq(u8, kw, "S") or eq(u8, kw, "s") or eq(u8, kw, "B") or eq(u8, kw, "B*") or eq(u8, kw, "b") or eq(u8, kw, "b*") or eq(u8, kw, "Do") or eq(u8, kw, "sh")) {
                         paint_ops +|= 1;
+                        non_noop_ops +|= 1;
                     }
                     if (eq(u8, kw, "S") or eq(u8, kw, "s") or eq(u8, kw, "B") or eq(u8, kw, "B*") or eq(u8, kw, "b") or eq(u8, kw, "b*") or eq(u8, kw, "Do") or eq(u8, kw, "sh") or eq(u8, kw, "gs") or eq(u8, kw, "Tf") or eq(u8, kw, "Tj") or eq(u8, kw, "TJ") or eq(u8, kw, "'") or eq(u8, kw, "\"") or eq(u8, kw, "Tr")) {
                         cache_ok = false;
+                        non_noop_ops +|= 1;
+                        pure_path = false;
                     }
+                    var is_color = false;
                     for ([_][]const u8{ "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN" }) |x| {
                         if (!eq(u8, kw, x)) continue;
+                        is_color = true;
                         try out.appendSlice(a, data[done..op_start]);
                         try out.append(a, '\n');
                         done = lex.pos;
                         break;
                     }
+                    if (pure_path and !is_color) {
+                        if (path_filled or t3_path.verbs.items.len >= 4096) {
+                            pure_path = false;
+                        } else if (eq(u8, kw, "m") and nnums >= 2) {
+                            t3_path.moveTo(a, nums[nnums - 2], nums[nnums - 1]) catch {
+                                pure_path = false;
+                            };
+                        } else if (eq(u8, kw, "l") and nnums >= 2 and t3_path.has_cur) {
+                            t3_path.lineTo(a, nums[nnums - 2], nums[nnums - 1]) catch {
+                                pure_path = false;
+                            };
+                        } else if (eq(u8, kw, "c") and nnums >= 6 and t3_path.has_cur) {
+                            t3_path.curveTo(a, nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]) catch {
+                                pure_path = false;
+                            };
+                        } else if (eq(u8, kw, "v") and nnums >= 4 and t3_path.has_cur) {
+                            t3_path.curveTo(a, t3_path.cur[0], t3_path.cur[1], nums[nnums - 4], nums[nnums - 3], nums[nnums - 2], nums[nnums - 1]) catch {
+                                pure_path = false;
+                            };
+                        } else if (eq(u8, kw, "y") and nnums >= 4 and t3_path.has_cur) {
+                            t3_path.curveTo(a, nums[nnums - 4], nums[nnums - 3], nums[nnums - 2], nums[nnums - 1], nums[nnums - 2], nums[nnums - 1]) catch {
+                                pure_path = false;
+                            };
+                        } else if (eq(u8, kw, "h")) {
+                            t3_path.close(a) catch {
+                                pure_path = false;
+                            };
+                        } else if (eq(u8, kw, "re") and nnums >= 4) {
+                            t3_path.rect(a, nums[nnums - 4], nums[nnums - 3], nums[nnums - 2], nums[nnums - 1]) catch {
+                                pure_path = false;
+                            };
+                        } else if (eq(u8, kw, "f") or eq(u8, kw, "F")) {
+                            path_filled = true;
+                            path_rule = .nonzero;
+                        } else if (eq(u8, kw, "f*")) {
+                            path_filled = true;
+                            path_rule = .evenodd;
+                        } else {
+                            pure_path = false;
+                        }
+                    }
+                    nnums = 0;
                 }
                 op_start = lex.pos;
             },
-            else => {},
+            else => {
+                if (d1) pure_path = false;
+            },
         }
     }
-    if (done == 0) return .{ .content = data, .is_d1 = d1, .cache_ok = d1 and cache_ok, .multi_paint = paint_ops > 1, .d1_box = d1_box, .has_d = has_d, .wx = d_wx, .wy = d_wy };
+    const empty_d1 = d1 and paint_ops == 0 and non_noop_ops == 0;
+    const opt_path: ?Path = if (d1 and pure_path and path_filled and paint_ops == 1 and t3_path.verbs.items.len > 0) t3_path else null;
+    if (done == 0) return .{ .content = data, .is_d1 = d1, .cache_ok = d1 and cache_ok, .empty_d1 = empty_d1, .multi_paint = paint_ops > 1, .d1_box = d1_box, .has_d = has_d, .wx = d_wx, .wy = d_wy, .path = opt_path, .path_rule = path_rule };
     try out.appendSlice(a, data[done..]);
-    return .{ .content = out.items, .is_d1 = d1, .cache_ok = d1 and cache_ok, .multi_paint = paint_ops > 1, .d1_box = d1_box, .has_d = has_d, .wx = d_wx, .wy = d_wy };
+    return .{ .content = out.items, .is_d1 = d1, .cache_ok = d1 and cache_ok, .empty_d1 = empty_d1, .multi_paint = paint_ops > 1, .d1_box = d1_box, .has_d = has_d, .wx = d_wx, .wy = d_wy, .path = opt_path, .path_rule = path_rule };
 }
 
 test "cjkSystemFont: no confunde fuentes latinas con Gothic o Kai" {
@@ -2647,7 +2717,59 @@ pub fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) anyerror!void
         else => return,
     };
     const info = type3Content(f, r.arena(), code, r.getContent(s));
+    if (info.empty_d1) return;
     const m = f.t3_matrix.mul(trm);
+    // Glifo Type 3 d1 de contorno puro (un solo relleno sin cambios de estado): rasterizar directo
+    // desde el Path pre-parseado en `r.glyph_cache` sin crear Ctx/Pixmap en cada fase subpíxel.
+    if (info.path) |*t3p| {
+        if (c.gs.fill.cs.* == .sep and c.gs.fill.cs.sep.none) return;
+        if (c.t3_depth == 0 and c.gs.tr == 0 and !r.shape_only and !r.alpha_only and c.gs.fill.cs.* != .pattern and
+            r.ss == 1 and !r.avg_all and !c.center_mode and r.rec == null and r.defer_dst != c.dst and
+            !c.dst.dither and c.dst.fdata == null and c.gs.cvx == null)
+        {
+            const big_canvas = c.dst.r.w() > 2400 or c.dst.r.h() > 2400;
+            if (glyphCacheKey(@intFromPtr(f), code, .{ m.a * 1000.0, m.b * 1000.0, m.c * 1000.0, m.d * 1000.0 }, m.e, m.f, 0, true, big_canvas)) |kinfo| {
+                const gc = &r.glyph_cache;
+                const entry_opt: ?GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
+                    const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };
+                    const flat_tol: f64 = if (big_canvas) 0.10 else 0.03;
+                    gc.edges.reset();
+                    try raster.flattenPathTol(r.gpa, t3p, qm, &gc.edges, flat_tol);
+                    const bb = gc.edges.bbox();
+                    if (bb.isEmpty() or gc.edges.lines.items.len == 0) {
+                        const empty = GlyphCache.Entry{ .ox = 0, .oy = 0, .w = 0, .h = 0, .data = &.{} };
+                        _ = gc.put(r.gpa, kinfo.key, empty);
+                        break :blk empty;
+                    }
+                    const bw = bb.w();
+                    const bh = bb.h();
+                    if (bw > GlyphCache.MAX_DIM or bh > GlyphCache.MAX_DIM or @abs(bb.x0) > 100_000_000 or @abs(bb.y0) > 100_000_000) break :blk null;
+                    const data = gc.allocData(r.gpa, bw * bh) orelse break :blk null;
+                    @memset(data, 0);
+                    var mask = canvas.Mask{ .r = bb, .data = data, .outside = 0 };
+                    const msink = canvas.MaskSink{ .m = &mask };
+                    var sfa = std.heap.stackFallback(8192, r.gpa);
+                    try raster.fill(sfa.get(), &gc.edges, info.path_rule, .normal, bb, &msink);
+                    const ent = GlyphCache.Entry{
+                        .ox = bb.x0,
+                        .oy = bb.y0,
+                        .w = @intCast(bw),
+                        .h = @intCast(bh),
+                        .data = data,
+                    };
+                    if (gc.put(r.gpa, kinfo.key, ent) == null) break :blk null;
+                    break :blk ent;
+                };
+                if (entry_opt) |entry| {
+                    if (entry.w > 0 and entry.h > 0) {
+                        c.flushSplats();
+                        try blitGlyphAlpha(c, entry, kinfo.ix, kinfo.iy, c.gs.fill.cs.toRGB(c.gs.fill.c[0..]), c.gs.ca);
+                    }
+                    return;
+                }
+            }
+        }
+    }
     // Glifo Type 3 sin color propio (d1): cachear su máscara alpha (u8) por fuente/código/escala/fase
     // para evitar re-interpretar el CharProc (y sus BI..EI) en cada aparición.
     // Si tiene múltiples pintados con transparencia/mezcla externa, no aplanar en máscara única.
@@ -2892,4 +3014,30 @@ test "CMap /UseCMap respeta longitudes frente a predefinido y conserva fallback 
     try f2.parseCMap(&r, doc.resolve(.{ .ref = .{ .num = 5, .gen = 0 } }).stream);
     try std.testing.expectEqual(@as(u32, 999), f2.cidOf(0x41, 2));
     try std.testing.expectEqual(@as(u32, 0x42), f2.cidOf(0x42, 2));
+}
+
+test "Type 3 d1: empty_d1, contorno puro y normalización de FontBBox invertido" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Espacio vacío d1
+    const empty = try dropColorsInfo(a, "250 0 0 0 0 0 d1\n");
+    try std.testing.expect(empty.empty_d1);
+    try std.testing.expect(empty.path == null);
+
+    // Contorno puro d1 con caja invertida (y1 < y0)
+    const pure = try dropColorsInfo(a, "500 0 0 0 500 -700 d1\n10 10 m 400 10 l 400 -600 l h f*\n");
+    try std.testing.expect(!pure.empty_d1);
+    try std.testing.expect(pure.path != null);
+    try std.testing.expectEqual(raster.FillRule.evenodd, pure.path_rule);
+    try std.testing.expect(pure.d1_box != null);
+    try std.testing.expectEqual(@as(f64, -700), pure.d1_box.?.y0);
+    try std.testing.expectEqual(@as(f64, 0), pure.d1_box.?.y1);
+
+    // CharProc con trazo (S) no se marca como contorno puro de relleno
+    const stroked = try dropColorsInfo(a, "500 0 0 0 500 500 d1\n10 10 m 100 100 l S\n");
+    try std.testing.expect(!stroked.empty_d1);
+    try std.testing.expect(stroked.path == null);
 }
