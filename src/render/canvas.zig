@@ -57,6 +57,7 @@ pub const Pixmap = struct {
                     o.* = @intFromFloat(@max(@as(f32, 0), @min(v + 0.5, @as(f32, 255))));
                 }
             }
+            if (p.dirty) |drt| @memset(drt, 1);
             p.fonly = false;
         }
         p.fbad = true;

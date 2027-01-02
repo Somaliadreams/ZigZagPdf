@@ -2731,6 +2731,14 @@ pub fn drawType3(c: *interp.Ctx, f: *Font, code: u32, trm: Matrix) anyerror!void
             if (glyphCacheKey(@intFromPtr(f), code, .{ m.a * 1000.0, m.b * 1000.0, m.c * 1000.0, m.d * 1000.0 }, m.e, m.f, 0, true, big_canvas)) |kinfo| {
                 const gc = &r.glyph_cache;
                 const entry_opt: ?GlyphCache.Entry = if (gc.map.get(kinfo.key)) |e| e else blk: {
+                    if (r.inNestedFanout()) {
+                        if (r.nested_px_budget == 0) return;
+                        const em_t3 = @sqrt(@abs(m.a * m.d - m.b * m.c)) * 1000.0;
+                        const est_px: usize = @intFromFloat(@min(@as(f64, 1e9), @max(1.0, em_t3 * em_t3)));
+                        r.nested_px_budget -|= est_px;
+                    }
+                    if (r.t3_left == 0) return;
+                    r.t3_left -= 1;
                     const qm = Matrix{ .a = m.a, .b = m.b, .c = m.c, .d = m.d, .e = kinfo.sx, .f = kinfo.sy };
                     const flat_tol: f64 = if (big_canvas) 0.10 else 0.03;
                     gc.edges.reset();
@@ -3040,4 +3048,28 @@ test "Type 3 d1: empty_d1, contorno puro y normalización de FontBBox invertido"
     const stroked = try dropColorsInfo(a, "500 0 0 0 500 500 d1\n10 10 m 100 100 l S\n");
     try std.testing.expect(!stroked.empty_d1);
     try std.testing.expect(stroked.path == null);
+
+    // Presupuesto r.t3_left se respeta también en fast-path Type 3 d1 puro (anti-DoS en cache miss)
+    const pdf =
+        "%PDF-1.4\n" ++
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" ++
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 16 16] /Contents 4 0 R " ++
+        "/Resources << /Font << /F3 5 0 R >> >> >> endobj\n" ++
+        "4 0 obj << /Length 36 >> stream\nBT /F3 10 Tf 1 0 0 1 2 2 Tm (A) Tj ET\nendstream endobj\n" ++
+        "5 0 obj << /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] " ++
+        "/FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /A 6 0 R >> " ++
+        "/Encoding << /Type /Encoding /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [1000] >> endobj\n" ++
+        "6 0 obj << /Length 36 >> stream\n1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f\nendstream endobj\n" ++
+        "trailer << /Root 1 0 R >>\n%%EOF\n";
+    const Doc = @import("../doc.zig").Doc;
+    const doc = try Doc.openMemory(gpa, pdf);
+    defer doc.close();
+    const page = try doc.getPage(0);
+    var r = interp.Renderer.init(gpa, doc);
+    defer r.deinit();
+    const t3_before = r.t3_left;
+    var pix = try r.renderPage(page, 16, 16);
+    defer pix.deinit(gpa);
+    try std.testing.expectEqual(t3_before - 1, r.t3_left);
 }

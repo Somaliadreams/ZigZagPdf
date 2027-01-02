@@ -3260,8 +3260,8 @@ pub const Renderer = struct {
                 wind += c.d;
                 const inside = if (d.rule == .nonzero) wind != 0 else (wind & 1) != 0;
                 if (!inside) continue;
-                const ia: i32 = @intFromFloat(std.math.clamp(@ceil(c.x - 0.5) - rx0, 0, fw));
-                const ib: i32 = @intFromFloat(std.math.clamp(@ceil(xs[i + 1].x - 0.5) - rx0, 0, fw));
+                const ia: i32 = @intFromFloat(@min(@max(@ceil(c.x - 0.5) - rx0, 0), fw));
+                const ib: i32 = @intFromFloat(@min(@max(@ceil(xs[i + 1].x - 0.5) - rx0, 0), fw));
                 if (ib <= ia) continue;
                 const a = @max(reg.x0 + ia, lo);
                 const b = @min(reg.x0 + ib, hi);
@@ -13883,11 +13883,15 @@ pub const Ctx = struct {
         // redondeos de 8 bits al componer árboles recursivos (p. ej. fractales). Grupos aislados de
         // primer nivel se quedan en u8 para habilitar el camino SIMD 1:1 en `compositeTextureOpt`.
         const gp_fbuf_lim: usize = if (r.point_blend) (5 << 20) else (2 << 20);
-        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and !is_cmyk_iso and (r.point_blend or (has_iso_blend and (is_blend_nest or r.os > 1.0))) and dev.area() <= gp_fbuf_lim)
+        const max_f32_bytes: usize = if (r.point_blend) (768 << 20) else (512 << 20);
+        const gp_fbuf_bytes: usize = dev.area() *| 16;
+        const gp_fbuf: ?[]f32 = if (isolated and !is_ko and !is_cmyk_iso and (r.point_blend or (has_iso_blend and (is_blend_nest or r.os > 1.0))) and dev.area() <= gp_fbuf_lim and r.group_f32_bytes +| gp_fbuf_bytes <= max_f32_bytes)
             r.gpa.alloc(f32, dev.area() * 4) catch null
         else
             null;
+        if (gp_fbuf != null) r.group_f32_bytes +|= gp_fbuf_bytes;
         defer if (gp_fbuf) |fb| {
+            r.group_f32_bytes -|= gp_fbuf_bytes;
             gp.pix.fdata = null;
             gp.pix.fbad = false;
             gp.pix.fonly = false;
